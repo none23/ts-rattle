@@ -43,7 +43,7 @@ python3 -B tests/corpus.py target/ts-rattle --limit 100
 
 The CLI test compares output paths and bytes, diagnostics, source maps, incremental builds, edits and clean. It separately checks the Effect extension by changing warning severity, suppressing one diagnostic and introducing a new one with the same build-info file. The pinned Go compiler has no Effect extension. The corpus runner compares native test fixtures in SHA-256 order by case name. `--limit 0` selects the full corpus. It records per-variant results and diff artifacts under `target/corpus`. An oracle error means the native harness could not supply a comparison. Exit status is 1 for mismatches and 2 for oracle errors alone. The types lane records explicit upstream skips separately. A match on a skipped variant only confirms that the skip agrees.
 
-For long runs, repeat an interrupted command with `--resume` and the same output directory. The runner checks hashes of the compiler, native harness, mapper and case selection, then replays the last case in full. `run.json` holds the run identity and `results.jsonl` records every variant and harness rejection.
+For long runs, repeat an interrupted command with `--resume` and the same output directory. The runner checks hashes of the compiler, native harness, mapper and case selection, then replays only the unfinished case. Logs from older versions lack an end marker, so their last case runs once more. `run.json` holds the run identity and `results.jsonl` records every variant and harness rejection. A completed run also writes `summary.json` with the results hash and separate counts for exact matches, skips, differences and rejected cases.
 
 ### Internal tests and inferred types
 

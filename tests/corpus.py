@@ -48,7 +48,8 @@ def compare(args, suite, case, content, request, adapter):
             return
     if not expected or len(expected) != len(prepared["fixtures"]):
         raise ValueError("Mismatched number of native fixtures and results")
-    for fixture, reference in zip(prepared["fixtures"], expected, strict=True):
+    variants = zip(prepared["fixtures"], expected, strict=True)
+    for index, (fixture, reference) in enumerate(variants, 1):
         row = dict(case=case, variant=fixture["name"])
         if args.lane == "types":
             row["skipped"] = reference["result"]["skipped"]
@@ -80,6 +81,8 @@ def compare(args, suite, case, content, request, adapter):
             row.update(match=False, error=str(exc))
         finally:
             signal.alarm(0)
+        if index == len(expected):
+            row["last_variant"] = True
         yield row
 
 
@@ -101,8 +104,8 @@ def run_info(args, suite, cases):
 
 
 def previous(path, cases):
-    # A kill may interrupt a line or a multi-variant case. Replay that
-    # entire last case, keeping the completed prefix byte for byte.
+    # Only discard an incomplete case. Older logs lack an end marker,
+    # so their last case is replayed once, as it was before.
     with path.open("rb+") as fp:
         rows = []
         start = offset = 0
@@ -116,10 +119,14 @@ def previous(path, cases):
                 offset = fp.tell() - len(line)
                 names.append(row["case"])
             rows.append(row)
+            if row.get("last_variant") or "oracle_error" in row:
+                start = len(rows)
+                offset = fp.tell()
         if names != cases[: len(names)]:
             raise ValueError("Results are out of order")
         fp.truncate(offset)
-    return rows[:start], max(0, len(names) - 1)
+    completed = len(names) if start == len(rows) else len(names) - 1
+    return rows[:start], completed
 
 
 def main():
@@ -173,6 +180,7 @@ def main():
     info = run_info(args, suite, cases)
     record = args.output / "run.json"
     results = args.output / "results.jsonl"
+    summary = args.output / "summary.json"
     if args.resume:
         if not record.exists() or info != json.loads(record.read_text()):
             parser.error("Cannot resume with different binaries, lane or case selection")
@@ -181,9 +189,10 @@ def main():
         rows, done = [], 0
         results.write_text("")
         record.write_text(json.dumps(info, indent=2) + "\n")
+    summary.unlink(missing_ok=True)
     matches = sum(row.get("match", False) for row in rows)
     total = sum("match" in row for row in rows)
-    skipped = sum(row.get("skipped", False) for row in rows)
+    skipped = sum(row.get("skipped", False) and row["match"] for row in rows)
     oracle_errors = len(rows) - total
     with tempfile.TemporaryDirectory() as tmp, results.open("a") as out:
         for i, case in enumerate(cases[done:], done + 1):
@@ -204,11 +213,24 @@ def main():
                     continue
                 total += 1
                 matches += result["match"]
-                skipped += result.get("skipped", False)
+                skipped += result.get("skipped", False) and result["match"]
                 if not result["match"]:
                     print(result, flush=True)
             if i % 25 == 0 or i == len(cases):
-                print(f"{i}/{len(cases)} cases, {matches}/{total} exact variants", flush=True)
+                print(
+                    f"{i}/{len(cases)} cases | exact {matches - skipped} | "
+                    f"different {total - matches} | skipped {skipped}",
+                    flush=True,
+                )
+    receipt = dict(
+        **info,
+        exact=matches - skipped,
+        differences=total - matches,
+        skipped=skipped,
+        oracle_errors=oracle_errors,
+        results_sha256=fingerprint(results),
+    )
+    summary.write_text(json.dumps(receipt, indent=2) + "\n")
     if skipped:
         print(f"{skipped} variants explicitly skip type and symbol baselines", flush=True)
     if oracle_errors:
