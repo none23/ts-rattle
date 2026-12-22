@@ -45,7 +45,7 @@ The [full corpus comparison](tests/results/corpus.json) selected 12,826 cases fr
 | Emit with `--noCheck` | 15,203 | 2 | 0 |
 | Inferred types and symbols | 14,215 | 0 | 990 |
 
-All three rows agreed variant by variant with the earlier Rust-dialect builds. A separate rustc build of the first recorded dialect revision also matched every normal emit variant. We checked the [packed BAML compiler](bench/README.md#reproduce) on the first 300 cases, covering 364 normal emit variants, plus the two `--noCheck` differences below.
+All three rows agreed variant by variant with the earlier Rust-dialect builds and with [the plain Rattle port of the older BAML snapshot](bench/README.md#check-the-earlier-compiler-against-microsoft). A separate rustc build of the first recorded dialect revision also matched every normal emit variant. We checked the [packed BAML compiler](bench/README.md#reproduce) on the first 300 cases, covering 364 normal emit variants, plus the two `--noCheck` differences below.
 
 ### Run the checks
 

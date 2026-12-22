@@ -57,6 +57,10 @@ This is where the refactor helped most directly. The new source separates the co
 
 ## What the refactor bought us
 
+**We found no change in accuracy on the Microsoft corpus.** We ran both snapshots through the same translator and compared each [result](../tests/results/corpus.json) with the same Go compiler. Both matched all 15,205 normal emit variants and all 14,215 available type and symbol baselines. In both builds `--noCheck` had the [same two diagnostic differences](../README.md#the-two-differences-with-checking-disabled), with byte-identical records. The reference rejected 29 cases and explicitly skipped 990 type baselines in each run.
+
+This comparison includes all changes between the two commits. The [earlier test renderer](README.md#check-the-earlier-compiler-against-microsoft) needed a repair to compile. All 1,741 of that snapshot's production inputs stayed unchanged. The results tell us that the refactored source preserved the behavior tested here, even though the translator had to handle more BAML syntax.
+
 The newer code is easier to audit locally. In [13,109 functions with matching names and owners](results/lineage.json), the 95th percentile of branch points fell from 24 to 12. The total across the program fell only 5.5%. Some work moved into the 4,267 new functions. For example, [option validation](../src/compiler/unit_option_validation.rt#L4) now reads as a guard and eleven ordered calls. The [source comparison](README.md#what-the-refactor-changed) explains how we counted branches, moves and renames.
 
 The change is visible in the generated Rattle too. The main option validation function went from 721 lines to 23. Across **all** generated public functions, including the new helpers, the median grew slightly from 23 lines to 25. The benefit shows up in the longest functions.
