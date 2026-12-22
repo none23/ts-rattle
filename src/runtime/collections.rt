@@ -19,10 +19,18 @@ where
 }
 
 pub fn bounds(start: i64, end: i64, size: usize) -> (usize, usize) {
-    let n = size as i64;
+    let n = i64::try_from(size).unwrap();
     let a = (if start < 0 { n + start } else { start }).max(0).min(n);
     let b = (if end < 0 { n + end } else { end }).max(a).min(n);
     (a as usize, b as usize)
+}
+
+// Negative positions count from the end. A position before the first item
+// stays out of range even after adding the length.
+#[inline(always)]
+fn position(i: i64, len: usize) -> Option<usize> {
+    let n = if i < 0 { i + i64::try_from(len).unwrap() } else { i };
+    usize::try_from(n).ok()
 }
 
 pub struct Walk<'a, T> {
@@ -36,9 +44,9 @@ where
 {
     type Item = T;
     fn next(&mut self) -> Option<T> {
-        let item = self.items.at(self.h, self.index);
-        self.index += 1;
-        item
+        let item = self.items.at(self.h, self.index)?;
+        self.index = self.index.checked_add(1).unwrap();
+        Some(item)
     }
 }
 
@@ -56,54 +64,60 @@ where
 
     #[inline(always)]
     pub fn length(self, h: &Heap) -> i64 {
-        self.storage(h).access()[self.index()].len() as i64
+        i64::try_from(self.in_pool(&self.storage(h).access()).len()).unwrap()
     }
 
     #[inline(always)]
     pub fn item(self, h: &Heap, i: i64) -> T {
-        let data = self.storage(h).access();
-        let row = &data[self.index()];
-        let n = if i < 0 { i + row.len() as i64 } else { i };
-        row[n as usize]
+        self.at(h, i).unwrap()
     }
 
+    #[inline(always)]
     pub fn at(self, h: &Heap, i: i64) -> Option<T> {
         let data = self.storage(h).access();
-        let row = &data[self.index()];
-        let n = if i < 0 { i + row.len() as i64 } else { i };
-        row.get(n as usize).copied()
+        let row = self.in_pool(&data);
+        row.get(position(i, row.len())?).copied()
     }
 
     pub fn push(self, h: &Heap, item: T) {
-        self.storage(h).access()[self.index()].push(item);
+        self.in_pool_mut(&mut self.storage(h).access()).push(item);
     }
     pub fn pop(self, h: &Heap) -> Option<T> {
-        self.storage(h).access()[self.index()].pop()
+        self.in_pool_mut(&mut self.storage(h).access()).pop()
     }
     pub fn clear(self, h: &Heap) {
-        self.storage(h).access()[self.index()].clear();
+        self.in_pool_mut(&mut self.storage(h).access()).clear();
     }
     pub fn remove_at(self, h: &Heap, i: i64) -> T {
-        self.storage(h).access()[self.index()].remove(i as usize)
+        let mut data = self.storage(h).access();
+        let row = self.in_pool_mut(&mut data);
+        let index = usize::try_from(i).unwrap();
+        assert!(index < row.len());
+        row.remove(index)
     }
     pub fn replace(self, h: &Heap, i: i64, item: T) {
         let mut data = self.storage(h).access();
-        let row = &mut data[self.index()];
-        let n = if i < 0 { i + row.len() as i64 } else { i };
-        row[n as usize] = item;
+        let row = self.in_pool_mut(&mut data);
+        let index = position(i, row.len()).unwrap();
+        *row.get_mut(index).unwrap() = item;
     }
     pub fn concat(self, h: &Heap, other: Self) -> Self {
-        let mut items = Vec::with_capacity((self.length(h) + other.length(h)) as usize);
         let data = self.storage(h).access();
-        items.extend_from_slice(&data[self.index()]);
-        items.extend_from_slice(&data[other.index()]);
+        let left = self.in_pool(&data);
+        let right = other.in_pool(&data);
+        let mut items = Vec::with_capacity(left.len().checked_add(right.len()).unwrap());
+        items.extend_from_slice(left);
+        items.extend_from_slice(right);
         drop(data);
         list(h, items)
     }
 
     pub fn slice(self, h: &Heap, start: i64, end: i64) -> Self {
-        let (a, b) = bounds(start, end, self.length(h) as usize);
-        let items = self.storage(h).access()[self.index()][a..b].to_vec();
+        let data = self.storage(h).access();
+        let row = self.in_pool(&data);
+        let (a, b) = bounds(start, end, row.len());
+        let items = row.get(a..b).unwrap().to_vec();
+        drop(data);
         list(h, items)
     }
     pub fn suffix(self, h: &Heap, start: i64) -> Self {
@@ -113,13 +127,13 @@ where
     where
         T: PartialEq,
     {
-        self.storage(h).access()[self.index()].contains(&item)
+        self.in_pool(&self.storage(h).access()).contains(&item)
     }
     pub fn identity_index(self, h: &Heap, item: T) -> Option<i64>
     where
         T: PartialEq,
     {
-        self.storage(h).access()[self.index()]
+        self.in_pool(&self.storage(h).access())
             .iter()
             .position(|x| *x == item)
             .map(|i| i as i64)
@@ -160,14 +174,15 @@ impl Id<Vec<Text>> {
         h.text(&out)
     }
     pub fn sort(self, h: &Heap) {
-        self.storage(h).access()[self.index()].sort_by(|a, b| a.compare(h, *b).cmp(&0));
+        self.in_pool_mut(&mut self.storage(h).access())
+            .sort_by(|a, b| a.compare(h, *b).cmp(&0));
     }
 }
 
 impl Id<Vec<i64>> {
     pub fn sort_by(self, h: &Heap, f: &dyn Fn(i64, i64) -> Res<Ordering>) -> Res<()> {
         let mut err = None;
-        let mut values = self.storage(h).access()[self.index()].clone();
+        let mut values = self.in_pool(&self.storage(h).access()).clone();
         values.sort_by(|a, b| match f(*a, *b) {
             Ok(v) => v,
             Err(e) => {
@@ -178,7 +193,7 @@ impl Id<Vec<i64>> {
         if let Some(e) = err {
             return Err(e);
         }
-        self.storage(h).access()[self.index()] = values;
+        *self.in_pool_mut(&mut self.storage(h).access()) = values;
         Ok(())
     }
 }
@@ -209,31 +224,31 @@ where
     Table<K, V>: Stored,
 {
     pub fn length(self, h: &Heap) -> i64 {
-        self.storage(h).access()[self.index()].index.len() as i64
+        i64::try_from(self.in_pool(&self.storage(h).access()).index.len()).unwrap()
     }
     pub fn has(self, h: &Heap, key: K) -> bool {
-        self.storage(h).access()[self.index()].index.contains_key(&key)
+        self.in_pool(&self.storage(h).access()).index.contains_key(&key)
     }
     pub fn insert(self, h: &Heap, key: K, value: V) {
         let mut pool = self.storage(h).access();
-        let table = &mut pool[self.index()];
+        let table = self.in_pool_mut(&mut pool);
         let pos = table.index.entry(key).or_insert(table.items.len());
         if *pos == table.items.len() {
             table.items.push(Some((key, value)));
         } else {
-            table.items[*pos] = Some((key, value));
+            *table.items.get_mut(*pos).unwrap() = Some((key, value));
         }
     }
     pub fn lookup(self, h: &Heap, key: K) -> Option<V> {
         let pool = self.storage(h).access();
-        let table = &pool[self.index()];
-        table.items[*table.index.get(&key)?].map(|pair| pair.1)
+        let table = self.in_pool(&pool);
+        table.items.get(*table.index.get(&key)?).unwrap().map(|pair| pair.1)
     }
     pub fn delete(self, h: &Heap, key: K) -> bool {
         let mut pool = self.storage(h).access();
-        let table = &mut pool[self.index()];
+        let table = self.in_pool_mut(&mut pool);
         if let Some(pos) = table.index.remove(&key) {
-            table.items[pos] = None;
+            *table.items.get_mut(pos).unwrap() = None;
             return true;
         }
         false
@@ -245,7 +260,7 @@ where
         let pool = self.storage(h).access();
         list(
             h,
-            pool[self.index()]
+            self.in_pool(&pool)
                 .items
                 .iter()
                 .filter_map(|v| v.map(|pair| pair.0))
@@ -259,7 +274,7 @@ where
         let pool = self.storage(h).access();
         list(
             h,
-            pool[self.index()]
+            self.in_pool(&pool)
                 .items
                 .iter()
                 .filter_map(|v| v.map(|pair| pair.1))
@@ -300,7 +315,7 @@ where
             return false;
         }
         // Snapshot before asking a nested value to compare its own tables.
-        let entries = self.storage(h).access()[self.index()].items.clone();
+        let entries = self.in_pool(&self.storage(h).access()).items.clone();
         for (k, v) in entries.into_iter().flatten() {
             if !Some(v).equivalent(h, other.lookup(h, k), seen) {
                 return false;

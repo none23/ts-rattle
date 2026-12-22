@@ -39,10 +39,10 @@ pub struct Wide {
 
 impl Wide {
     fn from_small(n: i128) -> Self {
-        let mut m = if n < 0 { (-n) as u128 } else { n as u128 };
+        let mut m = n.unsigned_abs();
         let mut words = Vec::new();
         while m != 0 {
-            words.push(m as u32);
+            words.push((m & 0xffff_ffff) as u32);
             m >>= 32;
         }
         Self { negative: n < 0, words }
@@ -77,7 +77,7 @@ impl Wide {
     }
     fn bits(&self) -> usize {
         match self.words.last() {
-            Some(high) => self.words.len() * 32 - high.leading_zeros() as usize,
+            Some(high) => self.words.len().checked_mul(32).unwrap() - high.leading_zeros() as usize,
             None => 0,
         }
     }
@@ -101,7 +101,7 @@ impl Wide {
         self.words.resize(self.words.len().max(other.words.len()), 0);
         for (i, item) in self.words.iter_mut().enumerate() {
             let sum = *item as u64 + other.word(i) as u64 + carry;
-            *item = sum as u32;
+            *item = (sum & 0xffff_ffff) as u32;
             carry = sum >> 32;
         }
         if carry != 0 {
@@ -113,7 +113,7 @@ impl Wide {
         let mut borrow = 0i64;
         for (i, item) in self.words.iter_mut().enumerate() {
             let diff = *item as i64 - other.word(i) as i64 - borrow;
-            *item = diff as u32;
+            *item = (diff & 0xffff_ffff) as u32;
             borrow = if diff < 0 { 1 } else { 0 };
         }
         self.trim();
@@ -124,11 +124,12 @@ impl Wide {
         for (i, &a) in self.words.iter().enumerate() {
             let mut carry = 0u64;
             for (j, &b) in other.words.iter().enumerate() {
-                let product = a as u64 * b as u64 + words[i + j] as u64 + carry;
-                words[i + j] = product as u32;
+                let out = words.get_mut(i + j).unwrap();
+                let product = a as u64 * b as u64 + *out as u64 + carry;
+                *out = (product & 0xffff_ffff) as u32;
                 carry = product >> 32;
             }
-            words[i + other.words.len()] = carry as u32;
+            *words.get_mut(i + other.words.len()).unwrap() = carry as u32;
         }
         Self {
             words,
@@ -140,7 +141,7 @@ impl Wide {
         let mut carry = 0u64;
         for &item in &self.words {
             let word = ((item as u64) << (n % 32)) | carry;
-            words.push(word as u32);
+            words.push((word & 0xffff_ffff) as u32);
             carry = word >> 32;
         }
         if carry != 0 {
@@ -157,7 +158,7 @@ impl Wide {
         let mut words = Vec::new();
         for i in offset..self.words.len() {
             let pair = ((self.word(i + 1) as u64) << 32) | self.word(i) as u64;
-            words.push((pair >> shift) as u32);
+            words.push(((pair >> shift) & 0xffff_ffff) as u32);
         }
         let mut result = Self {
             words,
@@ -172,6 +173,7 @@ impl Wide {
         result
     }
     fn div_small(&mut self, divisor: u32) -> u32 {
+        assert!(divisor != 0);
         let mut rem = 0u64;
         for digit in self.words.iter_mut().rev() {
             let pair = (rem << 32) | *digit as u64;
@@ -186,7 +188,7 @@ impl Wide {
         let negative = self.negative != divisor.negative;
         let sign = self.negative;
         if divisor.words.len() == 1 {
-            let mut rem = self.div_small(divisor.words[0]) as i128;
+            let mut rem = self.div_small(*divisor.words.first().unwrap()) as i128;
             self.negative = negative;
             if sign {
                 rem = -rem;
@@ -201,7 +203,7 @@ impl Wide {
         for i in (0..=bits).rev() {
             if self.abs_cmp(&shifted) != Ordering::Less {
                 self = self.sub_abs(&shifted);
-                words[i / 32] |= 1u32 << (i % 32);
+                *words.get_mut(i / 32).unwrap() |= 1u32 << (i % 32);
             }
             shifted = shifted.right(1);
         }
@@ -212,7 +214,7 @@ impl Wide {
         let mut carry = 1u64;
         for word in &mut self.words {
             let n = (!*word) as u64 + carry;
-            *word = n as u32;
+            *word = (n & 0xffff_ffff) as u32;
             carry = n >> 32;
         }
     }
@@ -226,15 +228,14 @@ impl Wide {
         if other.negative {
             other.invert();
         }
-        for i in 0..n {
-            let (a, b) = (self.words[i], other.words[i]);
-            self.words[i] = match op {
-                b'&' => a & b,
-                b'|' => a | b,
-                _ => a ^ b,
+        for (a, &b) in self.words.iter_mut().zip(other.words.iter()) {
+            *a = match op {
+                b'&' => *a & b,
+                b'|' => *a | b,
+                _ => *a ^ b,
             };
         }
-        self.negative = self.words[n - 1] != 0;
+        self.negative = *self.words.last().unwrap() != 0;
         if self.negative {
             self.invert();
         }
@@ -259,7 +260,7 @@ impl Big {
         if self.0 >= LIMIT {
             Wide::from_small(self.0)
         } else {
-            h.wide().access()[(self.0 - i128::MIN) as usize].clone()
+            h.wide().access().get((self.0 - i128::MIN) as usize).unwrap().clone()
         }
     }
     pub fn compare(self, h: &Heap, other: Self) -> i64 {
@@ -337,7 +338,7 @@ impl Big {
     }
     pub fn big_div(self, h: &Heap, other: Self) -> Self {
         if self.0 >= LIMIT && other.0 >= LIMIT {
-            let quotient = self.0 / other.0;
+            let quotient = self.0.checked_div(other.0).unwrap();
             if quotient >= LIMIT {
                 return Big(quotient);
             }
@@ -346,7 +347,7 @@ impl Big {
     }
     pub fn big_rem(self, h: &Heap, other: Self) -> Self {
         if self.0 >= LIMIT && other.0 >= LIMIT {
-            return Big(self.0 % other.0);
+            return Big(self.0.checked_rem(other.0).unwrap());
         }
         self.wide(h).divmod(other.wide(h)).1.store(h)
     }
@@ -423,14 +424,14 @@ pub fn parse_bigint(h: &Heap, text: Text) -> Res<Big> {
         return Err(h.error(Reason::ParseError, "invalid bigint"));
     }
     let mut value = Wide::from_small(0);
-    for &byte in &s.as_bytes()[begin..] {
+    for &byte in s.as_bytes().get(begin..).unwrap() {
         if !byte.is_ascii_digit() {
             return Err(h.error(Reason::ParseError, "invalid bigint"));
         }
         let mut carry = (byte - b'0') as u64;
         for word in &mut value.words {
             let v = (*word as u64) * 10 + carry;
-            *word = v as u32;
+            *word = (v & 0xffff_ffff) as u32;
             carry = v >> 32;
         }
         if carry > 0 {

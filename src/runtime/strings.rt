@@ -21,11 +21,14 @@ impl Interner {
         if let Some(&old) = self.keys.get(s) {
             return old;
         }
-        let id = Text(self.values.len() as u32);
+        let id = Text(u32::try_from(self.values.len()).expect("text pool exhausted"));
         let value = Arc::<str>::from(s);
         self.values.push(value.clone());
         self.keys.insert(value, id);
         id
+    }
+    fn resolve(&self, text: Text) -> &str {
+        self.values.get(text.0 as usize).unwrap()
     }
 }
 
@@ -47,7 +50,7 @@ impl Pack for Text {
         self.0 as u64
     }
     fn from_bits(bits: u64) -> Self {
-        Self(bits as u32)
+        Self(u32::try_from(bits).unwrap())
     }
 }
 
@@ -86,10 +89,10 @@ impl Show for Bytes {
 
 impl Text {
     pub fn string(self, h: &Heap) -> String {
-        h.strings().access().values[self.0 as usize].to_string()
+        h.strings().access().resolve(self).to_string()
     }
     pub fn append(self, h: &Heap, dest: &mut String) {
-        dest.push_str(&h.strings().access().values[self.0 as usize]);
+        dest.push_str(h.strings().access().resolve(self));
     }
     pub fn plus(self, h: &Heap, other: Text) -> Text {
         let mut s = self.string(h);
@@ -98,18 +101,18 @@ impl Text {
     }
     pub fn compare(self, h: &Heap, other: Text) -> i64 {
         let values = h.strings().access();
-        values.values[self.0 as usize].cmp(&values.values[other.0 as usize]) as i64
+        values.resolve(self).cmp(values.resolve(other)) as i64
     }
     pub fn length(self, h: &Heap) -> i64 {
-        h.strings().access().values[self.0 as usize].chars().count() as i64
+        h.strings().access().resolve(self).chars().count() as i64
     }
     pub fn byte_length(self, h: &Heap) -> i64 {
-        h.strings().access().values[self.0 as usize].len() as i64
+        h.strings().access().resolve(self).len() as i64
     }
     pub fn to_utf8(self, h: &Heap) -> Bytes {
         // Release the interner before entering the byte pool. Concurrent
         // callback readers convert bytes to text in the opposite direction.
-        let bytes = h.strings().access().values[self.0 as usize].as_bytes().to_vec();
+        let bytes = h.strings().access().resolve(self).as_bytes().to_vec();
         h.buffer(bytes)
     }
     pub fn slice(self, h: &Heap, start: i64, end: i64) -> Text {
@@ -153,7 +156,10 @@ impl Text {
         Ok(h.text(&self.string(h).repeat(n as usize)))
     }
     pub fn code_point_at(self, h: &Heap, index: i64) -> Option<i64> {
-        self.string(h).chars().nth(index as usize).map(|c| c as i64)
+        self.string(h)
+            .chars()
+            .nth(usize::try_from(index).ok()?)
+            .map(|c| c as i64)
     }
     pub fn to_code_points(self, h: &Heap) -> List<i64> {
         list(h, self.string(h).chars().map(|c| c as i64).collect())
@@ -192,7 +198,7 @@ pub fn same_bytes<T: Into<Option<Bytes>>>(h: &Heap, a: T, b: T) -> bool {
         (Some(x), Some(y)) => {
             x == y || {
                 let bytes = x.0.storage(h).access();
-                bytes[x.0.index()] == bytes[y.0.index()]
+                x.0.in_pool(&bytes) == y.0.in_pool(&bytes)
             }
         }
         (x, y) => x == y,
@@ -210,7 +216,7 @@ impl<'a> Iterator for Octets<'a> {
 const HEX: &[u8] = b"0123456789abcdef";
 impl Bytes {
     pub fn with<T, F: FnOnce(&[u8]) -> T>(self, h: &Heap, f: F) -> T {
-        f(&self.0.storage(h).access()[self.0.index()])
+        f(self.0.in_pool(&self.0.storage(h).access()))
     }
     pub fn octets(self, h: &Heap) -> Octets<'_> {
         Octets(self.0.walk(h))
@@ -227,7 +233,7 @@ impl Bytes {
         Ok(())
     }
     pub fn put_byte(self, h: &Heap, i: i64, value: i64) {
-        self.0.replace(h, i, value as u8);
+        self.0.replace(h, i, (value & 255) as u8);
     }
     #[inline(always)]
     pub fn length(self, h: &Heap) -> i64 {
@@ -256,14 +262,14 @@ impl Bytes {
     }
     pub fn fits_template(self, h: &Heap, prefix: Self, suffix: Self) -> bool {
         let bytes = self.0.storage(h).access();
-        let input = &bytes[self.0.index()];
-        let start = &bytes[prefix.0.index()];
-        let end = &bytes[suffix.0.index()];
+        let input = self.0.in_pool(&bytes);
+        let start = prefix.0.in_pool(&bytes);
+        let end = suffix.0.in_pool(&bytes);
         input.len() >= start.len() + end.len() && input.starts_with(start) && input.ends_with(end)
     }
     pub fn compare(self, h: &Heap, other: Self) -> i64 {
         let bytes = self.0.storage(h).access();
-        bytes[self.0.index()].cmp(&bytes[other.0.index()]) as i64
+        self.0.in_pool(&bytes).cmp(other.0.in_pool(&bytes)) as i64
     }
     pub fn to_hex(self, h: &Heap) -> Text {
         self.with(h, |data| {
