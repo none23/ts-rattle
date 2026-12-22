@@ -792,14 +792,16 @@ class Lower:
             condition = self.value(cond, "bool")
             self.narrow(cond, True)
             init = ""
-        if no and not hint and yes[-1] == ("list", []):
+        # Empty collections inherit their element types from the other branch.
+        empty = (("list", []), ("map", []))
+        if no and not hint and yes[-1] in empty:
             hint = self.make(no).ty
         positive = self.make(yes, hint if no else "void")
         self.restore(state)
         if no:
             state = self.save()
             self.narrow(cond, False)
-            negative = self.make(no, positive.ty if no[-1] == ("list", []) else hint)
+            negative = self.make(no, positive.ty if no[-1] in empty else hint)
             self.restore(state)
             result = hint if hint else union(positive.ty, negative.ty)
         else:

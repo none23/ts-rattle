@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Build the TypeScript program with Rattle's native compiler, including the C imports."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shlex
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+RATTLE = Path(os.environ.get("RATTLE", ROOT / ".tools/rattle-src/rattle/build/rattle")).resolve()
+LIBRARY = Path(os.environ.get("RATTLE_ROOT", RATTLE.parent.parent)) / "library"
+TARGET = ROOT / "target"
+CRATE = "ts_rattle"
+# The seven library crates and their direct dependencies at the pinned revision.
+DEPS = {
+    "core": (),
+    "os": ("core",),
+    "access": ("core", "os"),
+    "heap": ("core", "access", "os"),
+    "global": ("core",),
+    "alloc": ("core", "global"),
+    "std": ("core", "access", "alloc", "global", "heap", "os"),
+    CRATE: ("core", "std"),
+}
+LIBS = tuple(DEPS)[:-1]
+THREADS = os.environ.get("THREADS", str(min(4, len(os.sched_getaffinity(0)))))
+
+
+def step(action, name, output, *args):
+    print(f"{action} {name}", flush=True)
+    subprocess.run(
+        [
+            RATTLE,
+            action,
+            "--library-crates",
+            ",".join(LIBS),
+            "--crate-name",
+            name,
+            "--threads",
+            THREADS,
+            "--output",
+            output,
+            *args,
+        ],
+        check=True,
+    )
+
+
+def sources(folder, name, path, *, library=False):
+    deps = []
+    for d in DEPS[name]:
+        deps.extend(["--interface", folder / (d + ".rti"), "--codegen-interface", folder / (d + ".rtc")])
+    outputs = []
+    if library:
+        step(
+            "interface",
+            name,
+            folder / (name + ".rti"),
+            "--codegen-output",
+            folder / (name + ".rtc"),
+            *deps,
+            path,
+        )
+        outputs = ["--export-output", folder / (name + ".rtg")]
+    step("bodies", name, folder / (name + ".rtb"), *outputs, *deps, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--check", action="store_true", help="Stop after type and borrow checking")
+    options.add_argument("--release", action="store_true", help="Optimize the whole program at -O3")
+    args = parser.parse_args()
+    if not RATTLE.is_file() or not (LIBRARY / "std/src/lib.rt").is_file():
+        parser.error("Run scripts/bootstrap, or point RATTLE at an existing rattle/build/rattle")
+    # Don't reuse a standard library from another compiler or a modified toolchain.
+    digest = hashlib.sha256(RATTLE.read_bytes())
+    for path in sorted(LIBRARY.rglob("*.rt")):
+        digest.update(str(path.relative_to(LIBRARY)).encode())
+        digest.update(path.read_bytes())
+    out = TARGET / "rattle" / digest.hexdigest()[:16]
+    out.mkdir(parents=True, exist_ok=True)
+    stamp = out / "library"
+    if not stamp.exists():
+        for name in LIBS:
+            sources(out, name, LIBRARY / name / "src/lib.rt", library=True)
+        stamp.touch()
+    sources(out, CRATE, ROOT / "src/main.rt")
+    if args.check:
+        return
+    own = out / (CRATE + ".rts")
+    if args.release:
+        step(
+            "object",
+            CRATE,
+            own,
+            "-O3",
+            "--whole-program",
+            "--no-fallback",
+            out / (CRATE + ".rtb"),
+            *(out / (name + ".rtb") for name in LIBS),
+        )
+        objects = [own]
+    else:
+        # A crate needs the bodies of its dependencies, including indirect ones.
+        objects = []
+        for name in DEPS:
+
+            def below(node):
+                return set(DEPS[node]).union(*(below(d) for d in DEPS[node]))
+
+            deps = below(name)
+            obj = out / (name + ".rts")
+            if name == CRATE or not obj.is_file():
+                release = name != CRATE
+                step(
+                    "object",
+                    name,
+                    obj,
+                    *(["-O3"] if release else []),
+                    out / (name + ".rtb"),
+                    *(out / (d + (".rtb" if release else ".rtg")) for d in LIBS if d in deps),
+                )
+            objects.append(obj)
+    imports = out / "imports.o"
+    image = out / "image"
+    step("imports", CRATE, imports, *objects)
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    subprocess.run(
+        [
+            *cc,
+            "-std=c11",
+            "-O2",
+            "-static",
+            "-Wl,--build-id=none",
+            imports,
+            ROOT / "src/host.c",
+            "-o",
+            image,
+        ],
+        check=True,
+    )
+    executable = out / "compiler"
+    step("link", CRATE, executable, "--unproved", "--image", image, *objects)
+    executable.chmod(0o755)
+    executable.replace(TARGET / "ts-rattle")
+    print(TARGET / "ts-rattle")
+
+
+if __name__ == "__main__":
+    main()

@@ -24,16 +24,16 @@ ENTRIES = (
 )
 
 
-def extract(repo):
+def extract(repo, revision=REVISION):
     SOURCE.mkdir(parents=True, exist_ok=True)
     with subprocess.Popen(
-        ["git", "-C", repo, "archive", REVISION, "baml_src", "scripts/baml_closure.py"],
+        ["git", "-C", repo, "archive", revision, "baml_src", "scripts/baml_closure.py"],
         stdout=subprocess.PIPE,
     ) as archive:
         with tarfile.open(fileobj=archive.stdout, mode="r|") as tar:
             tar.extractall(SOURCE, filter="data")
     if archive.returncode:
-        raise RuntimeError("Could not extract ts-baml at " + REVISION)
+        raise RuntimeError("Could not extract ts-baml at " + revision)
     sys.path.insert(0, str(SOURCE / "scripts"))
     from baml_closure import closure
 
@@ -45,7 +45,7 @@ def extract(repo):
     if path.exists() and manifest != json.loads(path.read_text()):
         raise ValueError("Source selection or digest mismatch")
     path.write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"{len(files)} production files at {REVISION}")
+    print(f"{len(files)} production files at {revision}")
 
 
 def sources():
@@ -60,4 +60,6 @@ def sources():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path, nargs="?", default=ROOT.parent / "ts-baml")
-    extract(parser.parse_args().repo)
+    parser.add_argument("--revision", default=REVISION)
+    args = parser.parse_args()
+    extract(args.repo, args.revision)
