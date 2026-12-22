@@ -1,6 +1,8 @@
 # Starting a Rattle port from BAML
 
-**I'd start from Rust for a new Rattle implementation.** I'd start from this BAML tree to preserve its behavior or study the decisions made during its refactor. The strongest evidence for each choice comes from the code we could carry across and from changing two modules in isolation.
+**I'd start from Rust for a new Rattle implementation.** Rattle can compile much of the Rust source directly. With the same TypeScript revision and [matching rustc settings](#how-much-work-happens-inside-the-compiler), our BAML translation still executed 9.8 times as many instructions on a full check.
+
+**I'd start from BAML to keep maintaining this compiler.** The translator preserved its structure and tests. The refactor cut the number of generated functions over 200 lines from 352 to 77. When a BAML file stayed unchanged, its generated Rattle usually did too.
 
 ## What carried across
 
@@ -92,11 +94,11 @@ All 22 configurations saw the same 395 files in the same order and passed an [in
 | Theo’s Rust input, TypeScript 7.2 | 0.077 | 0.320 | 0.298 | 139.8 |
 | Theo’s plain Rattle port, TypeScript 7.2 | 0.055 | 0.230 | 0.226 | 136.0 |
 
-The original VM took **12.9 times** as long as our port. It took **43 times** as long as Theo's Rattle port. The [raw measurements](results/samples.jsonl) support those ratios on this workload. The two ports differ in upstream revision, how they represent TypeScript values, their OS interfaces and build options. Our numbers include the Python host. Theo's CLI is standalone.
+The original VM took **12.9 times** as long as our port. Our port took **43 times** as long as Theo's Rattle port. The [raw measurements](results/samples.jsonl) support those ratios on this workload. The two ports differ in upstream revision, how they represent TypeScript values, their OS interfaces and build options. Our numbers include the Python host. Theo's CLI is standalone.
 
 Three controls narrow the explanation.
 
-- **The difference already exists under rustc.** Our compiler built with rustc checked the project in 10.05 seconds. The Rust port at the same Microsoft revision took 0.83 seconds. Changing our backend alone left most of the gap in place.
+- **The difference already exists under rustc.** Our compiler built with rustc checked the project in 10.05 seconds. The Rust port at the same Microsoft revision took 0.83 seconds. The rustc build adapts our runtime to Rust and keeps the translated compiler modules intact.
 - **Thread safety costs time in our representation.** Selecting synchronized storage for a single batch with the same Rattle executable took 20.66 seconds, about twice the usual time. Both ports can run threaded sessions. This control only changes storage in our own batch compiler.
 - **The profile helps Theo's build.** Without its optimization profile and code layout, his plain Rattle build took 0.31 seconds. It still finished about 32 times faster than ours. His release also does work such as preparing library data at build time.
 
@@ -125,6 +127,25 @@ The rustc controls use the [adapted runtime](../scripts/build-rust) with the sam
 
 </details>
 
+### How much work happens inside the compiler?
+
+We counted [user-space instructions](README.md#count-instructions-in-the-compiler) with the Python host outside the measurement. The table shows billions of instructions, using the median of [three runs per mode](results/instructions.jsonl).
+
+| Implementation | Frontend | Full check |
+| --- | ---: | ---: |
+| Earlier BAML → plain Rattle | 12.415 | 62.914 |
+| Refactored BAML → plain Rattle | 12.119 | 62.891 |
+| Refactored BAML → plain Rattle via rustc | 14.829 | 75.104 |
+| Rust at the same TypeScript 7.1 revision | 1.395 | 7.480 |
+| Theo's Rust input, TypeScript 7.2 | 0.639 | 2.303 |
+| Theo's plain Rattle port, TypeScript 7.2 | 0.447 | 1.757 |
+
+The refactored frontend executed 2.38% fewer instructions. The full check saved only 0.04%. The three full-check counts for each BAML-derived Rattle build in the first two rows varied by less than 0.005%.
+
+**The closest comparison uses rustc for both compilers at the same Microsoft revision.** Our translation executed 10.0 times as many instructions as the Rust implementation in the table. We also [matched optimization, code generation and panic settings](README.md#match-rustc-settings). The Rust count rose from 7.48 to 7.68 billion, leaving a **9.8×** difference. This still includes the costs of our value representation, protocol and runtime. A different port could make different choices.
+
+For example, BAML uses hex strings for [host messages](../src/watch_host/unit_transport.rt#L57) and [map keys](../src/cli/unit_compile.rt#L665). In three [profiles of the refactored port](README.md#where-the-instructions-went), **4.0–4.4%** of samples landed inside [two hex conversion functions](../src/runtime/strings.rt#L276). That's roughly 2.5–2.8 billion instructions on its own. For scale, Theo's entire 7.2 check took 1.76 billion. The earlier BAML port also spent 3.7–4.2% of samples there. Removing the conversion would still require another way to represent those bytes.
+
 ## Which changes cost memory
 
 Both snapshots target the same Microsoft revision. The following builds all use our Rattle backend and the same [395-file project](README.md#reproduce). For the last three rows we copied one or two complete earlier modules into the **refactored** compiler. No other Rattle source changed. The project still produced the same [clean and partial output](results/contracts-emit.jsonl), and each build rejected the same invalid schema assignment.
@@ -143,6 +164,8 @@ The full check includes the frontend. An entry is one value appended to a typed 
 - The [checker](../src/checker/unit_recursion_identity.rt#L208) puts the initial type on a work list before it knows whether there is an intersection to traverse. The old helper handled simple types directly. Work lists created at this site went from 15,345 to 1,528,770. Restoring the old helper removes **1,513,425 type lists** in the full check. All other pool counts stay fixed.
 
 Together the changes add **2,562,428 entries**. With both old modules, the rest of the newer snapshot saves **1,071,001 entries** relative to the older snapshot. That explains the observed net increase of 1,491,427. The intervening history includes functional changes too. Only the module swaps isolate these particular edits.
+
+Fewer entries can cost more work. Restoring the earlier parser added 119 million frontend instructions despite saving over a million buffers. Restoring the earlier checker saved 509 million instructions in the full check. These are [whole-module comparisons](results/instructions.jsonl), so the changes include control flow as well as allocation.
 
 ### The same operations on the Rust path
 

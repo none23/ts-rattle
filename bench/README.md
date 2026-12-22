@@ -158,6 +158,55 @@ for launch in 1 0; do
 done
 ```
 
+### Count instructions in the compiler
+
+[instructions.py](instructions.py) repeats the two project checks with [Linux perf stat](https://man7.org/linux/man-pages/man1/perf-stat.1.html). Use a CPU with accessible user-space instruction and cycle counters. The [raw measurements](results/instructions.jsonl) used perf 7.3.4 on the same CPU as the timing runs.
+
+```sh
+python3 -B bench/instructions.py after target/ts-rattle --transport host --cpu 4
+python3 -B bench/instructions.py rust71 target/ts-rust71/release/tsgo --cpu 4
+python3 -B bench/instructions.py theo .tools/theo/build/ts-rattle --cpu 4
+```
+
+Use the same names, executables and transports as in the timing command. Standalone executables default to `native`. For `host` and `shared`, the launcher starts perf around the compiler behind the Python transport. This counts the compiler's user-space work, including its runtime and workers. Kernel work and the separate Python process are outside the counters. The timed runs above include both.
+
+The runner checks the ordered file fingerprint on every invocation and rejects multiplexed counters. It alternates which mode runs first. We took the median of three runs per mode for each configuration. These are separate from the elapsed time measurements. As a check on worker accounting, we repeated the Rust 7.1 and 7.2 checks with `GOPORT_LAUNCH` set to 1 and 0. For each binary the full check counts agreed within 0.06% across those settings.
+
+### Match rustc settings
+
+Our [rustc control](../scripts/build-rust) uses optimization level 2, 128 code generation units and aborts on panic. The separate Rust port uses Cargo's usual release settings in the main comparison. For [one additional control](results/rust71-aligned.json), build the same Rust 7.1 sources with our three settings. Both executables used rustc 1.100.0 (`0ef1bc386`) for `x86_64-unknown-linux-gnu`. The programs retain their own crate boundaries and libraries.
+
+```sh
+CARGO_PROFILE_RELEASE_OPT_LEVEL=2 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=128 \
+  CARGO_PROFILE_RELEASE_PANIC=abort cargo build --locked --release \
+  --manifest-path .tools/ts-rust71/Cargo.toml -p ts_goport --bin tsgo \
+  --target-dir "$PWD/target/ts-rust71-aligned"
+exe=target/ts-rust71-aligned/release/tsgo
+python3 -B bench/run.py --native rust71-aligned="$exe" --cpu 4 --probe
+python3 -B bench/check_emit.py --native --compiler "$exe"
+python3 -B bench/instructions.py rust71-aligned "$exe" --cpu 4
+```
+
+### Where the instructions went
+
+For the [string profiles](results/strings.jsonl), we sampled the same two Rattle executables separately on CPU 8. We used [perf record](https://man7.org/linux/man-pages/man1/perf-record.1.html) at three periods to check how sensitive the result was to the sampling interval. Here is one full check.
+
+```sh
+cat >target/profile <<'SH'
+#!/bin/sh
+exec perf record -q -B -N -e instructions:u -c "$PERIOD" -o "$PROFILE" -- "$COMPILER" "$@"
+SH
+chmod +x target/profile
+export COMPILER="$PWD/target/ts-rattle" PERIOD=2000003
+export PROFILE="$PWD/target/after-$PERIOD.data"
+python3 -B bench/run.py --host after=target/profile --mode check --warmup 0 \
+  --rounds 1 --cpu 8 --output "$PROFILE.jsonl"
+perf script -D -i "$PROFILE" | grep -E 'PERF_RECORD_(THROTTLE|LOST)'
+perf report --stdio -i "$PROFILE" --no-children -n --sort symbol
+```
+
+Use periods 2,000,003, 4,000,037 and 5,000,011, then change the binary to `target/before/target/ts-rattle` and use fresh output paths. We excluded intervals at which the kernel throttled sampling. The first pipeline above should print nothing. The report gives direct sample counts. Under `ts_rattle::runtime::strings` we counted `impl-Heap::text` (interning), `impl-Bytes::to_hex` and `from_hex`. Divide hits by all samples in that profile. Sampling is approximate, and [Rattle attributes inlined work to the caller](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/GUIDE.md#L283).
+
 ### Verify inference
 
 Run `bench/run.py` with the same compiler arguments and `--probe` to check behavior without timing it. This copies the project to a temporary directory and adds one assignment to `src/projectClone.ts`.
