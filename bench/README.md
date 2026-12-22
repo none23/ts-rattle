@@ -1,5 +1,7 @@
 # Does the starting language matter?
 
+Read the [findings and measurements](RESULTS.md) for the comparison. This page covers the inputs and how to reproduce the experiment.
+
 The strongest comparison here is within the BAML family. The [older checkout](https://github.com/none23/ts-baml/tree/04d0f4229375b6191a22f3da93fa3d39163a7ea6) and [refactored checkout](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68) target the same Microsoft revision. Build them with the same translator, storage, host and backend. The intervening history also includes compiler changes, so this measures the **net change between snapshots**.
 
 The second comparison puts [Theo's Rust snapshot](https://github.com/pingdotgg/ts-rust/tree/c816e7c52171bf8da40db6a4e0e3febcfe086288), [his Rust-dialect Rattle tree](https://github.com/pingdotgg/ts-rattle/tree/8b3c3541572c84c2cc52c5ad210a009c75c7e3d9) and [the later native tree](https://github.com/pingdotgg/ts-rattle/tree/7816fdbcce30d89ebb68157f62fccedd50874434) beside our builds. His TypeScript version, representations, CLI, optimization history and build options differ. Timings show how these implementations behave on the same project. They cannot isolate a causal effect of choosing Rust or BAML.
