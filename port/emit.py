@@ -250,6 +250,11 @@ class Lower:
     def problem(self, name, detail=""):
         self.port.note(name, self.location + " " + detail[:250])
 
+    def after_null(self, before, result):
+        if before.code == "None":
+            return result
+        return Expr(result.ty, f"{{ let _: Option<()> = {before.code}; {result.code} }}")
+
     def cast(self, x, ty):
         if not ty or ty == x.ty or x.ty == "never":
             return x
@@ -263,17 +268,20 @@ class Lower:
                 ty,
                 f"&|_arg: {self.rt(dst_arg[1:-1])}| -> Res<{self.rt(dst_ret)}> {{ Ok({self.cast(call,dst_ret).code}) }}",
             )
-        if ty == "void":
-            if old == "null":
-                return UNIT
-            return Expr("void", f"{{ {value}; }}")
         if old == "null":
-            if ty.endswith("?"):
-                return Expr(ty, "None")
-            if self.port.dynamic(ty):
-                return Expr(ty, "Variant::NULL")
-            self.problem("null for " + pretty(ty), value)
-            return Expr(ty, "None")
+            # A block can update a work frame before yielding null. Only a
+            # literal can disappear when the enclosing expression widens.
+            if ty == "void":
+                result = UNIT
+            elif ty.endswith("?"):
+                result = Expr(ty, "None")
+            elif self.port.dynamic(ty):
+                result = Expr(ty, "Variant::NULL")
+            else:
+                raise ValueError("null for " + pretty(ty))
+            return self.after_null(x, result)
+        if ty == "void":
+            return Expr("void", f"{{ {value}; }}")
         if ty.endswith("?"):
             if old.endswith("?"):
                 if self.rt(old) == self.rt(ty):
@@ -641,6 +649,12 @@ class Lower:
         )
 
     def equality(self, a, b, equal):
+        if a.ty == "null" and a.code != "None":
+            return self.after_null(a, self.equality(Expr("null","None"),b,equal))
+        if b.ty == "null" and b.code != "None":
+            tmp = self.fresh("test")
+            expression = self.after_null(b,self.equality(Expr(a.ty,tmp),Expr("null","None"),equal))
+            return Expr("bool",f"{{ let {tmp}: {self.rt(a.ty)} = {a.code}; {expression.code} }}")
         if a.ty == "null" or b.ty == "null":
             other = b if a.ty == "null" else a
             if other.ty == "null":
@@ -669,7 +683,7 @@ class Lower:
         left = self.make(a)
         if op == "??":
             if left.ty == "null":
-                return self.make(b, hint)
+                return self.after_null(left, self.make(b, hint))
             if not left.ty.endswith("?"):
                 return left
             item = bare(left.ty)
@@ -900,7 +914,7 @@ class Lower:
             if line:
                 lines.append(line)
         if not tail and stmts and terminates(stmts[-1]):
-            value = Expr("never", "unreachable!()")
+            value = Expr("never", "")
         elif tail:
             value = self.make(tail, hint)
             if hint and hint != "never":
