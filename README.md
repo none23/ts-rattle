@@ -17,7 +17,7 @@ scripts/build --release
 ./ts-rattle --api
 ```
 
-`scripts/build --check` stops after checking the source. `scripts/build` makes a development build. `THREADS` controls compile jobs. The release build asks Rattle to optimize the entire program at O3 and fails if that optimization falls back.
+`scripts/build --check` stops after checking the source. `scripts/build` makes a development build. `THREADS` controls compile jobs. The release build uses `-O3 --whole-program --no-fallback`. If Rattle's first optimization attempt fails, the build stops. Individual functions can still use its baseline generator. The build raises the trait search limit to 512 because checking that worker threads can share the test program's heap traverses thousands of typed pools.
 
 The executable includes the scanner, parser, binder, type checker, emitters, build planner, incremental and watch code, native API, language services and Effect extensions. The [launcher](ts-rattle) and [Python host](host) provide OS services and transport. Keep them and [lib](lib) beside the compiler. No BAML runtime, Go or Rust compiler, or external TypeScript implementation runs when compiling a project.
 
