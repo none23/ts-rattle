@@ -64,6 +64,30 @@ const again: <U extends keyof Labels>(name: `${U}`) => Labels[U] = label;
     yield error
 
 
+def removed_options(compiler, d):
+    # The fixture harness rejects these directives before it can compile a
+    # case. Exercise the public project parser on their original spellings.
+    (d / "main.ts").write_text("export const x = 1;\n")
+    options = dict(
+        noEmit=True,
+        skipLibCheck=True,
+        lib=["es5"],
+        noImplicitUseStrict=True,
+        suppressExcessPropertyErrors=True,
+        keyofStringsOnly=True,
+        importsNotUsedAsValues="error",
+        suppressImplicitAnyIndexErrors=True,
+        noStrictGenericChecks=True,
+        preserveValueImports=True,
+        module="none",
+    )
+    config = dict(files=["main.ts"], compilerOptions=options)
+    (d / "tsconfig.json").write_text(json.dumps(config, indent=2))
+    output = invoke(compiler, d, "-p", ".", "--pretty", "false", code=2)
+    assert output[0].count(b"TS5023") == 7 and output[0].count(b"TS6046") == 1
+    yield output
+
+
 def project(compiler, d):
     (d / "lib").mkdir()
     (d / "app").mkdir()
@@ -142,7 +166,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as root:
         directory = Path(root) / "test"
-        for case in (emit, project):
+        for case in (emit, project, removed_options):
             expected = check(directory, args.oracle.resolve(), case)
             got = check(directory, args.compiler.resolve(), case)
             for n, (a, b) in enumerate(zip(expected, got, strict=True)):
