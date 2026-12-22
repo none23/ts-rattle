@@ -68,6 +68,8 @@ The acquisition fixture releases an old snapshot while a new Program owns its fi
 
 To reproduce the scheduling difference, use `prepare --original-order`, regenerate, rebuild and run `test --suite native_api_acquisition`. That version can fail on the order of callbacks. Run the usual `prepare` and rebuild to restore the synchronized fixture.
 
+The unchanged `jsdoc_type_resolution` suite launches 16 concurrent lookups of a lazy comment. Both BAML snapshots contain a double check but leave parsing and publication outside the file's semaphore. In the port, a scoped permit covers the lookup and any parse on shared heaps. Independent files use different permits. The test checks that all readers get the same two node identities.
+
 ## Regenerate
 
 Keep changes to the translation in [port](port) and the handwritten runtime. Regeneration uses a clean archive at the BAML pin, independent of the sibling working tree. Use `rustfmt` from `nightly-2026-08-15` to reproduce the formatting.

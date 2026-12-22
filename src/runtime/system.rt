@@ -69,6 +69,29 @@ pub struct Gate {
 }
 #[derive(Clone, Copy, PartialEq)]
 pub struct Permit(usize);
+
+pub struct PermitGuard(Arc<Gate>);
+
+impl Permit {
+    pub fn enter(self, h: &Heap) -> PermitGuard {
+        let gate = h.permits().access()[self.0].clone();
+        let mut count = gate.available.lock().unwrap();
+        while *count == 0 {
+            count = gate.wake.wait(count).unwrap();
+        }
+        *count -= 1;
+        drop(count);
+        PermitGuard(gate)
+    }
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        *self.0.available.lock().unwrap() += 1;
+        self.0.wake.notify_one();
+    }
+}
+
 pub fn semaphore(h: &Heap, capacity: i64) -> Res<Permit> {
     if capacity <= 0 {
         return Err(h.error(Reason::InvalidArgument, "invalid semaphore capacity"));
@@ -142,16 +165,9 @@ where
     // The source awaits each admission before doing further work. Keep those
     // sections on the caller thread. Independent service jobs can block on I/O.
     if let Some(token) = limit {
-        let gate = h.permits().access()[token.0].clone();
-        let mut count = gate.available.lock().unwrap();
-        while *count == 0 {
-            count = gate.wake.wait(count).unwrap();
-        }
-        *count -= 1;
-        drop(count);
+        let guard = token.enter(h);
         let result = f(h);
-        *gate.available.lock().unwrap() += 1;
-        gate.wake.notify_one();
+        drop(guard);
         *slot.value.lock().unwrap() = Some(result);
     } else if let Storage::Shared(pools) = &h.inner {
         let worker = Heap {

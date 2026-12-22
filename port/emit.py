@@ -1515,6 +1515,16 @@ class Lower:
         stem = fn_name(sig) if not self.spec else self.port.generics[sig.key, self.spec][1]
         decl = "pub fn " + stem + "(" + ", ".join(names) + ") -> Res<" + self.rt(self.result) + ">"
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
+        if sig.key in ("parser.resolve_jsdoc", "ast.eager_jsdoc"):
+            # BAML can finish this code without yielding. Native threads can
+            # race between the lookup and publication of a lazy comment.
+            lines.insert(0, """
+                // Serialize lazy lookups with publication on the same file.
+                // resolve_jsdoc calls eager_jsdoc only for non-lazy files.
+                let _cache_guard = if matches!(&h.inner, Storage::Shared(_)) && file.read(h).has_lazy_jsdoc {
+                    Some(file.read(h).jsdoc_admission.enter(h))
+                } else { None };
+            """)
         if sig.key == "checker.CheckerHost.matches_pattern":
             # A union can test millions of pairs. Run the exact necessary
             # condition from template_matching.baml before allocating frames.
