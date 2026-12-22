@@ -18,8 +18,7 @@ import threading
 import time
 
 
-# go-osstat v0.2.8 memory/memory_linux.go. This samples physical kernel
-# memory, not this Python process, the Rust process, or cgroup memory usage.
+# Match go-osstat v0.2.8 memory/memory_linux.go using system-wide totals.
 def system_memory(data=None):
     if data is None:
         data = Path("/proc/meminfo").read_bytes()

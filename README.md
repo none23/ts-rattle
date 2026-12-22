@@ -23,7 +23,7 @@ The executable includes the scanner, parser, binder, type checker, emitters, bui
 
 For everyday use, prefer short-lived commands. The runtime retains temporary objects until exit. In a [one-file watch test](bench/RESULTS.md#what-happens-in-watch-mode), 500 edits added 261 MiB of anonymous memory.
 
-To move the build to another x86-64 Linux machine, run `scripts/package` with the same Rattle checkout. Extract `target/ts-rattle-linux-x86_64.tar.gz` and run `sha256sum -c SHA256SUMS` inside the extracted directory. The package includes the launcher, native executable, Python host, declarations and notices. It needs Python 3.12+ and AVX2 at runtime.
+To move the build to another x86-64 Linux machine, run `scripts/package` with the same Rattle checkout. Extract `target/ts-rattle-linux-x86_64.tar.gz` and run `sha256sum -c SHA256SUMS` inside the extracted directory. The package includes the launcher, native executable, Python host, declarations and notices. It needs Python 3.12+ and AVX2 at runtime. Packaging normalizes timestamps, ownership and permissions so identical inputs on the same toolchain produce the same archive.
 
 ## How the port works
 
