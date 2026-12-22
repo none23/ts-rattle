@@ -577,6 +577,14 @@ class Lower:
         record = f"{path(ty)} {{ " + ", ".join(args) + " }"
         if ty in self.port.values:
             return Expr(ty, f"({record})")
+        if self.sig.key == "text.js_case_tables" and ty == "text.JSCaseTables":
+            # Each watch edit builds a checker. Decode the read-only Unicode
+            # data once per heap and keep a fresh wrapper for every checker.
+            record = f"""{{
+                let mut tables = h.js_case_data().access();
+                if tables.is_none() {{ *tables = Some({record}); }}
+                (*tables).unwrap()
+            }}"""
         return Expr(ty, f"alloc(h, {record})")
 
     def method(self, ty, name):

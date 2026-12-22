@@ -211,7 +211,9 @@ def watch(work):
             }
         )
     )
-    (work / "x.ts").write_text("let answer: number = 'bad';\n")
+    # Exercise both expansion and context-sensitive casing across checker lifetimes.
+    mapping = 'type Answer = `${Uppercase<"straße">} ${Lowercase<"ΟΣ">}`;\n'
+    (work / "x.ts").write_text(mapping + 'const answer: Answer = "bad";\n')
     with running(work, "--watch", "--pretty", "false", "--preserveWatchOutput") as proc:
 
         def wait_for(message):
@@ -226,8 +228,9 @@ def watch(work):
                     signal.alarm(0)
                     return b"".join(lines)
 
-        assert b"TS2322" in wait_for(b"Found 1 error.")
-        (work / "x.ts").write_text("let answer: number = 42;\n")
+        output = wait_for(b"Found 1 error.")
+        assert b"TS2322" in output and "STRASSE ος".encode() in output, output
+        (work / "x.ts").write_text(mapping + 'const answer: Answer = "STRASSE ος";\n')
         assert b"TS2322" not in wait_for(b"Found 0 errors.")
         print("Watch detected a corrected type error", flush=True)
         proc.send_signal(signal.SIGINT)

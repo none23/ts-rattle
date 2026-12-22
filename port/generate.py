@@ -187,14 +187,14 @@ def stores(p):
         )
 
     code.append("impl Heap {")
-    for key, ty in [
-        ("strings", "Interner"),
-        ("wide", "Vec<Wide>"),
-        ("files", "Files"),
-        ("permits", "Permits"),
+    for key, ty, value in [
+        ("strings", "Interner", "Interner::new()"),
+        ("wide", "Vec<Wide>", "Vec::new()"),
+        ("files", "Files", "Vec::new()"),
+        ("permits", "Permits", "Vec::new()"),
+        ("js_case_data", "Option<text::JSCaseTables>", "None"),
     ]:
         top.append(f"{key}: S::Cell<{ty}>,")
-        value = "Interner::new()" if key == "strings" else "Vec::new()"
         init.append(f"{key}: S::new_cell({value}),")
         code.append(f"pub fn {key}(&self) -> Slot<'_, {ty}> {{ let h = self; {access(key)} }}")
     code.append("}")
