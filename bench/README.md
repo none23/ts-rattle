@@ -4,6 +4,14 @@ The strongest comparison here is within the BAML family. The [older checkout](ht
 
 The second comparison puts [Theo's Rust snapshot](https://github.com/pingdotgg/ts-rust/tree/c816e7c52171bf8da40db6a4e0e3febcfe086288), [his Rust-dialect Rattle tree](https://github.com/pingdotgg/ts-rattle/tree/8b3c3541572c84c2cc52c5ad210a009c75c7e3d9) and [the later native tree](https://github.com/pingdotgg/ts-rattle/tree/7816fdbcce30d89ebb68157f62fccedd50874434) beside our builds. His TypeScript version, representations, CLI, optimization history and build options differ. Timings show how these implementations behave on the same project. They cannot isolate a causal effect of choosing Rust or BAML.
 
+## What the refactor changed
+
+The 4,267 new function names could make a typical function look smaller even if the existing ones stayed the same. To check that, [lineage.py](lineage.py) also compares only functions with the same namespace, declaration kind, owner, implementation target and name. A file move within a namespace keeps the match. A rename loses it. An unchanged body means the parsed expressions and statements are equal. It says nothing about changes to callees.
+
+Among the **13,109 matched functions**, the 95th percentile fell from 24 to 12 branch points. Of those functions, 9,984 have identical parsed bodies. Branch counts fell in 2,138 and rose in 38. The number above 25 branch points fell from 561 to 94.
+
+One example is [compiler option validation before the refactor](https://github.com/none23/ts-baml/blob/04d0f4229375b6191a22f3da93fa3d39163a7ea6/baml_src/ns_compiler/option_validation.baml#L18). Its 148 branch points became one guard and eleven ordered calls in [the refactored source](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/baml_src/ns_compiler/option_validation.baml#L1) and [the port](../src/compiler/unit_option_validation.rt#L4). That makes diagnostic ordering easy to inspect. The checks still run in the callees. Across **all** functions, branch points fell by just 6.3%.
+
 ## Reproduce
 
 Start with the [build and reference setup](../README.md). Run from the repository root. Set `RATTLE` to the absolute path of the pinned compiler, and put the pinned `rustfmt` on `PATH`. Use a recent Git with `clone --revision` or check out those commits manually.

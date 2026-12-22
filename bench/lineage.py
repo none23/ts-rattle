@@ -29,12 +29,13 @@ def branches(node):
 
 def baml(folder):
     manifest = json.loads((folder / "port/sources.json").read_text())
-    sizes = []
+    functions = {}
     counts = Counter(files=len(manifest))
     for name, expected in manifest.items():
         data = (folder / ".tools/source/baml_src" / name).read_bytes()
         if sha256(data).hexdigest() != expected:
             raise ValueError(name)
+        namespace = name.partition("/")[0]
         counts["lines"] += len(data.splitlines())
         for item in parse(name, data.decode()):
             counts[item.kind] += 1
@@ -43,16 +44,39 @@ def baml(folder):
             counts["methods"] += len(item.methods)
             for fn in [item.data] if item.kind == "function" else item.methods:
                 if fn.body is not None:
-                    sizes.append(branches(fn.body))
-    sizes.sort()
+                    receiver = item.data if item.kind == "implement" else None
+                    key = namespace, item.kind, item.name, receiver, fn.name
+                    if key in functions:
+                        raise ValueError(f"Ambiguous function {key}")
+                    body = sha256(json.dumps(fn.body).encode()).digest()
+                    functions[key] = branches(fn.body), body
+    return dict(**counts, **distribution(functions.values())), functions
+
+
+def distribution(values):
+    sizes = sorted(n for n, _ in values)
     return dict(
-        **counts,
         bodies=len(sizes),
         decisions=sum(sizes),
         p95=sizes[math.ceil(0.95 * len(sizes)) - 1],
         p99=sizes[math.ceil(0.99 * len(sizes)) - 1],
         largest=max(sizes),
         above_25=sum(n > 25 for n in sizes),
+    )
+
+
+def paired(old, new):
+    # Exclude additions and removals, including renames. A function can move
+    # files within a namespace and keep its name.
+    common = old.keys() & new.keys()
+    return dict(
+        before=distribution(old[key] for key in common),
+        after=distribution(new[key] for key in common),
+        same_body=sum(old[key][1] == new[key][1] for key in common),
+        fewer_branches=sum(old[key][0] > new[key][0] for key in common),
+        more_branches=sum(old[key][0] < new[key][0] for key in common),
+        only_before=len(old) - len(common),
+        only_after=len(new) - len(common),
     )
 
 
@@ -95,9 +119,12 @@ if __name__ == "__main__":
     )
     dialect = port_windows(args.dialect, "rs")
     native = port_windows(args.native, "rt")
+    before, old = baml(ROOT / "target/before")
+    after, new = baml(ROOT)
     results = dict(
-        before=baml(ROOT / "target/before"),
-        after=baml(ROOT),
+        before=before,
+        after=after,
+        paired=paired(old, new),
         rust_to_dialect=retained(rust, dialect),
         rust_to_native=retained(rust, native),
         dialect_to_native=retained(dialect, native),
