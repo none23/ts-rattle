@@ -1,0 +1,50 @@
+# Does the starting language matter?
+
+The strongest comparison here is within the BAML family. The [older checkout](https://github.com/none23/ts-baml/tree/04d0f4229375b6191a22f3da93fa3d39163a7ea6) and [refactored checkout](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68) target the same Microsoft revision. Build them with the same translator, storage, host and backend. The intervening history also includes compiler changes, so this measures the **net change between snapshots**.
+
+The second comparison puts [Theo's Rust snapshot](https://github.com/pingdotgg/ts-rust/tree/c816e7c52171bf8da40db6a4e0e3febcfe086288), [his Rust-dialect Rattle tree](https://github.com/pingdotgg/ts-rattle/tree/8b3c3541572c84c2cc52c5ad210a009c75c7e3d9) and [the later native tree](https://github.com/pingdotgg/ts-rattle/tree/7816fdbcce30d89ebb68157f62fccedd50874434) beside our builds. His TypeScript version, representations, CLI, optimization history and build options differ. Timings show how these implementations behave on the same project. They cannot isolate a causal effect of choosing Rust or BAML.
+
+## Reproduce
+
+Start with the [build and reference setup](../README.md). Run from the repository root. Set `RATTLE` to the absolute path of the pinned compiler, and put the pinned `rustfmt` on `PATH`. Use a recent Git with `clone --revision` or check out those commits manually.
+
+```sh
+python3 -B bench/prepare.py
+python3 -B port/source.py ../ts-baml
+python3 -B bench/before.py
+
+git clone --revision=c816e7c52171bf8da40db6a4e0e3febcfe086288 https://github.com/pingdotgg/ts-rust .tools/base-ts-rust
+git clone --revision=8b3c3541572c84c2cc52c5ad210a009c75c7e3d9 https://github.com/pingdotgg/ts-rattle .tools/theo-dialect
+git clone --revision=7816fdbcce30d89ebb68157f62fccedd50874434 https://github.com/pingdotgg/ts-rattle .tools/theo
+python3 -B bench/lineage.py --dialect .tools/theo-dialect
+
+cargo build --release --locked --manifest-path .tools/base-ts-rust/Cargo.toml \
+  --target-dir "$PWD/target/ts-rust-release" -p ts_goport --bin tsgo
+(cd .tools/theo-dialect && CC=gcc tools/release.sh)
+(cd .tools/theo && CC=gcc tools/release.sh)
+scripts/build-rust --release
+python3 -B bench/run.py \
+  --native go=target/ts-go \
+  --native theo-rust=target/ts-rust-release/release/tsgo \
+  --native theo-dialect=.tools/theo-dialect/build/ts-rattle \
+  --native theo=.tools/theo/build/ts-rattle \
+  --host before=target/before/target/ts-rattle \
+  --host after=target/ts-rattle \
+  --host rustc=target/ts-rust \
+  --rounds 5 --warmup 1 --output target/samples.jsonl
+```
+
+Each participant is optional. `--native` invokes a standalone CLI. `--host` selects the program behind our [launcher](../ts-rattle), including its Python startup and OS transport in the measurement. `bench/before.py --rust` makes a rustc build of the older BAML source. The local Rust builds are backend controls. Theo's published benchmark uses its own build and projects.
+
+## Workload
+
+[prepare.py](prepare.py) verifies two archive hashes and extracts the production TypeScript sources for [T3 Code contracts](https://github.com/pingdotgg/t3code/tree/18d1c4db96696dea89f83a209ff5675a773ad5ea/packages/contracts) and Effect 4.1.3. No install scripts run. This is a new fixture. The old BAML timing used a different 455-file project.
+
+The fixture inherits T3's strict options, `noEmit` and `skipLibCheck`, omits tests and the editor plugin, and provides the same 99 [declaration libraries](libraries.txt) as explicit inputs with `noLib`. This prevents either version from substituting its bundled libraries. Every invocation must exit successfully, write no diagnostics and return the same ordered 395 paths and content hashes from `--listFiles`. The digest uses project-relative paths. [run.py](run.py) rejects even a one-file difference. The independent correctness tests exercise error cases and emit separately.
+
+The runner pins processes to one logical CPU with `--singleThreaded` and `GOMAXPROCS=1`. Each measurement uses a fresh process, warm OS file caches and no persistent build info. The frontend run adds `--noCheck`. The check run includes the frontend. Processes rotate order each round and the two modes alternate order. JSON Lines records wall seconds, process CPU seconds, peak RSS in KiB, executable hash, input fingerprint and round. Negative rounds are warmups.
+
+## Measurements outside the timer
+
+- [lineage.py](lineage.py) counts branch points in each concrete BAML function body. It counts conditions, loops, logical short circuits, null coalescing and alternatives after the first arm of a match or catch. Percentiles use nearest rank. It also compares multisets of five consecutive trimmed source lines in the two public Rust-based trees, ignoring blank and line-comment-only lines. Moving a function between files keeps its internal matches. A reused window is evidence of code reuse, not a measure of author hours.
+- [pools.py](pools.py) instruments a **copy** of a build. A batch starts with empty typed pools, appends records and retains them until exit. The length of a pool counts entries created. The frame group uses names ending in `Frame`. These counts exclude the interner, spare capacity, nested buffers and the host. They differ from both malloc counts and peak memory. Run `python3 -B bench/pools.py after --rust` and `python3 -B bench/pools.py before --source target/before --rust` to write per-type counts under `target/pools-{after,before}`. Pick a fresh name on a repeat run.

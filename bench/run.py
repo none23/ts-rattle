@@ -16,7 +16,7 @@ from prepare import ROOT, WORK
 FINGERPRINT = "1a91029785097e2f84f8c93413e06c6efa0b5c5e2e710531dd150af629726b9e"
 
 
-def sample(binary, mode, transport):
+def sample(binary, mode, transport, report=None):
     env = dict(
         os.environ,
         GOMAXPROCS="1",
@@ -36,7 +36,11 @@ def sample(binary, mode, transport):
     response = subprocess.run(args, cwd=WORK, env=env, capture_output=True, timeout=1200)
     wall = time.perf_counter() - start
     use = resource.getrusage(resource.RUSAGE_CHILDREN)
-    if response.returncode or response.stderr:
+    if report is not None:
+        if any(not row.startswith(b"POOL\t") for row in response.stderr.splitlines()):
+            raise ValueError(response.stderr[:400])
+        report.write_bytes(response.stderr)
+    if response.returncode or (response.stderr and report is None):
         raise ValueError((response.returncode, response.stdout[:800], response.stderr[:800]))
     files = response.stdout.decode().splitlines()
     fingerprint = sha256()
@@ -45,17 +49,13 @@ def sample(binary, mode, transport):
         fingerprint.update(name.encode() + b"\0" + sha256(Path(path).read_bytes()).digest())
     if len(files) != 395 or fingerprint.hexdigest() != FINGERPRINT:
         raise ValueError(f"File list or content differs, {len(files)} files {fingerprint.hexdigest()}")
-    print(
-        json.dumps(
-            dict(
-                mode=mode,
-                wall_s=round(wall, 6),
-                cpu_s=round(use.ru_utime + use.ru_stime, 6),
-                max_rss_kib=use.ru_maxrss,
-                files=len(files),
-                fingerprint=fingerprint.hexdigest(),
-            )
-        )
+    return dict(
+        mode=mode,
+        wall_s=round(wall, 6),
+        cpu_s=round(use.ru_utime + use.ru_stime, 6),
+        max_rss_kib=use.ru_maxrss,
+        files=len(files),
+        fingerprint=fingerprint.hexdigest(),
     )
 
 
@@ -117,6 +117,6 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["sample"]:
-        sample(*sys.argv[2:])
+        print(json.dumps(sample(*sys.argv[2:])))
     else:
         main()
