@@ -1,6 +1,6 @@
 # ts-rattle
 
-An independent port of [Nick's refactored BAML compiler](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68) to [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). It targets TypeScript **7.1.0-dev.20261008.1**. The [experiment](bench) compares this starting point with the BAML source before the refactor and with [Theo's Rust-derived port](https://github.com/pingdotgg/ts-rattle).
+An independent port of [Nick's refactored BAML compiler](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68) to [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). It targets TypeScript **7.1.0-dev.20261008.1**. The [experiment results](bench/RESULTS.md) compare this starting point with the BAML source before the refactor and with [Theo's Rust-derived port](https://github.com/pingdotgg/ts-rattle).
 
 ## Build and run
 
@@ -37,6 +37,18 @@ To move the build to another x86-64 Linux machine, run `scripts/package` with th
 
 ## Verification
 
+The [full corpus comparison](tests/results/corpus.json) selected 12,826 cases from the pinned Microsoft test suite. Its Go harness rejected 29 cases containing obsolete settings. The remaining 12,797 cases expanded to 15,205 variants. Each row below uses that same set.
+
+| Plain Rattle against Microsoft Go | Exact matches | Differences | Explicit skips |
+| --- | ---: | ---: | ---: |
+| Diagnostics and emit | 15,205 | 0 | 0 |
+| Emit with `--noCheck` | 15,203 | 2 | 0 |
+| Inferred types and symbols | 14,215 | 0 | 990 |
+
+All three rows agreed variant by variant with the earlier Rust-dialect builds. A separate rustc build of the first recorded dialect revision also matched every normal emit variant. We checked the [packed BAML compiler](bench/README.md#reproduce) on the first 300 cases, covering 364 normal emit variants, plus the two `--noCheck` differences below.
+
+### Run the checks
+
 ```sh
 python3 -B tests/services.py
 python3 -B tests/prepare.py
@@ -51,6 +63,23 @@ python3 -B tests/corpus.py target/ts-rattle --limit 100
 The CLI test compares output paths and bytes, diagnostics, source maps, incremental builds, edits and clean. It separately checks the Effect extension by changing warning severity, suppressing one diagnostic and introducing a new one with the same build-info file. The pinned Go compiler has no Effect extension. The corpus runner compares native test fixtures in SHA-256 order by case name. `--limit 0` selects the full corpus. It records per-variant results and diff artifacts under `target/corpus`. An oracle error means the native harness could not supply a comparison. The CLI test separately compares all eight rejected settings in a real project file. Those diagnostics do not count as passes for rejected corpus cases. Exit status is 1 for mismatches and 2 for oracle errors alone. The types lane records explicit upstream skips separately. A match on a skipped variant only confirms that the skip agrees.
 
 For long runs, repeat an interrupted command with `--resume` and the same output directory. The runner checks hashes of the compiler, native harness, mapper and case selection, then replays only the unfinished case. Logs from older versions lack an end marker, so their last case runs once more. `run.json` holds the run identity and `results.jsonl` records every variant and harness rejection. A completed run also writes `summary.json` with the results hash and separate counts for exact matches, skips, differences and rejected cases.
+
+For the full comparison, build [the separate test compiler](#internal-tests-and-inferred-types) first. Use a fresh output directory for each run. The commands below return 2, 1 and 2 respectively for the recorded runs.
+
+```sh
+ulimit -s 131072
+export GOMAXPROCS=1
+python3 -B tests/corpus.py target/ts-rattle --lane emit \
+  --limit 0 --timeout 600 --output target/full-emit
+python3 -B tests/corpus.py target/ts-rattle --lane emit-no-check \
+  --limit 0 --timeout 600 --output target/full-no-check
+python3 -B tests/corpus.py target/controls/target/ts-rattle --lane types \
+  --limit 0 --timeout 600 --output target/full-types
+```
+
+The [recorded hashes](tests/results/corpus.json) identify the executables and raw result logs. The order in which Go rejects settings can vary when one case supplies two obsolete options. Elapsed times in harness errors can vary too. To compare runs, use the case, variant and outcome, and compare rejections against the listed settings.
+
+### The two differences with checking disabled
 
 Two cases discover missing globals during emission with checking disabled. `importSource18.ts` reports TS2318 for `AbstractModuleSource`. `importCallExpressionNoModuleKindSpecified.ts` reports TS2468 for `Promise`. The Go [test harness](https://github.com/microsoft/TypeScript/blob/fed0bf24149fb1ed36039212648bafdafc1ea10e/tsc/internal/testutil/harnessutil/harnessutil.go#L666-L693) runs two programs and wraps each diagnostic in a message about their different error counts. The BAML harness runs one program and reports each diagnostic directly.
 

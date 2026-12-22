@@ -200,4 +200,4 @@ from the production BAML closure.
 
 The published BAML executable is downloaded into ignored `.tools/`. It is not
 vendored as project source. Its source is available under Apache License 2.0
-at the release commit recorded in [toolchain.json](../toolchain.json).
+at the release commit recorded in [toolchain.json](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/toolchain.json).
