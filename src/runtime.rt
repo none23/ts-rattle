@@ -3,7 +3,9 @@
 // reference, and we release the borrow before evaluating another expression.
 use crate::Pools;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::cell::{RefCell, RefMut};
 use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::num::NonZeroU32;
 
 mod collections;
@@ -17,39 +19,84 @@ pub use self::system::*;
 pub use self::json::*;
 pub use self::numbers::*;
 
-// Service jobs can overlap while one of them is blocked on the host.
-#[derive(Clone)]
+// Batch compilation never shares its heap with a worker. The same arena
+// layout can instead use mutexes for concurrent watch and editor sessions.
+pub trait Backing {
+    type Cell<T>;
+    fn new_cell<T>(value: T) -> Self::Cell<T>;
+}
+
+pub struct Local;
+pub struct Shared;
+
+impl Backing for Local {
+    type Cell<T> = RefCell<T>;
+    fn new_cell<T>(value: T) -> Self::Cell<T> { RefCell::new(value) }
+}
+
+impl Backing for Shared {
+    type Cell<T> = Mutex<T>;
+    fn new_cell<T>(value: T) -> Self::Cell<T> { Mutex::new(value) }
+}
+
+pub enum Storage {
+    Local(Box<Pools<Local>>),
+    Shared(Arc<Pools<Shared>>),
+}
+
 pub struct Heap {
-    pub inner: Arc<Pools>,
-    pub parallel: bool,
+    pub inner: Storage,
     pub cancel: Option<Arc<Mutex<bool>>>,
 }
 
 impl Heap {
     pub fn new(parallel: bool) -> Self {
-        Self { inner: Arc::new(Pools::new()), parallel, cancel: None }
+        let inner = if parallel {
+            Storage::Shared(Arc::new(Pools::new()))
+        } else {
+            Storage::Local(Box::new(Pools::new()))
+        };
+        Self { inner, cancel: None }
     }
 }
 
-pub struct RefCell<T>(Mutex<T>);
-impl<T> RefCell<T> {
-    pub fn new(value: T) -> Self { Self(Mutex::new(value)) }
-    pub fn borrow(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
-    pub fn borrow_mut(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
+pub enum Slot<'a, T> {
+    Local(&'a RefCell<T>),
+    Shared(&'a Mutex<T>),
 }
 
-pub struct Runtime {
-    strings: RefCell<Interner>,
-    wide: RefCell<Vec<Wide>>,
-    files: RefCell<Vec<Arc<Mutex<Option<std::fs::File>>>>>,
-    permits: RefCell<Vec<Arc<Gate>>>,
+pub enum Access<'a, T> {
+    Local(RefMut<'a, T>),
+    Shared(MutexGuard<'a, T>),
 }
 
-impl Runtime {
-    pub fn new() -> Self {
-        Self { wide: RefCell::new(Vec::new()), strings: RefCell::new(Interner::new()), files: RefCell::new(Vec::new()), permits: RefCell::new(Vec::new()) }
+impl<'a, T> Slot<'a, T> {
+    #[inline(always)]
+    pub fn access(self) -> Access<'a, T> {
+        match self {
+            Self::Local(cell) => Access::Local(cell.borrow_mut()),
+            Self::Shared(cell) => Access::Shared(cell.lock().unwrap()),
+        }
     }
 }
+
+impl<T> Deref for Access<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        match self { Self::Local(value) => value, Self::Shared(value) => value }
+    }
+}
+
+impl<T> DerefMut for Access<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        match self { Self::Local(value) => value, Self::Shared(value) => value }
+    }
+}
+
+pub type Files = Vec<Arc<Mutex<Option<std::fs::File>>>>;
+pub type Permits = Vec<Arc<Gate>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -81,7 +128,7 @@ pub enum Jump<A, B> { Return(A), Next(B), Break, Continue }
 
 pub trait Stored: Sized {
     const TAG: u32;
-    fn pool(h: &Heap) -> &RefCell<Vec<Self>>;
+    fn pool(h: &Heap) -> Slot<'_, Vec<Self>>;
 }
 
 pub struct Id<T> {
@@ -103,16 +150,16 @@ impl<T: Stored> Id<T> {
     #[inline(always)]
     pub fn index(self) -> usize { self.slot.get() as usize - 1 }
     #[inline(always)]
-    pub fn storage(self, h: &Heap) -> &RefCell<Vec<T>> { T::pool(h) }
+    pub fn storage(self, h: &Heap) -> Slot<'_, Vec<T>> { T::pool(h) }
 }
 
 impl<T: Stored + Copy> Id<T> {
     #[inline(always)]
-    pub fn read(self, h: &Heap) -> T { T::pool(h).borrow()[self.index()] }
+    pub fn read(self, h: &Heap) -> T { T::pool(h).access()[self.index()] }
 }
 
 pub fn alloc<T: Stored>(h: &Heap, value: T) -> Id<T> {
-    let mut data = T::pool(h).borrow_mut();
+    let mut data = T::pool(h).access();
     data.push(value);
     Id::from_slot(data.len() as u32)
 }
@@ -121,7 +168,7 @@ macro_rules! put {
     ($h:expr, $id:expr, $key:ident, $value:expr) => {{
         let target = $id;
         let new_value = $value;
-        target.storage($h).borrow_mut()[target.index()].$key = new_value;
+        target.storage($h).access()[target.index()].$key = new_value;
     }};
 }
 

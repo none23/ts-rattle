@@ -1,19 +1,36 @@
 use crate::*;
 
-fn execute(h: &Heap, entry: &str, args: &[String]) -> Res<Json> {
+fn arguments(h: &Heap, args: &[String]) -> Res<Json> {
     let mut fields = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if i + 1 == args.len() { return Err(h.error(Reason::InvalidArgument, "missing argument value")); }
         let key = args[i].trim_start_matches('-');
         let val = &args[i + 1];
-        if key == "json-args" { return entry::run(h, entry, &Json::parse(h, val)?); }
+        if key == "json-args" { return Json::parse(h, val); }
         if key != "output-format" {
             fields.push((key.to_string(), Json::String(val.clone())));
         }
         i += 2;
     }
-    entry::run(h, entry, &Json::Object(fields))
+    Ok(Json::Object(fields))
+}
+
+fn can_watch(input: &Json) -> bool {
+    // Response files can contain a watch option. Only the command parser
+    // should open them, so reserve the ability to start workers up front.
+    if let Json::Array(args) = input.field("args") {
+        for arg in args {
+            if let Json::String(s) = arg {
+                if s.starts_with('@') { return true; }
+                if s.starts_with('-') {
+                    let name = s.trim_start_matches('-');
+                    if name.eq_ignore_ascii_case("watch") || name.eq_ignore_ascii_case("w") { return true; }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn run() {
@@ -23,10 +40,16 @@ pub fn run() {
         std::process::exit(1);
     }
     let name = args[1].as_str();
-    let parallel = matches!(name, "native_api_serve" | "native_api_command_serve" | "language_server_serve" | "watch_serve")
-        || args.iter().any(|arg| arg.contains("\"--watch\"") || arg.contains("\"-w\""));
-    let h = Heap::new(parallel);
-    match execute(&h, name, &args[2..]) {
+    let server = matches!(name, "native_api_serve" | "native_api_command_serve" | "language_server_serve" | "watch_serve");
+    let mut h = Heap::new(server);
+    let result = match arguments(&h, &args[2..]) {
+        Ok(input) => {
+            if name == "command_serve" && can_watch(&input) { h = Heap::new(true); }
+            entry::run(&h, name, &input)
+        }
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(value) => println!("{}", value.stringify()),
         Err(e) => {
             eprintln!("ts-rattle: {}", e.message.string(&h));

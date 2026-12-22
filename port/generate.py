@@ -150,24 +150,48 @@ def stores(p):
     rows = sorted(path(t) for t in p.c.classes)
     buckets = rows + sorted(p.stores | {"Vec<i64>", "Vec<Text>", "Vec<u8>", "Task<()>", "Vec<DirItem>"})
     code = ["use crate::*;"]
-    top = ["pub struct Pools {", "pub data: Runtime,"]
-    init = ["impl Pools {", "pub fn new() -> Self {", "Self {", "data: Runtime::new(),"]
+    top = ["pub struct Pools<S: Backing> {"]
+    init = ["impl<S: Backing> Pools<S> {", "pub fn new() -> Self {", "Self {"]
+
+    def access(field):
+        return (
+            "match &h.inner {"
+            f"Storage::Local(p) => Slot::Local(&p.{field}),"
+            f"Storage::Shared(p) => Slot::Shared(&p.{field}),"
+            "}"
+        )
+
+    code.append("impl Heap {")
+    for key, ty in [
+        ("strings", "Interner"),
+        ("wide", "Vec<Wide>"),
+        ("files", "Files"),
+        ("permits", "Permits"),
+    ]:
+        top.append(f"{key}: S::Cell<{ty}>,")
+        value = "Interner::new()" if key == "strings" else "Vec::new()"
+        init.append(f"{key}: S::new_cell({value}),")
+        code.append(f"pub fn {key}(&self) -> Slot<'_, {ty}> {{ let h = self; {access(key)} }}")
+    code.append("}")
     for start in range(0, len(buckets), 64):
         i = start // 64
         group = list(enumerate(buckets[start : start + 64], start + 1))
-        code += [f"struct Group{i} {{"]
-        code += [f"field_{slot}: RefCell<Vec<{t}>>," for slot, t in group]
-        code += ["}", f"impl Group{i} {{", "fn new() -> Box<Self> {", "Box::new(Self {"]
-        code += [f"field_{slot}: RefCell::new(Vec::new())," for slot, t in group]
+        code += [f"struct Group{i}<S: Backing> {{"]
+        code += [f"field_{slot}: S::Cell<Vec<{t}>>," for slot, t in group]
+        code += ["}", f"impl<S: Backing> Group{i}<S> {{", "fn new() -> Box<Self> {", "Box::new(Self {"]
+        code += [f"field_{slot}: S::new_cell(Vec::new())," for slot, t in group]
         code += ["})", "}", "}"]
         for slot, t in group:
             code += [
                 f"impl Stored for {t} {{",
                 f"const TAG: u32 = {slot};",
-                f"fn pool(h: &Heap) -> &RefCell<Vec<Self>> {{ &h.inner.group_{i}.field_{slot} }}",
+                "#[inline(always)]",
+                "fn pool(h: &Heap) -> Slot<'_, Vec<Self>> {",
+                access(f"group_{i}.field_{slot}"),
+                "}",
                 "}",
             ]
-        top.append(f"group_{i}: Box<Group{i}>,")
+        top.append(f"group_{i}: Box<Group{i}<S>>,")
         init.append(f"group_{i}: Group{i}::new(),")
     write("heap.rt", "\n".join(code + top + ["}"] + init + ["}", "}", "}"]))
     print(len(buckets), "typed storage pools")

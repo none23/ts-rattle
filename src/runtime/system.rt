@@ -37,7 +37,7 @@ pub struct Gate {
 pub struct Permit(usize);
 pub fn semaphore(h: &Heap, capacity: i64) -> Res<Permit> {
     if capacity <= 0 { return Err(h.error(Reason::InvalidArgument, "invalid semaphore capacity")); }
-    let mut items = h.inner.data.permits.borrow_mut();
+    let mut items = h.permits().access();
     let id = items.len();
     items.push(Arc::new(Gate { available: Mutex::new(capacity), wake: Condvar::new() }));
     Ok(Permit(id))
@@ -54,7 +54,7 @@ pub type Job<T> = Id<Task<T>>;
 
 impl<T: Copy> Id<Task<T>> where Task<T>: Stored {
     fn slot(self, h: &Heap) -> Arc<ResultSlot<T>> {
-        self.storage(h).borrow()[self.index()].0.clone()
+        self.storage(h).access()[self.index()].0.clone()
     }
     pub fn wait(self, h: &Heap) -> Res<T> {
         let slot = self.slot(h);
@@ -78,7 +78,7 @@ pub fn spawn<T: Copy + Send + 'static, F: FnOnce(&Heap) -> Res<T> + Send + 'stat
     // The source awaits each admission before doing further work. Keep those
     // sections on the caller thread. Independent service jobs can block on I/O.
     if let Some(token) = limit {
-        let gate = h.inner.data.permits.borrow()[token.0].clone();
+        let gate = h.permits().access()[token.0].clone();
         let mut count = gate.available.lock().unwrap();
         while *count == 0 { count = gate.wake.wait(count).unwrap(); }
         *count -= 1;
@@ -87,9 +87,8 @@ pub fn spawn<T: Copy + Send + 'static, F: FnOnce(&Heap) -> Res<T> + Send + 'stat
         *gate.available.lock().unwrap() += 1;
         gate.wake.notify_one();
         *slot.value.lock().unwrap() = Some(result);
-    } else if h.parallel {
-        let mut worker = h.clone();
-        worker.cancel = Some(slot.cancel.clone());
+    } else if let Storage::Shared(pools) = &h.inner {
+        let worker = Heap { inner: Storage::Shared(pools.clone()), cancel: Some(slot.cancel.clone()) };
         thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(move || {
             let result = f(&worker);
             *slot.value.lock().unwrap() = Some(result);
@@ -153,13 +152,13 @@ pub fn fs_open(h: &Heap, path: Text, mode: Text) -> Res<FileId> {
 
 impl FileId {
     fn attach(h: &Heap, file: File) -> Self {
-        let mut files = h.inner.data.files.borrow_mut();
+        let mut files = h.files().access();
         let index = files.len();
         files.push(Arc::new(Mutex::new(Some(file))));
         Self(index)
     }
     fn access<T, F: FnOnce(&mut File) -> Res<T>>(self, h: &Heap, f: F) -> Res<T> {
-        let file = h.inner.data.files.borrow()[self.0].clone();
+        let file = h.files().access()[self.0].clone();
         let mut locked = file.lock().unwrap();
         match &mut *locked {
             Some(open) => f(open),
@@ -192,7 +191,7 @@ impl FileId {
     }
     pub fn flush(self, h: &Heap) -> Res<()> { self.access(h, |f| f.flush().map_err(|e| h.io_error(e))) }
     pub fn close(self, h: &Heap) -> Res<()> {
-        h.inner.data.files.borrow()[self.0].lock().unwrap().take();
+        h.files().access()[self.0].lock().unwrap().take();
         Ok(())
     }
     pub fn lines(self, _h: &Heap) -> Self { self }
