@@ -52,7 +52,7 @@ def dispatch(p, sig):
     c = p.c
     args = ["h: &Heap"] + [f"{rust(k)}: {p.rt(t)}" for k, t, _ in sig.args]
     name = fn_name(sig)
-    out = [f"pub fn {name}({', '.join(args)}) -> Res<{p.rt(sig.result)}> {{", "match self_.tag {"]
+    out = [f"pub fn {name}({', '.join(args)}) -> Res<{p.rt(sig.result)}> {{", "match self_.tag.get() {"]
     for owner in c.impls[sig.owner]:
         options = [item for item in c.methods[owner].get(sig.name, []) if item.interface == sig.owner]
         if not options and sig.fn.body:
@@ -92,8 +92,8 @@ def enumeration(p, sym):
         out += [
             f"impl Pack for {name} {{",
             f"const KIND: u32 = {tag};",
-            "fn bits(self) -> i128 { self as i128 }",
-            "fn from_bits(bits: i128) -> Self { match bits {",
+            "fn bits(self) -> u64 { self as u64 }",
+            "fn from_bits(bits: u64) -> Self { match bits {",
         ]
         out.extend(f"{i} => Self::{rust(k)}," for i, k in enumerate(values))
         out += ["_ => unreachable!(),", "} }", "}"]
@@ -167,7 +167,11 @@ fn main() { driver::run(); }
 
 def stores(p):
     rows = sorted(path(t) for t in p.c.classes)
-    buckets = rows + sorted(p.stores | {"Vec<i64>", "Vec<Text>", "Vec<u8>", "Task<()>", "Vec<DirItem>"})
+    buckets = (
+        rows
+        + sorted(p.stores | {"Vec<i64>", "Vec<Text>", "Vec<u8>", "Task<()>", "Vec<DirItem>"})
+        + ["Big"]
+    )
     code = ["use crate::*;"]
     top = ["pub struct Pools<S: Backing> {"]
     init = ["impl<S: Backing> Pools<S> {", "pub fn new() -> Self {", "Self {"]
@@ -264,12 +268,12 @@ def equality(p):
             "impl Equivalent for Variant {",
             "fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {",
             "if self.tag != other.tag { return false; }",
-            "match self.tag {",
+            "match self.tag.get() {",
         ]
     )
     for t in ["uint8array", "bigint", "float", *sorted(dynamic)]:
         out.append(
-            f"<{p.rt(t)} as Pack>::KIND => unpack::<{p.rt(t)}>(self).equivalent(h, unpack(other), seen),"
+            f"<{p.packed(t)} as Pack>::KIND => unpack::<{p.packed(t)}>(self).equivalent(h, unpack(other), seen),"
         )
     out.extend(["_ => self == other,", "}", "}", "}"])
     write("equality.rt", "\n".join(out))

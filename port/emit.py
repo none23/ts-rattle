@@ -147,6 +147,9 @@ class Port:
     def dynamic(self, ty):
         return ty in self.c.faces or ty == "unknown" or ("|" in ty and len(list(split(ty))) > 1)
 
+    def packed(self, ty):
+        return "Id<Big>" if ty == "bigint" else self.rt(ty)
+
     def structural(self, ty):
         t = bare(ty)
         if t in self.c.classes or t.endswith("[]") or t.startswith("map<") or self.dynamic(t):
@@ -322,9 +325,12 @@ class Lower:
         if self.port.dynamic(ty):
             if old in self.c.enums:
                 self.port.packed_enums.add(old)
+            if old == "bigint":
+                value = f"alloc(h, {value})"
             return Expr(ty, f"pack({value})")
         if self.port.dynamic(old):
-            return Expr(ty, f"unpack::<{self.rt(ty)}>({value})")
+            code = f"unpack::<{self.port.packed(ty)}>({value})"
+            return Expr(ty, code + (".read(h)" if ty == "bigint" else ""))
         if old in ("int", "bigint", "float") and ty in ("int", "bigint", "float"):
             if ty == "bigint":
                 return Expr(ty, f"Big({value} as i128)")
@@ -811,7 +817,7 @@ class Lower:
             if self.port.dynamic(ty):
                 tests = self.c.impls.get(ty, []) if ty in self.c.faces else list(split(ty))
                 return "(" + " || ".join(self.test(val, t) for t in tests) + ")" if tests else "false"
-            return f"is::<{self.rt(ty)}>({val.code})"
+            return f"is::<{self.port.packed(ty)}>({val.code})"
         return "true" if ty == val.ty else "false"
 
     def conditional(self, cond, yes, no, hint):
