@@ -28,6 +28,39 @@ def extract(repo, revision, out, *paths):
         raise RuntimeError(f"Missing {revision} in {repo}")
 
 
+def stage_port(dest):
+    for pattern in (
+        "port/*.py",
+        "scripts/build*",
+        "src/host.c",
+        "src/driver.rt",
+        "src/runtime.rt",
+        "src/runtime/*.rt",
+    ):
+        for path in ROOT.glob(pattern):
+            out = dest / path.relative_to(ROOT)
+            out.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copy(path, out)
+
+
+def go_environment(cache):
+    env = dict(
+        os.environ,
+        GOENV="off",
+        GOWORK="off",
+        GOTOOLCHAIN="local",
+        GOMAXPROCS="2",
+        GOFLAGS="-mod=readonly",
+        GOCACHE=str(ROOT / ".tools/go-cache"),
+        GOMODCACHE=str(TARGET / "oracle/mod-cache"),
+    )
+    if (cache / "go-mod-cache/cache/download").is_dir():
+        env.setdefault(
+            "GOPROXY", (cache / "go-mod-cache/cache/download").as_uri() + ",https://proxy.golang.org"
+        )
+    return env
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baml", type=Path, default=ROOT.parent / "ts-baml")
@@ -47,20 +80,7 @@ def main():
         raise ValueError("Wrong TypeScript pin in corpus")
     out = TARGET / "oracle"
     out.mkdir(exist_ok=True, parents=True)
-    env = dict(
-        os.environ,
-        GOENV="off",
-        GOWORK="off",
-        GOTOOLCHAIN="local",
-        GOMAXPROCS="2",
-        GOFLAGS="-mod=readonly",
-        GOCACHE=str(ROOT / ".tools/go-cache"),
-        GOMODCACHE=str(out / "mod-cache"),
-    )
-    if (cache / "go-mod-cache/cache/download").is_dir():
-        env.setdefault(
-            "GOPROXY", (cache / "go-mod-cache/cache/download").as_uri() + ",https://proxy.golang.org"
-        )
+    env = go_environment(cache)
 
     # The test harness calls runtime.Caller to locate its own go.mod and test
     # data at startup. Keep the pinned source at the path recorded by Go.

@@ -70,6 +70,25 @@ To reproduce the scheduling difference, use `prepare --original-order`, regenera
 
 The unchanged `jsdoc_type_resolution` suite launches 16 concurrent lookups of a lazy comment. Both BAML snapshots contain a double check but leave parsing and publication outside the file's semaphore. In the port, a scoped permit covers the lookup and any parse on shared heaps. Independent files use different permits. The test checks that all readers get the same two node identities.
 
+### CLI, build and watch scenarios
+
+Microsoft's `tsctests` supplies a virtual filesystem, queued edits, comparisons to fresh builds and expected baselines. [The observer](tests/observer.py) connects that filesystem to a test build of the port. Rattle runs the commands and reports which files it checked, cached and wrote. The Go bridge refuses a missing external compiler. Each run checks the exact list of scenarios and a separate receipt for every compiler invocation.
+
+Run the reference setup above first. Use the pinned Go checkout and the same `RATTLE` setting as for the internal tests.
+
+```sh
+python3 -B port/source.py ../ts-baml
+python3 -B tests/scenarios.py bridge
+python3 -B tests/scenarios.py generate
+target/scenarios/scripts/build --release
+ulimit -s 131072
+python3 -B tests/scenarios.py run --suite finite-cli-build
+python3 -B tests/scenarios.py run --suite watch
+python3 -B tests/scenarios.py run --suite watch-direct
+```
+
+The first selection covers ordinary CLI and build commands. The second checks edits with watch sessions held open. The third tests specific assertions about concurrent changes, project roots, content mappers and cancellation. The runner keeps the fixture data, logs and receipts under `target/scenarios`. Use a fresh output location for follow-ups, for example `run --suite finite-cli-build --family TestBuildClean --output target/check-clean`.
+
 ## Regenerate
 
 Keep changes to the translation in [port](port) and the handwritten runtime. Regeneration uses a clean archive at the BAML pin, independent of the sibling working tree. Use `rustfmt` from `nightly-2026-08-15` to reproduce the formatting.

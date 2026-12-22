@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-from prepare import extract, ROOT, REVISION
+from prepare import extract, ROOT, REVISION, stage_port
 
 DEST = ROOT / "target/controls"
 INPUT = DEST / "input"
@@ -111,19 +111,7 @@ def prepare(repo, original_order):
 
 
 def generate():
-    for pattern in (
-        "port/*.py",
-        "scripts/build*",
-        "src/host.c",
-        "src/driver.rt",
-        "src/runtime.rt",
-        "src/runtime/*.rt",
-    ):
-        for path in ROOT.glob(pattern):
-            out = DEST / path.relative_to(ROOT)
-            out.parent.mkdir(exist_ok=True, parents=True)
-            shutil.copyfile(path, out)
-            shutil.copymode(path, out)
+    stage_port(DEST)
     shutil.copyfile(ROOT / "tests/support.rt", DEST / "src/support.rt")
     subprocess.run(
         [
