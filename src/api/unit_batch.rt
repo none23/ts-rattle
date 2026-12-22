@@ -1,68 +1,106 @@
 // Ported from ns_api/batch.baml
 use crate::*;
 
-pub fn batch_row(h: &Heap, mut method: Text, mut result: Bytes, mut error: Text) -> Res<Bytes> {
-let mut row = h.bytes(b"{\"method\":").concat(h, options::quote_option_json(h, method.to_utf8(h))?).concat(h, h.bytes(b",\"result\":")).concat(h, result);
-if (error != h.text("")) {
-row = row.concat(h, h.bytes(b",\"error\":")).concat(h, options::quote_option_json(h, error.to_utf8(h))?);
-};
-Ok(row.concat(h, h.bytes(b"}")))
+pub fn batch_row(h: &Heap, method: Text, result: Bytes, error: Text) -> Res<Bytes> {
+    let mut row = h
+        .bytes(b"{\"method\":")
+        .concat(h, options::quote_option_json(h, method.to_utf8(h))?)
+        .concat(h, h.bytes(b",\"result\":"))
+        .concat(h, result);
+    if (error != h.text("")) {
+        row = row
+            .concat(h, h.bytes(b",\"error\":"))
+            .concat(h, options::quote_option_json(h, error.to_utf8(h))?);
+    };
+    Ok(row.concat(h, h.bytes(b"}")))
 }
 
-pub fn batch_request(h: &Heap, mut owner: Id<api::Session>, mut state: Id<api::BatchState>, mut item: Id<api::BatchItem>, mut adoption_queue: Option<Variant>) -> Res<Bytes> {
-if (item.read(h).method == h.text("batchRequests")) {
-return Ok(api::batch_row(h, item.read(h).method, h.bytes(b"null"), h.text("api: invalid request: batchRequests cannot be nested"))?);
-
-};
-let mut row = {
-let _scope2 = (|| -> Res<Jump<Bytes, Bytes>> {
-Ok(Jump::Next({
-let mut params = api::parameter_parse(h, item.read(h).method, item.read(h).raw_params)?;
-if (item.read(h).method == h.text("echo")) {
-let mut result = h.bytes(b"null");
-if state.read(h).use_binary_responses {
-result = options::quote_option_json(h, sourcemap::encode_base64(h, item.read(h).raw_params)?)?;
-} else { if item.read(h).has_params {
-result = api::batch_compact_json(h, item.read(h).raw_params)?;
-} };
-api::batch_row(h, item.read(h).method, result, h.text(""))?
-} else {
-let mut result = api::dispatch(h, owner, item.read(h).method, params, adoption_queue)?;
-api::batch_row(h, item.read(h).method, api::json(h, result)?.to_utf8(h), h.text(""))?
-}
-}))
-})();
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => api::batch_row(h, item.read(h).method, h.bytes(b"null"), error.message)?,
-_case1 if _case1.reason == Reason::ParseError => api::batch_row(h, item.read(h).method, h.bytes(b"null"), error.message)?,
-_case1 if _case1.reason == Reason::UserPanic => api::batch_row(h, item.read(h).method, h.bytes(b"null"), h.text("panic: ").plus(h, error.message))?,
-_ => return Err(error),
-},
-}
-};
-Ok(row)
+pub fn batch_request(
+    h: &Heap,
+    owner: Id<api::Session>,
+    state: Id<api::BatchState>,
+    item: Id<api::BatchItem>,
+    adoption_queue: Option<Variant>,
+) -> Res<Bytes> {
+    if (item.read(h).method == h.text("batchRequests")) {
+        return api::batch_row(
+            h,
+            item.read(h).method,
+            h.bytes(b"null"),
+            h.text("api: invalid request: batchRequests cannot be nested"),
+        );
+    };
+    let row = {
+        let _scope2 = (|| -> Res<Jump<Bytes, Bytes>> {
+            Ok(Jump::Next({
+                let params = api::parameter_parse(h, item.read(h).method, item.read(h).raw_params)?;
+                if (item.read(h).method == h.text("echo")) {
+                    let mut result = h.bytes(b"null");
+                    if state.read(h).use_binary_responses {
+                        result = options::quote_option_json(h, sourcemap::encode_base64(h, item.read(h).raw_params)?)?;
+                    } else if item.read(h).has_params {
+                        result = api::batch_compact_json(h, item.read(h).raw_params)?;
+                    };
+                    api::batch_row(h, item.read(h).method, result, h.text(""))?
+                } else {
+                    let mut result = api::dispatch(h, owner, item.read(h).method, params, adoption_queue)?;
+                    api::batch_row(h, item.read(h).method, api::json(h, result)?.to_utf8(h), h.text(""))?
+                }
+            }))
+        })();
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(error) => match error {
+                _case1 if _case1.reason == Reason::InvalidArgument => {
+                    api::batch_row(h, item.read(h).method, h.bytes(b"null"), error.message)?
+                }
+                _case1 if _case1.reason == Reason::ParseError => {
+                    api::batch_row(h, item.read(h).method, h.bytes(b"null"), error.message)?
+                }
+                _case1 if _case1.reason == Reason::UserPanic => api::batch_row(
+                    h,
+                    item.read(h).method,
+                    h.bytes(b"null"),
+                    h.text("panic: ").plus(h, error.message),
+                )?,
+                _ => return Err(error),
+            },
+        }
+    };
+    Ok(row)
 }
 
 // Original request bytes are required for raw echo fidelity. No field is added
 // to the public request shape; Root routes its existing transport payload here.
-pub fn batch_requests(h: &Heap, mut owner: Id<api::Session>, mut state: Id<api::BatchState>, mut text: Bytes, mut adoption_queue: Option<Variant>) -> Res<Bytes> {
-let mut input = api::batch_parse(h, text)?;
-if (input.read(h).token != h.text("")) {
-let mut saved = api::batch_consume_page(h, state, input.read(h).token)?;
-if (saved).is_none() {
-api::client_error(h, h.text("invalid batch continuation token"))?;
-};
-return Ok(api::batch_paginate(h, state, match saved { Some(_value1) => _value1, None => new_list::<Bytes>(h) }, input.read(h).maximum)?);
-
-};
-let mut responses: List<Bytes> = new_list::<Bytes>(h);
-for mut item in input.read(h).requests.walk(h) {
-responses.push(h, api::batch_request(h, owner, state, item, adoption_queue)?);
-}
-Ok(api::batch_paginate(h, state, responses, input.read(h).maximum)?)
+pub fn batch_requests(
+    h: &Heap,
+    owner: Id<api::Session>,
+    state: Id<api::BatchState>,
+    text: Bytes,
+    adoption_queue: Option<Variant>,
+) -> Res<Bytes> {
+    let input = api::batch_parse(h, text)?;
+    if (input.read(h).token != h.text("")) {
+        let saved = api::batch_consume_page(h, state, input.read(h).token)?;
+        if (saved).is_none() {
+            api::client_error(h, h.text("invalid batch continuation token"))?;
+        };
+        return api::batch_paginate(
+            h,
+            state,
+            match saved {
+                Some(_value1) => _value1,
+                None => new_list::<Bytes>(h),
+            },
+            input.read(h).maximum,
+        );
+    };
+    let responses: List<Bytes> = new_list::<Bytes>(h);
+    for item in input.read(h).requests.walk(h) {
+        responses.push(h, api::batch_request(h, owner, state, item, adoption_queue)?);
+    }
+    api::batch_paginate(h, state, responses, input.read(h).maximum)
 }

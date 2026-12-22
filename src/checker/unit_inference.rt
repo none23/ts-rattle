@@ -6,314 +6,784 @@ use crate::*;
 // Each invocation owns its mutable traversal state; native's free-list is allocation-only.
 #[derive(Clone, Copy)]
 pub struct CheckerInferenceState {
-pub inferences: List<Id<checker::InferenceInfo>>,
-pub original_source: Id<checker::Type>,
-pub original_target: Id<checker::Type>,
-pub priority: i64,
-pub inference_priority: i64,
-pub contravariant: bool,
-pub bivariant: bool,
-pub expanding_flags: i64,
-pub propagation_type: Option<Id<checker::Type>>,
-pub visited: Map<Text, i64>,
-pub source_stack: List<Id<checker::Type>>,
-pub target_stack: List<Id<checker::Type>>,
+    pub inferences: List<Id<checker::InferenceInfo>>,
+    pub original_source: Id<checker::Type>,
+    pub original_target: Id<checker::Type>,
+    pub priority: i64,
+    pub inference_priority: i64,
+    pub contravariant: bool,
+    pub bivariant: bool,
+    pub expanding_flags: i64,
+    pub propagation_type: Option<Id<checker::Type>>,
+    pub visited: Map<Text, i64>,
+    pub source_stack: List<Id<checker::Type>>,
+    pub target_stack: List<Id<checker::Type>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CheckerInferenceAction {
-AliasArguments,
-ReferenceArguments,
-Conditional,
-GenericMapped,
-Object,
+    AliasArguments,
+    ReferenceArguments,
+    Conditional,
+    GenericMapped,
+    Object,
 }
-pub fn checker_inference_info(h: &Heap, mut state: Id<checker::CheckerInferenceState>, mut type_: Id<checker::Type>) -> Res<Option<Id<checker::InferenceInfo>>> {
-if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::TypeVariable)?) == 0i64) {
-return Ok(None);
-
-};
-let mut parameter = checker::non_distributed_type_parameter(h, type_)?;
-for mut info in state.read(h).inferences.walk(h) {
-if checker::same_type(h, Some(info.read(h).type_parameter), Some(parameter))? {
-return Ok(Some(info));
-
-}
-}
-Ok(None)
-}
-
-pub fn checker_inference_state(h: &Heap, mut inferences: List<Id<checker::InferenceInfo>>, mut source: Id<checker::Type>, mut target: Id<checker::Type>, mut priority: i64, mut contravariant: bool) -> Res<Id<checker::CheckerInferenceState>> {
-
-Ok(alloc(h, checker::CheckerInferenceState { inferences, original_source: source, original_target: target, priority, inference_priority: checker::inference_priority_value(h, checker::InferencePriority::MaxValue)?, contravariant, bivariant: false, expanding_flags: 0i64, propagation_type: None, visited: new_map::<Text, i64>(h), source_stack: new_list::<Id<checker::Type>>(h), target_stack: new_list::<Id<checker::Type>>(h) }))
+pub fn checker_inference_info(
+    h: &Heap,
+    state: Id<checker::CheckerInferenceState>,
+    type_: Id<checker::Type>,
+) -> Res<Option<Id<checker::InferenceInfo>>> {
+    if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::TypeVariable)?) == 0i64) {
+        return Ok(None);
+    };
+    let parameter = checker::non_distributed_type_parameter(h, type_)?;
+    for info in state.read(h).inferences.walk(h) {
+        if checker::same_type(h, Some(info.read(h).type_parameter), Some(parameter))? {
+            return Ok(Some(info));
+        }
+    }
+    Ok(None)
 }
 
-pub fn checker_infer_types(h: &Heap, mut checker: Id<checker::Checker>, mut inferences: List<Id<checker::InferenceInfo>>, mut source: Id<checker::Type>, mut target: Id<checker::Type>, mut priority: i64, mut contravariant: bool) -> Res<()> {
-checker::checker_infer_from_types(h, checker, checker::checker_inference_state(h, inferences, source, target, priority, contravariant)?, source, target)?;
-Ok(())
+pub fn checker_inference_state(
+    h: &Heap,
+    inferences: List<Id<checker::InferenceInfo>>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    priority: i64,
+    contravariant: bool,
+) -> Res<Id<checker::CheckerInferenceState>> {
+    Ok(alloc(
+        h,
+        checker::CheckerInferenceState {
+            inferences,
+            original_source: source,
+            original_target: target,
+            priority,
+            inference_priority: checker::inference_priority_value(h, checker::InferencePriority::MaxValue)?,
+            contravariant,
+            bivariant: false,
+            expanding_flags: 0i64,
+            propagation_type: None,
+            visited: new_map::<Text, i64>(h),
+            source_stack: new_list::<Id<checker::Type>>(h),
+            target_stack: new_list::<Id<checker::Type>>(h),
+        },
+    ))
 }
 
-pub fn checker_infer_from_types(h: &Heap, mut checker: Id<checker::Checker>, mut state: Id<checker::CheckerInferenceState>, mut input_source: Id<checker::Type>, mut input_target: Id<checker::Type>) -> Res<()> {
-let mut services = checker::checker_type_services(h, checker)?;
-if ((!checker::checker_TypeVariableQueries_could_contain_type_variables(h, services.read(h).instantiation.read(h).variables, input_target)?) || checker::is_no_infer_type(h, input_target)?) {
-return Ok(());
-
-};
-if (checker::same_type(h, Some(input_source), Some(checker.read(h).types.read(h).wildcard_type))? || checker::same_type(h, Some(input_source), Some(checker.read(h).types.read(h).blocked_string_type))?) {
-let mut saved = state.read(h).propagation_type;
-put!(h, state, propagation_type, Some(input_source));
-checker::checker_infer_from_types(h, checker, state, input_target, input_target)?;
-put!(h, state, propagation_type, saved);
-return Ok(());
-
-};
-let mut source_alias = input_source.read(h).alias;
-let mut target_alias = input_target.read(h).alias;
-match target_alias {
-_case1 if ((_case1).is_some()) && ((source_alias).is_some() && ast::same_symbol(h, (source_alias).unwrap().read(h).symbol, (target_alias).unwrap().read(h).symbol)?) => {
-if ((match (source_alias).unwrap().read(h).type_arguments { Some(_value2) => _value2, None => new_list::<Id<checker::Type>>(h) }.length(h) != 0i64) || (match (target_alias).unwrap().read(h).type_arguments { Some(_value3) => _value3, None => new_list::<Id<checker::Type>>(h) }.length(h) != 0i64)) {
-checker::checker_inference_invoke_once(h, checker, state, input_source, input_target, checker::CheckerInferenceAction::AliasArguments)?;
+pub fn checker_infer_types(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    inferences: List<Id<checker::InferenceInfo>>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    priority: i64,
+    contravariant: bool,
+) -> Res<()> {
+    checker::checker_infer_from_types(
+        h,
+        checker,
+        checker::checker_inference_state(h, inferences, source, target, priority, contravariant)?,
+        source,
+        target,
+    )?;
+    Ok(())
 }
-},
-_case1 if (true) && (checker::same_type(h, Some(input_source), Some(input_target))? && ((input_target.read(h).flags & checker::type_bit(h, checker::TypeFlag::UnionOrIntersection)?) != 0i64)) => {
-for mut member in match checker::checker_Type_types(h, input_target)? { Some(_value4) => _value4, None => new_list::<Id<checker::Type>>(h) }.walk(h) {
-checker::checker_infer_from_types(h, checker, state, member, member)?;
-}
-},
-_case1 => checker::checker_inference_match_constituents(h, checker, state, input_source, input_target, services)?,
-};
-Ok(())
+
+pub fn checker_infer_from_types(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    input_source: Id<checker::Type>,
+    input_target: Id<checker::Type>,
+) -> Res<()> {
+    let services = checker::checker_type_services(h, checker)?;
+    if ((!checker::checker_TypeVariableQueries_could_contain_type_variables(
+        h,
+        services.read(h).instantiation.read(h).variables,
+        input_target,
+    )?) || checker::is_no_infer_type(h, input_target)?)
+    {
+        return Ok(());
+    };
+    if (checker::same_type(h, Some(input_source), Some(checker.read(h).types.read(h).wildcard_type))?
+        || checker::same_type(
+            h,
+            Some(input_source),
+            Some(checker.read(h).types.read(h).blocked_string_type),
+        )?)
+    {
+        let saved = state.read(h).propagation_type;
+        put!(h, state, propagation_type, Some(input_source));
+        checker::checker_infer_from_types(h, checker, state, input_target, input_target)?;
+        put!(h, state, propagation_type, saved);
+        return Ok(());
+    };
+    let source_alias = input_source.read(h).alias;
+    let target_alias = input_target.read(h).alias;
+    match target_alias {
+        _case1
+            if ((_case1).is_some())
+                && ((source_alias).is_some()
+                    && ast::same_symbol(
+                        h,
+                        (source_alias).unwrap().read(h).symbol,
+                        (target_alias).unwrap().read(h).symbol,
+                    )?) =>
+        {
+            if ((match (source_alias).unwrap().read(h).type_arguments {
+                Some(_value2) => _value2,
+                None => new_list::<Id<checker::Type>>(h),
+            }
+            .length(h)
+                != 0i64)
+                || (match (target_alias).unwrap().read(h).type_arguments {
+                    Some(_value3) => _value3,
+                    None => new_list::<Id<checker::Type>>(h),
+                }
+                .length(h)
+                    != 0i64))
+            {
+                checker::checker_inference_invoke_once(
+                    h,
+                    checker,
+                    state,
+                    input_source,
+                    input_target,
+                    checker::CheckerInferenceAction::AliasArguments,
+                )?;
+            }
+        }
+        _case1
+            if (true)
+                && (checker::same_type(h, Some(input_source), Some(input_target))?
+                    && ((input_target.read(h).flags
+                        & checker::type_bit(h, checker::TypeFlag::UnionOrIntersection)?)
+                        != 0i64)) =>
+        {
+            for member in match checker::checker_Type_types(h, input_target)? {
+                Some(_value4) => _value4,
+                None => new_list::<Id<checker::Type>>(h),
+            }
+            .walk(h)
+            {
+                checker::checker_infer_from_types(h, checker, state, member, member)?;
+            }
+        }
+        _case1 => {
+            checker::checker_inference_match_constituents(h, checker, state, input_source, input_target, services)?
+        }
+    };
+    Ok(())
 }
 
 // Only split a source with the same connective as the target. Even never
 // remains a single source here, unlike Type.distributed().
-pub fn checker_inference_sources(h: &Heap, mut source: Id<checker::Type>, mut kind: checker::TypeFlag) -> Res<List<Id<checker::Type>>> {
-if ((source.read(h).flags & checker::type_bit(h, kind)?) != 0i64) {
-return Ok(match checker::checker_Type_types(h, source)? { Some(_value1) => _value1, None => new_list::<Id<checker::Type>>(h) });
-
-};
-Ok(crate::list(h, vec![source]))
+pub fn checker_inference_sources(
+    h: &Heap,
+    source: Id<checker::Type>,
+    kind: checker::TypeFlag,
+) -> Res<List<Id<checker::Type>>> {
+    if ((source.read(h).flags & checker::type_bit(h, kind)?) != 0i64) {
+        return Ok(match checker::checker_Type_types(h, source)? {
+            Some(_value1) => _value1,
+            None => new_list::<Id<checker::Type>>(h),
+        });
+    };
+    Ok(crate::list(h, vec![source]))
 }
 
-pub fn checker_inference_match_constituents(h: &Heap, mut checker: Id<checker::Checker>, mut state: Id<checker::CheckerInferenceState>, mut input_source: Id<checker::Type>, mut input_target: Id<checker::Type>, mut services: Id<checker::CheckerTypeServices>) -> Res<()> {
-let mut source = input_source;
-let mut target = input_target;
-if checker::checker_Type_is_union(h, target)? {
-let mut sources = checker::checker_inference_sources(h, source, checker::TypeFlag::Union)?;
-let mut first = checker::checker_inference_matching(h, checker, state, sources, match checker::checker_Type_types(h, target)? { Some(_value1) => _value1, None => new_list::<Id<checker::Type>>(h) }, false, false, false)?;
-let mut second = checker::checker_inference_matching(h, checker, state, first.read(h).sources, first.read(h).targets, true, true, false)?;
-if (second.read(h).targets.length(h) == 0i64) {
-return Ok(());
-
-};
-target = checker::checker_UnionTypeConstructor_get_union_type(h, checker.read(h).unions, Some(second.read(h).targets), checker::UnionReduction::Literal, None, None)?;
-if (second.read(h).sources.length(h) == 0i64) {
-checker::checker_inference_with_priority(h, checker, state, source, target, checker::inference_priority_value(h, checker::InferencePriority::NakedTypeVariable)?)?;
-return Ok(());
-
-};
-source = checker::checker_UnionTypeConstructor_get_union_type(h, checker.read(h).unions, Some(second.read(h).sources), checker::UnionReduction::Literal, None, None)?;
-} else { if ((checker::checker_Type_is_intersection(h, target)? && (!checker::checker_inference_all_non_generic_objects(h, checker, match checker::checker_Type_types(h, target)? { Some(_value2) => _value2, None => new_list::<Id<checker::Type>>(h) })?)) && (!checker::checker_Type_is_union(h, source)?)) {
-let mut sources = checker::checker_inference_sources(h, source, checker::TypeFlag::Intersection)?;
-let mut matched = checker::checker_inference_matching(h, checker, state, sources, match checker::checker_Type_types(h, target)? { Some(_value3) => _value3, None => new_list::<Id<checker::Type>>(h) }, false, false, true)?;
-if ((matched.read(h).sources.length(h) == 0i64) || (matched.read(h).targets.length(h) == 0i64)) {
-return Ok(());
-
-};
-source = checker::checker_IntersectionTypeConstructor_get_intersection_type(h, services.read(h).intersections, matched.read(h).sources, 0i64, None)?;
-target = checker::checker_IntersectionTypeConstructor_get_intersection_type(h, services.read(h).intersections, matched.read(h).targets, 0i64, None)?;
-} };
-checker::checker_inference_from_unmatched_types(h, checker, state, source, target, services)?;
-Ok(())
+pub fn checker_inference_match_constituents(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    input_source: Id<checker::Type>,
+    input_target: Id<checker::Type>,
+    services: Id<checker::CheckerTypeServices>,
+) -> Res<()> {
+    let mut source = input_source;
+    let mut target = input_target;
+    if checker::checker_Type_is_union(h, target)? {
+        let sources = checker::checker_inference_sources(h, source, checker::TypeFlag::Union)?;
+        let first = checker::checker_inference_matching(
+            h,
+            checker,
+            state,
+            sources,
+            match checker::checker_Type_types(h, target)? {
+                Some(_value1) => _value1,
+                None => new_list::<Id<checker::Type>>(h),
+            },
+            false,
+            false,
+            false,
+        )?;
+        let second = checker::checker_inference_matching(
+            h,
+            checker,
+            state,
+            first.read(h).sources,
+            first.read(h).targets,
+            true,
+            true,
+            false,
+        )?;
+        if (second.read(h).targets.length(h) == 0i64) {
+            return Ok(());
+        };
+        target = checker::checker_UnionTypeConstructor_get_union_type(
+            h,
+            checker.read(h).unions,
+            Some(second.read(h).targets),
+            checker::UnionReduction::Literal,
+            None,
+            None,
+        )?;
+        if (second.read(h).sources.length(h) == 0i64) {
+            checker::checker_inference_with_priority(
+                h,
+                checker,
+                state,
+                source,
+                target,
+                checker::inference_priority_value(h, checker::InferencePriority::NakedTypeVariable)?,
+            )?;
+            return Ok(());
+        };
+        source = checker::checker_UnionTypeConstructor_get_union_type(
+            h,
+            checker.read(h).unions,
+            Some(second.read(h).sources),
+            checker::UnionReduction::Literal,
+            None,
+            None,
+        )?;
+    } else if ((checker::checker_Type_is_intersection(h, target)?
+        && (!checker::checker_inference_all_non_generic_objects(
+            h,
+            checker,
+            match checker::checker_Type_types(h, target)? {
+                Some(_value2) => _value2,
+                None => new_list::<Id<checker::Type>>(h),
+            },
+        )?))
+        && (!checker::checker_Type_is_union(h, source)?))
+    {
+        let sources = checker::checker_inference_sources(h, source, checker::TypeFlag::Intersection)?;
+        let matched = checker::checker_inference_matching(
+            h,
+            checker,
+            state,
+            sources,
+            match checker::checker_Type_types(h, target)? {
+                Some(_value3) => _value3,
+                None => new_list::<Id<checker::Type>>(h),
+            },
+            false,
+            false,
+            true,
+        )?;
+        if ((matched.read(h).sources.length(h) == 0i64) || (matched.read(h).targets.length(h) == 0i64)) {
+            return Ok(());
+        };
+        source = checker::checker_IntersectionTypeConstructor_get_intersection_type(
+            h,
+            services.read(h).intersections,
+            matched.read(h).sources,
+            0i64,
+            None,
+        )?;
+        target = checker::checker_IntersectionTypeConstructor_get_intersection_type(
+            h,
+            services.read(h).intersections,
+            matched.read(h).targets,
+            0i64,
+            None,
+        )?;
+    };
+    checker::checker_inference_from_unmatched_types(h, checker, state, source, target, services)?;
+    Ok(())
 }
 
-pub fn checker_inference_from_unmatched_types(h: &Heap, mut checker: Id<checker::Checker>, mut state: Id<checker::CheckerInferenceState>, mut source: Id<checker::Type>, mut input_target: Id<checker::Type>, mut services: Id<checker::CheckerTypeServices>) -> Res<()> {
-let mut target = input_target;
-if ((target.read(h).flags & (checker::type_bit(h, checker::TypeFlag::IndexedAccess)? | checker::type_bit(h, checker::TypeFlag::Substitution)?)) != 0i64) {
-if checker::is_no_infer_type(h, target)? {
-return Ok(());
-
-};
-target = checker::checker_IndexedAccessTypes_actual_type_variable(h, services.read(h).indexed, target)?;
-};
-if ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::TypeVariable)?) != 0i64) {
-if checker::checker_inference_blocked_source(h, checker, source)? {
-return Ok(());
-
-};
-let mut info = checker::checker_inference_info(h, state, target)?;
-if (info).is_some() {
-checker::checker_inference_record_candidate(h, checker, state, source, target, (info).unwrap())?;
-return Ok(());
-
-};
-// A simpler target can contribute candidates as well as the original pair.
-checker::checker_inference_from_simplified_target(h, checker, state, source, target, services)?;
-};
-checker::checker_inference_from_structure(h, checker, state, source, target, services)?;
-Ok(())
+pub fn checker_inference_from_unmatched_types(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    source: Id<checker::Type>,
+    input_target: Id<checker::Type>,
+    services: Id<checker::CheckerTypeServices>,
+) -> Res<()> {
+    let mut target = input_target;
+    if ((target.read(h).flags
+        & (checker::type_bit(h, checker::TypeFlag::IndexedAccess)?
+            | checker::type_bit(h, checker::TypeFlag::Substitution)?))
+        != 0i64)
+    {
+        if checker::is_no_infer_type(h, target)? {
+            return Ok(());
+        };
+        target = checker::checker_IndexedAccessTypes_actual_type_variable(h, services.read(h).indexed, target)?;
+    };
+    if ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::TypeVariable)?) != 0i64) {
+        if checker::checker_inference_blocked_source(h, checker, source)? {
+            return Ok(());
+        };
+        let info = checker::checker_inference_info(h, state, target)?;
+        if (info).is_some() {
+            checker::checker_inference_record_candidate(h, checker, state, source, target, (info).unwrap())?;
+            return Ok(());
+        };
+        // A simpler target can contribute candidates as well as the original pair.
+        checker::checker_inference_from_simplified_target(h, checker, state, source, target, services)?;
+    };
+    checker::checker_inference_from_structure(h, checker, state, source, target, services)?;
+    Ok(())
 }
 
-pub fn checker_inference_record_candidate(h: &Heap, mut checker: Id<checker::Checker>, mut state: Id<checker::CheckerInferenceState>, mut source: Id<checker::Type>, mut target: Id<checker::Type>, mut info: Id<checker::InferenceInfo>) -> Res<()> {
-if (((source.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::NonInferrableType)?) != 0i64) || checker::same_type(h, Some(source), Some(checker.read(h).types.read(h).non_inferrable_any_type))?) {
-return Ok(());
-
-};
-if (!info.read(h).is_fixed) {
-let mut candidate = match state.read(h).propagation_type { Some(_value1) => _value1, None => source };
-if checker::same_type(h, Some(candidate), Some(checker.read(h).types.read(h).blocked_string_type))? {
-return Ok(());
-
-};
-if (state.read(h).priority < info.read(h).priority) {
-put!(h, info, candidates, None);
-put!(h, info, contra_candidates, None);
-put!(h, info, top_level, true);
-put!(h, info, priority, state.read(h).priority);
-};
-if (state.read(h).priority == info.read(h).priority) {
-checker::checker_inference_add_candidate(h, state, info, candidate)?;
-};
-if (((((state.read(h).priority & checker::inference_priority_value(h, checker::InferencePriority::ReturnType)?) == 0i64) && checker::checker_Type_is_type_parameter(h, target)?) && info.read(h).top_level) && (!checker::checker_inference_is_top_level(h, checker, state.read(h).original_target, target, 0i64)?)) {
-put!(h, info, top_level, false);
-checker::clear_cached_inferences(h, Some(state.read(h).inferences))?;
-}
-};
-put!(h, state, inference_priority, (state.read(h).inference_priority).min(state.read(h).priority));
-Ok(())
-}
-
-pub fn checker_inference_add_candidate(h: &Heap, mut state: Id<checker::CheckerInferenceState>, mut info: Id<checker::InferenceInfo>, mut candidate: Id<checker::Type>) -> Res<()> {
-let mut contra = (state.read(h).contravariant && (!state.read(h).bivariant));
-let mut candidates = match if contra {
-info.read(h).contra_candidates
-} else {
-info.read(h).candidates
-} { Some(_value1) => _value1, None => new_list::<Id<checker::Type>>(h) };
-if candidates.identity_index(h, candidate).is_some() {
-return Ok(());
-
-};
-candidates.push(h, candidate);
-if contra {
-put!(h, info, contra_candidates, Some(candidates));
-} else {
-put!(h, info, candidates, Some(candidates));
-};
-checker::clear_cached_inferences(h, Some(state.read(h).inferences))?;
-Ok(())
-}
-
-pub fn checker_inference_from_simplified_target(h: &Heap, mut checker: Id<checker::Checker>, mut state: Id<checker::CheckerInferenceState>, mut source: Id<checker::Type>, mut target: Id<checker::Type>, mut services: Id<checker::CheckerTypeServices>) -> Res<()> {
-let mut simplified = checker::checker_TypeSimplification_get(h, services.read(h).simplification, target, false)?;
-if (!checker::same_type(h, Some(simplified), Some(target))?) {
-checker::checker_infer_from_types(h, checker, state, source, simplified)?;
-return Ok(());
-
-};
-if ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::IndexedAccess)?) == 0i64) {
-return Ok(());
-
-};
-let mut payload = target.read(h).data;
-let mut data = match payload {
-_case1 if is::<Id<checker::IndexedAccessType>>(_case1) => unpack::<Id<checker::IndexedAccessType>>(payload),
-_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Indexed access has no payload"))),
-};
-let mut index = checker::checker_TypeSimplification_get(h, services.read(h).simplification, match data.read(h).index_type { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Indexed access has no index type"))) }, false)?;
-if ((index.read(h).flags & checker::type_bit(h, checker::TypeFlag::Instantiable)?) == 0i64) {
-return Ok(());
-
-};
-let mut object = checker::checker_TypeSimplification_get(h, services.read(h).simplification, match data.read(h).object_type { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Indexed access has no object type"))) }, false)?;
-let mut distributed = checker::checker_inference_distribute_index(h, checker, object, index)?;
-Ok(if ((distributed).is_some() && (!checker::same_type(h, Some((distributed).unwrap()), Some(target))?)) {
-checker::checker_infer_from_types(h, checker, state, source, (distributed).unwrap())?;
-})
+pub fn checker_inference_record_candidate(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    info: Id<checker::InferenceInfo>,
+) -> Res<()> {
+    if (((source.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::NonInferrableType)?) != 0i64)
+        || checker::same_type(
+            h,
+            Some(source),
+            Some(checker.read(h).types.read(h).non_inferrable_any_type),
+        )?)
+    {
+        return Ok(());
+    };
+    if (!info.read(h).is_fixed) {
+        let candidate = match state.read(h).propagation_type {
+            Some(_value1) => _value1,
+            None => source,
+        };
+        if checker::same_type(
+            h,
+            Some(candidate),
+            Some(checker.read(h).types.read(h).blocked_string_type),
+        )? {
+            return Ok(());
+        };
+        if (state.read(h).priority < info.read(h).priority) {
+            put!(h, info, candidates, None);
+            put!(h, info, contra_candidates, None);
+            put!(h, info, top_level, true);
+            put!(h, info, priority, state.read(h).priority);
+        };
+        if (state.read(h).priority == info.read(h).priority) {
+            checker::checker_inference_add_candidate(h, state, info, candidate)?;
+        };
+        if (((((state.read(h).priority
+            & checker::inference_priority_value(h, checker::InferencePriority::ReturnType)?)
+            == 0i64)
+            && checker::checker_Type_is_type_parameter(h, target)?)
+            && info.read(h).top_level)
+            && (!checker::checker_inference_is_top_level(h, checker, state.read(h).original_target, target, 0i64)?))
+        {
+            put!(h, info, top_level, false);
+            checker::clear_cached_inferences(h, Some(state.read(h).inferences))?;
+        }
+    };
+    put!(
+        h,
+        state,
+        inference_priority,
+        (state.read(h).inference_priority).min(state.read(h).priority)
+    );
+    Ok(())
 }
 
-pub fn checker_inference_matching_references(h: &Heap, mut checker: Id<checker::Checker>, mut source: Id<checker::Type>, mut target: Id<checker::Type>) -> Res<bool> {
-
-Ok((((((source.read(h).object_flags & target.read(h).object_flags) & checker::object_bit(h, checker::ObjectFlag::Reference)?) != 0i64) && (checker::same_type(h, checker::checker_Type_target(h, source)?, checker::checker_Type_target(h, target)?)? || (checker::checker_is_array_type(h, checker, source)? && checker::checker_is_array_type(h, checker, target)?))) && (!(((checker::checker_Type_as_type_reference(h, source)?).and_then(|it| it.read(h).node)).is_some() && ((checker::checker_Type_as_type_reference(h, target)?).and_then(|it| it.read(h).node)).is_some()))))
+pub fn checker_inference_add_candidate(
+    h: &Heap,
+    state: Id<checker::CheckerInferenceState>,
+    info: Id<checker::InferenceInfo>,
+    candidate: Id<checker::Type>,
+) -> Res<()> {
+    let contra = (state.read(h).contravariant && (!state.read(h).bivariant));
+    let candidates = match if contra {
+        info.read(h).contra_candidates
+    } else {
+        info.read(h).candidates
+    } {
+        Some(_value1) => _value1,
+        None => new_list::<Id<checker::Type>>(h),
+    };
+    if candidates.identity_index(h, candidate).is_some() {
+        return Ok(());
+    };
+    candidates.push(h, candidate);
+    if contra {
+        put!(h, info, contra_candidates, Some(candidates));
+    } else {
+        put!(h, info, candidates, Some(candidates));
+    };
+    checker::clear_cached_inferences(h, Some(state.read(h).inferences))?;
+    Ok(())
 }
 
-pub fn checker_inference_from_structure(h: &Heap, mut checker: Id<checker::Checker>, mut state: Id<checker::CheckerInferenceState>, mut source: Id<checker::Type>, mut target: Id<checker::Type>, mut services: Id<checker::CheckerTypeServices>) -> Res<()> {
-let mut data = source.read(h).data;
-let mut shared = (source.read(h).flags & target.read(h).flags);
-match data {
-_case1 if (true) && checker::checker_inference_matching_references(h, checker, source, target)? => checker::checker_inference_invoke_once(h, checker, state, source, target, checker::CheckerInferenceAction::ReferenceArguments)?,
-_case1 if (true) && ((shared & checker::type_bit(h, checker::TypeFlag::Index)?) != 0i64) => checker::checker_inference_contravariant(h, checker, state, checker::checker_inference_index_target(h, source)?, checker::checker_inference_index_target(h, target)?, 0i64)?,
-_case1 if (true) && ((checker::is_literal_type(h, source)? || checker::checker_Type_is_string(h, source)?) && checker::checker_Type_is_index(h, target)?) => checker::checker_inference_contravariant(h, checker, state, checker::checker_inference_empty_object_from_string(h, checker, source)?, checker::checker_inference_index_target(h, target)?, checker::inference_priority_value(h, checker::InferencePriority::LiteralKeyof)?)?,
-_case1 if (true) && ((shared & checker::type_bit(h, checker::TypeFlag::IndexedAccess)?) != 0i64) => checker::checker_inference_from_indexed_access(h, checker, state, source, target)?,
-_case1 if (true) && ((shared & checker::type_bit(h, checker::TypeFlag::StringMapping)?) != 0i64) => checker::checker_inference_from_string_mapping(h, checker, state, source, target)?,
-_case1 if (is::<Id<checker::SubstitutionType>>(_case1)) && ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Substitution)?) != 0i64) => {
-checker::checker_infer_from_types(h, checker, state, match unpack::<Id<checker::SubstitutionType>>(data).read(h).base_type { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Substitution base absent"))) }, target)?;
-checker::checker_inference_with_priority(h, checker, state, checker::substitution_intersection(h, source, services.read(h).intersections)?, target, checker::inference_priority_value(h, checker::InferencePriority::SubstituteSource)?)?;
-},
-_case1 if (true) && ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Substitution)?) != 0i64) => return Err(Fault::new(Reason::UserPanic, h.text("Substitution payload absent"))),
-_case1 if (true) && ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::Conditional)?) != 0i64) => checker::checker_inference_invoke_once(h, checker, state, source, target, checker::CheckerInferenceAction::Conditional)?,
-_case1 if (true) && ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::UnionOrIntersection)?) != 0i64) => checker::checker_inference_to_multiple(h, checker, state, source, match checker::checker_Type_types(h, target)? { Some(_value3) => _value3, None => new_list::<Id<checker::Type>>(h) }, target.read(h).flags)?,
-_case1 if (true) && checker::checker_Type_is_union(h, source)? => {
-for mut member in match checker::checker_Type_types(h, source)? { Some(_value4) => _value4, None => new_list::<Id<checker::Type>>(h) }.walk(h) {
-checker::checker_infer_from_types(h, checker, state, member, target)?;
-}
-},
-_case1 if (true) && ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::TemplateLiteral)?) != 0i64) => checker::checker_inference_to_template(h, checker, state, source, target)?,
-_case1 => checker::checker_inference_from_apparent_type(h, checker, state, source, target, services)?,
-};
-Ok(())
-}
-
-pub fn checker_inference_from_indexed_access(h: &Heap, mut checker: Id<checker::Checker>, mut state: Id<checker::CheckerInferenceState>, mut source: Id<checker::Type>, mut target: Id<checker::Type>) -> Res<()> {
-let mut source_data = source.read(h).data;
-let mut target_data = target.read(h).data;
-let mut source_access = match source_data {
-_case1 if is::<Id<checker::IndexedAccessType>>(_case1) => unpack::<Id<checker::IndexedAccessType>>(source_data),
-_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Indexed source payload absent"))),
-};
-let mut target_access = match target_data {
-_case2 if is::<Id<checker::IndexedAccessType>>(_case2) => unpack::<Id<checker::IndexedAccessType>>(target_data),
-_case2 => return Err(Fault::new(Reason::UserPanic, h.text("Indexed target payload absent"))),
-};
-checker::checker_infer_from_types(h, checker, state, match source_access.read(h).object_type { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Indexed source object absent"))) }, match target_access.read(h).object_type { Some(_value4) => _value4, None => return Err(Fault::new(Reason::UserPanic, h.text("Indexed target object absent"))) })?;
-checker::checker_infer_from_types(h, checker, state, match source_access.read(h).index_type { Some(_value5) => _value5, None => return Err(Fault::new(Reason::UserPanic, h.text("Indexed source index absent"))) }, match target_access.read(h).index_type { Some(_value6) => _value6, None => return Err(Fault::new(Reason::UserPanic, h.text("Indexed target index absent"))) })?;
-Ok(())
-}
-
-pub fn checker_inference_from_string_mapping(h: &Heap, mut checker: Id<checker::Checker>, mut state: Id<checker::CheckerInferenceState>, mut source: Id<checker::Type>, mut target: Id<checker::Type>) -> Res<()> {
-if (!ast::same_symbol(h, source.read(h).symbol, target.read(h).symbol)?) {
-return Ok(());
-
-};
-let mut source_data = source.read(h).data;
-let mut target_data = target.read(h).data;
-let mut source_mapping = match source_data {
-_case1 if is::<Id<checker::StringMappingType>>(_case1) => unpack::<Id<checker::StringMappingType>>(source_data),
-_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Mapping source payload absent"))),
-};
-let mut target_mapping = match target_data {
-_case2 if is::<Id<checker::StringMappingType>>(_case2) => unpack::<Id<checker::StringMappingType>>(target_data),
-_case2 => return Err(Fault::new(Reason::UserPanic, h.text("Mapping target payload absent"))),
-};
-checker::checker_infer_from_types(h, checker, state, match source_mapping.read(h).target { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Mapping source absent"))) }, match target_mapping.read(h).target { Some(_value4) => _value4, None => return Err(Fault::new(Reason::UserPanic, h.text("Mapping target absent"))) })?;
-Ok(())
+pub fn checker_inference_from_simplified_target(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    services: Id<checker::CheckerTypeServices>,
+) -> Res<()> {
+    let simplified = checker::checker_TypeSimplification_get(h, services.read(h).simplification, target, false)?;
+    if (!checker::same_type(h, Some(simplified), Some(target))?) {
+        checker::checker_infer_from_types(h, checker, state, source, simplified)?;
+        return Ok(());
+    };
+    if ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::IndexedAccess)?) == 0i64) {
+        return Ok(());
+    };
+    let payload = target.read(h).data;
+    let data = match payload {
+        _case1 if is::<Id<checker::IndexedAccessType>>(_case1) => unpack::<Id<checker::IndexedAccessType>>(payload),
+        _case1 => return Err(Fault::new(Reason::UserPanic, h.text("Indexed access has no payload"))),
+    };
+    let index = checker::checker_TypeSimplification_get(
+        h,
+        services.read(h).simplification,
+        match data.read(h).index_type {
+            Some(_value2) => _value2,
+            None => {
+                return Err(Fault::new(
+                    Reason::UserPanic,
+                    h.text("Indexed access has no index type"),
+                ));
+            }
+        },
+        false,
+    )?;
+    if ((index.read(h).flags & checker::type_bit(h, checker::TypeFlag::Instantiable)?) == 0i64) {
+        return Ok(());
+    };
+    let object = checker::checker_TypeSimplification_get(
+        h,
+        services.read(h).simplification,
+        match data.read(h).object_type {
+            Some(_value3) => _value3,
+            None => {
+                return Err(Fault::new(
+                    Reason::UserPanic,
+                    h.text("Indexed access has no object type"),
+                ));
+            }
+        },
+        false,
+    )?;
+    let distributed = checker::checker_inference_distribute_index(h, checker, object, index)?;
+    Ok(
+        if ((distributed).is_some() && (!checker::same_type(h, Some((distributed).unwrap()), Some(target))?)) {
+            checker::checker_infer_from_types(h, checker, state, source, (distributed).unwrap())?;
+        },
+    )
 }
 
-pub fn checker_inference_from_apparent_type(h: &Heap, mut checker: Id<checker::Checker>, mut state: Id<checker::CheckerInferenceState>, mut input_source: Id<checker::Type>, mut target: Id<checker::Type>, mut services: Id<checker::CheckerTypeServices>) -> Res<()> {
-let mut source = checker::checker_TypeReduction_checker_TypeReductionResolver_reduced_type(h, services.read(h).reduction, input_source)?;
-if (checker::checker_GenericTypeQueries_is_generic_mapped_type(h, services.read(h).indexed.read(h).generics, source)? && checker::checker_GenericTypeQueries_is_generic_mapped_type(h, services.read(h).indexed.read(h).generics, target)?) {
-checker::checker_inference_invoke_once(h, checker, state, source, target, checker::CheckerInferenceAction::GenericMapped)?;
-};
-let mut skip_apparent_type = (((state.read(h).priority & checker::inference_priority_value(h, checker::InferencePriority::NoConstraints)?) != 0i64) && ((source.read(h).flags & (checker::type_bit(h, checker::TypeFlag::Intersection)? | checker::type_bit(h, checker::TypeFlag::Instantiable)?)) != 0i64));
-if (!skip_apparent_type) {
-let mut apparent = checker::checker_ApparentTypes_checker_ApparentTypeResolver_apparent_type(h, services.read(h).apparent, source)?;
-if ((!checker::same_type(h, Some(apparent), Some(source))?) && ((apparent.read(h).flags & (checker::type_bit(h, checker::TypeFlag::Object)? | checker::type_bit(h, checker::TypeFlag::Intersection)?)) == 0i64)) {
-checker::checker_infer_from_types(h, checker, state, apparent, target)?;
-return Ok(());
+pub fn checker_inference_matching_references(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+) -> Res<bool> {
+    Ok((((((source.read(h).object_flags & target.read(h).object_flags)
+        & checker::object_bit(h, checker::ObjectFlag::Reference)?)
+        != 0i64)
+        && (checker::same_type(
+            h,
+            checker::checker_Type_target(h, source)?,
+            checker::checker_Type_target(h, target)?,
+        )? || (checker::checker_is_array_type(h, checker, source)?
+            && checker::checker_is_array_type(h, checker, target)?)))
+        && (!(((checker::checker_Type_as_type_reference(h, source)?).and_then(|it| it.read(h).node)).is_some()
+            && ((checker::checker_Type_as_type_reference(h, target)?).and_then(|it| it.read(h).node)).is_some()))))
+}
 
-};
-source = apparent;
-};
-Ok(if ((source.read(h).flags & (checker::type_bit(h, checker::TypeFlag::Object)? | checker::type_bit(h, checker::TypeFlag::Intersection)?)) != 0i64) {
-checker::checker_inference_invoke_once(h, checker, state, source, target, checker::CheckerInferenceAction::Object)?;
-})
+pub fn checker_inference_from_structure(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    services: Id<checker::CheckerTypeServices>,
+) -> Res<()> {
+    let data = source.read(h).data;
+    let shared = (source.read(h).flags & target.read(h).flags);
+    match data {
+        _case1 if (true) && checker::checker_inference_matching_references(h, checker, source, target)? => {
+            checker::checker_inference_invoke_once(
+                h,
+                checker,
+                state,
+                source,
+                target,
+                checker::CheckerInferenceAction::ReferenceArguments,
+            )?
+        }
+        _case1 if (true) && ((shared & checker::type_bit(h, checker::TypeFlag::Index)?) != 0i64) => {
+            checker::checker_inference_contravariant(
+                h,
+                checker,
+                state,
+                checker::checker_inference_index_target(h, source)?,
+                checker::checker_inference_index_target(h, target)?,
+                0i64,
+            )?
+        }
+        _case1
+            if (true)
+                && ((checker::is_literal_type(h, source)? || checker::checker_Type_is_string(h, source)?)
+                    && checker::checker_Type_is_index(h, target)?) =>
+        {
+            checker::checker_inference_contravariant(
+                h,
+                checker,
+                state,
+                checker::checker_inference_empty_object_from_string(h, checker, source)?,
+                checker::checker_inference_index_target(h, target)?,
+                checker::inference_priority_value(h, checker::InferencePriority::LiteralKeyof)?,
+            )?
+        }
+        _case1 if (true) && ((shared & checker::type_bit(h, checker::TypeFlag::IndexedAccess)?) != 0i64) => {
+            checker::checker_inference_from_indexed_access(h, checker, state, source, target)?
+        }
+        _case1 if (true) && ((shared & checker::type_bit(h, checker::TypeFlag::StringMapping)?) != 0i64) => {
+            checker::checker_inference_from_string_mapping(h, checker, state, source, target)?
+        }
+        _case1
+            if (is::<Id<checker::SubstitutionType>>(_case1))
+                && ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Substitution)?) != 0i64) =>
+        {
+            checker::checker_infer_from_types(
+                h,
+                checker,
+                state,
+                match unpack::<Id<checker::SubstitutionType>>(data).read(h).base_type {
+                    Some(_value2) => _value2,
+                    None => return Err(Fault::new(Reason::UserPanic, h.text("Substitution base absent"))),
+                },
+                target,
+            )?;
+            checker::checker_inference_with_priority(
+                h,
+                checker,
+                state,
+                checker::substitution_intersection(h, source, services.read(h).intersections)?,
+                target,
+                checker::inference_priority_value(h, checker::InferencePriority::SubstituteSource)?,
+            )?;
+        }
+        _case1
+            if (true) && ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Substitution)?) != 0i64) =>
+        {
+            return Err(Fault::new(Reason::UserPanic, h.text("Substitution payload absent")));
+        }
+        _case1
+            if (true) && ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::Conditional)?) != 0i64) =>
+        {
+            checker::checker_inference_invoke_once(
+                h,
+                checker,
+                state,
+                source,
+                target,
+                checker::CheckerInferenceAction::Conditional,
+            )?
+        }
+        _case1
+            if (true)
+                && ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::UnionOrIntersection)?) != 0i64) =>
+        {
+            checker::checker_inference_to_multiple(
+                h,
+                checker,
+                state,
+                source,
+                match checker::checker_Type_types(h, target)? {
+                    Some(_value3) => _value3,
+                    None => new_list::<Id<checker::Type>>(h),
+                },
+                target.read(h).flags,
+            )?
+        }
+        _case1 if (true) && checker::checker_Type_is_union(h, source)? => {
+            for member in match checker::checker_Type_types(h, source)? {
+                Some(_value4) => _value4,
+                None => new_list::<Id<checker::Type>>(h),
+            }
+            .walk(h)
+            {
+                checker::checker_infer_from_types(h, checker, state, member, target)?;
+            }
+        }
+        _case1
+            if (true)
+                && ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::TemplateLiteral)?) != 0i64) =>
+        {
+            checker::checker_inference_to_template(h, checker, state, source, target)?
+        }
+        _case1 => checker::checker_inference_from_apparent_type(h, checker, state, source, target, services)?,
+    };
+    Ok(())
+}
+
+pub fn checker_inference_from_indexed_access(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+) -> Res<()> {
+    let source_data = source.read(h).data;
+    let target_data = target.read(h).data;
+    let source_access = match source_data {
+        _case1 if is::<Id<checker::IndexedAccessType>>(_case1) => unpack::<Id<checker::IndexedAccessType>>(source_data),
+        _case1 => return Err(Fault::new(Reason::UserPanic, h.text("Indexed source payload absent"))),
+    };
+    let target_access = match target_data {
+        _case2 if is::<Id<checker::IndexedAccessType>>(_case2) => unpack::<Id<checker::IndexedAccessType>>(target_data),
+        _case2 => return Err(Fault::new(Reason::UserPanic, h.text("Indexed target payload absent"))),
+    };
+    checker::checker_infer_from_types(
+        h,
+        checker,
+        state,
+        match source_access.read(h).object_type {
+            Some(_value3) => _value3,
+            None => return Err(Fault::new(Reason::UserPanic, h.text("Indexed source object absent"))),
+        },
+        match target_access.read(h).object_type {
+            Some(_value4) => _value4,
+            None => return Err(Fault::new(Reason::UserPanic, h.text("Indexed target object absent"))),
+        },
+    )?;
+    checker::checker_infer_from_types(
+        h,
+        checker,
+        state,
+        match source_access.read(h).index_type {
+            Some(_value5) => _value5,
+            None => return Err(Fault::new(Reason::UserPanic, h.text("Indexed source index absent"))),
+        },
+        match target_access.read(h).index_type {
+            Some(_value6) => _value6,
+            None => return Err(Fault::new(Reason::UserPanic, h.text("Indexed target index absent"))),
+        },
+    )?;
+    Ok(())
+}
+
+pub fn checker_inference_from_string_mapping(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+) -> Res<()> {
+    if (!ast::same_symbol(h, source.read(h).symbol, target.read(h).symbol)?) {
+        return Ok(());
+    };
+    let source_data = source.read(h).data;
+    let target_data = target.read(h).data;
+    let source_mapping = match source_data {
+        _case1 if is::<Id<checker::StringMappingType>>(_case1) => unpack::<Id<checker::StringMappingType>>(source_data),
+        _case1 => return Err(Fault::new(Reason::UserPanic, h.text("Mapping source payload absent"))),
+    };
+    let target_mapping = match target_data {
+        _case2 if is::<Id<checker::StringMappingType>>(_case2) => unpack::<Id<checker::StringMappingType>>(target_data),
+        _case2 => return Err(Fault::new(Reason::UserPanic, h.text("Mapping target payload absent"))),
+    };
+    checker::checker_infer_from_types(
+        h,
+        checker,
+        state,
+        match source_mapping.read(h).target {
+            Some(_value3) => _value3,
+            None => return Err(Fault::new(Reason::UserPanic, h.text("Mapping source absent"))),
+        },
+        match target_mapping.read(h).target {
+            Some(_value4) => _value4,
+            None => return Err(Fault::new(Reason::UserPanic, h.text("Mapping target absent"))),
+        },
+    )?;
+    Ok(())
+}
+
+pub fn checker_inference_from_apparent_type(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    input_source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    services: Id<checker::CheckerTypeServices>,
+) -> Res<()> {
+    let mut source = checker::checker_TypeReduction_checker_TypeReductionResolver_reduced_type(
+        h,
+        services.read(h).reduction,
+        input_source,
+    )?;
+    if (checker::checker_GenericTypeQueries_is_generic_mapped_type(
+        h,
+        services.read(h).indexed.read(h).generics,
+        source,
+    )? && checker::checker_GenericTypeQueries_is_generic_mapped_type(
+        h,
+        services.read(h).indexed.read(h).generics,
+        target,
+    )?) {
+        checker::checker_inference_invoke_once(
+            h,
+            checker,
+            state,
+            source,
+            target,
+            checker::CheckerInferenceAction::GenericMapped,
+        )?;
+    };
+    let skip_apparent_type = (((state.read(h).priority
+        & checker::inference_priority_value(h, checker::InferencePriority::NoConstraints)?)
+        != 0i64)
+        && ((source.read(h).flags
+            & (checker::type_bit(h, checker::TypeFlag::Intersection)?
+                | checker::type_bit(h, checker::TypeFlag::Instantiable)?))
+            != 0i64));
+    if (!skip_apparent_type) {
+        let apparent = checker::checker_ApparentTypes_checker_ApparentTypeResolver_apparent_type(
+            h,
+            services.read(h).apparent,
+            source,
+        )?;
+        if ((!checker::same_type(h, Some(apparent), Some(source))?)
+            && ((apparent.read(h).flags
+                & (checker::type_bit(h, checker::TypeFlag::Object)?
+                    | checker::type_bit(h, checker::TypeFlag::Intersection)?))
+                == 0i64))
+        {
+            checker::checker_infer_from_types(h, checker, state, apparent, target)?;
+            return Ok(());
+        };
+        source = apparent;
+    };
+    Ok(
+        if ((source.read(h).flags
+            & (checker::type_bit(h, checker::TypeFlag::Object)?
+                | checker::type_bit(h, checker::TypeFlag::Intersection)?))
+            != 0i64)
+        {
+            checker::checker_inference_invoke_once(
+                h,
+                checker,
+                state,
+                source,
+                target,
+                checker::CheckerInferenceAction::Object,
+            )?;
+        },
+    )
 }

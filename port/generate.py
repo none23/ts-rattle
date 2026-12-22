@@ -1,14 +1,17 @@
 """Rebuild the standalone compiler source. No BAML toolchain or runtime is linked."""
 
+import argparse
 from collections import defaultdict
 from pathlib import Path
 import json
 import re
 import sys
+import subprocess
 
 from emit import Expr, Lower, Port, ROOT, bare, element, fn_name, path, parts, pretty, rust, translate
 
 SRC = ROOT / "src"
+GENERATED = []
 ENTRIES = [
     "compile",
     "compiler_request",
@@ -24,6 +27,7 @@ ENTRIES = [
 
 def write(name, body):
     f = SRC / name
+    GENERATED.append(f)
     f.parent.mkdir(parents=True, exist_ok=True)
     text = body.rstrip() + "\n"
     if not f.exists() or f.read_text() != text:
@@ -289,6 +293,9 @@ def entry(p):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-format", action="store_true", help="Skip rustfmt for development builds")
+    args = parser.parse_args()
     p = translate()
     if p.unhandled:
         print((ROOT / "target/issues.txt").read_text()[:3000])
@@ -296,6 +303,18 @@ def main():
     modules = compiler(p)
     entry(p)
     stores(p)
+    if not args.no_format:
+        for start in range(0, len(GENERATED), 100):
+            subprocess.run(
+                [
+                    "rustfmt",
+                    "--edition=2024",
+                    "--config",
+                    "max_width=120,skip_children=true",
+                    *GENERATED[start : start + 100],
+                ],
+                check=True,
+            )
     print(len(modules), "namespaces,", len(p.used_ifaces), "interface methods")
     print("input", sorted(p.json_in), "output", sorted(p.json_out))
 

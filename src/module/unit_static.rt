@@ -3,108 +3,204 @@ use crate::*;
 
 #[derive(Clone, Copy)]
 pub struct StaticResolutionEntry {
-pub module_name: Bytes,
-pub containing_directory: Bytes,
-pub resolution_mode: Option<i64>,
-pub result: Option<Id<module::ResolvedModule>>,
+    pub module_name: Bytes,
+    pub containing_directory: Bytes,
+    pub resolution_mode: Option<i64>,
+    pub result: Option<Id<module::ResolvedModule>>,
 }
 #[derive(Clone, Copy)]
 pub struct StaticResolutions {
-pub fallback_to_resolver: bool,
-pub entries: Map<Text, Option<Id<module::ResolvedModule>>>,
-pub current_directory: Bytes,
-pub cases: Id<path::CaseSensitivity>,
+    pub fallback_to_resolver: bool,
+    pub entries: Map<Text, Option<Id<module::ResolvedModule>>>,
+    pub current_directory: Bytes,
+    pub cases: Id<path::CaseSensitivity>,
 }
 #[derive(Clone, Copy)]
 pub struct StaticResolutionCreation {
-pub resolutions: Option<Id<module::StaticResolutions>>,
-pub error: Text,
+    pub resolutions: Option<Id<module::StaticResolutions>>,
+    pub error: Text,
 }
 // Empty directory and missing mode are distinct from every specified value.
-pub fn static_resolution_key(h: &Heap, mut name: Bytes, mut directory: Bytes, mut mode: Option<i64>) -> Res<Text> {
-let mut mode_key = h.text("");
-if (mode).is_some() {
-mode_key = crate::display(h, (mode).unwrap());
-};
-Ok(name.to_hex(h).plus(h, h.text(":")).plus(h, directory.to_hex(h)).plus(h, h.text(":")).plus(h, mode_key))
+pub fn static_resolution_key(h: &Heap, name: Bytes, directory: Bytes, mode: Option<i64>) -> Res<Text> {
+    let mut mode_key = h.text("");
+    if (mode).is_some() {
+        mode_key = crate::display(h, (mode).unwrap());
+    };
+    Ok(name
+        .to_hex(h)
+        .plus(h, h.text(":"))
+        .plus(h, directory.to_hex(h))
+        .plus(h, h.text(":"))
+        .plus(h, mode_key))
 }
 
-pub fn new_static_resolutions(h: &Heap, mut entries: List<Id<module::StaticResolutionEntry>>, mut fallback_to_resolver: bool, mut current_directory: Bytes, mut cases: Id<path::CaseSensitivity>) -> Res<Id<module::StaticResolutionCreation>> {
-let mut resolutions = alloc(h, module::StaticResolutions { fallback_to_resolver, entries: new_map::<Text, Option<Id<module::ResolvedModule>>>(h), current_directory, cases });
-for mut entry in entries.walk(h) {
-if (entry.read(h).module_name.length(h) == 0i64) {
-return Ok(alloc(h, module::StaticResolutionCreation { resolutions: None, error: h.text("module name is empty") }));
-
-};
-let mut directory = entry.read(h).containing_directory;
-if (directory.length(h) > 0i64) {
-directory = path::path_key(h, directory, cases)?;
-};
-let mut key = module::static_resolution_key(h, entry.read(h).module_name, directory, entry.read(h).resolution_mode)?;
-if resolutions.read(h).entries.has(h, key) {
-return Ok(alloc(h, module::StaticResolutionCreation { resolutions: None, error: h.text("duplicate static module resolution for ").plus(h, text::go_quote(h, entry.read(h).module_name, text::go_print_tables(h)?)?) }));
-
-};
-resolutions.read(h).entries.insert(h, key, entry.read(h).result);
-}
-Ok(alloc(h, module::StaticResolutionCreation { resolutions: Some(resolutions), error: h.text("") }))
+pub fn new_static_resolutions(
+    h: &Heap,
+    entries: List<Id<module::StaticResolutionEntry>>,
+    fallback_to_resolver: bool,
+    current_directory: Bytes,
+    cases: Id<path::CaseSensitivity>,
+) -> Res<Id<module::StaticResolutionCreation>> {
+    let resolutions = alloc(
+        h,
+        module::StaticResolutions {
+            fallback_to_resolver,
+            entries: new_map::<Text, Option<Id<module::ResolvedModule>>>(h),
+            current_directory,
+            cases,
+        },
+    );
+    for entry in entries.walk(h) {
+        if (entry.read(h).module_name.length(h) == 0i64) {
+            return Ok(alloc(
+                h,
+                module::StaticResolutionCreation {
+                    resolutions: None,
+                    error: h.text("module name is empty"),
+                },
+            ));
+        };
+        let mut directory = entry.read(h).containing_directory;
+        if (directory.length(h) > 0i64) {
+            directory = path::path_key(h, directory, cases)?;
+        };
+        let key =
+            module::static_resolution_key(h, entry.read(h).module_name, directory, entry.read(h).resolution_mode)?;
+        if resolutions.read(h).entries.has(h, key) {
+            return Ok(alloc(
+                h,
+                module::StaticResolutionCreation {
+                    resolutions: None,
+                    error: h.text("duplicate static module resolution for ").plus(
+                        h,
+                        text::go_quote(h, entry.read(h).module_name, text::go_print_tables(h)?)?,
+                    ),
+                },
+            ));
+        };
+        resolutions.read(h).entries.insert(h, key, entry.read(h).result);
+    }
+    Ok(alloc(
+        h,
+        module::StaticResolutionCreation {
+            resolutions: Some(resolutions),
+            error: h.text(""),
+        },
+    ))
 }
 
 #[derive(Clone, Copy)]
 pub struct StaticLookup {
-pub result: Option<Id<module::ResolvedModule>>,
-pub found: bool,
+    pub result: Option<Id<module::ResolvedModule>>,
+    pub found: bool,
 }
-pub fn lookup_static_resolution(h: &Heap, mut resolutions: Id<module::StaticResolutions>, mut name: Bytes, mut directory: Bytes, mut mode: i64) -> Res<Id<module::StaticLookup>> {
-let mut key_directory = path::path_key(h, directory, resolutions.read(h).cases)?;
-let mut keys = crate::list(h, vec![module::static_resolution_key(h, name, key_directory, Some(mode))?, module::static_resolution_key(h, name, key_directory, None)?, module::static_resolution_key(h, name, h.bytes(b""), Some(mode))?, module::static_resolution_key(h, name, h.bytes(b""), None)?]);
-for mut key in keys.walk(h) {
-if resolutions.read(h).entries.has(h, key) {
-return Ok(alloc(h, module::StaticLookup { result: resolutions.read(h).entries.lookup(h, key).unwrap(), found: true }));
-
-}
-}
-Ok(alloc(h, module::StaticLookup { result: None, found: false }))
+pub fn lookup_static_resolution(
+    h: &Heap,
+    resolutions: Id<module::StaticResolutions>,
+    name: Bytes,
+    directory: Bytes,
+    mode: i64,
+) -> Res<Id<module::StaticLookup>> {
+    let key_directory = path::path_key(h, directory, resolutions.read(h).cases)?;
+    let keys = crate::list(
+        h,
+        vec![
+            module::static_resolution_key(h, name, key_directory, Some(mode))?,
+            module::static_resolution_key(h, name, key_directory, None)?,
+            module::static_resolution_key(h, name, h.bytes(b""), Some(mode))?,
+            module::static_resolution_key(h, name, h.bytes(b""), None)?,
+        ],
+    );
+    for key in keys.walk(h) {
+        if resolutions.read(h).entries.has(h, key) {
+            return Ok(alloc(
+                h,
+                module::StaticLookup {
+                    result: resolutions.read(h).entries.lookup(h, key).unwrap(),
+                    found: true,
+                },
+            ));
+        }
+    }
+    Ok(alloc(
+        h,
+        module::StaticLookup {
+            result: None,
+            found: false,
+        },
+    ))
 }
 
 #[derive(Clone, Copy)]
 pub struct StaticResolver {
-pub fallback: Variant,
-pub resolutions: Id<module::StaticResolutions>,
+    pub fallback: Variant,
+    pub resolutions: Id<module::StaticResolutions>,
 }
-pub fn module_StaticResolver_module_Resolver_get_base_directory(h: &Heap, mut self_: Id<module::StaticResolver>) -> Res<Bytes> {
-
-Ok(module::module_Resolver_get_base_directory(h, self_.read(h).fallback)?)
-}
-
-
-pub fn module_StaticResolver_module_Resolver_get_resolution_data(h: &Heap, mut self_: Id<module::StaticResolver>) -> Res<Id<module::ResolutionData>> {
-
-Ok(module::module_Resolver_get_resolution_data(h, self_.read(h).fallback)?)
+pub fn module_StaticResolver_module_Resolver_get_base_directory(
+    h: &Heap,
+    self_: Id<module::StaticResolver>,
+) -> Res<Bytes> {
+    module::module_Resolver_get_base_directory(h, self_.read(h).fallback)
 }
 
-
-pub fn module_StaticResolver_module_Resolver_resolve_module_name(h: &Heap, mut self_: Id<module::StaticResolver>, mut name: Bytes, mut file: Bytes, mut mode: i64, mut redirect: Option<Variant>) -> Res<Id<module::ModuleResolutionResult>> {
-let mut found = module::lookup_static_resolution(h, self_.read(h).resolutions, name, path::directory_path(h, file)?, mode)?;
-if (found.read(h).found || (!self_.read(h).resolutions.read(h).fallback_to_resolver)) {
-return Ok(alloc(h, module::ModuleResolutionResult { resolved: found.read(h).result, traces: None, error: None }));
-
-};
-Ok(module::module_Resolver_resolve_module_name(h, self_.read(h).fallback, name, file, mode, redirect)?)
+pub fn module_StaticResolver_module_Resolver_get_resolution_data(
+    h: &Heap,
+    self_: Id<module::StaticResolver>,
+) -> Res<Id<module::ResolutionData>> {
+    module::module_Resolver_get_resolution_data(h, self_.read(h).fallback)
 }
 
-
-pub fn module_StaticResolver_module_Resolver_resolve_module_name_from_directory(h: &Heap, mut self_: Id<module::StaticResolver>, mut name: Bytes, mut directory: Bytes, mut mode: i64) -> Res<Id<module::ModuleResolutionResult>> {
-let mut found = module::lookup_static_resolution(h, self_.read(h).resolutions, name, directory, mode)?;
-if (found.read(h).found || (!self_.read(h).resolutions.read(h).fallback_to_resolver)) {
-return Ok(alloc(h, module::ModuleResolutionResult { resolved: found.read(h).result, traces: None, error: None }));
-
-};
-Ok(module::module_Resolver_resolve_module_name_from_directory(h, self_.read(h).fallback, name, directory, mode)?)
+pub fn module_StaticResolver_module_Resolver_resolve_module_name(
+    h: &Heap,
+    self_: Id<module::StaticResolver>,
+    name: Bytes,
+    file: Bytes,
+    mode: i64,
+    redirect: Option<Variant>,
+) -> Res<Id<module::ModuleResolutionResult>> {
+    let found =
+        module::lookup_static_resolution(h, self_.read(h).resolutions, name, path::directory_path(h, file)?, mode)?;
+    if (found.read(h).found || (!self_.read(h).resolutions.read(h).fallback_to_resolver)) {
+        return Ok(alloc(
+            h,
+            module::ModuleResolutionResult {
+                resolved: found.read(h).result,
+                traces: None,
+                error: None,
+            },
+        ));
+    };
+    module::module_Resolver_resolve_module_name(h, self_.read(h).fallback, name, file, mode, redirect)
 }
 
+pub fn module_StaticResolver_module_Resolver_resolve_module_name_from_directory(
+    h: &Heap,
+    self_: Id<module::StaticResolver>,
+    name: Bytes,
+    directory: Bytes,
+    mode: i64,
+) -> Res<Id<module::ModuleResolutionResult>> {
+    let found = module::lookup_static_resolution(h, self_.read(h).resolutions, name, directory, mode)?;
+    if (found.read(h).found || (!self_.read(h).resolutions.read(h).fallback_to_resolver)) {
+        return Ok(alloc(
+            h,
+            module::ModuleResolutionResult {
+                resolved: found.read(h).result,
+                traces: None,
+                error: None,
+            },
+        ));
+    };
+    module::module_Resolver_resolve_module_name_from_directory(h, self_.read(h).fallback, name, directory, mode)
+}
 
-pub fn module_StaticResolver_module_Resolver_resolve_type_reference_directive(h: &Heap, mut self_: Id<module::StaticResolver>, mut name: Bytes, mut file: Bytes, mut mode: i64, mut redirect: Option<Variant>) -> Res<Id<module::TypeResolutionResult>> {
-
-Ok(module::module_Resolver_resolve_type_reference_directive(h, self_.read(h).fallback, name, file, mode, redirect)?)
+pub fn module_StaticResolver_module_Resolver_resolve_type_reference_directive(
+    h: &Heap,
+    self_: Id<module::StaticResolver>,
+    name: Bytes,
+    file: Bytes,
+    mode: i64,
+    redirect: Option<Variant>,
+) -> Res<Id<module::TypeResolutionResult>> {
+    module::module_Resolver_resolve_type_reference_directive(h, self_.read(h).fallback, name, file, mode, redirect)
 }

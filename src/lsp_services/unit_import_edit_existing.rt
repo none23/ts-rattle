@@ -1,196 +1,422 @@
 // Ported from ns_lsp_services/import_edit_existing.baml
 use crate::*;
 
-pub fn import_from_specifier(h: &Heap, mut node: Id<ast::Node>) -> Res<Option<Id<ast::Node>>> {
-let mut parent = match node.read(h).parent { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Module specifier parent absent"))) };
-Ok(match parent.read(h).kind {
-_case2 if (_case2 == ast::Kind::ImportDeclaration) || (_case2 == ast::Kind::JSImportDeclaration) || (_case2 == ast::Kind::ExportDeclaration) => Some(parent),
-_case2 if (_case2 == ast::Kind::ExternalModuleReference) => parent.read(h).parent,
-_case2 if (_case2 == ast::Kind::CallExpression) => {
-let mut expression = ast::node_expression(h, parent)?;
-if (ast::is_require_call(h, Some(parent), false)? || ((expression).is_some() && ((expression).unwrap().read(h).kind == ast::Kind::ImportKeyword))) {
-return Ok(Some(parent));
-
-};
-None
-},
-_case2 if (_case2 == ast::Kind::LiteralType) => {
-let mut ancestor = parent.read(h).parent;
-if (((node.read(h).kind == ast::Kind::StringLiteral) && (ancestor).is_some()) && ((ancestor).unwrap().read(h).kind == ast::Kind::ImportType)) {
-return Ok(Some((ancestor).unwrap()));
-
-};
-None
-},
-_case2 => None,
-})
+pub fn import_from_specifier(h: &Heap, node: Id<ast::Node>) -> Res<Option<Id<ast::Node>>> {
+    let parent = match node.read(h).parent {
+        Some(_value1) => _value1,
+        None => return Err(Fault::new(Reason::UserPanic, h.text("Module specifier parent absent"))),
+    };
+    Ok(match parent.read(h).kind {
+        _case2
+            if (_case2 == ast::Kind::ImportDeclaration)
+                || (_case2 == ast::Kind::JSImportDeclaration)
+                || (_case2 == ast::Kind::ExportDeclaration) =>
+        {
+            Some(parent)
+        }
+        _case2 if (_case2 == ast::Kind::ExternalModuleReference) => parent.read(h).parent,
+        _case2 if (_case2 == ast::Kind::CallExpression) => {
+            let expression = ast::node_expression(h, parent)?;
+            if (ast::is_require_call(h, Some(parent), false)?
+                || ((expression).is_some() && ((expression).unwrap().read(h).kind == ast::Kind::ImportKeyword)))
+            {
+                return Ok(Some(parent));
+            };
+            None
+        }
+        _case2 if (_case2 == ast::Kind::LiteralType) => {
+            let ancestor = parent.read(h).parent;
+            if (((node.read(h).kind == ast::Kind::StringLiteral) && (ancestor).is_some())
+                && ((ancestor).unwrap().read(h).kind == ast::Kind::ImportType))
+            {
+                return Ok(Some((ancestor).unwrap()));
+            };
+            None
+        }
+        _case2 => None,
+    })
 }
 
 #[derive(Clone, Copy)]
 pub struct ImportExistingFix {
-pub node: Id<ast::Node>,
-pub default_import: Option<Id<lsp_services::ImportBinding>>,
-pub named_import: Option<Id<lsp_services::ImportBinding>>,
+    pub node: Id<ast::Node>,
+    pub default_import: Option<Id<lsp_services::ImportBinding>>,
+    pub named_import: Option<Id<lsp_services::ImportBinding>>,
 }
-pub fn import_existing_fix(h: &Heap, mut file: Id<ast::SourceFile>, mut fix: Id<lsp_services::ImportFix>) -> Res<Id<lsp_services::ImportExistingFix>> {
-if (fix.read(h).kind != 2i64) {
-return Err(Fault::new(Reason::UserPanic, h.text("Expected add-to-existing import fix")));
-
-};
-let mut imports = file.read(h).imports;
-let mut specifier = imports.item(h, fix.read(h).import_index);
-let mut node = match lsp_services::import_from_specifier(h, specifier)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Expected import declaration"))) };
-let mut target: Option<Id<ast::Node>> = None;
-if (node.read(h).kind == ast::Kind::ImportDeclaration) {
-target = lsp_services::import_declaration(h, node)?.read(h).clause;
-if (target).is_none() {
-return Err(Fault::new(Reason::UserPanic, h.text("Expected import clause")));
-
-}
-} else { if (node.read(h).kind == ast::Kind::CallExpression) {
-let mut parent = match node.read(h).parent { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Expected require call expression in variable declaration"))) };
-if (!ast::variable_declaration_initialized_to_require(h, parent, false)?) {
-return Err(Fault::new(Reason::UserPanic, h.text("Expected require call expression in variable declaration")));
-
-};
-target = ast::node_name(h, parent)?;
-if ((target).is_none() || ((target).unwrap().read(h).kind != ast::Kind::ObjectBindingPattern)) {
-return Err(Fault::new(Reason::UserPanic, h.text("Expected object binding pattern")));
-
-}
-} else {
-return Err(Fault::new(Reason::UserPanic, h.text("Expected import declaration or require call expression")));
-
-} };
-let mut default_import: Option<Id<lsp_services::ImportBinding>> = None;
-let mut named_import: Option<Id<lsp_services::ImportBinding>> = None;
-if (fix.read(h).import_kind == 1i64) {
-default_import = Some(lsp_services::import_binding(h, fix.read(h).name, 1i64, fix.read(h).add_as_type_only, h.bytes(b""))?);
-};
-if (fix.read(h).import_kind == 0i64) {
-named_import = Some(lsp_services::import_binding(h, fix.read(h).name, 0i64, fix.read(h).add_as_type_only, h.bytes(b""))?);
-};
-Ok(alloc(h, lsp_services::ImportExistingFix { node: match target { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Import clause absent"))) }, default_import, named_import }))
-}
-
-pub fn import_add_binding_element(h: &Heap, mut tracker: Id<lsp_change::Tracker>, mut file: Id<ast::SourceFile>, mut node: Id<ast::Node>, mut name: Bytes, mut property_name: Bytes) -> Res<()> {
-let mut data = node.read(h).data;
-let mut elements = match data {
-_case1 if is::<Id<ast::BindingPattern>>(_case1) => unpack::<Id<ast::BindingPattern>>(data).read(h).elements,
-_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Expected binding pattern"))),
-};
-// Pinned addElementToBindingPattern passes this fourth factory argument as
-// initializer. Preserve its actual behavior, including the default binding.
-let mut initializer: Option<Id<ast::Node>> = None;
-if (property_name.length(h) != 0i64) {
-initializer = Some(lsp_services::import_identifier(h, tracker, property_name)?);
-};
-let mut element = lsp_change::lsp_change_Tracker_create(h, tracker, ast::Kind::BindingElement, pack(alloc(h, ast::BindingElement { rest: None, property_name: None, name: Some(lsp_services::import_identifier(h, tracker, name)?), initializer })))?;
-Ok(if (elements.read(h).nodes.length(h) > 0i64) {
-lsp_change::lsp_change_Tracker_insert_node_in_list_after(h, tracker, file, elements.read(h).nodes.item(h, (elements.read(h).nodes.length(h) - 1i64)), element, Some(elements))?;
-} else {
-lsp_change::lsp_change_Tracker_replace_node(h, tracker, file, node, lsp_change::lsp_change_Tracker_create(h, tracker, ast::Kind::ObjectBindingPattern, pack(alloc(h, ast::BindingPattern { elements: lsp_services::import_list(h, crate::list(h, vec![element]))? })))?, None)?;
-})
-}
-
-pub fn import_needs_promotion(h: &Heap, mut clause: Id<ast::ImportClause>, mut default_import: Option<Id<lsp_services::ImportBinding>>, mut named: List<Id<lsp_services::ImportBinding>>) -> Res<bool> {
-if (clause.read(h).phase != ast::Kind::TypeKeyword) {
-return Ok(false);
-
-};
-let mut promote = ((default_import).is_some() && ((default_import).unwrap().read(h).add_as_type_only == 4i64));
-for mut binding in named.walk(h) {
-promote = (promote || (binding.read(h).add_as_type_only == 4i64));
-}
-Ok(promote)
-}
-
-pub fn import_type_only_specifiers(h: &Heap, mut tracker: Id<lsp_change::Tracker>, mut existing: List<Id<ast::Node>>) -> Res<List<Id<ast::Node>>> {
-let mut result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-for mut element in existing.walk(h) {
-let mut data = lsp_services::import_specifier(h, element)?;
-result.push(h, lsp_change::lsp_change_Tracker_create(h, tracker, ast::Kind::ImportSpecifier, pack(alloc(h, ast::ImportExportSpecifier { is_type_only: true, property_name: data.read(h).property_name, name: data.read(h).name })))?);
-}
-Ok(result)
-}
-
-pub fn import_add_named(h: &Heap, mut tracker: Id<lsp_change::Tracker>, mut file: Id<ast::SourceFile>, mut node: Id<ast::Node>, mut existing: List<Id<ast::Node>>, mut named: List<Id<lsp_services::ImportBinding>>, mut promote: bool, mut preferences: Id<lsp_services::ImportPreferences>, mut unicode: Id<lsp_services::ImportUnicode>) -> Res<()> {
-let mut clause = lsp_services::import_clause(h, node)?;
-let mut bindings = clause.read(h).bindings;
-let mut declaration = match node.read(h).parent { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Import clause parent absent"))) };
-let mut detected = lsp_services::import_comparer_with_detection(h, declaration, Some(file), preferences, unicode)?;
-let mut comparer = alloc(h, lsp_services::ImportNodeComparer { strings: detected.read(h).strings, mode: 1i64, type_order: detected.read(h).type_order });
-let mut nodes = lsp_services::import_binding_specifiers(h, tracker, named, ((clause.read(h).phase == ast::Kind::TypeKeyword) && (!promote)), preferences)?;
-lsp_services::import_sort(h, nodes, comparer, false)?;
-if (existing.length(h) == 0i64) {
-if (nodes.length(h) == 0i64) {
-return Ok(());
-
-};
-let mut replacement = lsp_change::lsp_change_Tracker_create(h, tracker, ast::Kind::NamedImports, pack(alloc(h, ast::ModuleSpecifiers { elements: lsp_services::import_list(h, nodes)? })))?;
-if (bindings).is_some() {
-lsp_change::lsp_change_Tracker_replace_node(h, tracker, file, (bindings).unwrap(), replacement, None)?;
-} else {
-lsp_change::lsp_change_Tracker_insert_node_after(h, tracker, file, match clause.read(h).name { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Import clause must have named imports or a default import"))) }, replacement)?;
-};
-return Ok(());
-
-};
-if (detected.read(h).found && (!detected.read(h).sorted)) {
-for mut specifier in nodes.walk(h) {
-lsp_change::lsp_change_Tracker_insert_node_in_list_after(h, tracker, file, existing.item(h, (existing.length(h) - 1i64)), specifier, None)?;
-}
-return Ok(());
-
-};
-let mut compare_against = if promote {
-lsp_services::import_type_only_specifiers(h, tracker, existing)?
-} else {
-existing
-};
-for mut specifier in nodes.walk(h) {
-lsp_change::lsp_change_Tracker_insert_import_specifier_at_index(h, tracker, file, specifier, match bindings { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Named bindings absent"))) }, lsp_services::import_insertion_index(h, compare_against, specifier, comparer)?)?;
-}
-Ok(())
+pub fn import_existing_fix(
+    h: &Heap,
+    file: Id<ast::SourceFile>,
+    fix: Id<lsp_services::ImportFix>,
+) -> Res<Id<lsp_services::ImportExistingFix>> {
+    if (fix.read(h).kind != 2i64) {
+        return Err(Fault::new(
+            Reason::UserPanic,
+            h.text("Expected add-to-existing import fix"),
+        ));
+    };
+    let imports = file.read(h).imports;
+    let specifier = imports.item(h, fix.read(h).import_index);
+    let node = match lsp_services::import_from_specifier(h, specifier)? {
+        Some(_value1) => _value1,
+        None => return Err(Fault::new(Reason::UserPanic, h.text("Expected import declaration"))),
+    };
+    let mut target: Option<Id<ast::Node>> = None;
+    if (node.read(h).kind == ast::Kind::ImportDeclaration) {
+        target = lsp_services::import_declaration(h, node)?.read(h).clause;
+        if (target).is_none() {
+            return Err(Fault::new(Reason::UserPanic, h.text("Expected import clause")));
+        }
+    } else if (node.read(h).kind == ast::Kind::CallExpression) {
+        let parent = match node.read(h).parent {
+            Some(_value2) => _value2,
+            None => {
+                return Err(Fault::new(
+                    Reason::UserPanic,
+                    h.text("Expected require call expression in variable declaration"),
+                ));
+            }
+        };
+        if (!ast::variable_declaration_initialized_to_require(h, parent, false)?) {
+            return Err(Fault::new(
+                Reason::UserPanic,
+                h.text("Expected require call expression in variable declaration"),
+            ));
+        };
+        target = ast::node_name(h, parent)?;
+        if ((target).is_none() || ((target).unwrap().read(h).kind != ast::Kind::ObjectBindingPattern)) {
+            return Err(Fault::new(Reason::UserPanic, h.text("Expected object binding pattern")));
+        }
+    } else {
+        return Err(Fault::new(
+            Reason::UserPanic,
+            h.text("Expected import declaration or require call expression"),
+        ));
+    };
+    let mut default_import: Option<Id<lsp_services::ImportBinding>> = None;
+    let mut named_import: Option<Id<lsp_services::ImportBinding>> = None;
+    if (fix.read(h).import_kind == 1i64) {
+        default_import = Some(lsp_services::import_binding(
+            h,
+            fix.read(h).name,
+            1i64,
+            fix.read(h).add_as_type_only,
+            h.bytes(b""),
+        )?);
+    };
+    if (fix.read(h).import_kind == 0i64) {
+        named_import = Some(lsp_services::import_binding(
+            h,
+            fix.read(h).name,
+            0i64,
+            fix.read(h).add_as_type_only,
+            h.bytes(b""),
+        )?);
+    };
+    Ok(alloc(
+        h,
+        lsp_services::ImportExistingFix {
+            node: match target {
+                Some(_value3) => _value3,
+                None => return Err(Fault::new(Reason::UserPanic, h.text("Import clause absent"))),
+            },
+            default_import,
+            named_import,
+        },
+    ))
 }
 
-pub fn import_add_existing(h: &Heap, mut tracker: Id<lsp_change::Tracker>, mut file: Id<ast::SourceFile>, mut node: Id<ast::Node>, mut default_import: Option<Id<lsp_services::ImportBinding>>, mut named: List<Id<lsp_services::ImportBinding>>, mut preferences: Id<lsp_services::ImportPreferences>, mut unicode: Id<lsp_services::ImportUnicode>) -> Res<()> {
-if (node.read(h).kind == ast::Kind::ObjectBindingPattern) {
-if (default_import).is_some() {
-lsp_services::import_add_binding_element(h, tracker, file, node, (default_import).unwrap().read(h).name, h.bytes(b"default"))?;
-};
-for mut binding in named.walk(h) {
-lsp_services::import_add_binding_element(h, tracker, file, node, binding.read(h).name, h.bytes(b""))?;
+pub fn import_add_binding_element(
+    h: &Heap,
+    tracker: Id<lsp_change::Tracker>,
+    file: Id<ast::SourceFile>,
+    node: Id<ast::Node>,
+    name: Bytes,
+    property_name: Bytes,
+) -> Res<()> {
+    let data = node.read(h).data;
+    let elements = match data {
+        _case1 if is::<Id<ast::BindingPattern>>(_case1) => unpack::<Id<ast::BindingPattern>>(data).read(h).elements,
+        _case1 => return Err(Fault::new(Reason::UserPanic, h.text("Expected binding pattern"))),
+    };
+    // Pinned addElementToBindingPattern passes this fourth factory argument as
+    // initializer. Preserve its actual behavior, including the default binding.
+    let mut initializer: Option<Id<ast::Node>> = None;
+    if (property_name.length(h) != 0i64) {
+        initializer = Some(lsp_services::import_identifier(h, tracker, property_name)?);
+    };
+    let element = lsp_change::lsp_change_Tracker_create(
+        h,
+        tracker,
+        ast::Kind::BindingElement,
+        pack(alloc(
+            h,
+            ast::BindingElement {
+                rest: None,
+                property_name: None,
+                name: Some(lsp_services::import_identifier(h, tracker, name)?),
+                initializer,
+            },
+        )),
+    )?;
+    Ok(if (elements.read(h).nodes.length(h) > 0i64) {
+        lsp_change::lsp_change_Tracker_insert_node_in_list_after(
+            h,
+            tracker,
+            file,
+            elements
+                .read(h)
+                .nodes
+                .item(h, (elements.read(h).nodes.length(h) - 1i64)),
+            element,
+            Some(elements),
+        )?;
+    } else {
+        lsp_change::lsp_change_Tracker_replace_node(
+            h,
+            tracker,
+            file,
+            node,
+            lsp_change::lsp_change_Tracker_create(
+                h,
+                tracker,
+                ast::Kind::ObjectBindingPattern,
+                pack(alloc(
+                    h,
+                    ast::BindingPattern {
+                        elements: lsp_services::import_list(h, crate::list(h, vec![element]))?,
+                    },
+                )),
+            )?,
+            None,
+        )?;
+    })
 }
-return Ok(());
 
-};
-if (node.read(h).kind != ast::Kind::ImportClause) {
-return Err(Fault::new(Reason::UserPanic, h.text("Unsupported clause kind for addToExistingImport")));
+pub fn import_needs_promotion(
+    h: &Heap,
+    clause: Id<ast::ImportClause>,
+    default_import: Option<Id<lsp_services::ImportBinding>>,
+    named: List<Id<lsp_services::ImportBinding>>,
+) -> Res<bool> {
+    if (clause.read(h).phase != ast::Kind::TypeKeyword) {
+        return Ok(false);
+    };
+    let mut promote = ((default_import).is_some() && ((default_import).unwrap().read(h).add_as_type_only == 4i64));
+    for binding in named.walk(h) {
+        promote = (promote || (binding.read(h).add_as_type_only == 4i64));
+    }
+    Ok(promote)
+}
 
-};
-let mut clause = lsp_services::import_clause(h, node)?;
-let mut promote = lsp_services::import_needs_promotion(h, clause, default_import, named)?;
-let mut existing: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-let mut bindings = clause.read(h).bindings;
-if ((bindings).is_some() && ((bindings).unwrap().read(h).kind == ast::Kind::NamedImports)) {
-existing = lsp_services::import_elements(h, (bindings).unwrap())?.read(h).nodes;
-};
-if (default_import).is_some() {
-if (clause.read(h).name).is_some() {
-return Err(Fault::new(Reason::UserPanic, h.text("Cannot add a default import to an import clause that already has one")));
+pub fn import_type_only_specifiers(
+    h: &Heap,
+    tracker: Id<lsp_change::Tracker>,
+    existing: List<Id<ast::Node>>,
+) -> Res<List<Id<ast::Node>>> {
+    let result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+    for element in existing.walk(h) {
+        let data = lsp_services::import_specifier(h, element)?;
+        result.push(
+            h,
+            lsp_change::lsp_change_Tracker_create(
+                h,
+                tracker,
+                ast::Kind::ImportSpecifier,
+                pack(alloc(
+                    h,
+                    ast::ImportExportSpecifier {
+                        is_type_only: true,
+                        property_name: data.read(h).property_name,
+                        name: data.read(h).name,
+                    },
+                )),
+            )?,
+        );
+    }
+    Ok(result)
+}
 
-};
-let mut options = lsp_change::node_options(h)?;
-put!(h, options, suffix, h.bytes(b", "));
-lsp_change::lsp_change_Tracker_insert_node_at(h, tracker, file, ast_navigation::get_start_of_node(h, node, file, false, tracker.read(h).runtime.read(h).navigation)?, lsp_services::import_identifier(h, tracker, (default_import).unwrap().read(h).name)?, options)?;
-};
-if (named.length(h) != 0i64) {
-lsp_services::import_add_named(h, tracker, file, node, existing, named, promote, preferences, unicode)?;
-};
-Ok(if promote {
-let mut token = match ast_navigation::find_child_of_kind(h, node, ast::Kind::TypeKeyword, file, tracker.read(h).runtime.read(h).navigation)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Type-only clause has no type token"))) };
-lsp_change::lsp_change_Tracker_delete(h, tracker, file, token)?;
-lsp_services::import_mark_type_only(h, tracker, file, existing, None)?;
-})
+pub fn import_add_named(
+    h: &Heap,
+    tracker: Id<lsp_change::Tracker>,
+    file: Id<ast::SourceFile>,
+    node: Id<ast::Node>,
+    existing: List<Id<ast::Node>>,
+    named: List<Id<lsp_services::ImportBinding>>,
+    promote: bool,
+    preferences: Id<lsp_services::ImportPreferences>,
+    unicode: Id<lsp_services::ImportUnicode>,
+) -> Res<()> {
+    let clause = lsp_services::import_clause(h, node)?;
+    let bindings = clause.read(h).bindings;
+    let declaration = match node.read(h).parent {
+        Some(_value1) => _value1,
+        None => return Err(Fault::new(Reason::UserPanic, h.text("Import clause parent absent"))),
+    };
+    let detected = lsp_services::import_comparer_with_detection(h, declaration, Some(file), preferences, unicode)?;
+    let comparer = alloc(
+        h,
+        lsp_services::ImportNodeComparer {
+            strings: detected.read(h).strings,
+            mode: 1i64,
+            type_order: detected.read(h).type_order,
+        },
+    );
+    let nodes = lsp_services::import_binding_specifiers(
+        h,
+        tracker,
+        named,
+        ((clause.read(h).phase == ast::Kind::TypeKeyword) && (!promote)),
+        preferences,
+    )?;
+    lsp_services::import_sort(h, nodes, comparer, false)?;
+    if (existing.length(h) == 0i64) {
+        if (nodes.length(h) == 0i64) {
+            return Ok(());
+        };
+        let replacement = lsp_change::lsp_change_Tracker_create(
+            h,
+            tracker,
+            ast::Kind::NamedImports,
+            pack(alloc(
+                h,
+                ast::ModuleSpecifiers {
+                    elements: lsp_services::import_list(h, nodes)?,
+                },
+            )),
+        )?;
+        if (bindings).is_some() {
+            lsp_change::lsp_change_Tracker_replace_node(h, tracker, file, (bindings).unwrap(), replacement, None)?;
+        } else {
+            lsp_change::lsp_change_Tracker_insert_node_after(
+                h,
+                tracker,
+                file,
+                match clause.read(h).name {
+                    Some(_value2) => _value2,
+                    None => {
+                        return Err(Fault::new(
+                            Reason::UserPanic,
+                            h.text("Import clause must have named imports or a default import"),
+                        ));
+                    }
+                },
+                replacement,
+            )?;
+        };
+        return Ok(());
+    };
+    if (detected.read(h).found && (!detected.read(h).sorted)) {
+        for specifier in nodes.walk(h) {
+            lsp_change::lsp_change_Tracker_insert_node_in_list_after(
+                h,
+                tracker,
+                file,
+                existing.item(h, (existing.length(h) - 1i64)),
+                specifier,
+                None,
+            )?;
+        }
+        return Ok(());
+    };
+    let compare_against = if promote {
+        lsp_services::import_type_only_specifiers(h, tracker, existing)?
+    } else {
+        existing
+    };
+    for specifier in nodes.walk(h) {
+        lsp_change::lsp_change_Tracker_insert_import_specifier_at_index(
+            h,
+            tracker,
+            file,
+            specifier,
+            match bindings {
+                Some(_value3) => _value3,
+                None => return Err(Fault::new(Reason::UserPanic, h.text("Named bindings absent"))),
+            },
+            lsp_services::import_insertion_index(h, compare_against, specifier, comparer)?,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn import_add_existing(
+    h: &Heap,
+    tracker: Id<lsp_change::Tracker>,
+    file: Id<ast::SourceFile>,
+    node: Id<ast::Node>,
+    default_import: Option<Id<lsp_services::ImportBinding>>,
+    named: List<Id<lsp_services::ImportBinding>>,
+    preferences: Id<lsp_services::ImportPreferences>,
+    unicode: Id<lsp_services::ImportUnicode>,
+) -> Res<()> {
+    if (node.read(h).kind == ast::Kind::ObjectBindingPattern) {
+        if (default_import).is_some() {
+            lsp_services::import_add_binding_element(
+                h,
+                tracker,
+                file,
+                node,
+                (default_import).unwrap().read(h).name,
+                h.bytes(b"default"),
+            )?;
+        };
+        for binding in named.walk(h) {
+            lsp_services::import_add_binding_element(h, tracker, file, node, binding.read(h).name, h.bytes(b""))?;
+        }
+        return Ok(());
+    };
+    if (node.read(h).kind != ast::Kind::ImportClause) {
+        return Err(Fault::new(
+            Reason::UserPanic,
+            h.text("Unsupported clause kind for addToExistingImport"),
+        ));
+    };
+    let clause = lsp_services::import_clause(h, node)?;
+    let promote = lsp_services::import_needs_promotion(h, clause, default_import, named)?;
+    let mut existing: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+    let bindings = clause.read(h).bindings;
+    if ((bindings).is_some() && ((bindings).unwrap().read(h).kind == ast::Kind::NamedImports)) {
+        existing = lsp_services::import_elements(h, (bindings).unwrap())?.read(h).nodes;
+    };
+    if (default_import).is_some() {
+        if (clause.read(h).name).is_some() {
+            return Err(Fault::new(
+                Reason::UserPanic,
+                h.text("Cannot add a default import to an import clause that already has one"),
+            ));
+        };
+        let options = lsp_change::node_options(h)?;
+        put!(h, options, suffix, h.bytes(b", "));
+        lsp_change::lsp_change_Tracker_insert_node_at(
+            h,
+            tracker,
+            file,
+            ast_navigation::get_start_of_node(h, node, file, false, tracker.read(h).runtime.read(h).navigation)?,
+            lsp_services::import_identifier(h, tracker, (default_import).unwrap().read(h).name)?,
+            options,
+        )?;
+    };
+    if (named.length(h) != 0i64) {
+        lsp_services::import_add_named(h, tracker, file, node, existing, named, promote, preferences, unicode)?;
+    };
+    Ok(if promote {
+        let token = match ast_navigation::find_child_of_kind(
+            h,
+            node,
+            ast::Kind::TypeKeyword,
+            file,
+            tracker.read(h).runtime.read(h).navigation,
+        )? {
+            Some(_value1) => _value1,
+            None => {
+                return Err(Fault::new(
+                    Reason::UserPanic,
+                    h.text("Type-only clause has no type token"),
+                ));
+            }
+        };
+        lsp_change::lsp_change_Tracker_delete(h, tracker, file, token)?;
+        lsp_services::import_mark_type_only(h, tracker, file, existing, None)?;
+    })
 }

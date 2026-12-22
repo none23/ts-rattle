@@ -5,158 +5,157 @@ use crate::*;
 // See UPSTREAM.json and third_party/. Offsets are bytes, as in TypeScript 7.
 #[derive(Clone, Copy)]
 pub struct LineAndCharacter {
-pub line: i64,
-pub character: i64,
+    pub line: i64,
+    pub character: i64,
 }
 // Return byte offsets for ECMAScript lines, including the final empty line.
 // Raw bytes preserve malformed UTF-8. BAML strings cannot represent it.
-pub fn compute_ecma_line_starts(h: &Heap, mut text: Bytes) -> Res<List<i64>> {
-let mut starts = crate::list(h, vec![0i64]);
-let mut pos = 0i64;
-let mut length = text.length(h);
-while (pos < length) {
-{
-let mut byte = text.byte(h, pos);
-pos = (pos + 1i64);
-if (byte == 13i64) {
-if ((pos < length) && (text.byte(h, pos) == 10i64)) {
-pos = (pos + 1i64);
-};
-starts.push(h, pos);
-} else { if (byte == 10i64) {
-starts.push(h, pos);
-} else { if ((((byte == 0xE2i64) && ((pos + 1i64) < length)) && (text.byte(h, pos) == 0x80i64)) && ((text.byte(h, (pos + 1i64)) == 0xA8i64) || (text.byte(h, (pos + 1i64)) == 0xA9i64))) {
-pos = (pos + 2i64);
-starts.push(h, pos);
-} } }
-};
-
-}
-Ok(starts)
+pub fn compute_ecma_line_starts(h: &Heap, text: Bytes) -> Res<List<i64>> {
+    let starts = crate::list(h, vec![0i64]);
+    let mut pos = 0i64;
+    let length = text.length(h);
+    while (pos < length) {
+        {
+            let byte = text.byte(h, pos);
+            pos = (pos + 1i64);
+            if (byte == 13i64) {
+                if ((pos < length) && (text.byte(h, pos) == 10i64)) {
+                    pos = (pos + 1i64);
+                };
+                starts.push(h, pos);
+            } else if (byte == 10i64) {
+                starts.push(h, pos);
+            } else if ((((byte == 0xE2i64) && ((pos + 1i64) < length)) && (text.byte(h, pos) == 0x80i64))
+                && ((text.byte(h, (pos + 1i64)) == 0xA8i64) || (text.byte(h, (pos + 1i64)) == 0xA9i64)))
+            {
+                pos = (pos + 2i64);
+                starts.push(h, pos);
+            }
+        };
+    }
+    Ok(starts)
 }
 
 // Count ECMAScript lines without constructing their byte offsets.
-pub fn count_ecma_lines(h: &Heap, mut bytes: Bytes) -> Res<i64> {
-if bytes.includes(h, 13i64) {
-return Ok(text::compute_ecma_line_starts(h, bytes)?.length(h));
-
-};
-let mut text = crate::display(h, bytes);
-if (bytes.includes(h, 0xE2i64) && (text.includes(h, crate::display(h, h.bytes(b"\xE2\x80\xA8"))) || text.includes(h, crate::display(h, h.bytes(b"\xE2\x80\xA9"))))) {
-return Ok(text::compute_ecma_line_starts(h, bytes)?.length(h));
-
-};
-// Replacing malformed UTF-8 does not change the number of LF bytes.
-Ok(((1i64 + text.byte_length(h)) - text.replace_all(h, h.text("\n"), h.text("")).byte_length(h)))
+pub fn count_ecma_lines(h: &Heap, bytes: Bytes) -> Res<i64> {
+    if bytes.includes(h, 13i64) {
+        return Ok(text::compute_ecma_line_starts(h, bytes)?.length(h));
+    };
+    let text = crate::display(h, bytes);
+    if (bytes.includes(h, 0xE2i64)
+        && (text.includes(h, crate::display(h, h.bytes(b"\xE2\x80\xA8")))
+            || text.includes(h, crate::display(h, h.bytes(b"\xE2\x80\xA9")))))
+    {
+        return Ok(text::compute_ecma_line_starts(h, bytes)?.length(h));
+    };
+    // Replacing malformed UTF-8 does not change the number of LF bytes.
+    Ok(((1i64 + text.byte_length(h)) - text.replace_all(h, h.text("\n"), h.text("")).byte_length(h)))
 }
 
 // Find the last line starting at or before pos. A negative pos returns -1.
-pub fn compute_line_of_position(h: &Heap, mut starts: List<i64>, mut pos: i64) -> Res<i64> {
-let mut low = 0i64;
-let mut high = (starts.length(h) - 1i64);
-while (low <= high) {
-{
-let mut middle = (low + ((high - low)).wrapping_shr(1i64 as u32));
-let mut value = starts.item(h, middle);
-if (value < pos) {
-low = (middle + 1i64);
-} else { if (value > pos) {
-high = (middle - 1i64);
-} else {
-return Ok(middle);
-
-} }
-};
-
-}
-Ok((low - 1i64))
+pub fn compute_line_of_position(h: &Heap, starts: List<i64>, pos: i64) -> Res<i64> {
+    let mut low = 0i64;
+    let mut high = (starts.length(h) - 1i64);
+    while (low <= high) {
+        {
+            let middle = (low + (high - low).wrapping_shr(1i64 as u32));
+            let value = starts.item(h, middle);
+            if (value < pos) {
+                low = (middle + 1i64);
+            } else if (value > pos) {
+                high = (middle - 1i64);
+            } else {
+                return Ok(middle);
+            }
+        };
+    }
+    Ok((low - 1i64))
 }
 
 // Width of a valid UTF-8 sequence; malformed bytes each consume one byte.
 // end may split a sequence, matching Go's decoding of a sliced string.
-pub fn utf8_width(h: &Heap, mut text: Bytes, mut pos: i64, mut end: i64) -> Res<i64> {
-let mut first = text.byte(h, pos);
-if (((first < 0xC2i64) || (first > 0xF4i64)) || ((pos + 1i64) >= end)) {
-return Ok(1i64);
-
-};
-let mut second = text.byte(h, (pos + 1i64));
-if ((second & 0xC0i64) != 0x80i64) {
-return Ok(1i64);
-
-};
-if (first <= 0xDFi64) {
-return Ok(2i64);
-
-};
-if (((pos + 2i64) >= end) || ((text.byte(h, (pos + 2i64)) & 0xC0i64) != 0x80i64)) {
-return Ok(1i64);
-
-};
-let mut width = if (first <= 0xEFi64) {
-3i64
-} else {
-4i64
-};
-if ((width == 4i64) && (((pos + 3i64) >= end) || ((text.byte(h, (pos + 3i64)) & 0xC0i64) != 0x80i64))) {
-return Ok(1i64);
-
-};
-// Restrict the second byte to exclude overlong sequences, surrogates
-// and code points beyond U+10FFFF.
-let mut minimum = match first {
-_case1 if (_case1 == 0xE0i64) => 0xA0i64,
-_case1 if (_case1 == 0xF0i64) => 0x90i64,
-_case1 => 0x80i64,
-};
-let mut maximum = match first {
-_case2 if (_case2 == 0xEDi64) => 0x9Fi64,
-_case2 if (_case2 == 0xF4i64) => 0x8Fi64,
-_case2 => 0xBFi64,
-};
-if ((second < minimum) || (second > maximum)) {
-return Ok(1i64);
-
-};
-Ok(width)
+pub fn utf8_width(h: &Heap, text: Bytes, pos: i64, end: i64) -> Res<i64> {
+    let first = text.byte(h, pos);
+    if (((first < 0xC2i64) || (first > 0xF4i64)) || ((pos + 1i64) >= end)) {
+        return Ok(1i64);
+    };
+    let second = text.byte(h, (pos + 1i64));
+    if ((second & 0xC0i64) != 0x80i64) {
+        return Ok(1i64);
+    };
+    if (first <= 0xDFi64) {
+        return Ok(2i64);
+    };
+    if (((pos + 2i64) >= end) || ((text.byte(h, (pos + 2i64)) & 0xC0i64) != 0x80i64)) {
+        return Ok(1i64);
+    };
+    let width = if (first <= 0xEFi64) { 3i64 } else { 4i64 };
+    if ((width == 4i64) && (((pos + 3i64) >= end) || ((text.byte(h, (pos + 3i64)) & 0xC0i64) != 0x80i64))) {
+        return Ok(1i64);
+    };
+    // Restrict the second byte to exclude overlong sequences, surrogates
+    // and code points beyond U+10FFFF.
+    let minimum = match first {
+        _case1 if (_case1 == 0xE0i64) => 0xA0i64,
+        _case1 if (_case1 == 0xF0i64) => 0x90i64,
+        _case1 => 0x80i64,
+    };
+    let maximum = match first {
+        _case2 if (_case2 == 0xEDi64) => 0x9Fi64,
+        _case2 if (_case2 == 0xF4i64) => 0x8Fi64,
+        _case2 => 0xBFi64,
+    };
+    if ((second < minimum) || (second > maximum)) {
+        return Ok(1i64);
+    };
+    Ok(width)
 }
 
 // Count UTF-16 units in a byte range. Callers must provide valid bounds.
-pub fn utf16_len(h: &Heap, mut text: Bytes, mut start: i64, mut end: i64) -> Res<i64> {
-let mut pos = start;
-let mut count = 0i64;
-while (pos < end) {
-{
-if (text.byte(h, pos) < 0x80i64) {
-count = (count + 1i64);
-pos = (pos + 1i64);
-continue;
-
-};
-let mut width = text::utf8_width(h, text, pos, end)?;
-count = (count + if (width == 4i64) {
-2i64
-} else {
-1i64
-});
-pos = (pos + width);
-};
-
-}
-Ok(count)
+pub fn utf16_len(h: &Heap, text: Bytes, start: i64, end: i64) -> Res<i64> {
+    let mut pos = start;
+    let mut count = 0i64;
+    while (pos < end) {
+        {
+            if (text.byte(h, pos) < 0x80i64) {
+                count = (count + 1i64);
+                pos = (pos + 1i64);
+                continue;
+            };
+            let width = text::utf8_width(h, text, pos, end)?;
+            count = (count + if (width == 4i64) { 2i64 } else { 1i64 });
+            pos = (pos + width);
+        };
+    }
+    Ok(count)
 }
 
 // Convert a byte position to a zero-based line and UTF-16 column.
 // starts must be compute_ecma_line_starts(text), computed once per source file.
-pub fn line_and_utf16_character(h: &Heap, mut text: Bytes, mut starts: List<i64>, mut pos: i64) -> Res<Id<text::LineAndCharacter>> {
-let mut line = text::compute_line_of_position(h, starts, pos)?;
-if (line < 0i64) {
-return Err(Fault::new(Reason::UserPanic, h.text("runtime error: index out of range [").plus(h, crate::display(h, line)).plus(h, h.text("]"))));
-
-};
-if (pos > text.length(h)) {
-return Err(Fault::new(Reason::UserPanic, h.text("runtime error: slice bounds out of range [:").plus(h, crate::display(h, pos)).plus(h, h.text("] with length ")).plus(h, crate::display(h, text.length(h)))));
-
-};
-Ok(alloc(h, text::LineAndCharacter { line, character: text::utf16_len(h, text, starts.item(h, line), pos)? }))
+pub fn line_and_utf16_character(h: &Heap, text: Bytes, starts: List<i64>, pos: i64) -> Res<Id<text::LineAndCharacter>> {
+    let line = text::compute_line_of_position(h, starts, pos)?;
+    if (line < 0i64) {
+        return Err(Fault::new(
+            Reason::UserPanic,
+            h.text("runtime error: index out of range [")
+                .plus(h, crate::display(h, line))
+                .plus(h, h.text("]")),
+        ));
+    };
+    if (pos > text.length(h)) {
+        return Err(Fault::new(
+            Reason::UserPanic,
+            h.text("runtime error: slice bounds out of range [:")
+                .plus(h, crate::display(h, pos))
+                .plus(h, h.text("] with length "))
+                .plus(h, crate::display(h, text.length(h))),
+        ));
+    };
+    Ok(alloc(
+        h,
+        text::LineAndCharacter {
+            line,
+            character: text::utf16_len(h, text, starts.item(h, line), pos)?,
+        },
+    ))
 }

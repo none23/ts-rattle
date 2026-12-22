@@ -4,223 +4,486 @@ use crate::*;
 // metadata.go: metadata is injected while annotations and original parents exist.
 #[derive(Clone, Copy)]
 pub struct RuntimeTypeMetadataState {
-pub serializer: Id<transformers::RuntimeTypeSerializer>,
-pub parent: Option<Id<ast::Node>>,
-pub lexical_scope: Option<Id<ast::Node>>,
-pub legacy: bool,
+    pub serializer: Id<transformers::RuntimeTypeSerializer>,
+    pub parent: Option<Id<ast::Node>>,
+    pub lexical_scope: Option<Id<ast::Node>>,
+    pub legacy: bool,
 }
-pub fn runtime_type_metadata_enter(h: &Heap, mut context: Id<transformers::ESEmitContext>, mut frame: Id<transformers::ESChildFrame>, mut node: Id<ast::Node>) -> Res<()> {
-let mut state = match context.read(h).runtime_metadata { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing metadata transformer"))) };
-let mut own = alloc(h, transformers::LegacyDecoratorsFrame { action: transformers::LegacyDecoratorAction::Metadata, saved_parent: state.read(h).parent, saved_scope: state.read(h).lexical_scope, alias: None, modifiers: None, metadata_injected: false });
-put!(h, frame, legacy_frame, Some(own));
-if ((ast::subtree_facts(h, node)? & ast::subtree_bit(h, ast::SubtreeFlag::ContainsDecorators)?) == 0i64) {
-put!(h, own, action, transformers::LegacyDecoratorAction::Identity);
-return Ok(());
-
-};
-if (node.read(h).kind == ast::Kind::SourceFile) {
-put!(h, state, parent, None);
-put!(h, state, lexical_scope, Some(node));
-};
-if (((node.read(h).kind == ast::Kind::ClassDeclaration) || (node.read(h).kind == ast::Kind::ClassExpression)) || (node.read(h).kind == ast::Kind::ObjectLiteralExpression)) {
-put!(h, state, parent, Some(node));
-};
-if (((node.read(h).kind == ast::Kind::ModuleBlock) || (node.read(h).kind == ast::Kind::Block)) || (node.read(h).kind == ast::Kind::CaseBlock)) {
-put!(h, state, lexical_scope, Some(node));
-};
-put!(h, frame, children, transformers::es_visit_each_child_slots(h, node)?);
-Ok(())
+pub fn runtime_type_metadata_enter(
+    h: &Heap,
+    context: Id<transformers::ESEmitContext>,
+    frame: Id<transformers::ESChildFrame>,
+    node: Id<ast::Node>,
+) -> Res<()> {
+    let state = match context.read(h).runtime_metadata {
+        Some(_value1) => _value1,
+        None => return Err(Fault::new(Reason::UserPanic, h.text("Missing metadata transformer"))),
+    };
+    let own = alloc(
+        h,
+        transformers::LegacyDecoratorsFrame {
+            action: transformers::LegacyDecoratorAction::Metadata,
+            saved_parent: state.read(h).parent,
+            saved_scope: state.read(h).lexical_scope,
+            alias: None,
+            modifiers: None,
+            metadata_injected: false,
+        },
+    );
+    put!(h, frame, legacy_frame, Some(own));
+    if ((ast::subtree_facts(h, node)? & ast::subtree_bit(h, ast::SubtreeFlag::ContainsDecorators)?) == 0i64) {
+        put!(h, own, action, transformers::LegacyDecoratorAction::Identity);
+        return Ok(());
+    };
+    if (node.read(h).kind == ast::Kind::SourceFile) {
+        put!(h, state, parent, None);
+        put!(h, state, lexical_scope, Some(node));
+    };
+    if (((node.read(h).kind == ast::Kind::ClassDeclaration) || (node.read(h).kind == ast::Kind::ClassExpression))
+        || (node.read(h).kind == ast::Kind::ObjectLiteralExpression))
+    {
+        put!(h, state, parent, Some(node));
+    };
+    if (((node.read(h).kind == ast::Kind::ModuleBlock) || (node.read(h).kind == ast::Kind::Block))
+        || (node.read(h).kind == ast::Kind::CaseBlock))
+    {
+        put!(h, state, lexical_scope, Some(node));
+    };
+    put!(h, frame, children, transformers::es_visit_each_child_slots(h, node)?);
+    Ok(())
 }
 
 // Called between child occurrences. Native visits modifiers, injects metadata,
 // then visits the remaining class/member children. This keeps temporary/helper
 // allocation in the same order without a second traversal of annotations.
-pub fn runtime_type_metadata_resume(h: &Heap, mut context: Id<transformers::ESEmitContext>, mut frame: Id<transformers::ESChildFrame>) -> Res<()> {
-let mut own = frame.read(h).legacy_frame;
-if ((((own).is_none() || ((own).unwrap().read(h).action != transformers::LegacyDecoratorAction::Metadata)) || (own).unwrap().read(h).metadata_injected) || (frame.read(h).values.length(h) != 1i64)) {
-return Ok(());
-
-};
-put!(h, (own).unwrap(), metadata_injected, true);
-let mut node = match frame.read(h).slot.read(h).node { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Metadata occurrence missing"))) };
-let mut state = match context.read(h).runtime_metadata { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Metadata owner missing"))) };
-let mut is_class = ast::is_class_like(h, Some(node))?;
-let mut eligible = false;
-let mut container = (own).unwrap().read(h).saved_parent;
-if is_class {
-eligible = transformers::legacy_decorators_class_decorated(h, node)?;
-container = Some(node);
-} else {
-eligible = transformers::runtime_type_metadata_element_eligible(h, node, container)?;
-};
-if (((!eligible) || (!state.read(h).legacy)) || (container).is_none()) {
-return Ok(());
-
-};
-let mut metadata = transformers::runtime_type_metadata_old(h, context, state, node, (container).unwrap())?;
-if (metadata.length(h) == 0i64) {
-return Ok(());
-
-};
-let mut value = frame.read(h).values.item(h, 0i64);
-let mut list = value.read(h).list;
-let mut original: List<Id<ast::Node>> = if (list).is_none() {
-new_list::<Id<ast::Node>>(h)
-} else {
-(list).unwrap().read(h).nodes
-};
-let mut nodes = transformers::runtime_type_metadata_modifiers(h, original, metadata, is_class)?;
-put!(h, value, list, Some(alloc(h, ast::NodeList { start: if (list).is_none() {
-(-1i64)
-} else {
-(list).unwrap().read(h).start
-}, end: if (list).is_none() {
-(-1i64)
-} else {
-(list).unwrap().read(h).end
-}, nodes, missing: false })));
-put!(h, value, changed, true);
-Ok(())
+pub fn runtime_type_metadata_resume(
+    h: &Heap,
+    context: Id<transformers::ESEmitContext>,
+    frame: Id<transformers::ESChildFrame>,
+) -> Res<()> {
+    let own = frame.read(h).legacy_frame;
+    if ((((own).is_none() || ((own).unwrap().read(h).action != transformers::LegacyDecoratorAction::Metadata))
+        || (own).unwrap().read(h).metadata_injected)
+        || (frame.read(h).values.length(h) != 1i64))
+    {
+        return Ok(());
+    };
+    put!(h, (own).unwrap(), metadata_injected, true);
+    let node = match frame.read(h).slot.read(h).node {
+        Some(_value1) => _value1,
+        None => return Err(Fault::new(Reason::UserPanic, h.text("Metadata occurrence missing"))),
+    };
+    let state = match context.read(h).runtime_metadata {
+        Some(_value2) => _value2,
+        None => return Err(Fault::new(Reason::UserPanic, h.text("Metadata owner missing"))),
+    };
+    let is_class = ast::is_class_like(h, Some(node))?;
+    let mut eligible = false;
+    let mut container = (own).unwrap().read(h).saved_parent;
+    if is_class {
+        eligible = transformers::legacy_decorators_class_decorated(h, node)?;
+        container = Some(node);
+    } else {
+        eligible = transformers::runtime_type_metadata_element_eligible(h, node, container)?;
+    };
+    if (((!eligible) || (!state.read(h).legacy)) || (container).is_none()) {
+        return Ok(());
+    };
+    let metadata = transformers::runtime_type_metadata_old(h, context, state, node, (container).unwrap())?;
+    if (metadata.length(h) == 0i64) {
+        return Ok(());
+    };
+    let value = frame.read(h).values.item(h, 0i64);
+    let list = value.read(h).list;
+    let original: List<Id<ast::Node>> = if (list).is_none() {
+        new_list::<Id<ast::Node>>(h)
+    } else {
+        (list).unwrap().read(h).nodes
+    };
+    let nodes = transformers::runtime_type_metadata_modifiers(h, original, metadata, is_class)?;
+    put!(
+        h,
+        value,
+        list,
+        Some(alloc(
+            h,
+            ast::NodeList {
+                start: if (list).is_none() {
+                    (-1i64)
+                } else {
+                    (list).unwrap().read(h).start
+                },
+                end: if (list).is_none() {
+                    (-1i64)
+                } else {
+                    (list).unwrap().read(h).end
+                },
+                nodes,
+                missing: false
+            }
+        ))
+    );
+    put!(h, value, changed, true);
+    Ok(())
 }
 
-pub fn runtime_type_metadata_element_eligible(h: &Heap, mut node: Id<ast::Node>, mut parent: Option<Id<ast::Node>>) -> Res<bool> {
-if ((parent).is_none() || (!ast::is_class_like(h, Some((parent).unwrap()))?)) {
-return Ok(false);
-
-};
-let mut eligible = match node.read(h).kind {
-_case1 if (_case1 == ast::Kind::PropertyDeclaration) || (_case1 == ast::Kind::GetAccessor) => transformers::legacy_decorators_has(h, node)?,
-_case1 if (_case1 == ast::Kind::MethodDeclaration) || (_case1 == ast::Kind::SetAccessor) => (transformers::legacy_decorators_has(h, node)? || (transformers::legacy_decorators_parameter_arrays(h, Some(node))?.length(h) != 0i64)),
-_case1 => false,
-};
-Ok((eligible && transformers::legacy_decorators_element_metadata(h, node, (parent).unwrap())?))
+pub fn runtime_type_metadata_element_eligible(
+    h: &Heap,
+    node: Id<ast::Node>,
+    parent: Option<Id<ast::Node>>,
+) -> Res<bool> {
+    if ((parent).is_none() || (!ast::is_class_like(h, Some((parent).unwrap()))?)) {
+        return Ok(false);
+    };
+    let eligible = match node.read(h).kind {
+        _case1 if (_case1 == ast::Kind::PropertyDeclaration) || (_case1 == ast::Kind::GetAccessor) => {
+            transformers::legacy_decorators_has(h, node)?
+        }
+        _case1 if (_case1 == ast::Kind::MethodDeclaration) || (_case1 == ast::Kind::SetAccessor) => {
+            (transformers::legacy_decorators_has(h, node)?
+                || (transformers::legacy_decorators_parameter_arrays(h, Some(node))?.length(h) != 0i64))
+        }
+        _case1 => false,
+    };
+    Ok((eligible && transformers::legacy_decorators_element_metadata(h, node, (parent).unwrap())?))
 }
 
-pub fn runtime_type_metadata_modifiers(h: &Heap, mut original: List<Id<ast::Node>>, mut metadata: List<Id<ast::Node>>, mut is_class: bool) -> Res<List<Id<ast::Node>>> {
-let mut nodes: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-{
-let mut index = 0i64;
-while ((is_class && (index < 2i64)) && (index < original.length(h))) {
-{
-let mut modifier = original.item(h, index);
-if ((modifier.read(h).kind != ast::Kind::ExportKeyword) && (modifier.read(h).kind != ast::Kind::DefaultKeyword)) {
-break;
-
-};
-nodes.push(h, modifier);
-};
-index = (index + 1i64);
-}
-}
-let mut rest_start = nodes.length(h);
-for mut modifier in original.walk(h) {
-if (modifier.read(h).kind == ast::Kind::Decorator) {
-nodes.push(h, modifier);
-}
-}
-for mut decorator in metadata.walk(h) {
-nodes.push(h, decorator);
-}
-{
-let mut index = rest_start;
-while (index < original.length(h)) {
-{
-if (original.item(h, index).read(h).kind != ast::Kind::Decorator) {
-nodes.push(h, original.item(h, index));
-}
-};
-index = (index + 1i64);
-}
-}
-Ok(nodes)
-}
-
-pub fn runtime_type_metadata_should_type(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
-
-Ok(((((node.read(h).kind == ast::Kind::MethodDeclaration) || (node.read(h).kind == ast::Kind::GetAccessor)) || (node.read(h).kind == ast::Kind::SetAccessor)) || (node.read(h).kind == ast::Kind::PropertyDeclaration)))
-}
-
-pub fn runtime_type_metadata_should_parameters(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
-if ast::is_class_like(h, Some(node))? {
-return Ok((transformers::legacy_decorators_constructor(h, node)?).is_some());
-
-};
-Ok((((node.read(h).kind == ast::Kind::MethodDeclaration) || (node.read(h).kind == ast::Kind::GetAccessor)) || (node.read(h).kind == ast::Kind::SetAccessor)))
+pub fn runtime_type_metadata_modifiers(
+    h: &Heap,
+    original: List<Id<ast::Node>>,
+    metadata: List<Id<ast::Node>>,
+    is_class: bool,
+) -> Res<List<Id<ast::Node>>> {
+    let nodes: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+    {
+        let mut index = 0i64;
+        while ((is_class && (index < 2i64)) && (index < original.length(h))) {
+            {
+                let modifier = original.item(h, index);
+                if ((modifier.read(h).kind != ast::Kind::ExportKeyword)
+                    && (modifier.read(h).kind != ast::Kind::DefaultKeyword))
+                {
+                    break;
+                };
+                nodes.push(h, modifier);
+            };
+            index = (index + 1i64);
+        }
+    }
+    let rest_start = nodes.length(h);
+    for modifier in original.walk(h) {
+        if (modifier.read(h).kind == ast::Kind::Decorator) {
+            nodes.push(h, modifier);
+        }
+    }
+    for decorator in metadata.walk(h) {
+        nodes.push(h, decorator);
+    }
+    {
+        let mut index = rest_start;
+        while (index < original.length(h)) {
+            {
+                if (original.item(h, index).read(h).kind != ast::Kind::Decorator) {
+                    nodes.push(h, original.item(h, index));
+                }
+            };
+            index = (index + 1i64);
+        }
+    }
+    Ok(nodes)
 }
 
-pub fn runtime_type_metadata_old(h: &Heap, mut context: Id<transformers::ESEmitContext>, mut state: Id<transformers::RuntimeTypeMetadataState>, mut node: Id<ast::Node>, mut container: Id<ast::Node>) -> Res<List<Id<ast::Node>>> {
-let mut result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-let mut scope = transformers::runtime_type_serializer_context(h, state.read(h).lexical_scope, Some(container))?;
-if transformers::runtime_type_metadata_should_type(h, node)? {
-result.push(h, transformers::transformers_TypeScriptEraseContext_create(h, context.read(h).emit, ast::Kind::Decorator, pack(alloc(h, ast::WrappedExpression { expression: transformers::legacy_decorators_metadata(h, context, h.bytes(b"design:type"), transformers::runtime_type_serialize_type(h, state.read(h).serializer, scope, node, Some(container))?)? })))?);
-};
-if transformers::runtime_type_metadata_should_parameters(h, node)? {
-result.push(h, transformers::transformers_TypeScriptEraseContext_create(h, context.read(h).emit, ast::Kind::Decorator, pack(alloc(h, ast::WrappedExpression { expression: transformers::legacy_decorators_metadata(h, context, h.bytes(b"design:paramtypes"), transformers::runtime_type_serialize_parameters(h, state.read(h).serializer, scope, node, Some(container))?)? })))?);
-};
-if (node.read(h).kind == ast::Kind::MethodDeclaration) {
-result.push(h, transformers::transformers_TypeScriptEraseContext_create(h, context.read(h).emit, ast::Kind::Decorator, pack(alloc(h, ast::WrappedExpression { expression: transformers::legacy_decorators_metadata(h, context, h.bytes(b"design:returntype"), transformers::runtime_type_serialize_return(h, state.read(h).serializer, scope, node)?)? })))?);
-};
-Ok(result)
+pub fn runtime_type_metadata_should_type(h: &Heap, node: Id<ast::Node>) -> Res<bool> {
+    Ok(
+        ((((node.read(h).kind == ast::Kind::MethodDeclaration) || (node.read(h).kind == ast::Kind::GetAccessor))
+            || (node.read(h).kind == ast::Kind::SetAccessor))
+            || (node.read(h).kind == ast::Kind::PropertyDeclaration)),
+    )
+}
+
+pub fn runtime_type_metadata_should_parameters(h: &Heap, node: Id<ast::Node>) -> Res<bool> {
+    if ast::is_class_like(h, Some(node))? {
+        return Ok((transformers::legacy_decorators_constructor(h, node)?).is_some());
+    };
+    Ok(
+        (((node.read(h).kind == ast::Kind::MethodDeclaration) || (node.read(h).kind == ast::Kind::GetAccessor))
+            || (node.read(h).kind == ast::Kind::SetAccessor)),
+    )
+}
+
+pub fn runtime_type_metadata_old(
+    h: &Heap,
+    context: Id<transformers::ESEmitContext>,
+    state: Id<transformers::RuntimeTypeMetadataState>,
+    node: Id<ast::Node>,
+    container: Id<ast::Node>,
+) -> Res<List<Id<ast::Node>>> {
+    let result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+    let scope = transformers::runtime_type_serializer_context(h, state.read(h).lexical_scope, Some(container))?;
+    if transformers::runtime_type_metadata_should_type(h, node)? {
+        result.push(
+            h,
+            transformers::transformers_TypeScriptEraseContext_create(
+                h,
+                context.read(h).emit,
+                ast::Kind::Decorator,
+                pack(alloc(
+                    h,
+                    ast::WrappedExpression {
+                        expression: transformers::legacy_decorators_metadata(
+                            h,
+                            context,
+                            h.bytes(b"design:type"),
+                            transformers::runtime_type_serialize_type(
+                                h,
+                                state.read(h).serializer,
+                                scope,
+                                node,
+                                Some(container),
+                            )?,
+                        )?,
+                    },
+                )),
+            )?,
+        );
+    };
+    if transformers::runtime_type_metadata_should_parameters(h, node)? {
+        result.push(
+            h,
+            transformers::transformers_TypeScriptEraseContext_create(
+                h,
+                context.read(h).emit,
+                ast::Kind::Decorator,
+                pack(alloc(
+                    h,
+                    ast::WrappedExpression {
+                        expression: transformers::legacy_decorators_metadata(
+                            h,
+                            context,
+                            h.bytes(b"design:paramtypes"),
+                            transformers::runtime_type_serialize_parameters(
+                                h,
+                                state.read(h).serializer,
+                                scope,
+                                node,
+                                Some(container),
+                            )?,
+                        )?,
+                    },
+                )),
+            )?,
+        );
+    };
+    if (node.read(h).kind == ast::Kind::MethodDeclaration) {
+        result.push(
+            h,
+            transformers::transformers_TypeScriptEraseContext_create(
+                h,
+                context.read(h).emit,
+                ast::Kind::Decorator,
+                pack(alloc(
+                    h,
+                    ast::WrappedExpression {
+                        expression: transformers::legacy_decorators_metadata(
+                            h,
+                            context,
+                            h.bytes(b"design:returntype"),
+                            transformers::runtime_type_serialize_return(h, state.read(h).serializer, scope, node)?,
+                        )?,
+                    },
+                )),
+            )?,
+        );
+    };
+    Ok(result)
 }
 
 // The pinned USE_NEW_TYPE_METADATA_FORMAT is false. Retain its complete alternate
 // factory worker for parity; production always calls runtime_type_metadata_old.
-pub fn runtime_type_metadata_new(h: &Heap, mut context: Id<transformers::ESEmitContext>, mut state: Id<transformers::RuntimeTypeMetadataState>, mut node: Id<ast::Node>, mut container: Id<ast::Node>) -> Res<List<Id<ast::Node>>> {
-let mut properties: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-let mut scope = transformers::runtime_type_serializer_context(h, state.read(h).lexical_scope, Some(container))?;
-let mut keys: List<Bytes> = new_list::<Bytes>(h);
-let mut values: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-if transformers::runtime_type_metadata_should_type(h, node)? {
-keys.push(h, h.bytes(b"type"));
-values.push(h, transformers::runtime_type_serialize_type(h, state.read(h).serializer, scope, node, Some(container))?);
-};
-if transformers::runtime_type_metadata_should_parameters(h, node)? {
-keys.push(h, h.bytes(b"paramTypes"));
-values.push(h, transformers::runtime_type_serialize_parameters(h, state.read(h).serializer, scope, node, Some(container))?);
-};
-if (node.read(h).kind == ast::Kind::MethodDeclaration) {
-keys.push(h, h.bytes(b"returnType"));
-values.push(h, transformers::runtime_type_serialize_return(h, state.read(h).serializer, scope, node)?);
-};
-{
-let mut index = 0i64;
-while (index < keys.length(h)) {
-{
-let mut arrow = transformers::transformers_TypeScriptEraseContext_create(h, context.read(h).emit, ast::Kind::ArrowFunction, pack(alloc(h, ast::FunctionLike { modifiers: None, asterisk: None, name: None, postfix: None, type_parameters: None, parameters: Some(transformers::forawait_list(h, new_list::<Id<ast::Node>>(h))?), return_type: None, full_signature: None, arrow: Some(transformers::forawait_keyword(h, context, ast::Kind::EqualsGreaterThanToken)?), body: Some(values.item(h, index)) })))?;
-properties.push(h, transformers::transformers_TypeScriptEraseContext_create(h, context.read(h).emit, ast::Kind::PropertyAssignment, pack(alloc(h, ast::PropertyAssignment { modifiers: None, name: transformers::forawait_identifier(h, context, keys.item(h, index))?, postfix: None, type_: None, initializer: arrow })))?);
-};
-index = (index + 1i64);
+pub fn runtime_type_metadata_new(
+    h: &Heap,
+    context: Id<transformers::ESEmitContext>,
+    state: Id<transformers::RuntimeTypeMetadataState>,
+    node: Id<ast::Node>,
+    container: Id<ast::Node>,
+) -> Res<List<Id<ast::Node>>> {
+    let properties: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+    let scope = transformers::runtime_type_serializer_context(h, state.read(h).lexical_scope, Some(container))?;
+    let keys: List<Bytes> = new_list::<Bytes>(h);
+    let values: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+    if transformers::runtime_type_metadata_should_type(h, node)? {
+        keys.push(h, h.bytes(b"type"));
+        values.push(
+            h,
+            transformers::runtime_type_serialize_type(h, state.read(h).serializer, scope, node, Some(container))?,
+        );
+    };
+    if transformers::runtime_type_metadata_should_parameters(h, node)? {
+        keys.push(h, h.bytes(b"paramTypes"));
+        values.push(
+            h,
+            transformers::runtime_type_serialize_parameters(h, state.read(h).serializer, scope, node, Some(container))?,
+        );
+    };
+    if (node.read(h).kind == ast::Kind::MethodDeclaration) {
+        keys.push(h, h.bytes(b"returnType"));
+        values.push(
+            h,
+            transformers::runtime_type_serialize_return(h, state.read(h).serializer, scope, node)?,
+        );
+    };
+    {
+        let mut index = 0i64;
+        while (index < keys.length(h)) {
+            {
+                let arrow = transformers::transformers_TypeScriptEraseContext_create(
+                    h,
+                    context.read(h).emit,
+                    ast::Kind::ArrowFunction,
+                    pack(alloc(
+                        h,
+                        ast::FunctionLike {
+                            modifiers: None,
+                            asterisk: None,
+                            name: None,
+                            postfix: None,
+                            type_parameters: None,
+                            parameters: Some(transformers::forawait_list(h, new_list::<Id<ast::Node>>(h))?),
+                            return_type: None,
+                            full_signature: None,
+                            arrow: Some(transformers::forawait_keyword(
+                                h,
+                                context,
+                                ast::Kind::EqualsGreaterThanToken,
+                            )?),
+                            body: Some(values.item(h, index)),
+                        },
+                    )),
+                )?;
+                properties.push(
+                    h,
+                    transformers::transformers_TypeScriptEraseContext_create(
+                        h,
+                        context.read(h).emit,
+                        ast::Kind::PropertyAssignment,
+                        pack(alloc(
+                            h,
+                            ast::PropertyAssignment {
+                                modifiers: None,
+                                name: transformers::forawait_identifier(h, context, keys.item(h, index))?,
+                                postfix: None,
+                                type_: None,
+                                initializer: arrow,
+                            },
+                        )),
+                    )?,
+                );
+            };
+            index = (index + 1i64);
+        }
+    }
+    if (properties.length(h) == 0i64) {
+        return Ok(new_list::<Id<ast::Node>>(h));
+    };
+    let object = transformers::transformers_TypeScriptEraseContext_create(
+        h,
+        context.read(h).emit,
+        ast::Kind::ObjectLiteralExpression,
+        pack(alloc(
+            h,
+            ast::CollectionLiteral {
+                elements: Some(transformers::forawait_list(h, properties)?),
+                multiline: true,
+            },
+        )),
+    )?;
+    Ok(crate::list(
+        h,
+        vec![transformers::transformers_TypeScriptEraseContext_create(
+            h,
+            context.read(h).emit,
+            ast::Kind::Decorator,
+            pack(alloc(
+                h,
+                ast::WrappedExpression {
+                    expression: transformers::legacy_decorators_metadata(
+                        h,
+                        context,
+                        h.bytes(b"design:typeinfo"),
+                        object,
+                    )?,
+                },
+            )),
+        )?],
+    ))
 }
-}
-if (properties.length(h) == 0i64) {
-return Ok(new_list::<Id<ast::Node>>(h));
 
-};
-let mut object = transformers::transformers_TypeScriptEraseContext_create(h, context.read(h).emit, ast::Kind::ObjectLiteralExpression, pack(alloc(h, ast::CollectionLiteral { elements: Some(transformers::forawait_list(h, properties)?), multiline: true })))?;
-Ok(crate::list(h, vec![transformers::transformers_TypeScriptEraseContext_create(h, context.read(h).emit, ast::Kind::Decorator, pack(alloc(h, ast::WrappedExpression { expression: transformers::legacy_decorators_metadata(h, context, h.bytes(b"design:typeinfo"), object)? })))?]))
+pub fn runtime_type_metadata_finish(
+    h: &Heap,
+    context: Id<transformers::ESEmitContext>,
+    frame: Id<transformers::ESChildFrame>,
+) -> Res<Id<ast::Node>> {
+    let own = match frame.read(h).legacy_frame {
+        Some(_value1) => _value1,
+        None => return Err(Fault::new(Reason::UserPanic, h.text("Metadata frame missing"))),
+    };
+    let node = match frame.read(h).slot.read(h).node {
+        Some(_value2) => _value2,
+        None => return Err(Fault::new(Reason::UserPanic, h.text("Metadata node missing"))),
+    };
+    let state = match context.read(h).runtime_metadata {
+        Some(_value3) => _value3,
+        None => return Err(Fault::new(Reason::UserPanic, h.text("Metadata state missing"))),
+    };
+    let result = if (own.read(h).action == transformers::LegacyDecoratorAction::Identity) {
+        node
+    } else {
+        transformers::es_update_each_child(h, context.read(h).emit, node, frame.read(h).values)?
+    };
+    put!(h, state, parent, own.read(h).saved_parent);
+    put!(h, state, lexical_scope, own.read(h).saved_scope);
+    if ((node.read(h).kind == ast::Kind::SourceFile)
+        && (own.read(h).action != transformers::LegacyDecoratorAction::Identity))
+    {
+        printer::printer_EmitHelperContext_publish(h, context.read(h).emit.read(h).emit_helpers, result)?;
+    };
+    Ok(result)
 }
 
-pub fn runtime_type_metadata_finish(h: &Heap, mut context: Id<transformers::ESEmitContext>, mut frame: Id<transformers::ESChildFrame>) -> Res<Id<ast::Node>> {
-let mut own = match frame.read(h).legacy_frame { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Metadata frame missing"))) };
-let mut node = match frame.read(h).slot.read(h).node { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Metadata node missing"))) };
-let mut state = match context.read(h).runtime_metadata { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Metadata state missing"))) };
-let mut result = if (own.read(h).action == transformers::LegacyDecoratorAction::Identity) {
-node
-} else {
-transformers::es_update_each_child(h, context.read(h).emit, node, frame.read(h).values)?
-};
-put!(h, state, parent, own.read(h).saved_parent);
-put!(h, state, lexical_scope, own.read(h).saved_scope);
-if ((node.read(h).kind == ast::Kind::SourceFile) && (own.read(h).action != transformers::LegacyDecoratorAction::Identity)) {
-printer::printer_EmitHelperContext_publish(h, context.read(h).emit.read(h).emit_helpers, result)?;
-};
-Ok(result)
-}
-
-pub fn runtime_type_metadata_source(h: &Heap, mut input: Id<ast::Node>, mut emit: Id<transformers::TypeScriptEraseContext>, mut options: Id<options::CompilerOptions>, mut resolver: Option<Variant>) -> Res<Id<ast::Node>> {
-let mut context = transformers::es_emit_context(h, emit)?;
-put!(h, context, legacy_decorators, Some(transformers::legacy_decorators_state(h, input, options, None)?));
-put!(h, context, runtime_metadata, Some(alloc(h, transformers::RuntimeTypeMetadataState { serializer: transformers::runtime_type_serializer(h, context, resolver, options::emit_script_target(h, options)?, options::strict_option_value(h, options, options.read(h).strict_null_checks)?)?, parent: None, lexical_scope: None, legacy: (options.read(h).experimental_decorators == 2i64) })));
-transformers::typescript_parameter_prime_facts(h, input)?;
-Ok(transformers::es_transform_visit(h, context, input, transformers::ESTransformStage::DecoratorMetadata)?)
+pub fn runtime_type_metadata_source(
+    h: &Heap,
+    input: Id<ast::Node>,
+    emit: Id<transformers::TypeScriptEraseContext>,
+    options: Id<options::CompilerOptions>,
+    resolver: Option<Variant>,
+) -> Res<Id<ast::Node>> {
+    let context = transformers::es_emit_context(h, emit)?;
+    put!(
+        h,
+        context,
+        legacy_decorators,
+        Some(transformers::legacy_decorators_state(h, input, options, None)?)
+    );
+    put!(
+        h,
+        context,
+        runtime_metadata,
+        Some(alloc(
+            h,
+            transformers::RuntimeTypeMetadataState {
+                serializer: transformers::runtime_type_serializer(
+                    h,
+                    context,
+                    resolver,
+                    options::emit_script_target(h, options)?,
+                    options::strict_option_value(h, options, options.read(h).strict_null_checks)?
+                )?,
+                parent: None,
+                lexical_scope: None,
+                legacy: (options.read(h).experimental_decorators == 2i64)
+            }
+        ))
+    );
+    transformers::typescript_parameter_prime_facts(h, input)?;
+    transformers::es_transform_visit(h, context, input, transformers::ESTransformStage::DecoratorMetadata)
 }

@@ -212,6 +212,20 @@ class Port:
         self.examples[code] = self.examples.get(code, "")[:390] + where + " "
 
 
+def assigned(node):
+    """Only rebinding a local requires mut. Updating an object goes through the heap."""
+    if isinstance(node, (tuple, list)):
+        if isinstance(node, tuple) and node[0] == "assign" and node[2][0] == "id":
+            yield node[2][1]
+        for child in node:
+            yield from assigned(child)
+
+
+def success(value):
+    # The last operation already returns our result type.
+    return value[:-1] if value.endswith("?") else "Ok(" + value + ")"
+
+
 class Lower:
     def __init__(self, port, sig, specialization=""):
         self.port = port
@@ -221,6 +235,7 @@ class Lower:
         self.ns = sig.ns
         self.spec = specialization
         self.result = self.special(sig.result)
+        self.mutable = set(assigned(sig.fn.body))
         self.env = {n: Expr(self.special(t), rust(n)) for n, t, _ in sig.args}
         self.declared = self.env.copy()
         self.flow = {}
@@ -228,6 +243,9 @@ class Lower:
         self.control = []
         self.temp = 0
         self.location = sig.location + " " + sig.key
+
+    def binding(self, name):
+        return ("mut " if name in self.mutable else "") + rust(name)
 
     def fresh(self, stem):
         self.temp += 1
@@ -657,11 +675,11 @@ class Lower:
 
     def equality(self, a, b, equal):
         if a.ty == "null" and a.code != "None":
-            return self.after_null(a, self.equality(Expr("null","None"),b,equal))
+            return self.after_null(a, self.equality(Expr("null", "None"), b, equal))
         if b.ty == "null" and b.code != "None":
             tmp = self.fresh("test")
-            expression = self.after_null(b,self.equality(Expr(a.ty,tmp),Expr("null","None"),equal))
-            return Expr("bool",f"{{ let {tmp}: {self.rt(a.ty)} = {a.code}; {expression.code} }}")
+            expression = self.after_null(b, self.equality(Expr(a.ty, tmp), Expr("null", "None"), equal))
+            return Expr("bool", f"{{ let {tmp}: {self.rt(a.ty)} = {a.code}; {expression.code} }}")
         if a.ty == "null" or b.ty == "null":
             other = b if a.ty == "null" else a
             if other.ty == "null":
@@ -736,8 +754,18 @@ class Lower:
             a, b = self.cast(a, ty), self.cast(b, ty)
         if ty == "bigint":
             self.port.casts[self.ns, op] += 1
-            shifts = {"<<":"shl", ">>":"shr"}
-            ops = {"+":"add", "-":"sub", "*":"mul", "&":"and", "|":"or", "^":"xor", "%":"rem", "/":"div", **shifts}
+            shifts = {"<<": "shl", ">>": "shr"}
+            ops = {
+                "+": "add",
+                "-": "sub",
+                "*": "mul",
+                "&": "and",
+                "|": "or",
+                "^": "xor",
+                "%": "rem",
+                "/": "div",
+                **shifts,
+            }
             if op in ("<", ">", "<=", ">="):
                 return Expr("bool", f"({a.code}.compare(h, {b.code}) {op} 0)")
             if self.ns == "hash":
@@ -748,8 +776,8 @@ class Lower:
                     result = f"{x}.wrapping_{ops[op]}({y})"
                 else:
                     result = f"({x} {op} {y})"
-                return Expr(ty,f"Big({result} as i128)")
-            b = self.cast(b,ty)
+                return Expr(ty, f"Big({result} as i128)")
+            b = self.cast(b, ty)
             return Expr(ty, f"{a.code}.big_{ops[op]}(h, {b.code})")
         if op in ("<<", ">>"):
             direction = "shl" if op == "<<" else "shr"
@@ -811,7 +839,8 @@ class Lower:
             result = "never"
         code = "if " + condition + " " + braced(self.cast(positive, result).code)
         if negative:
-            code += " else " + braced(self.cast(negative, result).code)
+            other = self.cast(negative, result).code
+            code += " else " + (other if other.startswith("if ") else braced(other))
         if init:
             code = "{ " + init + code + " }"
         return Expr(result, code)
@@ -913,7 +942,7 @@ class Lower:
         return write(self.cast(val, target.ty).code)
 
     def returning(self, value):
-        return "return Ok(" + ("Jump::Return(" + value + ")" if self.control else value) + ")"
+        return "return " + ("Ok(Jump::Return(" + value + "))" if self.control else success(value))
 
     def jump(self, kind):
         if self.step is None:
@@ -1018,7 +1047,7 @@ class Lower:
                 if ("->" not in value.ty and (ty or value.code == "None"))
                 else ""
             )
-            return f"{init}let mut {key}{annotation} = {value.code};"
+            return f"{init}let {self.binding(name)}{annotation} = {value.code};"
         if mode == "eval":
             x = args[0]
             code = self.make(x, "void")
@@ -1055,7 +1084,7 @@ class Lower:
                 self.env[name] = self.declared[name] = Expr(ty, rust(name))
                 self.flow.pop(repr(("id", name)), None)
                 self.step = ""
-                result = f"for mut {rust(name)} in {iterator} " + braced(self.value(body, "void"))
+                result = f"for {self.binding(name)} in {iterator} " + braced(self.value(body, "void"))
             else:
                 init, test, step, body = args
                 start = self.statement(init) if init else ""
@@ -1294,7 +1323,7 @@ class Lower:
                 return native(result, name, "string")
             if name == "code_points":
                 return native("int[]", name)
-        if t == "bigint" and name in ("max","min","abs"):
+        if t == "bigint" and name in ("max", "min", "abs"):
             return native(t, "big_" + name, t)
         if t in ("bigint", "int", "float"):
             if name in (
@@ -1351,12 +1380,12 @@ class Lower:
         sig = self.sig
         names = ["h: &Heap"]
         for key, ty, _ in sig.args:
-            names.append(f"mut {rust(key)}: {self.rt(self.special(ty))}")
+            names.append(f"{self.binding(key)}: {self.rt(self.special(ty))}")
         stem = fn_name(sig) if not self.spec else self.port.generics[sig.key, self.spec][1]
         decl = "pub fn " + stem + "(" + ", ".join(names) + ") -> Res<" + self.rt(self.result) + ">"
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
         body = "\n".join(lines)
-        tail = "Ok(" + val.code + ")" if val.ty != "never" else val.code
+        tail = success(val.code) if val.ty != "never" else val.code
         return f"{decl} {{\n{body}\n{tail}\n}}\n"
 
 
@@ -1380,9 +1409,11 @@ def translate():
             generated = len(p.generics)
     print(f"{len(p.functions)} / {len(work)} definitions, {len(p.stores)} collection types")
     print(f"{sum(p.unhandled.values())} problems in {len(p.unhandled)} groups")
-    (ROOT / "target/arithmetic.txt").write_text("\n".join(f"{ns} {op} {v}" for (ns,op),v in sorted(p.casts.items())))
     out = ROOT / "target"
     out.mkdir(exist_ok=True)
+    (out / "arithmetic.txt").write_text(
+        "\n".join(f"{ns} {op} {v}" for (ns, op), v in sorted(p.casts.items()))
+    )
     (out / "issues.txt").write_text(
         "".join(f"{n:6} {k} :: {p.examples[k]}\n" for k, n in p.unhandled.most_common())
     )

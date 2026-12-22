@@ -5,150 +5,181 @@ use crate::*;
 // Work can queue more work before it finishes. No global loader/active index is
 // used; each Program construction owns this group until every worker settles.
 pub fn compiler_LoaderWork_run(h: &Heap, self_: Variant) -> Res<i64> {
-match self_.tag {
-<api_cache::SyntheticProgramWork as Stored>::TAG => api_cache::api_cache_SyntheticProgramWork_compiler_LoaderWork_run(h, unpack(self_)),
-<compiler::ParallelParseWork as Stored>::TAG => compiler::compiler_ParallelParseWork_compiler_LoaderWork_run(h, unpack(self_)),
-<compiler::ParallelReferenceWork as Stored>::TAG => compiler::compiler_ParallelReferenceWork_compiler_LoaderWork_run(h, unpack(self_)),
-_ => unreachable!("invalid receiver for compiler.LoaderWork.run"),
-}
+    match self_.tag {
+        <api_cache::SyntheticProgramWork as Stored>::TAG => {
+            api_cache::api_cache_SyntheticProgramWork_compiler_LoaderWork_run(h, unpack(self_))
+        }
+        <compiler::ParallelParseWork as Stored>::TAG => {
+            compiler::compiler_ParallelParseWork_compiler_LoaderWork_run(h, unpack(self_))
+        }
+        <compiler::ParallelReferenceWork as Stored>::TAG => {
+            compiler::compiler_ParallelReferenceWork_compiler_LoaderWork_run(h, unpack(self_))
+        }
+        _ => unreachable!("invalid receiver for compiler.LoaderWork.run"),
+    }
 }
 #[derive(Clone, Copy)]
 pub struct LoaderWorkGroup {
-pub single_threaded: bool,
-pub done: bool,
-pub queued: List<Variant>,
-pub pending: List<Job<i64>>,
+    pub single_threaded: bool,
+    pub done: bool,
+    pub queued: List<Variant>,
+    pub pending: List<Job<i64>>,
 }
-pub fn loader_workgroup(h: &Heap, mut single_threaded: bool) -> Res<Id<compiler::LoaderWorkGroup>> {
-
-Ok(alloc(h, compiler::LoaderWorkGroup { single_threaded, done: false, queued: new_list::<Variant>(h), pending: new_list::<Job<i64>>(h) }))
-}
-
-pub fn loader_workgroup_queue(h: &Heap, mut group: Id<compiler::LoaderWorkGroup>, mut work: Variant) -> Res<Option<Job<i64>>> {
-if group.read(h).done {
-return Err(Fault::new(Reason::UserPanic, h.text("Queue called after RunAndWait returned")));
-
-};
-if group.read(h).single_threaded {
-group.read(h).queued.push(h, work);
-return Ok(None);
-
-};
-let mut task = spawn(h, None, move |h| -> Res<i64> { Ok({
-compiler::compiler_LoaderWork_run(h, work)?
-}) });
-group.read(h).pending.push(h, task);
-Ok(Some(task))
+pub fn loader_workgroup(h: &Heap, single_threaded: bool) -> Res<Id<compiler::LoaderWorkGroup>> {
+    Ok(alloc(
+        h,
+        compiler::LoaderWorkGroup {
+            single_threaded,
+            done: false,
+            queued: new_list::<Variant>(h),
+            pending: new_list::<Job<i64>>(h),
+        },
+    ))
 }
 
-pub fn cancel_loader_work(h: &Heap, mut group: Id<compiler::LoaderWorkGroup>) -> Res<()> {
-// Transport cancellation/unwinding cannot close a resolver factory
-// while its workers remain live. Drain even work queued by workers.
-let mut next = 0i64;
-while (next < group.read(h).pending.length(h)) {
-{
-let mut end = group.read(h).pending.length(h);
-let mut batch = group.read(h).pending.slice(h, next, end);
-next = end;
-for mut task in batch.walk(h) {
-if (!task.is_settled(h)) {
-task.cancel(h);
-}
-}
-settle_all(h, batch).wait(h)?;
-};
-
-}
-Ok(())
+pub fn loader_workgroup_queue(h: &Heap, group: Id<compiler::LoaderWorkGroup>, work: Variant) -> Res<Option<Job<i64>>> {
+    if group.read(h).done {
+        return Err(Fault::new(
+            Reason::UserPanic,
+            h.text("Queue called after RunAndWait returned"),
+        ));
+    };
+    if group.read(h).single_threaded {
+        group.read(h).queued.push(h, work);
+        return Ok(None);
+    };
+    let task = spawn(h, None, move |h| -> Res<i64> {
+        Ok({ compiler::compiler_LoaderWork_run(h, work)? })
+    });
+    group.read(h).pending.push(h, task);
+    Ok(Some(task))
 }
 
-pub fn loader_workgroup_run(h: &Heap, mut group: Id<compiler::LoaderWorkGroup>) -> Res<()> {
-let mut completed = false;
-Ok({
-let _scope6 = (|| -> Res<Jump<(), ()>> {
-if group.read(h).single_threaded {
-while (group.read(h).queued.length(h) != 0i64) {
-{
-let mut work = match group.read(h).queued.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Work queue disappeared"))) };
-compiler::compiler_LoaderWork_run(h, work)?;
-};
-
+pub fn cancel_loader_work(h: &Heap, group: Id<compiler::LoaderWorkGroup>) -> Res<()> {
+    // Transport cancellation/unwinding cannot close a resolver factory
+    // while its workers remain live. Drain even work queued by workers.
+    let mut next = 0i64;
+    while (next < group.read(h).pending.length(h)) {
+        {
+            let end = group.read(h).pending.length(h);
+            let batch = group.read(h).pending.slice(h, next, end);
+            next = end;
+            for task in batch.walk(h) {
+                if (!task.is_settled(h)) {
+                    task.cancel(h);
+                }
+            }
+            settle_all(h, batch).wait(h)?;
+        };
+    }
+    Ok(())
 }
-completed = true;
-return Ok(Jump::Return(()));
 
-};
-let mut first = 0i64;
-let mut argument: Option<Fault> = None;
-let mut parse: Option<Fault> = None;
-let mut next = 0i64;
-while (next < group.read(h).pending.length(h)) {
-{
-let mut task = group.read(h).pending.item(h, next);
-next = (next + 1i64);
-{
-let _scope3 = (|| -> Res<Jump<(), ()>> {
-Ok(Jump::Next({ task.wait(h)?; }))
-})();
-match _scope3 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
-Ok(Jump::Break) => break,
-Ok(Jump::Continue) => continue,
-Err(error) => match error {
-_case2 if _case2.reason == Reason::InvalidArgument => {
-if (first == 0i64) {
-first = 1i64;
-argument = Some(error);
-};
-{ 0i64; }
-},
-_case2 if _case2.reason == Reason::ParseError => {
-if (first == 0i64) {
-first = 2i64;
-parse = Some(error);
-};
-{ 0i64; }
-},
-_ => return Err(error),
-},
-}
-};
-};
-
-}
-completed = true;
-if (first == 1i64) {
-return Err(match argument { Some(_value4) => _value4, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing workgroup error"))) });
-
-};
-Ok(Jump::Next(if (first == 2i64) {
-return Err(match parse { Some(_value5) => _value5, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing workgroup parse error"))) });
-
-}))
-})();
-{
-if (!completed) {
-compiler::cancel_loader_work(h, group)?;
-};
-put!(h, group, done, true);
-};
-match _scope6 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(e) => return Err(e),
-}
-})
+pub fn loader_workgroup_run(h: &Heap, group: Id<compiler::LoaderWorkGroup>) -> Res<()> {
+    let mut completed = false;
+    Ok({
+        let _scope6 = (|| -> Res<Jump<(), ()>> {
+            if group.read(h).single_threaded {
+                while (group.read(h).queued.length(h) != 0i64) {
+                    {
+                        let work = match group.read(h).queued.pop(h) {
+                            Some(_value1) => _value1,
+                            None => return Err(Fault::new(Reason::UserPanic, h.text("Work queue disappeared"))),
+                        };
+                        compiler::compiler_LoaderWork_run(h, work)?;
+                    };
+                }
+                completed = true;
+                return Ok(Jump::Return(()));
+            };
+            let mut first = 0i64;
+            let mut argument: Option<Fault> = None;
+            let mut parse: Option<Fault> = None;
+            let mut next = 0i64;
+            while (next < group.read(h).pending.length(h)) {
+                {
+                    let task = group.read(h).pending.item(h, next);
+                    next = (next + 1i64);
+                    {
+                        let _scope3 = (|| -> Res<Jump<(), ()>> {
+                            Ok(Jump::Next({
+                                task.wait(h)?;
+                            }))
+                        })();
+                        match _scope3 {
+                            Ok(Jump::Next(v)) => v,
+                            Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+                            Ok(Jump::Break) => break,
+                            Ok(Jump::Continue) => continue,
+                            Err(error) => match error {
+                                _case2 if _case2.reason == Reason::InvalidArgument => {
+                                    if (first == 0i64) {
+                                        first = 1i64;
+                                        argument = Some(error);
+                                    };
+                                    {
+                                        0i64;
+                                    }
+                                }
+                                _case2 if _case2.reason == Reason::ParseError => {
+                                    if (first == 0i64) {
+                                        first = 2i64;
+                                        parse = Some(error);
+                                    };
+                                    {
+                                        0i64;
+                                    }
+                                }
+                                _ => return Err(error),
+                            },
+                        }
+                    };
+                };
+            }
+            completed = true;
+            if (first == 1i64) {
+                return Err(match argument {
+                    Some(_value4) => _value4,
+                    None => return Err(Fault::new(Reason::UserPanic, h.text("Missing workgroup error"))),
+                });
+            };
+            Ok(Jump::Next(if (first == 2i64) {
+                return Err(match parse {
+                    Some(_value5) => _value5,
+                    None => return Err(Fault::new(Reason::UserPanic, h.text("Missing workgroup parse error"))),
+                });
+            }))
+        })();
+        {
+            if (!completed) {
+                compiler::cancel_loader_work(h, group)?;
+            };
+            put!(h, group, done, true);
+        };
+        match _scope6 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(e) => return Err(e),
+        }
+    })
 }
 
 // Program.SingleThreaded: an explicit ProgramConfig value wins, otherwise the
 // compiler option supplies the default. Unknown at both levels means parallel.
-pub fn program_files_single_threaded(h: &Heap, mut options: Id<compiler::ProgramConfig>) -> Res<bool> {
-let mut value = options.read(h).single_threaded;
-if (value == 0i64) {
-value = options.read(h).config.read(h).parsed_config.read(h).compiler_options.read(h).single_threaded;
-};
-Ok((value == 2i64))
+pub fn program_files_single_threaded(h: &Heap, options: Id<compiler::ProgramConfig>) -> Res<bool> {
+    let mut value = options.read(h).single_threaded;
+    if (value == 0i64) {
+        value = options
+            .read(h)
+            .config
+            .read(h)
+            .parsed_config
+            .read(h)
+            .compiler_options
+            .read(h)
+            .single_threaded;
+    };
+    Ok((value == 2i64))
 }

@@ -1,109 +1,256 @@
 // Ported from ns_ata/installer.baml
 use crate::*;
 
-pub fn filter_typings(h: &Heap, mut owner: Id<ata::Installer>, mut logger: Option<Variant>, mut names: List<Bytes>) -> Res<List<Bytes>> {
-let mut result: List<Bytes> = new_list::<Bytes>(h);
-for mut name in names.walk(h) {
-let mut key = crate::display(h, module::mangle_scoped_package_name(h, name)?);
-if owner.read(h).missing.has(h, key) {
-ata::log(h, logger, h.text("ATA:: '").plus(h, crate::display(h, name)).plus(h, h.text("':: '")).plus(h, key).plus(h, h.text("' is in missingTypingsSet - skipping...")))?;
-continue;
-
-};
-let mut validation = ata::validate_package_name(h, name, true)?;
-if (validation.read(h).result != 0i64) {
-owner.read(h).missing.insert(h, key, true);
-ata::log(h, logger, h.text("ATA:: ").plus(h, ata::validation_failure(h, name, validation)?))?;
-continue;
-
-};
-let mut available = owner.read(h).registry.lookup(h, key).flatten();
-if (!owner.read(h).registry.has(h, key)) {
-ata::log(h, logger, h.text("ATA:: '").plus(h, crate::display(h, name)).plus(h, h.text("':: Entry for package '")).plus(h, key).plus(h, h.text("' does not exist in local types registry - skipping...")))?;
-continue;
-
-};
-let mut cached = owner.read(h).cached.lookup(h, key);
-if ((cached).is_some() && ata::up_to_date(h, (cached).unwrap(), available)?) {
-ata::log(h, logger, h.text("ATA:: '").plus(h, crate::display(h, name)).plus(h, h.text("':: '")).plus(h, key).plus(h, h.text("' already has an up-to-date typing - skipping...")))?;
-continue;
-
-};
-result.push(h, key.to_utf8(h));
-}
-Ok(result)
-}
-
-pub fn is_known_name(h: &Heap, mut owner: Id<ata::Installer>, mut name: Bytes, mut filesystem: Id<api_requestfs::FileSystem>, mut logger: Option<Variant>) -> Res<bool> {
-if (ata::validate_package_name(h, name, true)?.read(h).result != 0i64) {
-return Ok(false);
-
-};
-ata::initialize(h, owner, filesystem, alloc(h, ata::Cancellation { canceled: false }), logger)?;
-Ok(owner.read(h).registry.has(h, crate::display(h, name)))
-}
-
-pub fn install_typings(h: &Heap, mut owner: Id<ata::Installer>, mut request_id: i64, mut names: List<Bytes>, mut cancellation: Id<ata::Cancellation>, mut logger: Option<Variant>) -> Res<List<Bytes>> {
-let mut scoped: List<Bytes> = new_list::<Bytes>(h);
-for mut name in names.walk(h) {
-scoped.push(h, h.bytes(b"@types/").concat(h, name).concat(h, h.bytes(b"@latest")));
-}
-ata::log(h, logger, h.text("ATA:: #").plus(h, crate::display(h, request_id)).plus(h, h.text(" with cwd: ")).plus(h, crate::display(h, owner.read(h).location)).plus(h, h.text(" arguments: ")).plus(h, ata::format_names(h, scoped)?))?;
-let mut success = ata::install_packages(h, owner, scoped, cancellation, logger)?;
-ata::log(h, logger, h.text("TI:: npm install #").plus(h, crate::display(h, request_id)).plus(h, h.text(" completed")))?;
-if (!success) {
-ata::log(h, logger, h.text("ATA:: install request failed, marking packages as missing to prevent repeated requests: ").plus(h, ata::format_names(h, names)?))?;
-for mut name in names.walk(h) {
-owner.read(h).missing.insert(h, crate::display(h, name), true);
-}
-return Err(Fault::new(Reason::InvalidArgument, h.text("npm install failed")));
-
-};
-ata::log(h, logger, h.text("ATA:: Installed typings ").plus(h, ata::format_names(h, scoped)?))?;
-let mut resolver = ata::typing_resolver(h, owner)?;
-let mut installed: List<Bytes> = new_list::<Bytes>(h);
-for mut name in names.walk(h) {
-let mut file = ata::typing_file(h, owner, pack(resolver), name)?;
-let mut key = crate::display(h, name);
-if (file.length(h) == 0i64) {
-owner.read(h).missing.insert(h, key, true);
-ata::log(h, logger, h.text("ATA:: Failed to find typing file for package '").plus(h, key).plus(h, h.text("'")))?;
-continue;
-
-};
-if (!owner.read(h).registry.has(h, key)) {
-return Err(Fault::new(Reason::UserPanic, h.text("Filtered typing not present in registry")));
-
-};
-let mut available = match owner.read(h).registry.lookup(h, key).flatten() { Some(_value1) => _value1, None => new_map::<Text, Bytes>(h) };
-let mut version = semver::must_parse_version(h, match available.lookup(h, h.text("ts7.1")) { Some(_value3) => _value3, None => match available.lookup(h, h.text("latest")) { Some(_value2) => _value2, None => h.bytes(b"") } })?;
-owner.read(h).cached.insert(h, key, alloc(h, ata::CachedTyping { location: file, version: Some(version) }));
-installed.push(h, file);
-}
-ata::log(h, logger, h.text("ATA:: Installed typing files ").plus(h, ata::format_names(h, installed)?))?;
-Ok(installed)
+pub fn filter_typings(
+    h: &Heap,
+    owner: Id<ata::Installer>,
+    logger: Option<Variant>,
+    names: List<Bytes>,
+) -> Res<List<Bytes>> {
+    let result: List<Bytes> = new_list::<Bytes>(h);
+    for name in names.walk(h) {
+        let key = crate::display(h, module::mangle_scoped_package_name(h, name)?);
+        if owner.read(h).missing.has(h, key) {
+            ata::log(
+                h,
+                logger,
+                h.text("ATA:: '")
+                    .plus(h, crate::display(h, name))
+                    .plus(h, h.text("':: '"))
+                    .plus(h, key)
+                    .plus(h, h.text("' is in missingTypingsSet - skipping...")),
+            )?;
+            continue;
+        };
+        let validation = ata::validate_package_name(h, name, true)?;
+        if (validation.read(h).result != 0i64) {
+            owner.read(h).missing.insert(h, key, true);
+            ata::log(
+                h,
+                logger,
+                h.text("ATA:: ").plus(h, ata::validation_failure(h, name, validation)?),
+            )?;
+            continue;
+        };
+        let available = owner.read(h).registry.lookup(h, key).flatten();
+        if (!owner.read(h).registry.has(h, key)) {
+            ata::log(
+                h,
+                logger,
+                h.text("ATA:: '")
+                    .plus(h, crate::display(h, name))
+                    .plus(h, h.text("':: Entry for package '"))
+                    .plus(h, key)
+                    .plus(h, h.text("' does not exist in local types registry - skipping...")),
+            )?;
+            continue;
+        };
+        let cached = owner.read(h).cached.lookup(h, key);
+        if ((cached).is_some() && ata::up_to_date(h, (cached).unwrap(), available)?) {
+            ata::log(
+                h,
+                logger,
+                h.text("ATA:: '")
+                    .plus(h, crate::display(h, name))
+                    .plus(h, h.text("':: '"))
+                    .plus(h, key)
+                    .plus(h, h.text("' already has an up-to-date typing - skipping...")),
+            )?;
+            continue;
+        };
+        result.push(h, key.to_utf8(h));
+    }
+    Ok(result)
 }
 
-pub fn install(h: &Heap, mut owner: Id<ata::Installer>, mut request: Id<ata::InstallRequest>, mut cancellation: Id<ata::Cancellation>) -> Res<Id<ata::InstallResult>> {
-ata::initialize(h, owner, request.read(h).filesystem, cancellation, request.read(h).logger)?;
-let mut found = ata::discover(h, request.read(h).filesystem, request.read(h).logger, request.read(h).info, request.read(h).files, request.read(h).root, owner.read(h).cached, owner.read(h).registry)?;
-put!(h, owner, runs, ((owner.read(h).runs + 1i64) & 0xFFFFFFFFi64));
-let mut request_id = owner.read(h).runs;
-if (request_id >= 0x80000000i64) {
-request_id = (request_id - 0x100000000i64);
-};
-let mut files = found.read(h).cached;
-if (found.read(h).names.length(h) != 0i64) {
-let mut filtered = ata::filter_typings(h, owner, request.read(h).logger, found.read(h).names)?;
-if (filtered.length(h) != 0i64) {
-files = files.concat(h, ata::install_typings(h, owner, request_id, filtered, cancellation, request.read(h).logger)?);
-} else {
-ata::log(h, request.read(h).logger, h.text("ATA:: All typings are known to be missing or invalid - no need to install more typings"))?;
+pub fn is_known_name(
+    h: &Heap,
+    owner: Id<ata::Installer>,
+    name: Bytes,
+    filesystem: Id<api_requestfs::FileSystem>,
+    logger: Option<Variant>,
+) -> Res<bool> {
+    if (ata::validate_package_name(h, name, true)?.read(h).result != 0i64) {
+        return Ok(false);
+    };
+    ata::initialize(
+        h,
+        owner,
+        filesystem,
+        alloc(h, ata::Cancellation { canceled: false }),
+        logger,
+    )?;
+    Ok(owner.read(h).registry.has(h, crate::display(h, name)))
 }
-} else {
-ata::log(h, request.read(h).logger, h.text("ATA:: No new typings were requested as a result of typings discovery"))?;
-};
-let mut result = alloc(h, ata::InstallResult { files: ata::sort_paths(h, files)?, watch: ata::sort_paths(h, found.read(h).watch)? });
-ata::log(h, request.read(h).logger, h.text("ATA:: Got install request for: ").plus(h, request.read(h).project))?;
-Ok(result)
+
+pub fn install_typings(
+    h: &Heap,
+    owner: Id<ata::Installer>,
+    request_id: i64,
+    names: List<Bytes>,
+    cancellation: Id<ata::Cancellation>,
+    logger: Option<Variant>,
+) -> Res<List<Bytes>> {
+    let scoped: List<Bytes> = new_list::<Bytes>(h);
+    for name in names.walk(h) {
+        scoped.push(h, h.bytes(b"@types/").concat(h, name).concat(h, h.bytes(b"@latest")));
+    }
+    ata::log(
+        h,
+        logger,
+        h.text("ATA:: #")
+            .plus(h, crate::display(h, request_id))
+            .plus(h, h.text(" with cwd: "))
+            .plus(h, crate::display(h, owner.read(h).location))
+            .plus(h, h.text(" arguments: "))
+            .plus(h, ata::format_names(h, scoped)?),
+    )?;
+    let success = ata::install_packages(h, owner, scoped, cancellation, logger)?;
+    ata::log(
+        h,
+        logger,
+        h.text("TI:: npm install #")
+            .plus(h, crate::display(h, request_id))
+            .plus(h, h.text(" completed")),
+    )?;
+    if (!success) {
+        ata::log(
+            h,
+            logger,
+            h.text("ATA:: install request failed, marking packages as missing to prevent repeated requests: ")
+                .plus(h, ata::format_names(h, names)?),
+        )?;
+        for name in names.walk(h) {
+            owner.read(h).missing.insert(h, crate::display(h, name), true);
+        }
+        return Err(Fault::new(Reason::InvalidArgument, h.text("npm install failed")));
+    };
+    ata::log(
+        h,
+        logger,
+        h.text("ATA:: Installed typings ")
+            .plus(h, ata::format_names(h, scoped)?),
+    )?;
+    let resolver = ata::typing_resolver(h, owner)?;
+    let installed: List<Bytes> = new_list::<Bytes>(h);
+    for name in names.walk(h) {
+        let file = ata::typing_file(h, owner, pack(resolver), name)?;
+        let key = crate::display(h, name);
+        if (file.length(h) == 0i64) {
+            owner.read(h).missing.insert(h, key, true);
+            ata::log(
+                h,
+                logger,
+                h.text("ATA:: Failed to find typing file for package '")
+                    .plus(h, key)
+                    .plus(h, h.text("'")),
+            )?;
+            continue;
+        };
+        if (!owner.read(h).registry.has(h, key)) {
+            return Err(Fault::new(
+                Reason::UserPanic,
+                h.text("Filtered typing not present in registry"),
+            ));
+        };
+        let available = match owner.read(h).registry.lookup(h, key).flatten() {
+            Some(_value1) => _value1,
+            None => new_map::<Text, Bytes>(h),
+        };
+        let version = semver::must_parse_version(
+            h,
+            match available.lookup(h, h.text("ts7.1")) {
+                Some(_value3) => _value3,
+                None => match available.lookup(h, h.text("latest")) {
+                    Some(_value2) => _value2,
+                    None => h.bytes(b""),
+                },
+            },
+        )?;
+        owner.read(h).cached.insert(
+            h,
+            key,
+            alloc(
+                h,
+                ata::CachedTyping {
+                    location: file,
+                    version: Some(version),
+                },
+            ),
+        );
+        installed.push(h, file);
+    }
+    ata::log(
+        h,
+        logger,
+        h.text("ATA:: Installed typing files ")
+            .plus(h, ata::format_names(h, installed)?),
+    )?;
+    Ok(installed)
+}
+
+pub fn install(
+    h: &Heap,
+    owner: Id<ata::Installer>,
+    request: Id<ata::InstallRequest>,
+    cancellation: Id<ata::Cancellation>,
+) -> Res<Id<ata::InstallResult>> {
+    ata::initialize(
+        h,
+        owner,
+        request.read(h).filesystem,
+        cancellation,
+        request.read(h).logger,
+    )?;
+    let found = ata::discover(
+        h,
+        request.read(h).filesystem,
+        request.read(h).logger,
+        request.read(h).info,
+        request.read(h).files,
+        request.read(h).root,
+        owner.read(h).cached,
+        owner.read(h).registry,
+    )?;
+    put!(h, owner, runs, ((owner.read(h).runs + 1i64) & 0xFFFFFFFFi64));
+    let mut request_id = owner.read(h).runs;
+    if (request_id >= 0x80000000i64) {
+        request_id = (request_id - 0x100000000i64);
+    };
+    let mut files = found.read(h).cached;
+    if (found.read(h).names.length(h) != 0i64) {
+        let filtered = ata::filter_typings(h, owner, request.read(h).logger, found.read(h).names)?;
+        if (filtered.length(h) != 0i64) {
+            files = files.concat(
+                h,
+                ata::install_typings(h, owner, request_id, filtered, cancellation, request.read(h).logger)?,
+            );
+        } else {
+            ata::log(
+                h,
+                request.read(h).logger,
+                h.text("ATA:: All typings are known to be missing or invalid - no need to install more typings"),
+            )?;
+        }
+    } else {
+        ata::log(
+            h,
+            request.read(h).logger,
+            h.text("ATA:: No new typings were requested as a result of typings discovery"),
+        )?;
+    };
+    let result = alloc(
+        h,
+        ata::InstallResult {
+            files: ata::sort_paths(h, files)?,
+            watch: ata::sort_paths(h, found.read(h).watch)?,
+        },
+    );
+    ata::log(
+        h,
+        request.read(h).logger,
+        h.text("ATA:: Got install request for: ")
+            .plus(h, request.read(h).project),
+    )?;
+    Ok(result)
 }

@@ -5,71 +5,93 @@ use crate::*;
 // serialized loop. The queue owns the reference already retained by enqueue.
 #[derive(Clone, Copy)]
 pub struct ServerAdoptionQueue {
-pub jobs: List<Id<auto_import::AdoptionJob>>,
-pub closed: bool,
-pub transport: Option<Variant>,
+    pub jobs: List<Id<auto_import::AdoptionJob>>,
+    pub closed: bool,
+    pub transport: Option<Variant>,
 }
-pub fn adoption_queue(h: &Heap, mut transport: Option<Variant>) -> Res<Id<lsp_server::ServerAdoptionQueue>> {
-
-Ok(alloc(h, lsp_server::ServerAdoptionQueue { jobs: new_list::<Id<auto_import::AdoptionJob>>(h), closed: false, transport }))
-}
-
-pub fn lsp_server_ServerAdoptionQueue_auto_import_AdoptionQueue_enqueue(h: &Heap, mut self_: Id<lsp_server::ServerAdoptionQueue>, mut job: Id<auto_import::AdoptionJob>) -> Res<()> {
-if self_.read(h).closed {
-auto_import::auto_import_AdoptionJob_cancel(h, job)?;
-return Ok(());
-
-};
-self_.read(h).jobs.push(h, job);
-let mut transport = self_.read(h).transport;
-Ok(if (transport).is_some() {
-watch_host::checked(h, watch_host::watch_host_IOFacts_call(h, (transport).unwrap(), watch_host::request(h, h.text("lsp_wake"), h.bytes(b""), h.text(""), 0i64, Big(0i128))?)?)?;
-})
+pub fn adoption_queue(h: &Heap, transport: Option<Variant>) -> Res<Id<lsp_server::ServerAdoptionQueue>> {
+    Ok(alloc(
+        h,
+        lsp_server::ServerAdoptionQueue {
+            jobs: new_list::<Id<auto_import::AdoptionJob>>(h),
+            closed: false,
+            transport,
+        },
+    ))
 }
 
-pub fn close_adoption_queue(h: &Heap, mut queue: Id<lsp_server::ServerAdoptionQueue>) -> Res<()> {
-put!(h, queue, closed, true);
-let mut jobs = queue.read(h).jobs;
-put!(h, queue, jobs, new_list::<Id<auto_import::AdoptionJob>>(h));
-for mut job in jobs.walk(h) {
-auto_import::auto_import_AdoptionJob_cancel(h, job)?;
+pub fn lsp_server_ServerAdoptionQueue_auto_import_AdoptionQueue_enqueue(
+    h: &Heap,
+    self_: Id<lsp_server::ServerAdoptionQueue>,
+    job: Id<auto_import::AdoptionJob>,
+) -> Res<()> {
+    if self_.read(h).closed {
+        auto_import::auto_import_AdoptionJob_cancel(h, job)?;
+        return Ok(());
+    };
+    self_.read(h).jobs.push(h, job);
+    let transport = self_.read(h).transport;
+    Ok(if (transport).is_some() {
+        watch_host::checked(
+            h,
+            watch_host::watch_host_IOFacts_call(
+                h,
+                (transport).unwrap(),
+                watch_host::request(h, h.text("lsp_wake"), h.bytes(b""), h.text(""), 0i64, Big(0i128))?,
+            )?,
+        )?;
+    })
 }
-Ok(())
+
+pub fn close_adoption_queue(h: &Heap, queue: Id<lsp_server::ServerAdoptionQueue>) -> Res<()> {
+    put!(h, queue, closed, true);
+    let jobs = queue.read(h).jobs;
+    put!(h, queue, jobs, new_list::<Id<auto_import::AdoptionJob>>(h));
+    for job in jobs.walk(h) {
+        auto_import::auto_import_AdoptionJob_cancel(h, job)?;
+    }
+    Ok(())
 }
 
-pub fn pump_adoption_queue(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<()> {
-let mut queue = server.read(h).adoption_queue;
-if (server.read(h).shutdown || server.read(h).stopped) {
-lsp_server::close_adoption_queue(h, queue)?;
-return Ok(());
-
-};
-// handle() clears active_id after response admission and lsp_end. Native
-// adoption may precede the independent writer's physical flush. A request
-// never adopts its own candidate synchronously.
-if (server.read(h).active_id).is_some() {
-return Err(Fault::new(Reason::UserPanic, h.text("Snapshot adoption ran before the request response completed")));
-
-};
-while ((!queue.read(h).closed) && (queue.read(h).jobs.length(h) != 0i64)) {
-{
-let mut facts = server.read(h).transport;
-match facts {
-_case1 if is::<Id<lsp_protocol::EnvelopeFacts>>(_case1) => {
-if (!lsp_protocol::envelope_background_allowed(h, server, unpack::<Id<lsp_protocol::EnvelopeFacts>>(facts).read(h).mailbox)?) {
-return Ok(());
-
-}
-},
-_case1 => {
-
-},
-};
-let mut job = queue.read(h).jobs.item(h, 0i64);
-put!(h, queue, jobs, queue.read(h).jobs.slice(h, 1i64, queue.read(h).jobs.length(h)));
-auto_import::auto_import_AdoptionJob_run(h, job)?;
-};
-
-}
-Ok(())
+pub fn pump_adoption_queue(h: &Heap, server: Id<lsp_server::Server>) -> Res<()> {
+    let queue = server.read(h).adoption_queue;
+    if (server.read(h).shutdown || server.read(h).stopped) {
+        lsp_server::close_adoption_queue(h, queue)?;
+        return Ok(());
+    };
+    // handle() clears active_id after response admission and lsp_end. Native
+    // adoption may precede the independent writer's physical flush. A request
+    // never adopts its own candidate synchronously.
+    if (server.read(h).active_id).is_some() {
+        return Err(Fault::new(
+            Reason::UserPanic,
+            h.text("Snapshot adoption ran before the request response completed"),
+        ));
+    };
+    while ((!queue.read(h).closed) && (queue.read(h).jobs.length(h) != 0i64)) {
+        {
+            let facts = server.read(h).transport;
+            match facts {
+                _case1 if is::<Id<lsp_protocol::EnvelopeFacts>>(_case1) => {
+                    if (!lsp_protocol::envelope_background_allowed(
+                        h,
+                        server,
+                        unpack::<Id<lsp_protocol::EnvelopeFacts>>(facts).read(h).mailbox,
+                    )?) {
+                        return Ok(());
+                    }
+                }
+                _case1 => {}
+            };
+            let job = queue.read(h).jobs.item(h, 0i64);
+            put!(
+                h,
+                queue,
+                jobs,
+                queue.read(h).jobs.slice(h, 1i64, queue.read(h).jobs.length(h))
+            );
+            auto_import::auto_import_AdoptionJob_run(h, job)?;
+        };
+    }
+    Ok(())
 }

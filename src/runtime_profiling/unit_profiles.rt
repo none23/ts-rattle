@@ -1,174 +1,324 @@
 // Ported from ns_runtime_profiling/profiles.baml
 use crate::*;
 
-pub fn start_cpu_profile(h: &Heap, mut profiler: Id<runtime_profiling::CPUProfiler>, mut directory: Bytes) -> Res<Option<Bytes>> {
-// Native holds CPUProfiler.mu through state checks, host IO and publication.
-let mut limit = profiler.read(h).admission;
-let mut result = alloc(h, runtime_profiling::ProfilePathResult { path: h.bytes(b""), error: None });
-let mut started = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
-// Profiling has no Native context check once its mutex is acquired.
-{
-let _scope1 = (|| -> Res<Jump<(), ()>> {
-Ok(Jump::Next(()))
-})();
-{
-put!(h, result, error, runtime_profiling::start_cpu_profile_locked(h, profiler, directory)?);
-};
-match _scope1 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(e) => return Err(e),
-}
-}
-}) });
-started.wait(h)?;
-Ok(result.read(h).error)
-}
-
-pub fn start_cpu_profile_locked(h: &Heap, mut profiler: Id<runtime_profiling::CPUProfiler>, mut directory: Bytes) -> Res<Option<Bytes>> {
-if (profiler.read(h).session).is_some() {
-return Ok(Some(h.bytes(b"CPU profiling already in progress")));
-
-};
-let mut error = runtime_profiling::runtime_profiling_ProfileHost_mkdir_all(h, profiler.read(h).host, directory)?;
-if (error).is_some() {
-return Ok(Some(h.bytes(b"failed to create profile directory: ").concat(h, (error).unwrap())));
-
-};
-let mut path = runtime_profiling::named_profile(h, runtime_profiling::runtime_profiling_ProfileHost_clock(h, profiler.read(h).host)?, directory, h.bytes(b"cpuprofile"), true)?;
-let mut opened = runtime_profiling::runtime_profiling_ProfileHost_create(h, profiler.read(h).host, path)?;
-error = opened.read(h).error;
-if (error).is_some() {
-return Ok(Some(h.bytes(b"failed to create CPU profile file: ").concat(h, (error).unwrap())));
-
-};
-let mut file = match opened.read(h).file { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Profile create returned no file and no error"))) };
-error = runtime_profiling::runtime_profiling_ProfileHost_start_cpu(h, profiler.read(h).host, file)?;
-if (error).is_some() {
-runtime_profiling::runtime_profiling_ProfileHost_close(h, profiler.read(h).host, file)?;
-runtime_profiling::runtime_profiling_ProfileHost_remove(h, profiler.read(h).host, path)?;
-return Ok(Some(h.bytes(b"failed to start CPU profile: ").concat(h, (error).unwrap())));
-
-};
-put!(h, profiler, session, Some(alloc(h, runtime_profiling::ProfileSession { cpu: file, memory_path: h.bytes(b""), host: profiler.read(h).host })));
-Ok(None)
+pub fn start_cpu_profile(
+    h: &Heap,
+    profiler: Id<runtime_profiling::CPUProfiler>,
+    directory: Bytes,
+) -> Res<Option<Bytes>> {
+    // Native holds CPUProfiler.mu through state checks, host IO and publication.
+    let limit = profiler.read(h).admission;
+    let result = alloc(
+        h,
+        runtime_profiling::ProfilePathResult {
+            path: h.bytes(b""),
+            error: None,
+        },
+    );
+    let started = spawn(h, Some(limit), move |h| -> Res<()> {
+        Ok({
+            // Profiling has no Native context check once its mutex is acquired.
+            {
+                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
+                {
+                    put!(
+                        h,
+                        result,
+                        error,
+                        runtime_profiling::start_cpu_profile_locked(h, profiler, directory)?
+                    );
+                };
+                match _scope1 {
+                    Ok(Jump::Next(v)) => v,
+                    Ok(Jump::Return(v)) => return Ok(v),
+                    Ok(Jump::Break) => unreachable!(),
+                    Ok(Jump::Continue) => unreachable!(),
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+    });
+    started.wait(h)?;
+    Ok(result.read(h).error)
 }
 
-pub fn stop_cpu_profile(h: &Heap, mut profiler: Id<runtime_profiling::CPUProfiler>) -> Res<Id<runtime_profiling::ProfilePathResult>> {
-let mut limit = profiler.read(h).admission;
-let mut result = alloc(h, runtime_profiling::ProfilePathResult { path: h.bytes(b""), error: None });
-let mut stopped = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
-{
-let _scope1 = (|| -> Res<Jump<(), ()>> {
-Ok(Jump::Next(()))
-})();
-{
-let mut completed = runtime_profiling::stop_cpu_profile_locked(h, profiler)?;
-put!(h, result, path, completed.read(h).path);
-put!(h, result, error, completed.read(h).error);
-};
-match _scope1 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(e) => return Err(e),
-}
-}
-}) });
-stopped.wait(h)?;
-Ok(result)
-}
-
-pub fn stop_cpu_profile_locked(h: &Heap, mut profiler: Id<runtime_profiling::CPUProfiler>) -> Res<Id<runtime_profiling::ProfilePathResult>> {
-let mut session = profiler.read(h).session;
-if (session).is_none() {
-return Ok(alloc(h, runtime_profiling::ProfilePathResult { path: h.bytes(b""), error: Some(h.bytes(b"CPU profiling not in progress")) }));
-
-};
-runtime_profiling::stop_profile_session(h, (session).unwrap())?;
-put!(h, profiler, session, None);
-Ok(alloc(h, runtime_profiling::ProfilePathResult { path: (session).unwrap().read(h).cpu.read(h).path, error: None }))
-}
-
-pub fn stop_profile_session(h: &Heap, mut session: Id<runtime_profiling::ProfileSession>) -> Res<()> {
-runtime_profiling::runtime_profiling_ProfileHost_stop_cpu(h, session.read(h).host, session.read(h).cpu)?;
-runtime_profiling::runtime_profiling_ProfileHost_close(h, session.read(h).host, session.read(h).cpu)?;
-Ok(())
-}
-
-pub fn save_heap_profile(h: &Heap, mut host: Variant, mut directory: Bytes) -> Res<Id<runtime_profiling::ProfilePathResult>> {
-let mut error = runtime_profiling::runtime_profiling_ProfileHost_mkdir_all(h, host, directory)?;
-if (error).is_some() {
-return Ok(alloc(h, runtime_profiling::ProfilePathResult { path: h.bytes(b""), error: Some(h.bytes(b"failed to create profile directory: ").concat(h, (error).unwrap())) }));
-
-};
-let mut path = runtime_profiling::named_profile(h, runtime_profiling::runtime_profiling_ProfileHost_clock(h, host)?, directory, h.bytes(b"heapprofile"), true)?;
-let mut opened = runtime_profiling::runtime_profiling_ProfileHost_create(h, host, path)?;
-error = opened.read(h).error;
-if (error).is_some() {
-return Ok(alloc(h, runtime_profiling::ProfilePathResult { path: h.bytes(b""), error: Some(h.bytes(b"failed to create heap profile file: ").concat(h, (error).unwrap())) }));
-
-};
-let mut file = match opened.read(h).file { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Heap profile create returned no file"))) };
-Ok({
-let _scope2 = (|| -> Res<Jump<Id<runtime_profiling::ProfilePathResult>, Id<runtime_profiling::ProfilePathResult>>> {
-error = runtime_profiling::runtime_profiling_ProfileHost_write_heap(h, host, file, true)?;
-if (error).is_some() {
-runtime_profiling::runtime_profiling_ProfileHost_remove(h, host, path)?;
-return Ok(Jump::Return(alloc(h, runtime_profiling::ProfilePathResult { path: h.bytes(b""), error: Some(h.bytes(b"failed to write heap profile: ").concat(h, (error).unwrap())) })));
-
-};
-Ok(Jump::Next(alloc(h, runtime_profiling::ProfilePathResult { path, error: None })))
-})();
-{
-runtime_profiling::runtime_profiling_ProfileHost_close(h, host, file)?;
-};
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(e) => return Err(e),
-}
-})
+pub fn start_cpu_profile_locked(
+    h: &Heap,
+    profiler: Id<runtime_profiling::CPUProfiler>,
+    directory: Bytes,
+) -> Res<Option<Bytes>> {
+    if (profiler.read(h).session).is_some() {
+        return Ok(Some(h.bytes(b"CPU profiling already in progress")));
+    };
+    let mut error = runtime_profiling::runtime_profiling_ProfileHost_mkdir_all(h, profiler.read(h).host, directory)?;
+    if (error).is_some() {
+        return Ok(Some(
+            h.bytes(b"failed to create profile directory: ")
+                .concat(h, (error).unwrap()),
+        ));
+    };
+    let path = runtime_profiling::named_profile(
+        h,
+        runtime_profiling::runtime_profiling_ProfileHost_clock(h, profiler.read(h).host)?,
+        directory,
+        h.bytes(b"cpuprofile"),
+        true,
+    )?;
+    let opened = runtime_profiling::runtime_profiling_ProfileHost_create(h, profiler.read(h).host, path)?;
+    error = opened.read(h).error;
+    if (error).is_some() {
+        return Ok(Some(
+            h.bytes(b"failed to create CPU profile file: ")
+                .concat(h, (error).unwrap()),
+        ));
+    };
+    let file = match opened.read(h).file {
+        Some(_value1) => _value1,
+        None => {
+            return Err(Fault::new(
+                Reason::UserPanic,
+                h.text("Profile create returned no file and no error"),
+            ));
+        }
+    };
+    error = runtime_profiling::runtime_profiling_ProfileHost_start_cpu(h, profiler.read(h).host, file)?;
+    if (error).is_some() {
+        runtime_profiling::runtime_profiling_ProfileHost_close(h, profiler.read(h).host, file)?;
+        runtime_profiling::runtime_profiling_ProfileHost_remove(h, profiler.read(h).host, path)?;
+        return Ok(Some(
+            h.bytes(b"failed to start CPU profile: ").concat(h, (error).unwrap()),
+        ));
+    };
+    put!(
+        h,
+        profiler,
+        session,
+        Some(alloc(
+            h,
+            runtime_profiling::ProfileSession {
+                cpu: file,
+                memory_path: h.bytes(b""),
+                host: profiler.read(h).host
+            }
+        ))
+    );
+    Ok(None)
 }
 
-pub fn save_alloc_profile(h: &Heap, mut host: Variant, mut directory: Bytes) -> Res<Id<runtime_profiling::ProfilePathResult>> {
-let mut error = runtime_profiling::runtime_profiling_ProfileHost_mkdir_all(h, host, directory)?;
-if (error).is_some() {
-return Ok(alloc(h, runtime_profiling::ProfilePathResult { path: h.bytes(b""), error: Some(h.bytes(b"failed to create profile directory: ").concat(h, (error).unwrap())) }));
-
-};
-let mut path = runtime_profiling::named_profile(h, runtime_profiling::runtime_profiling_ProfileHost_clock(h, host)?, directory, h.bytes(b"allocprofile"), true)?;
-let mut opened = runtime_profiling::runtime_profiling_ProfileHost_create(h, host, path)?;
-error = opened.read(h).error;
-if (error).is_some() {
-return Ok(alloc(h, runtime_profiling::ProfilePathResult { path: h.bytes(b""), error: Some(h.bytes(b"failed to create alloc profile file: ").concat(h, (error).unwrap())) }));
-
-};
-let mut file = match opened.read(h).file { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Allocation profile create returned no file"))) };
-Ok({
-let _scope2 = (|| -> Res<Jump<Id<runtime_profiling::ProfilePathResult>, Id<runtime_profiling::ProfilePathResult>>> {
-error = runtime_profiling::runtime_profiling_ProfileHost_write_allocations(h, host, file)?;
-if (error).is_some() {
-runtime_profiling::runtime_profiling_ProfileHost_remove(h, host, path)?;
-return Ok(Jump::Return(alloc(h, runtime_profiling::ProfilePathResult { path: h.bytes(b""), error: Some(h.bytes(b"failed to write alloc profile: ").concat(h, (error).unwrap())) })));
-
-};
-Ok(Jump::Next(alloc(h, runtime_profiling::ProfilePathResult { path, error: None })))
-})();
-{
-runtime_profiling::runtime_profiling_ProfileHost_close(h, host, file)?;
-};
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(e) => return Err(e),
+pub fn stop_cpu_profile(
+    h: &Heap,
+    profiler: Id<runtime_profiling::CPUProfiler>,
+) -> Res<Id<runtime_profiling::ProfilePathResult>> {
+    let limit = profiler.read(h).admission;
+    let result = alloc(
+        h,
+        runtime_profiling::ProfilePathResult {
+            path: h.bytes(b""),
+            error: None,
+        },
+    );
+    let stopped = spawn(h, Some(limit), move |h| -> Res<()> {
+        Ok({
+            {
+                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
+                {
+                    let completed = runtime_profiling::stop_cpu_profile_locked(h, profiler)?;
+                    put!(h, result, path, completed.read(h).path);
+                    put!(h, result, error, completed.read(h).error);
+                };
+                match _scope1 {
+                    Ok(Jump::Next(v)) => v,
+                    Ok(Jump::Return(v)) => return Ok(v),
+                    Ok(Jump::Break) => unreachable!(),
+                    Ok(Jump::Continue) => unreachable!(),
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+    });
+    stopped.wait(h)?;
+    Ok(result)
 }
-})
+
+pub fn stop_cpu_profile_locked(
+    h: &Heap,
+    profiler: Id<runtime_profiling::CPUProfiler>,
+) -> Res<Id<runtime_profiling::ProfilePathResult>> {
+    let session = profiler.read(h).session;
+    if (session).is_none() {
+        return Ok(alloc(
+            h,
+            runtime_profiling::ProfilePathResult {
+                path: h.bytes(b""),
+                error: Some(h.bytes(b"CPU profiling not in progress")),
+            },
+        ));
+    };
+    runtime_profiling::stop_profile_session(h, (session).unwrap())?;
+    put!(h, profiler, session, None);
+    Ok(alloc(
+        h,
+        runtime_profiling::ProfilePathResult {
+            path: (session).unwrap().read(h).cpu.read(h).path,
+            error: None,
+        },
+    ))
+}
+
+pub fn stop_profile_session(h: &Heap, session: Id<runtime_profiling::ProfileSession>) -> Res<()> {
+    runtime_profiling::runtime_profiling_ProfileHost_stop_cpu(h, session.read(h).host, session.read(h).cpu)?;
+    runtime_profiling::runtime_profiling_ProfileHost_close(h, session.read(h).host, session.read(h).cpu)?;
+    Ok(())
+}
+
+pub fn save_heap_profile(h: &Heap, host: Variant, directory: Bytes) -> Res<Id<runtime_profiling::ProfilePathResult>> {
+    let mut error = runtime_profiling::runtime_profiling_ProfileHost_mkdir_all(h, host, directory)?;
+    if (error).is_some() {
+        return Ok(alloc(
+            h,
+            runtime_profiling::ProfilePathResult {
+                path: h.bytes(b""),
+                error: Some(
+                    h.bytes(b"failed to create profile directory: ")
+                        .concat(h, (error).unwrap()),
+                ),
+            },
+        ));
+    };
+    let path = runtime_profiling::named_profile(
+        h,
+        runtime_profiling::runtime_profiling_ProfileHost_clock(h, host)?,
+        directory,
+        h.bytes(b"heapprofile"),
+        true,
+    )?;
+    let opened = runtime_profiling::runtime_profiling_ProfileHost_create(h, host, path)?;
+    error = opened.read(h).error;
+    if (error).is_some() {
+        return Ok(alloc(
+            h,
+            runtime_profiling::ProfilePathResult {
+                path: h.bytes(b""),
+                error: Some(
+                    h.bytes(b"failed to create heap profile file: ")
+                        .concat(h, (error).unwrap()),
+                ),
+            },
+        ));
+    };
+    let file = match opened.read(h).file {
+        Some(_value1) => _value1,
+        None => {
+            return Err(Fault::new(
+                Reason::UserPanic,
+                h.text("Heap profile create returned no file"),
+            ));
+        }
+    };
+    Ok({
+        let _scope2 =
+            (|| -> Res<Jump<Id<runtime_profiling::ProfilePathResult>, Id<runtime_profiling::ProfilePathResult>>> {
+                error = runtime_profiling::runtime_profiling_ProfileHost_write_heap(h, host, file, true)?;
+                if (error).is_some() {
+                    runtime_profiling::runtime_profiling_ProfileHost_remove(h, host, path)?;
+                    return Ok(Jump::Return(alloc(
+                        h,
+                        runtime_profiling::ProfilePathResult {
+                            path: h.bytes(b""),
+                            error: Some(h.bytes(b"failed to write heap profile: ").concat(h, (error).unwrap())),
+                        },
+                    )));
+                };
+                Ok(Jump::Next(alloc(
+                    h,
+                    runtime_profiling::ProfilePathResult { path, error: None },
+                )))
+            })();
+        {
+            runtime_profiling::runtime_profiling_ProfileHost_close(h, host, file)?;
+        };
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(e) => return Err(e),
+        }
+    })
+}
+
+pub fn save_alloc_profile(h: &Heap, host: Variant, directory: Bytes) -> Res<Id<runtime_profiling::ProfilePathResult>> {
+    let mut error = runtime_profiling::runtime_profiling_ProfileHost_mkdir_all(h, host, directory)?;
+    if (error).is_some() {
+        return Ok(alloc(
+            h,
+            runtime_profiling::ProfilePathResult {
+                path: h.bytes(b""),
+                error: Some(
+                    h.bytes(b"failed to create profile directory: ")
+                        .concat(h, (error).unwrap()),
+                ),
+            },
+        ));
+    };
+    let path = runtime_profiling::named_profile(
+        h,
+        runtime_profiling::runtime_profiling_ProfileHost_clock(h, host)?,
+        directory,
+        h.bytes(b"allocprofile"),
+        true,
+    )?;
+    let opened = runtime_profiling::runtime_profiling_ProfileHost_create(h, host, path)?;
+    error = opened.read(h).error;
+    if (error).is_some() {
+        return Ok(alloc(
+            h,
+            runtime_profiling::ProfilePathResult {
+                path: h.bytes(b""),
+                error: Some(
+                    h.bytes(b"failed to create alloc profile file: ")
+                        .concat(h, (error).unwrap()),
+                ),
+            },
+        ));
+    };
+    let file = match opened.read(h).file {
+        Some(_value1) => _value1,
+        None => {
+            return Err(Fault::new(
+                Reason::UserPanic,
+                h.text("Allocation profile create returned no file"),
+            ));
+        }
+    };
+    Ok({
+        let _scope2 =
+            (|| -> Res<Jump<Id<runtime_profiling::ProfilePathResult>, Id<runtime_profiling::ProfilePathResult>>> {
+                error = runtime_profiling::runtime_profiling_ProfileHost_write_allocations(h, host, file)?;
+                if (error).is_some() {
+                    runtime_profiling::runtime_profiling_ProfileHost_remove(h, host, path)?;
+                    return Ok(Jump::Return(alloc(
+                        h,
+                        runtime_profiling::ProfilePathResult {
+                            path: h.bytes(b""),
+                            error: Some(h.bytes(b"failed to write alloc profile: ").concat(h, (error).unwrap())),
+                        },
+                    )));
+                };
+                Ok(Jump::Next(alloc(
+                    h,
+                    runtime_profiling::ProfilePathResult { path, error: None },
+                )))
+            })();
+        {
+            runtime_profiling::runtime_profiling_ProfileHost_close(h, host, file)?;
+        };
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(e) => return Err(e),
+        }
+    })
 }

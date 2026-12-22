@@ -4,356 +4,679 @@ use crate::*;
 // Pinned codeactions_importfixes.go, including UMD/JSX and type-only promotion.
 #[derive(Clone, Copy)]
 pub struct CodeActionImportInfo {
-pub fix: Id<lsp_services::ImportFix>,
-pub symbol_name: Bytes,
-pub error_identifier: Bytes,
-pub jsx_namespace: bool,
+    pub fix: Id<lsp_services::ImportFix>,
+    pub symbol_name: Bytes,
+    pub error_identifier: Bytes,
+    pub jsx_namespace: bool,
 }
 #[derive(Clone, Copy)]
 pub struct CodeActionSymbolName {
-pub name: Bytes,
-pub type_only: bool,
+    pub name: Bytes,
+    pub type_only: bool,
 }
-pub fn code_action_import_token(h: &Heap, mut context: Id<lsp_services::CodeActionContext>) -> Res<Id<ast::Node>> {
-
-Ok(ast_navigation::get_token_at_position(h, context.read(h).file, context.read(h).span.read(h).start, api::location_source_cache(h, context.read(h).owner, context.read(h).file)?.read(h).navigation)?)
-}
-
-pub fn code_action_jsx_tag(h: &Heap, mut node: Id<ast::Node>) -> Res<Option<Id<ast::Node>>> {
-let mut data = node.read(h).data;
-Ok(match data {
-_case1 if is::<Id<ast::JsxOpening>>(_case1) => Some(unpack::<Id<ast::JsxOpening>>(data).read(h).tag),
-_case1 if is::<Id<ast::JsxClosing>>(_case1) => Some(unpack::<Id<ast::JsxClosing>>(data).read(h).tag),
-_case1 => None,
-})
+pub fn code_action_import_token(h: &Heap, context: Id<lsp_services::CodeActionContext>) -> Res<Id<ast::Node>> {
+    ast_navigation::get_token_at_position(
+        h,
+        context.read(h).file,
+        context.read(h).span.read(h).start,
+        api::location_source_cache(h, context.read(h).owner, context.read(h).file)?
+            .read(h)
+            .navigation,
+    )
 }
 
-pub fn code_action_umd_symbol(h: &Heap, mut symbol: Option<Id<ast::Symbol>>) -> Res<bool> {
-if (symbol).is_none() {
-return Ok(false);
-
-};
-let mut declarations = match (symbol).unwrap().read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) };
-Ok(((declarations.length(h) != 0i64) && (declarations.item(h, 0i64).read(h).kind == ast::Kind::NamespaceExportDeclaration)))
+pub fn code_action_jsx_tag(h: &Heap, node: Id<ast::Node>) -> Res<Option<Id<ast::Node>>> {
+    let data = node.read(h).data;
+    Ok(match data {
+        _case1 if is::<Id<ast::JsxOpening>>(_case1) => Some(unpack::<Id<ast::JsxOpening>>(data).read(h).tag),
+        _case1 if is::<Id<ast::JsxClosing>>(_case1) => Some(unpack::<Id<ast::JsxClosing>>(data).read(h).tag),
+        _case1 => None,
+    })
 }
 
-pub fn code_action_get_umd_symbol(h: &Heap, mut token: Id<ast::Node>, mut checker: Id<checker::Checker>) -> Res<Option<Id<ast::Symbol>>> {
-let mut symbol: Option<Id<ast::Symbol>> = None;
-if (token.read(h).kind == ast::Kind::Identifier) {
-symbol = Some(checker::resolved_symbol(h, checker, token)?);
-};
-if lsp_services::code_action_umd_symbol(h, symbol)? {
-return Ok(symbol);
-
-};
-let mut parent = token.read(h).parent;
-if ((parent).is_some() && ((ast::is_jsx_opening_like(h, Some((parent).unwrap()))? && ast::same_node(h, lsp_services::code_action_jsx_tag(h, (parent).unwrap())?, Some(token))?) || ((parent).unwrap().read(h).kind == ast::Kind::JsxOpeningFragment))) {
-let mut location = if ast::is_jsx_opening_like(h, Some((parent).unwrap()))? {
-token
-} else {
-(parent).unwrap()
-};
-let mut namespace = checker::checker_jsx_namespace(h, checker, Some((parent).unwrap()))?;
-symbol = checker::checker_Checker_resolve_name(h, checker, Some(location), namespace, ast::symbol_bit(h, ast::SymbolFlag::Value)?, None, false, false)?;
-if lsp_services::code_action_umd_symbol(h, symbol)? {
-return Ok(symbol);
-
-}
-};
-Ok(None)
+pub fn code_action_umd_symbol(h: &Heap, symbol: Option<Id<ast::Symbol>>) -> Res<bool> {
+    if (symbol).is_none() {
+        return Ok(false);
+    };
+    let declarations = match (symbol).unwrap().read(h).declarations {
+        Some(_value1) => _value1,
+        None => new_list::<Id<ast::Node>>(h),
+    };
+    Ok(((declarations.length(h) != 0i64)
+        && (declarations.item(h, 0i64).read(h).kind == ast::Kind::NamespaceExportDeclaration)))
 }
 
-pub fn code_action_needs_jsx_namespace(h: &Heap, mut namespace: Bytes, mut token: Id<ast::Node>, mut checker: Id<checker::Checker>) -> Res<bool> {
-if scanner::intrinsic_jsx_name(h, ast::ast_Node_text(h, token)?)? {
-return Ok(true);
-
-};
-let mut symbol = checker::checker_Checker_resolve_name(h, checker, Some(token), namespace, ast::symbol_bit(h, ast::SymbolFlag::Value)?, None, false, true)?;
-if (symbol).is_none() {
-return Ok(true);
-
-};
-for mut declaration in match (symbol).unwrap().read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) }.walk(h) {
-if ast::is_type_only_import_or_export_declaration(h, declaration)? {
-return Ok((((symbol).unwrap().read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Value)?) == 0i64));
-
-}
-}
-Ok(false)
-}
-
-pub fn code_action_jsx_symbol_names(h: &Heap, mut checker: Id<checker::Checker>, mut token: Id<ast::Node>, mut namespace: Bytes) -> Res<List<Id<lsp_services::CodeActionSymbolName>>> {
-let mut result: List<Id<lsp_services::CodeActionSymbolName>> = new_list::<Id<lsp_services::CodeActionSymbolName>>(h);
-if (!scanner::intrinsic_jsx_name(h, ast::ast_Node_text(h, token)?)?) {
-let mut symbol = checker::checker_Checker_resolve_name(h, checker, Some(token), ast::ast_Node_text(h, token)?, ast::symbol_bit(h, ast::SymbolFlag::Value)?, None, false, false)?;
-if (symbol).is_none() {
-result.push(h, alloc(h, lsp_services::CodeActionSymbolName { name: ast::ast_Node_text(h, token)?, type_only: false }));
-} else { if (checker::checker_Checker_checker_CheckerAliasResolver_get_type_only_alias_declaration(h, checker, (symbol).unwrap())?).is_some() {
-result.push(h, alloc(h, lsp_services::CodeActionSymbolName { name: ast::ast_Node_text(h, token)?, type_only: true }));
-} }
-};
-let mut symbol = checker::checker_Checker_resolve_name(h, checker, Some(token), namespace, ast::symbol_bit(h, ast::SymbolFlag::Value)?, None, false, true)?;
-let mut type_only = ((symbol).is_some() && (checker::checker_Checker_checker_CheckerAliasResolver_get_type_only_alias_declaration(h, checker, (symbol).unwrap())?).is_some());
-result.push(h, alloc(h, lsp_services::CodeActionSymbolName { name: namespace, type_only }));
-Ok(result)
-}
-
-pub fn code_action_symbol_names(h: &Heap, mut context: Id<lsp_services::CodeActionContext>, mut checker: Id<checker::Checker>, mut token: Id<ast::Node>) -> Res<List<Id<lsp_services::CodeActionSymbolName>>> {
-let mut parent = token.read(h).parent;
-let mut jsx = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, context.read(h).program.read(h).state)?.read(h).jsx;
-if ((((parent).is_some() && (ast::is_jsx_opening_like(h, Some((parent).unwrap()))? || ((parent).unwrap().read(h).kind == ast::Kind::JsxClosingElement))) && ast::same_node(h, lsp_services::code_action_jsx_tag(h, (parent).unwrap())?, Some(token))?) && ((jsx == 2i64) || (jsx == 3i64))) {
-let mut namespace = checker::checker_jsx_namespace(h, checker, context.read(h).file.read(h).node)?;
-if lsp_services::code_action_needs_jsx_namespace(h, namespace, token, checker)? {
-return Ok(lsp_services::code_action_jsx_symbol_names(h, checker, token, namespace)?);
-
-}
-};
-let mut symbol = checker::checker_Checker_resolve_name(h, checker, Some(token), ast::ast_Node_text(h, token)?, ast::symbol_bit(h, ast::SymbolFlag::Value)?, None, false, true)?;
-let mut type_only = ((symbol).is_some() && (checker::checker_Checker_checker_CheckerAliasResolver_get_type_only_alias_declaration(h, checker, (symbol).unwrap())?).is_some());
-return Ok(crate::list(h, vec![alloc(h, lsp_services::CodeActionSymbolName { name: ast::ast_Node_text(h, token)?, type_only })]));
-
+pub fn code_action_get_umd_symbol(
+    h: &Heap,
+    token: Id<ast::Node>,
+    checker: Id<checker::Checker>,
+) -> Res<Option<Id<ast::Symbol>>> {
+    let mut symbol: Option<Id<ast::Symbol>> = None;
+    if (token.read(h).kind == ast::Kind::Identifier) {
+        symbol = Some(checker::resolved_symbol(h, checker, token)?);
+    };
+    if lsp_services::code_action_umd_symbol(h, symbol)? {
+        return Ok(symbol);
+    };
+    let parent = token.read(h).parent;
+    if ((parent).is_some()
+        && ((ast::is_jsx_opening_like(h, Some((parent).unwrap()))?
+            && ast::same_node(h, lsp_services::code_action_jsx_tag(h, (parent).unwrap())?, Some(token))?)
+            || ((parent).unwrap().read(h).kind == ast::Kind::JsxOpeningFragment)))
+    {
+        let location = if ast::is_jsx_opening_like(h, Some((parent).unwrap()))? {
+            token
+        } else {
+            (parent).unwrap()
+        };
+        let namespace = checker::checker_jsx_namespace(h, checker, Some((parent).unwrap()))?;
+        symbol = checker::checker_Checker_resolve_name(
+            h,
+            checker,
+            Some(location),
+            namespace,
+            ast::symbol_bit(h, ast::SymbolFlag::Value)?,
+            None,
+            false,
+            false,
+        )?;
+        if lsp_services::code_action_umd_symbol(h, symbol)? {
+            return Ok(symbol);
+        }
+    };
+    Ok(None)
 }
 
-pub fn code_action_type_only_promotion(h: &Heap, mut context: Id<lsp_services::CodeActionContext>, mut checker: Id<checker::Checker>, mut token: Id<ast::Node>, mut name: Bytes) -> Res<Option<Id<lsp_services::ImportFix>>> {
-let mut symbol = checker::checker_Checker_resolve_name(h, checker, Some(token), name, ast::symbol_bit(h, ast::SymbolFlag::Value)?, None, false, true)?;
-if (symbol).is_none() {
-return Ok(None);
+pub fn code_action_needs_jsx_namespace(
+    h: &Heap,
+    namespace: Bytes,
+    token: Id<ast::Node>,
+    checker: Id<checker::Checker>,
+) -> Res<bool> {
+    if scanner::intrinsic_jsx_name(h, ast::ast_Node_text(h, token)?)? {
+        return Ok(true);
+    };
+    let symbol = checker::checker_Checker_resolve_name(
+        h,
+        checker,
+        Some(token),
+        namespace,
+        ast::symbol_bit(h, ast::SymbolFlag::Value)?,
+        None,
+        false,
+        true,
+    )?;
+    if (symbol).is_none() {
+        return Ok(true);
+    };
+    for declaration in match (symbol).unwrap().read(h).declarations {
+        Some(_value1) => _value1,
+        None => new_list::<Id<ast::Node>>(h),
+    }
+    .walk(h)
+    {
+        if ast::is_type_only_import_or_export_declaration(h, declaration)? {
+            return Ok((((symbol).unwrap().read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Value)?) == 0i64));
+        }
+    }
+    Ok(false)
+}
 
-};
-let mut alias = checker::checker_Checker_checker_CheckerAliasResolver_get_type_only_alias_declaration(h, checker, (symbol).unwrap())?;
-if ((alias).is_none() || (!ast::same_node(h, checker::containing_source_file(h, Some((alias).unwrap()))?, context.read(h).file.read(h).node)?)) {
-return Ok(None);
+pub fn code_action_jsx_symbol_names(
+    h: &Heap,
+    checker: Id<checker::Checker>,
+    token: Id<ast::Node>,
+    namespace: Bytes,
+) -> Res<List<Id<lsp_services::CodeActionSymbolName>>> {
+    let result: List<Id<lsp_services::CodeActionSymbolName>> = new_list::<Id<lsp_services::CodeActionSymbolName>>(h);
+    if (!scanner::intrinsic_jsx_name(h, ast::ast_Node_text(h, token)?)?) {
+        let symbol = checker::checker_Checker_resolve_name(
+            h,
+            checker,
+            Some(token),
+            ast::ast_Node_text(h, token)?,
+            ast::symbol_bit(h, ast::SymbolFlag::Value)?,
+            None,
+            false,
+            false,
+        )?;
+        if (symbol).is_none() {
+            result.push(
+                h,
+                alloc(
+                    h,
+                    lsp_services::CodeActionSymbolName {
+                        name: ast::ast_Node_text(h, token)?,
+                        type_only: false,
+                    },
+                ),
+            );
+        } else if (checker::checker_Checker_checker_CheckerAliasResolver_get_type_only_alias_declaration(
+            h,
+            checker,
+            (symbol).unwrap(),
+        )?)
+        .is_some()
+        {
+            result.push(
+                h,
+                alloc(
+                    h,
+                    lsp_services::CodeActionSymbolName {
+                        name: ast::ast_Node_text(h, token)?,
+                        type_only: true,
+                    },
+                ),
+            );
+        }
+    };
+    let symbol = checker::checker_Checker_resolve_name(
+        h,
+        checker,
+        Some(token),
+        namespace,
+        ast::symbol_bit(h, ast::SymbolFlag::Value)?,
+        None,
+        false,
+        true,
+    )?;
+    let type_only = ((symbol).is_some()
+        && (checker::checker_Checker_checker_CheckerAliasResolver_get_type_only_alias_declaration(
+            h,
+            checker,
+            (symbol).unwrap(),
+        )?)
+        .is_some());
+    result.push(
+        h,
+        alloc(
+            h,
+            lsp_services::CodeActionSymbolName {
+                name: namespace,
+                type_only,
+            },
+        ),
+    );
+    Ok(result)
+}
 
-};
-Ok(Some(lsp_services::import_fix(h, 4i64, h.bytes(b""), 0i64, false, 0i64, h.bytes(b""), 0i64, None, h.bytes(b""), module_specifiers::ResultKind::None, false, h.bytes(b""), Some((alias).unwrap()))?))
+pub fn code_action_symbol_names(
+    h: &Heap,
+    context: Id<lsp_services::CodeActionContext>,
+    checker: Id<checker::Checker>,
+    token: Id<ast::Node>,
+) -> Res<List<Id<lsp_services::CodeActionSymbolName>>> {
+    let parent = token.read(h).parent;
+    let jsx = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(
+        h,
+        context.read(h).program.read(h).state,
+    )?
+    .read(h)
+    .jsx;
+    if ((((parent).is_some()
+        && (ast::is_jsx_opening_like(h, Some((parent).unwrap()))?
+            || ((parent).unwrap().read(h).kind == ast::Kind::JsxClosingElement)))
+        && ast::same_node(h, lsp_services::code_action_jsx_tag(h, (parent).unwrap())?, Some(token))?)
+        && ((jsx == 2i64) || (jsx == 3i64)))
+    {
+        let namespace = checker::checker_jsx_namespace(h, checker, context.read(h).file.read(h).node)?;
+        if lsp_services::code_action_needs_jsx_namespace(h, namespace, token, checker)? {
+            return lsp_services::code_action_jsx_symbol_names(h, checker, token, namespace);
+        }
+    };
+    let symbol = checker::checker_Checker_resolve_name(
+        h,
+        checker,
+        Some(token),
+        ast::ast_Node_text(h, token)?,
+        ast::symbol_bit(h, ast::SymbolFlag::Value)?,
+        None,
+        false,
+        true,
+    )?;
+    let type_only = ((symbol).is_some()
+        && (checker::checker_Checker_checker_CheckerAliasResolver_get_type_only_alias_declaration(
+            h,
+            checker,
+            (symbol).unwrap(),
+        )?)
+        .is_some());
+    return Ok(crate::list(
+        h,
+        vec![alloc(
+            h,
+            lsp_services::CodeActionSymbolName {
+                name: ast::ast_Node_text(h, token)?,
+                type_only,
+            },
+        )],
+    ));
+}
+
+pub fn code_action_type_only_promotion(
+    h: &Heap,
+    context: Id<lsp_services::CodeActionContext>,
+    checker: Id<checker::Checker>,
+    token: Id<ast::Node>,
+    name: Bytes,
+) -> Res<Option<Id<lsp_services::ImportFix>>> {
+    let symbol = checker::checker_Checker_resolve_name(
+        h,
+        checker,
+        Some(token),
+        name,
+        ast::symbol_bit(h, ast::SymbolFlag::Value)?,
+        None,
+        false,
+        true,
+    )?;
+    if (symbol).is_none() {
+        return Ok(None);
+    };
+    let alias = checker::checker_Checker_checker_CheckerAliasResolver_get_type_only_alias_declaration(
+        h,
+        checker,
+        (symbol).unwrap(),
+    )?;
+    if ((alias).is_none()
+        || (!ast::same_node(
+            h,
+            checker::containing_source_file(h, Some((alias).unwrap()))?,
+            context.read(h).file.read(h).node,
+        )?))
+    {
+        return Ok(None);
+    };
+    Ok(Some(lsp_services::import_fix(
+        h,
+        4i64,
+        h.bytes(b""),
+        0i64,
+        false,
+        0i64,
+        h.bytes(b""),
+        0i64,
+        None,
+        h.bytes(b""),
+        module_specifiers::ResultKind::None,
+        false,
+        h.bytes(b""),
+        Some((alias).unwrap()),
+    )?))
 }
 
 #[derive(Clone, Copy)]
 pub struct CodeActionImportSort {
-pub values: List<Id<lsp_services::CodeActionImportInfo>>,
-pub view: Id<auto_import::View>,
+    pub values: List<Id<lsp_services::CodeActionImportInfo>>,
+    pub view: Id<auto_import::View>,
 }
-pub fn lsp_services_CodeActionImportSort_sort_Data_length(h: &Heap, mut self_: Id<lsp_services::CodeActionImportSort>) -> Res<i64> {
-
-Ok(self_.read(h).values.length(h))
-}
-
-
-pub fn lsp_services_CodeActionImportSort_sort_Data_compare(h: &Heap, mut self_: Id<lsp_services::CodeActionImportSort>, mut a: i64, mut b: i64) -> Res<i64> {
-let mut left = self_.read(h).values.item(h, a);
-let mut right = self_.read(h).values.item(h, b);
-if (left.read(h).jsx_namespace != right.read(h).jsx_namespace) {
-return Ok(if left.read(h).jsx_namespace {
-1i64
-} else {
-(-1i64)
-});
-
-};
-Ok(lsp_services::import_view_compare_fixes_for_sorting(h, self_.read(h).view, left.read(h).fix, right.read(h).fix)?)
+pub fn lsp_services_CodeActionImportSort_sort_Data_length(
+    h: &Heap,
+    self_: Id<lsp_services::CodeActionImportSort>,
+) -> Res<i64> {
+    Ok(self_.read(h).values.length(h))
 }
 
-
-pub fn lsp_services_CodeActionImportSort_sort_Data_swap(h: &Heap, mut self_: Id<lsp_services::CodeActionImportSort>, mut a: i64, mut b: i64) -> Res<()> {
-let mut value = self_.read(h).values.item(h, a);
-self_.read(h).values.replace(h, a, self_.read(h).values.item(h, b));
-self_.read(h).values.replace(h, b, value);
-Ok(())
+pub fn lsp_services_CodeActionImportSort_sort_Data_compare(
+    h: &Heap,
+    self_: Id<lsp_services::CodeActionImportSort>,
+    a: i64,
+    b: i64,
+) -> Res<i64> {
+    let left = self_.read(h).values.item(h, a);
+    let right = self_.read(h).values.item(h, b);
+    if (left.read(h).jsx_namespace != right.read(h).jsx_namespace) {
+        return Ok(if left.read(h).jsx_namespace { 1i64 } else { (-1i64) });
+    };
+    lsp_services::import_view_compare_fixes_for_sorting(h, self_.read(h).view, left.read(h).fix, right.read(h).fix)
 }
 
-pub fn code_action_umd_imports(h: &Heap, mut view: Id<auto_import::View>, mut checker: Id<checker::Checker>, mut token: Id<ast::Node>) -> Res<List<Id<lsp_services::CodeActionImportInfo>>> {
-let mut symbol = lsp_services::code_action_get_umd_symbol(h, token, checker)?;
-if (symbol).is_none() {
-return Ok(new_list::<Id<lsp_services::CodeActionImportInfo>>(h));
-
-};
-let mut export = match auto_import::symbol_to_export(h, (symbol).unwrap(), checker)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("UMD symbol has no export identity"))) };
-let mut infos: List<Id<lsp_services::CodeActionImportInfo>> = new_list::<Id<lsp_services::CodeActionImportInfo>>(h);
-for mut fix in lsp_services::import_view_get_fixes(h, view, export, false, checker::checker_valid_type_only_alias_use(h, token)?, None)?.walk(h) {
-let mut error_identifier = h.bytes(b"");
-if (token.read(h).kind == ast::Kind::Identifier) {
-error_identifier = ast::ast_Node_text(h, token)?;
-};
-infos.push(h, alloc(h, lsp_services::CodeActionImportInfo { fix, symbol_name: (symbol).unwrap().read(h).name, error_identifier, jsx_namespace: false }));
-}
-Ok(infos)
+pub fn lsp_services_CodeActionImportSort_sort_Data_swap(
+    h: &Heap,
+    self_: Id<lsp_services::CodeActionImportSort>,
+    a: i64,
+    b: i64,
+) -> Res<()> {
+    let value = self_.read(h).values.item(h, a);
+    self_.read(h).values.replace(h, a, self_.read(h).values.item(h, b));
+    self_.read(h).values.replace(h, b, value);
+    Ok(())
 }
 
-pub fn code_action_import_promotions(h: &Heap, mut context: Id<lsp_services::CodeActionContext>, mut checker: Id<checker::Checker>, mut token: Id<ast::Node>) -> Res<List<Id<lsp_services::CodeActionImportInfo>>> {
-let mut all: List<Id<lsp_services::CodeActionImportInfo>> = new_list::<Id<lsp_services::CodeActionImportInfo>>(h);
-for mut name in lsp_services::code_action_symbol_names(h, context, checker, token)?.walk(h) {
-if (!name.read(h).type_only) {
-continue;
-
-};
-let mut fix = lsp_services::code_action_type_only_promotion(h, context, checker, token, name.read(h).name)?;
-if (fix).is_some() {
-all.push(h, alloc(h, lsp_services::CodeActionImportInfo { fix: (fix).unwrap(), symbol_name: name.read(h).name, error_identifier: ast::ast_Node_text(h, token)?, jsx_namespace: false }));
-}
-}
-let mut message: Bytes = h.bytes(b"");
-let mut diagnostic = context.read(h).diagnostic;
-if (diagnostic).is_some() {
-message = api::text(h, options::options_OptionObject_value(h, (diagnostic).unwrap(), h.bytes(b"message"))?)?;
-};
-if ((all.length(h) <= 1i64) || (message.length(h) == 0i64)) {
-return Ok(all);
-
-};
-let mut matches: List<Id<lsp_services::CodeActionImportInfo>> = new_list::<Id<lsp_services::CodeActionImportInfo>>(h);
-for mut info in all.walk(h) {
-if (path::index_sequence(h, message, h.bytes(b"'").concat(h, info.read(h).symbol_name).concat(h, h.bytes(b"'")), 0i64)? >= 0i64) {
-matches.push(h, info);
-}
-}
-if (matches.length(h) == 0i64) {
-return Ok(all);
-
-};
-Ok(matches)
-}
-
-pub fn code_action_search_imports(h: &Heap, mut view: Id<auto_import::View>, mut token: Id<ast::Node>, mut name: Bytes, mut position: Id<project_documents::Position>, mut infos: List<Id<lsp_services::CodeActionImportInfo>>) -> Res<()> {
-let mut jsx = (same_bytes(h, name, ast::ast_Node_text(h, token)?) && checker::checker_jsx_tag_name(h, token)?);
-for mut export in auto_import::view_search(h, view, name, if jsx {
-2i64
-} else {
-1i64
-})?.walk(h) {
-if (jsx && (!(same_bytes(h, auto_import::export_name(h, export)?, name) || auto_import::export_renameable(h, export)?))) {
-continue;
-
-};
-for mut fix in lsp_services::import_view_get_fixes(h, view, export, jsx, checker::checker_valid_type_only_alias_use(h, token)?, Some(position))?.walk(h) {
-infos.push(h, alloc(h, lsp_services::CodeActionImportInfo { fix, symbol_name: name, error_identifier: h.bytes(b""), jsx_namespace: !same_bytes(h, name, ast::ast_Node_text(h, token)?) }));
-}
-}
-Ok(())
+pub fn code_action_umd_imports(
+    h: &Heap,
+    view: Id<auto_import::View>,
+    checker: Id<checker::Checker>,
+    token: Id<ast::Node>,
+) -> Res<List<Id<lsp_services::CodeActionImportInfo>>> {
+    let symbol = lsp_services::code_action_get_umd_symbol(h, token, checker)?;
+    if (symbol).is_none() {
+        return Ok(new_list::<Id<lsp_services::CodeActionImportInfo>>(h));
+    };
+    let export = match auto_import::symbol_to_export(h, (symbol).unwrap(), checker)? {
+        Some(_value1) => _value1,
+        None => {
+            return Err(Fault::new(
+                Reason::UserPanic,
+                h.text("UMD symbol has no export identity"),
+            ));
+        }
+    };
+    let infos: List<Id<lsp_services::CodeActionImportInfo>> = new_list::<Id<lsp_services::CodeActionImportInfo>>(h);
+    for fix in lsp_services::import_view_get_fixes(
+        h,
+        view,
+        export,
+        false,
+        checker::checker_valid_type_only_alias_use(h, token)?,
+        None,
+    )?
+    .walk(h)
+    {
+        let mut error_identifier = h.bytes(b"");
+        if (token.read(h).kind == ast::Kind::Identifier) {
+            error_identifier = ast::ast_Node_text(h, token)?;
+        };
+        infos.push(
+            h,
+            alloc(
+                h,
+                lsp_services::CodeActionImportInfo {
+                    fix,
+                    symbol_name: (symbol).unwrap().read(h).name,
+                    error_identifier,
+                    jsx_namespace: false,
+                },
+            ),
+        );
+    }
+    Ok(infos)
 }
 
-pub fn code_action_prepared_imports(h: &Heap, mut context: Id<lsp_services::CodeActionContext>, mut checker: Id<checker::Checker>, mut token: Id<ast::Node>, mut view: Id<auto_import::View>) -> Res<List<Id<lsp_services::CodeActionImportInfo>>> {
-let mut offset = scanner::token_pos_of_node(h, token, context.read(h).file, context.read(h).owner.read(h).context.read(h).characters, false)?;
-let mut mapped = lsp_server::source_range(h, context.read(h).file, text::text_range(h, offset, offset)?, None, context.read(h).encoding)?;
-if (mapped.read(h).fidelity != 0i64) {
-return Ok(new_list::<Id<lsp_services::CodeActionImportInfo>>(h));
-
-};
-let mut infos: List<Id<lsp_services::CodeActionImportInfo>> = new_list::<Id<lsp_services::CodeActionImportInfo>>(h);
-for mut name in lsp_services::code_action_symbol_names(h, context, checker, token)?.walk(h) {
-if (name.read(h).type_only || same_bytes(h, name.read(h).name, h.bytes(b"default"))) {
-continue;
-
-};
-lsp_services::code_action_search_imports(h, view, token, name.read(h).name, mapped.read(h).range.read(h).start, infos)?;
+pub fn code_action_import_promotions(
+    h: &Heap,
+    context: Id<lsp_services::CodeActionContext>,
+    checker: Id<checker::Checker>,
+    token: Id<ast::Node>,
+) -> Res<List<Id<lsp_services::CodeActionImportInfo>>> {
+    let all: List<Id<lsp_services::CodeActionImportInfo>> = new_list::<Id<lsp_services::CodeActionImportInfo>>(h);
+    for name in lsp_services::code_action_symbol_names(h, context, checker, token)?.walk(h) {
+        if (!name.read(h).type_only) {
+            continue;
+        };
+        let fix = lsp_services::code_action_type_only_promotion(h, context, checker, token, name.read(h).name)?;
+        if (fix).is_some() {
+            all.push(
+                h,
+                alloc(
+                    h,
+                    lsp_services::CodeActionImportInfo {
+                        fix: (fix).unwrap(),
+                        symbol_name: name.read(h).name,
+                        error_identifier: ast::ast_Node_text(h, token)?,
+                        jsx_namespace: false,
+                    },
+                ),
+            );
+        }
+    }
+    let mut message: Bytes = h.bytes(b"");
+    let diagnostic = context.read(h).diagnostic;
+    if (diagnostic).is_some() {
+        message = api::text(
+            h,
+            options::options_OptionObject_value(h, (diagnostic).unwrap(), h.bytes(b"message"))?,
+        )?;
+    };
+    if ((all.length(h) <= 1i64) || (message.length(h) == 0i64)) {
+        return Ok(all);
+    };
+    let matches: List<Id<lsp_services::CodeActionImportInfo>> = new_list::<Id<lsp_services::CodeActionImportInfo>>(h);
+    for info in all.walk(h) {
+        if (path::index_sequence(
+            h,
+            message,
+            h.bytes(b"'")
+                .concat(h, info.read(h).symbol_name)
+                .concat(h, h.bytes(b"'")),
+            0i64,
+        )? >= 0i64)
+        {
+            matches.push(h, info);
+        }
+    }
+    if (matches.length(h) == 0i64) {
+        return Ok(all);
+    };
+    Ok(matches)
 }
-Ok(infos)
+
+pub fn code_action_search_imports(
+    h: &Heap,
+    view: Id<auto_import::View>,
+    token: Id<ast::Node>,
+    name: Bytes,
+    position: Id<project_documents::Position>,
+    infos: List<Id<lsp_services::CodeActionImportInfo>>,
+) -> Res<()> {
+    let jsx = (same_bytes(h, name, ast::ast_Node_text(h, token)?) && checker::checker_jsx_tag_name(h, token)?);
+    for export in auto_import::view_search(h, view, name, if jsx { 2i64 } else { 1i64 })?.walk(h) {
+        if (jsx
+            && (!(same_bytes(h, auto_import::export_name(h, export)?, name)
+                || auto_import::export_renameable(h, export)?)))
+        {
+            continue;
+        };
+        for fix in lsp_services::import_view_get_fixes(
+            h,
+            view,
+            export,
+            jsx,
+            checker::checker_valid_type_only_alias_use(h, token)?,
+            Some(position),
+        )?
+        .walk(h)
+        {
+            infos.push(
+                h,
+                alloc(
+                    h,
+                    lsp_services::CodeActionImportInfo {
+                        fix,
+                        symbol_name: name,
+                        error_identifier: h.bytes(b""),
+                        jsx_namespace: !same_bytes(h, name, ast::ast_Node_text(h, token)?),
+                    },
+                ),
+            );
+        }
+    }
+    Ok(())
 }
 
-pub fn code_action_import_infos(h: &Heap, mut context: Id<lsp_services::CodeActionContext>, mut checker: Id<checker::Checker>) -> Res<List<Id<lsp_services::CodeActionImportInfo>>> {
-if path::is_dynamic_file_name(h, context.read(h).file.read(h).file_name)? {
-return Ok(new_list::<Id<lsp_services::CodeActionImportInfo>>(h));
-
-};
-let mut token = lsp_services::code_action_import_token(h, context)?;
-let mut code = context.read(h).error_code;
-if ((code != 2686i64) && (token.read(h).kind != ast::Kind::Identifier)) {
-return Ok(new_list::<Id<lsp_services::CodeActionImportInfo>>(h));
-
-};
-if (code == 1361i64) {
-return Ok(lsp_services::code_action_import_promotions(h, context, checker, token)?);
-
-};
-let mut view = if (code == 2686i64) { Some({
-lsp_services::code_action_current_view(h, context, checker)?
-}) } else {
-lsp_services::code_action_prepared_view(h, context, checker)?
-};
-if (view).is_none() {
-return Ok(new_list::<Id<lsp_services::CodeActionImportInfo>>(h));
-
-};
-let mut infos = if (code == 2686i64) {
-lsp_services::code_action_umd_imports(h, (view).unwrap(), checker, token)?
-} else {
-lsp_services::code_action_prepared_imports(h, context, checker, token, (view).unwrap())?
-};
-if (infos.length(h) == 0i64) {
-return Ok(infos);
-
-};
-let mut copy: List<Id<lsp_services::CodeActionImportInfo>> = new_list::<Id<lsp_services::CodeActionImportInfo>>(h);
-for mut info in infos.walk(h) {
-copy.push(h, info);
+pub fn code_action_prepared_imports(
+    h: &Heap,
+    context: Id<lsp_services::CodeActionContext>,
+    checker: Id<checker::Checker>,
+    token: Id<ast::Node>,
+    view: Id<auto_import::View>,
+) -> Res<List<Id<lsp_services::CodeActionImportInfo>>> {
+    let offset = scanner::token_pos_of_node(
+        h,
+        token,
+        context.read(h).file,
+        context.read(h).owner.read(h).context.read(h).characters,
+        false,
+    )?;
+    let mapped = lsp_server::source_range(
+        h,
+        context.read(h).file,
+        text::text_range(h, offset, offset)?,
+        None,
+        context.read(h).encoding,
+    )?;
+    if (mapped.read(h).fidelity != 0i64) {
+        return Ok(new_list::<Id<lsp_services::CodeActionImportInfo>>(h));
+    };
+    let infos: List<Id<lsp_services::CodeActionImportInfo>> = new_list::<Id<lsp_services::CodeActionImportInfo>>(h);
+    for name in lsp_services::code_action_symbol_names(h, context, checker, token)?.walk(h) {
+        if (name.read(h).type_only || same_bytes(h, name.read(h).name, h.bytes(b"default"))) {
+            continue;
+        };
+        lsp_services::code_action_search_imports(
+            h,
+            view,
+            token,
+            name.read(h).name,
+            mapped.read(h).range.read(h).start,
+            infos,
+        )?;
+    }
+    Ok(infos)
 }
-sort::sort(h, pack(alloc(h, lsp_services::CodeActionImportSort { values: copy, view: (view).unwrap() })))?;
-Ok(copy)
+
+pub fn code_action_import_infos(
+    h: &Heap,
+    context: Id<lsp_services::CodeActionContext>,
+    checker: Id<checker::Checker>,
+) -> Res<List<Id<lsp_services::CodeActionImportInfo>>> {
+    if path::is_dynamic_file_name(h, context.read(h).file.read(h).file_name)? {
+        return Ok(new_list::<Id<lsp_services::CodeActionImportInfo>>(h));
+    };
+    let token = lsp_services::code_action_import_token(h, context)?;
+    let code = context.read(h).error_code;
+    if ((code != 2686i64) && (token.read(h).kind != ast::Kind::Identifier)) {
+        return Ok(new_list::<Id<lsp_services::CodeActionImportInfo>>(h));
+    };
+    if (code == 1361i64) {
+        return lsp_services::code_action_import_promotions(h, context, checker, token);
+    };
+    let view = if (code == 2686i64) {
+        Some({ lsp_services::code_action_current_view(h, context, checker)? })
+    } else {
+        lsp_services::code_action_prepared_view(h, context, checker)?
+    };
+    if (view).is_none() {
+        return Ok(new_list::<Id<lsp_services::CodeActionImportInfo>>(h));
+    };
+    let infos = if (code == 2686i64) {
+        lsp_services::code_action_umd_imports(h, (view).unwrap(), checker, token)?
+    } else {
+        lsp_services::code_action_prepared_imports(h, context, checker, token, (view).unwrap())?
+    };
+    if (infos.length(h) == 0i64) {
+        return Ok(infos);
+    };
+    let copy: List<Id<lsp_services::CodeActionImportInfo>> = new_list::<Id<lsp_services::CodeActionImportInfo>>(h);
+    for info in infos.walk(h) {
+        copy.push(h, info);
+    }
+    sort::sort(
+        h,
+        pack(alloc(
+            h,
+            lsp_services::CodeActionImportSort {
+                values: copy,
+                view: (view).unwrap(),
+            },
+        )),
+    )?;
+    Ok(copy)
 }
 
-pub fn code_action_import_fixes(h: &Heap, mut context: Id<lsp_services::CodeActionContext>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<List<Id<lsp_services::CodeActionFix>>> {
-let mut checker_slot = compiler::program_checker_slot(h)?;
-Ok({
-let _scope2 = (|| -> Res<Jump<List<Id<lsp_services::CodeActionFix>>, List<Id<lsp_services::CodeActionFix>>>> {
-let mut checker = api::api_Program_acquire_checker(h, context.read(h).program, context.read(h).owner, checker_slot, checker_request, None)?;
-let mut previous_checker_context = checker.read(h).context;
-put!(h, checker, context, context.read(h).cancellation);
-Ok(Jump::Next({
-let _scope1 = (|| -> Res<Jump<List<Id<lsp_services::CodeActionFix>>, List<Id<lsp_services::CodeActionFix>>>> {
-let mut result: List<Id<lsp_services::CodeActionFix>> = new_list::<Id<lsp_services::CodeActionFix>>(h);
-for mut info in lsp_services::code_action_import_infos(h, context, checker)?.walk(h) {
-let mut edits = lsp_services::import_fix_edits(h, info.read(h).fix, context.read(h).file, compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, context.read(h).program.read(h).state)?, context.read(h).preferences.read(h).format, context.read(h).owner.read(h).context.read(h).characters, lsp_services::import_preferences(h, lsp_preferences::normalized_preferences(h, context.read(h).preferences)?)?, context.read(h).encoding, context.read(h).localizer)?;
+pub fn code_action_import_fixes(
+    h: &Heap,
+    context: Id<lsp_services::CodeActionContext>,
+    checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
+) -> Res<List<Id<lsp_services::CodeActionFix>>> {
+    let checker_slot = compiler::program_checker_slot(h)?;
+    Ok({
+        let _scope2 =
+            (|| -> Res<Jump<List<Id<lsp_services::CodeActionFix>>, List<Id<lsp_services::CodeActionFix>>>> {
+                let checker = api::api_Program_acquire_checker(
+                    h,
+                    context.read(h).program,
+                    context.read(h).owner,
+                    checker_slot,
+                    checker_request,
+                    None,
+                )?;
+                let previous_checker_context = checker.read(h).context;
+                put!(h, checker, context, context.read(h).cancellation);
+                Ok(Jump::Next({
+                    let _scope1 = (|| -> Res<Jump<List<Id<lsp_services::CodeActionFix>>, List<Id<lsp_services::CodeActionFix>>>> {
+let result: List<Id<lsp_services::CodeActionFix>> = new_list::<Id<lsp_services::CodeActionFix>>(h);
+for info in lsp_services::code_action_import_infos(h, context, checker)?.walk(h) {
+let edits = lsp_services::import_fix_edits(h, info.read(h).fix, context.read(h).file, compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, context.read(h).program.read(h).state)?, context.read(h).preferences.read(h).format, context.read(h).owner.read(h).context.read(h).characters, lsp_services::import_preferences(h, lsp_preferences::normalized_preferences(h, context.read(h).preferences)?)?, context.read(h).encoding, context.read(h).localizer)?;
 if edits.read(h).safe {
 result.push(h, alloc(h, lsp_services::CodeActionFix { description: edits.read(h).description, changes: edits.read(h).edits, fix_id: h.text("fixMissingImport"), fix_all_description: lsp_services::import_description(h, 95064i64, new_list::<Bytes>(h), context.read(h).localizer)? }));
 }
 }
 Ok(Jump::Next(result))
 })();
-{
-put!(h, checker, context, previous_checker_context);
-};
-match _scope1 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
-Ok(Jump::Break) => return Ok(Jump::Break),
-Ok(Jump::Continue) => return Ok(Jump::Continue),
-Err(e) => return Err(e),
-}
-}))
-})();
-{
-compiler::compiler_ProgramCheckerSlot_release(h, checker_slot)?;
-};
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(e) => return Err(e),
-}
-})
+                    {
+                        put!(h, checker, context, previous_checker_context);
+                    };
+                    match _scope1 {
+                        Ok(Jump::Next(v)) => v,
+                        Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+                        Ok(Jump::Break) => return Ok(Jump::Break),
+                        Ok(Jump::Continue) => return Ok(Jump::Continue),
+                        Err(e) => return Err(e),
+                    }
+                }))
+            })();
+        {
+            compiler::compiler_ProgramCheckerSlot_release(h, checker_slot)?;
+        };
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(e) => return Err(e),
+        }
+    })
 }
 
-pub fn code_action_all_import_fixes(h: &Heap, mut context: Id<lsp_services::CodeActionContext>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Option<Id<lsp_services::CodeActionCombined>>> {
-if path::is_dynamic_file_name(h, context.read(h).file.read(h).file_name)? {
-return Ok(None);
-
-};
-let mut codes = lsp_services::code_action_providers(h)?.item(h, 0i64).read(h).error_codes;
-let mut diagnostics: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
-for mut diagnostic in match compiler::program_semantic_diagnostics(h, context.read(h).program.read(h).state, context.read(h).file, context.read(h).owner.read(h).context.read(h).characters, context.read(h).cancellation, checker_request)? { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) }.walk(h) {
-if lsp_services::code_action_fixable(h, diagnostic, codes)? {
-diagnostics.push(h, diagnostic);
-}
-}
-if (diagnostics.length(h) == 0i64) {
-return Ok(None);
-
-};
-let mut checker_slot = compiler::program_checker_slot(h)?;
-Ok({
-let _scope3 = (|| -> Res<Jump<Option<Id<lsp_services::CodeActionCombined>>, Option<Id<lsp_services::CodeActionCombined>>>> {
-let mut checker = api::api_Program_acquire_checker(h, context.read(h).program, context.read(h).owner, checker_slot, checker_request, None)?;
-let mut previous_checker_context = checker.read(h).context;
+pub fn code_action_all_import_fixes(
+    h: &Heap,
+    context: Id<lsp_services::CodeActionContext>,
+    checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
+) -> Res<Option<Id<lsp_services::CodeActionCombined>>> {
+    if path::is_dynamic_file_name(h, context.read(h).file.read(h).file_name)? {
+        return Ok(None);
+    };
+    let codes = lsp_services::code_action_providers(h)?
+        .item(h, 0i64)
+        .read(h)
+        .error_codes;
+    let diagnostics: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+    for diagnostic in match compiler::program_semantic_diagnostics(
+        h,
+        context.read(h).program.read(h).state,
+        context.read(h).file,
+        context.read(h).owner.read(h).context.read(h).characters,
+        context.read(h).cancellation,
+        checker_request,
+    )? {
+        Some(_value1) => _value1,
+        None => new_list::<Id<diagnostics::Diagnostic>>(h),
+    }
+    .walk(h)
+    {
+        if lsp_services::code_action_fixable(h, diagnostic, codes)? {
+            diagnostics.push(h, diagnostic);
+        }
+    }
+    if (diagnostics.length(h) == 0i64) {
+        return Ok(None);
+    };
+    let checker_slot = compiler::program_checker_slot(h)?;
+    Ok({
+        let _scope3 = (|| -> Res<Jump<Option<Id<lsp_services::CodeActionCombined>>, Option<Id<lsp_services::CodeActionCombined>>>> {
+let checker = api::api_Program_acquire_checker(h, context.read(h).program, context.read(h).owner, checker_slot, checker_request, None)?;
+let previous_checker_context = checker.read(h).context;
 put!(h, checker, context, context.read(h).cancellation);
 Ok(Jump::Next({
 let _scope2 = (|| -> Res<Jump<Option<Id<lsp_services::CodeActionCombined>>, Option<Id<lsp_services::CodeActionCombined>>>> {
@@ -361,10 +684,10 @@ let mut view = lsp_services::code_action_prepared_view(h, context, checker)?;
 if (view).is_none() {
 view = Some(lsp_services::code_action_current_view(h, context, checker)?);
 };
-let mut adder = lsp_services::new_import_adder(h, (view).unwrap(), context.read(h).preferences.read(h).format, lsp_services::import_preferences(h, lsp_preferences::normalized_preferences(h, context.read(h).preferences)?)?, context.read(h).encoding)?;
-for mut diagnostic in diagnostics.walk(h) {
-let mut current = lsp_services::code_action_context_at(h, context, context.read(h).file, diagnostic.read(h).location, diagnostic.read(h).code, None)?;
-let mut infos = lsp_services::code_action_import_infos(h, current, checker)?;
+let adder = lsp_services::new_import_adder(h, (view).unwrap(), context.read(h).preferences.read(h).format, lsp_services::import_preferences(h, lsp_preferences::normalized_preferences(h, context.read(h).preferences)?)?, context.read(h).encoding)?;
+for diagnostic in diagnostics.walk(h) {
+let current = lsp_services::code_action_context_at(h, context, context.read(h).file, diagnostic.read(h).location, diagnostic.read(h).code, None)?;
+let infos = lsp_services::code_action_import_infos(h, current, checker)?;
 if (infos.length(h) != 0i64) {
 lsp_services::lsp_services_ImportAdder_add_fix(h, adder, infos.item(h, 0i64).read(h).fix)?;
 }
@@ -387,15 +710,15 @@ Err(e) => return Err(e),
 }
 }))
 })();
-{
-compiler::compiler_ProgramCheckerSlot_release(h, checker_slot)?;
-};
-match _scope3 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(e) => return Err(e),
-}
-})
+        {
+            compiler::compiler_ProgramCheckerSlot_release(h, checker_slot)?;
+        };
+        match _scope3 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(e) => return Err(e),
+        }
+    })
 }

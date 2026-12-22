@@ -3,164 +3,245 @@ use crate::*;
 
 // core.NewThrottleGroup + ata.installNpmPackages. Slots are acquired before a
 // task is spawned and are shared across projects, not per install request.
-pub fn npm_batches(h: &Heap, mut names: List<Bytes>) -> Res<List<List<Bytes>>> {
-let mut result: List<List<Bytes>> = new_list::<List<Bytes>>(h);
-let mut start = 0i64;
-let mut end = 0i64;
-let mut size = 100i64;
-for mut name in names.walk(h) {
-size = (size + (name.length(h) + 1i64));
-if (size < 8000i64) {
-end = (end + 1i64);
-} else {
-result.push(h, names.slice(h, start, end));
-start = end;
-size = ((100i64 + name.length(h)) + 1i64);
-end = (end + 1i64);
-}
-}
-if (start < names.length(h)) {
-result.push(h, names.slice(h, start, end));
-};
-Ok(result)
-}
-
-pub fn npm_acquire(h: &Heap, mut owner: Id<ata::Installer>) -> Res<i64> {
-while true {
-{
-let mut pending: List<Job<Id<ata::NpmResult>>> = new_list::<Job<Id<ata::NpmResult>>>(h);
-{
-let mut index = 0i64;
-while (index < owner.read(h).slots.length(h)) {
-{
-let mut task = owner.read(h).slots.item(h, index);
-if ((task).is_none() || (task).unwrap().is_settled(h)) {
-return Ok(index);
-
-};
-pending.push(h, (task).unwrap());
-};
-index = (index + 1i64);
-}
-}
-// A zero-capacity semaphore intentionally cannot progress, as in Go.
-await_one(h, pending);
-};
-
-}
-unreachable!()
+pub fn npm_batches(h: &Heap, names: List<Bytes>) -> Res<List<List<Bytes>>> {
+    let result: List<List<Bytes>> = new_list::<List<Bytes>>(h);
+    let mut start = 0i64;
+    let mut end = 0i64;
+    let mut size = 100i64;
+    for name in names.walk(h) {
+        size = (size + (name.length(h) + 1i64));
+        if (size < 8000i64) {
+            end = (end + 1i64);
+        } else {
+            result.push(h, names.slice(h, start, end));
+            start = end;
+            size = ((100i64 + name.length(h)) + 1i64);
+            end = (end + 1i64);
+        }
+    }
+    if (start < names.length(h)) {
+        result.push(h, names.slice(h, start, end));
+    };
+    Ok(result)
 }
 
-pub fn install_packages(h: &Heap, mut owner: Id<ata::Installer>, mut names: List<Bytes>, mut cancellation: Id<ata::Cancellation>, mut logger: Option<Variant>) -> Res<bool> {
-let mut tasks: List<Job<Id<ata::NpmResult>>> = new_list::<Job<Id<ata::NpmResult>>>(h);
-let mut completed = false;
-Ok({
-let _scope1 = (|| -> Res<Jump<bool, bool>> {
-for mut batch in ata::npm_batches(h, names)?.walk(h) {
-let mut index = ata::npm_acquire(h, owner)?;
-let mut args = crate::list(h, vec![h.bytes(b"install"), h.bytes(b"--ignore-scripts")]).concat(h, batch).concat(h, crate::list(h, vec![h.bytes(b"--save-dev"), h.bytes(b"--user-agent=\"typesInstaller/7.1.0-dev\"")]));
-let mut task = spawn(h, None, move |h| -> Res<Id<ata::NpmResult>> { Ok({
-ata::ata_NpmExecutor_install(h, owner.read(h).executor, owner.read(h).location, args, cancellation)?
-}) });
-owner.read(h).slots.replace(h, index, Some(task));
-tasks.push(h, task);
+pub fn npm_acquire(h: &Heap, owner: Id<ata::Installer>) -> Res<i64> {
+    while true {
+        {
+            let pending: List<Job<Id<ata::NpmResult>>> = new_list::<Job<Id<ata::NpmResult>>>(h);
+            {
+                let mut index = 0i64;
+                while (index < owner.read(h).slots.length(h)) {
+                    {
+                        let task = owner.read(h).slots.item(h, index);
+                        if ((task).is_none() || (task).unwrap().is_settled(h)) {
+                            return Ok(index);
+                        };
+                        pending.push(h, (task).unwrap());
+                    };
+                    index = (index + 1i64);
+                }
+            }
+            // A zero-capacity semaphore intentionally cannot progress, as in Go.
+            await_one(h, pending);
+        };
+    }
+    unreachable!()
 }
-let mut success = true;
-for mut task in tasks.walk(h) {
-let mut result = task.wait(h)?;
-if (result.read(h).error).is_some() {
-success = false;
-ata::log(h, logger, h.text("ATA:: Output is: ").plus(h, crate::display(h, result.read(h).output)))?;
-}
-}
-completed = true;
-Ok(Jump::Next(success))
-})();
-{
-if (!completed) {
-for mut task in tasks.walk(h) {
-if (!task.is_settled(h)) {
-task.cancel(h);
-}
-}
-settle_all(h, tasks).wait(h)?;
-}
-};
-match _scope1 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(e) => return Err(e),
-}
-})
+
+pub fn install_packages(
+    h: &Heap,
+    owner: Id<ata::Installer>,
+    names: List<Bytes>,
+    cancellation: Id<ata::Cancellation>,
+    logger: Option<Variant>,
+) -> Res<bool> {
+    let tasks: List<Job<Id<ata::NpmResult>>> = new_list::<Job<Id<ata::NpmResult>>>(h);
+    let mut completed = false;
+    Ok({
+        let _scope1 = (|| -> Res<Jump<bool, bool>> {
+            for batch in ata::npm_batches(h, names)?.walk(h) {
+                let index = ata::npm_acquire(h, owner)?;
+                let args = crate::list(h, vec![h.bytes(b"install"), h.bytes(b"--ignore-scripts")])
+                    .concat(h, batch)
+                    .concat(
+                        h,
+                        crate::list(
+                            h,
+                            vec![
+                                h.bytes(b"--save-dev"),
+                                h.bytes(b"--user-agent=\"typesInstaller/7.1.0-dev\""),
+                            ],
+                        ),
+                    );
+                let task = spawn(h, None, move |h| -> Res<Id<ata::NpmResult>> {
+                    Ok({
+                        ata::ata_NpmExecutor_install(
+                            h,
+                            owner.read(h).executor,
+                            owner.read(h).location,
+                            args,
+                            cancellation,
+                        )?
+                    })
+                });
+                owner.read(h).slots.replace(h, index, Some(task));
+                tasks.push(h, task);
+            }
+            let mut success = true;
+            for task in tasks.walk(h) {
+                let result = task.wait(h)?;
+                if (result.read(h).error).is_some() {
+                    success = false;
+                    ata::log(
+                        h,
+                        logger,
+                        h.text("ATA:: Output is: ")
+                            .plus(h, crate::display(h, result.read(h).output)),
+                    )?;
+                }
+            }
+            completed = true;
+            Ok(Jump::Next(success))
+        })();
+        {
+            if (!completed) {
+                for task in tasks.walk(h) {
+                    if (!task.is_settled(h)) {
+                        task.cancel(h);
+                    }
+                }
+                settle_all(h, tasks).wait(h)?;
+            }
+        };
+        match _scope1 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(e) => return Err(e),
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
 pub struct PhysicalNpm {
-pub facts: Variant,
+    pub facts: Variant,
 }
-pub fn ata_PhysicalNpm_ata_NpmExecutor_install(h: &Heap, mut self_: Id<ata::PhysicalNpm>, mut directory: Bytes, mut args: List<Bytes>, mut cancellation: Id<ata::Cancellation>) -> Res<Id<ata::NpmResult>> {
-if cancellation.read(h).canceled {
-return Ok(alloc(h, ata::NpmResult { output: h.bytes(b""), error: Some(h.text("context canceled")) }));
-
-};
-let mut values: List<Text> = new_list::<Text>(h);
-for mut arg in args.walk(h) {
-values.push(h, arg.to_hex(h));
-}
-let mut encoded = {
-let _scope2 = (|| -> Res<Jump<Id<ata::NpmResult>, Text>> {
-Ok(Jump::Next(encode(h, values)?))
-})();
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::SerializationError => return Err(Fault::new(Reason::UserPanic, h.text("Cannot encode npm argument bytes"))),
-_ => return Err(error),
-},
-}
-};
-let mut started = watch_host::watch_host_IOFacts_call(h, self_.read(h).facts, watch_host::request(h, h.text("ata_npm_start"), directory, encoded, 0i64, Big(0i128))?)?;
-let mut error = started.read(h).error;
-if (error).is_some() {
-return Ok(alloc(h, ata::NpmResult { output: h.bytes(b""), error: Some((error).unwrap()) }));
-
-};
-let mut handle = started.read(h).value;
-let mut done = false;
-{
-let _scope3 = (|| -> Res<Jump<Id<ata::NpmResult>, ()>> {
-while true {
-{
-if cancellation.read(h).canceled {
-watch_host::watch_host_IOFacts_call(h, self_.read(h).facts, watch_host::request(h, h.text("ata_npm_cancel"), h.bytes(b""), h.text(""), handle, Big(0i128))?)?;
-};
-let mut reply = watch_host::watch_host_IOFacts_call(h, self_.read(h).facts, watch_host::request(h, h.text("ata_npm_poll"), h.bytes(b""), h.text(""), handle, Big(0i128))?)?;
-if reply.read(h).present {
-done = true;
-return Ok(Jump::Return(alloc(h, ata::NpmResult { output: watch_host::bytes(h, reply.read(h).data)?, error: reply.read(h).error })));
-
-}
-};
-
-}
-unreachable!()
-})();
-{
-if (!done) {
-watch_host::watch_host_IOFacts_call(h, self_.read(h).facts, watch_host::request(h, h.text("ata_npm_cancel"), h.bytes(b""), h.text(""), handle, Big(0i128))?)?;
-}
-};
-match _scope3 {
-Ok(Jump::Next(_)) => unreachable!(),
-Ok(Jump::Return(v)) => return Ok(v),
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(e) => return Err(e),
-}
-}
+pub fn ata_PhysicalNpm_ata_NpmExecutor_install(
+    h: &Heap,
+    self_: Id<ata::PhysicalNpm>,
+    directory: Bytes,
+    args: List<Bytes>,
+    cancellation: Id<ata::Cancellation>,
+) -> Res<Id<ata::NpmResult>> {
+    if cancellation.read(h).canceled {
+        return Ok(alloc(
+            h,
+            ata::NpmResult {
+                output: h.bytes(b""),
+                error: Some(h.text("context canceled")),
+            },
+        ));
+    };
+    let values: List<Text> = new_list::<Text>(h);
+    for arg in args.walk(h) {
+        values.push(h, arg.to_hex(h));
+    }
+    let encoded = {
+        let _scope2 = (|| -> Res<Jump<Id<ata::NpmResult>, Text>> { Ok(Jump::Next(encode(h, values)?)) })();
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(error) => match error {
+                _case1 if _case1.reason == Reason::SerializationError => {
+                    return Err(Fault::new(
+                        Reason::UserPanic,
+                        h.text("Cannot encode npm argument bytes"),
+                    ));
+                }
+                _ => return Err(error),
+            },
+        }
+    };
+    let started = watch_host::watch_host_IOFacts_call(
+        h,
+        self_.read(h).facts,
+        watch_host::request(h, h.text("ata_npm_start"), directory, encoded, 0i64, Big(0i128))?,
+    )?;
+    let error = started.read(h).error;
+    if (error).is_some() {
+        return Ok(alloc(
+            h,
+            ata::NpmResult {
+                output: h.bytes(b""),
+                error: Some((error).unwrap()),
+            },
+        ));
+    };
+    let handle = started.read(h).value;
+    let mut done = false;
+    {
+        let _scope3 = (|| -> Res<Jump<Id<ata::NpmResult>, ()>> {
+            while true {
+                {
+                    if cancellation.read(h).canceled {
+                        watch_host::watch_host_IOFacts_call(
+                            h,
+                            self_.read(h).facts,
+                            watch_host::request(
+                                h,
+                                h.text("ata_npm_cancel"),
+                                h.bytes(b""),
+                                h.text(""),
+                                handle,
+                                Big(0i128),
+                            )?,
+                        )?;
+                    };
+                    let reply = watch_host::watch_host_IOFacts_call(
+                        h,
+                        self_.read(h).facts,
+                        watch_host::request(h, h.text("ata_npm_poll"), h.bytes(b""), h.text(""), handle, Big(0i128))?,
+                    )?;
+                    if reply.read(h).present {
+                        done = true;
+                        return Ok(Jump::Return(alloc(
+                            h,
+                            ata::NpmResult {
+                                output: watch_host::bytes(h, reply.read(h).data)?,
+                                error: reply.read(h).error,
+                            },
+                        )));
+                    }
+                };
+            }
+            unreachable!()
+        })();
+        {
+            if (!done) {
+                watch_host::watch_host_IOFacts_call(
+                    h,
+                    self_.read(h).facts,
+                    watch_host::request(
+                        h,
+                        h.text("ata_npm_cancel"),
+                        h.bytes(b""),
+                        h.text(""),
+                        handle,
+                        Big(0i128),
+                    )?,
+                )?;
+            }
+        };
+        match _scope3 {
+            Ok(Jump::Next(_)) => unreachable!(),
+            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(e) => return Err(e),
+        }
+    }
 }
