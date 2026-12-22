@@ -65,7 +65,7 @@ def literal(s):
     if ty == "null":
         return Expr(ty, "None")
     if ty == "bigint":
-        return Expr(ty, s[:-1] + "i128")
+        return Expr(ty, "Big(" + s[:-1] + "i128)")
     if ty == "int":
         return Expr(ty, s + "i64")
     if ty == "float":
@@ -178,7 +178,7 @@ class Port:
             return "&dyn Fn(" + ", ".join(params) + ") -> Res<" + self.rt(res) + ">"
         builtin = {
             "int": "i64",
-            "bigint": "i128",
+            "bigint": "Big",
             "float": "f64",
             "bool": "bool",
             "string": "Text",
@@ -188,7 +188,7 @@ class Port:
             "never": "()",
             "baml.sync.Semaphore": "Permit",
             "baml.time.Instant": "Tick",
-            "baml.time.Duration": "i128",
+            "baml.time.Duration": "Big",
             "baml.fs.File": "FileId",
             "baml.fs.DirEntry": "DirItem",
             "baml.sys.Subprocess": "ProcessId",
@@ -300,6 +300,10 @@ class Lower:
         if self.port.dynamic(old):
             return Expr(ty, f"unpack::<{self.rt(ty)}>({value})")
         if old in ("int", "bigint", "float") and ty in ("int", "bigint", "float"):
+            if ty == "bigint":
+                return Expr(ty, f"Big({value} as i128)")
+            if old == "bigint":
+                return Expr(ty, f"{value}.as_{ty}(h)")
             return Expr(ty, f"({value} as {self.rt(ty)})")
         if old.endswith("[]") and ty.endswith("[]"):
             item = self.cast(Expr(element(old), "it"), element(ty))
@@ -399,6 +403,9 @@ class Lower:
                 return Expr(parts(val.ty)[0], f"{val.code}.wait(h)?")
             if op == "+":
                 return val
+            if val.ty == "bigint":
+                operation = "negated" if op == "-" else "complement"
+                return Expr(val.ty, f"{val.code}.{operation}(h)")
             return Expr(val.ty, f"({'!' if op == '~' else op}{val.code})")
         if mode == "is":
             return Expr("bool", self.test(self.make(args[0]), self.ty(args[1])))
@@ -673,6 +680,8 @@ class Lower:
         else:
             ty = union(a.ty, b.ty)
         av, bv = self.cast(a, ty).code, self.cast(b, ty).code
+        if bare(ty) == "bigint":
+            return Expr("bool", ("" if equal else "!") + f"same_big(h, {av}, {bv})")
         if bare(ty) == "uint8array":
             return Expr("bool", ("" if equal else "!") + f"same_bytes(h, {av}, {bv})")
         if self.port.dynamic(bare(ty)):
@@ -725,9 +734,23 @@ class Lower:
             elif "bigint" in (a.ty, b.ty):
                 ty = "bigint"
             a, b = self.cast(a, ty), self.cast(b, ty)
-        if ty == "bigint" and op in ("+", "-", "*"):
-            operation = {"+": "add", "-": "sub", "*": "mul"}[op]
-            return Expr(ty, f"({a.code}).wrapping_{operation}({b.code})")
+        if ty == "bigint":
+            self.port.casts[self.ns, op] += 1
+            shifts = {"<<":"shl", ">>":"shr"}
+            ops = {"+":"add", "-":"sub", "*":"mul", "&":"and", "|":"or", "^":"xor", "%":"rem", "/":"div", **shifts}
+            if op in ("<", ">", "<=", ">="):
+                return Expr("bool", f"({a.code}.compare(h, {b.code}) {op} 0)")
+            if self.ns == "hash":
+                # XXH3 consumes only the two 64-bit halves of any product.
+                x, y = f"({a.code}.0 as u128)", f"({b.code}.0 as u128)" if b.ty == "bigint" else b.code
+                if op in shifts or op in ("+", "-", "*"):
+                    y = f"({y} as u32)" if op in shifts else y
+                    result = f"{x}.wrapping_{ops[op]}({y})"
+                else:
+                    result = f"({x} {op} {y})"
+                return Expr(ty,f"Big({result} as i128)")
+            b = self.cast(b,ty)
+            return Expr(ty, f"{a.code}.big_{ops[op]}(h, {b.code})")
         if op in ("<<", ">>"):
             direction = "shl" if op == "<<" else "shr"
             return Expr(ty, f"({a.code}).wrapping_{direction}({b.code} as u32)")
@@ -1269,6 +1292,8 @@ class Lower:
                 return native(result, name, "string")
             if name == "code_points":
                 return native("int[]", name)
+        if t == "bigint" and name in ("max","min","abs"):
+            return native(t, "big_" + name, t)
         if t in ("bigint", "int", "float"):
             if name in (
                 "min",
@@ -1353,6 +1378,7 @@ def translate():
             generated = len(p.generics)
     print(f"{len(p.functions)} / {len(work)} definitions, {len(p.stores)} collection types")
     print(f"{sum(p.unhandled.values())} problems in {len(p.unhandled)} groups")
+    (ROOT / "target/arithmetic.txt").write_text("\n".join(f"{ns} {op} {v}" for (ns,op),v in sorted(p.casts.items())))
     out = ROOT / "target"
     out.mkdir(exist_ok=True)
     (out / "issues.txt").write_text(

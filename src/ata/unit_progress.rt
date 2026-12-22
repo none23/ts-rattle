@@ -7,8 +7,8 @@ use crate::*;
 #[derive(Clone, Copy)]
 pub struct Progress {
 pub server: Id<lsp_server::Server>,
-pub delay: i128,
-pub deadline: i128,
+pub delay: Big,
+pub deadline: Big,
 pub token: Bytes,
 pub sequence: i64,
 pub begun: bool,
@@ -18,9 +18,9 @@ pub loading: Map<Text, i64>,
 pub timers: List<Job<i64>>,
 pub closed: bool,
 }
-pub fn progress(h: &Heap, mut server: Id<lsp_server::Server>, mut delay: i128) -> Res<Id<ata::Progress>> {
+pub fn progress(h: &Heap, mut server: Id<lsp_server::Server>, mut delay: Big) -> Res<Id<ata::Progress>> {
 
-Ok(alloc(h, ata::Progress { server, delay, deadline: 0i128, token: h.bytes(b""), sequence: 0i64, begun: false, fired: false, order: new_list::<Text>(h), loading: new_map::<Text, i64>(h), timers: new_list::<Job<i64>>(h), closed: false }))
+Ok(alloc(h, ata::Progress { server, delay, deadline: Big(0i128), token: h.bytes(b""), sequence: 0i64, begun: false, fired: false, order: new_list::<Text>(h), loading: new_map::<Text, i64>(h), timers: new_list::<Job<i64>>(h), closed: false }))
 }
 
 pub fn progress_create(h: &Heap, mut state: Id<ata::Progress>) -> Res<()> {
@@ -60,14 +60,14 @@ pub fn progress_start(h: &Heap, mut state: Id<ata::Progress>) -> Res<()> {
 put!(h, state, sequence, (state.read(h).sequence + 1i64));
 put!(h, state, token, h.text("tsgo-loading-").plus(h, crate::display(h, state.read(h).sequence)).to_utf8(h));
 put!(h, state, begun, false);
-if (state.read(h).delay <= 0i128) {
+if (state.read(h).delay.compare(h, Big(0i128)) <= 0) {
 put!(h, state, fired, true);
 ata::progress_create(h, state)?;
 return Ok(());
 
 };
 put!(h, state, fired, false);
-put!(h, state, deadline, (lsp_server::now(h, state.read(h).server)?).wrapping_add(state.read(h).delay));
+put!(h, state, deadline, lsp_server::now(h, state.read(h).server)?.big_add(h, state.read(h).delay));
 let mut sequence = state.read(h).sequence;
 let mut deadline = state.read(h).deadline;
 let mut retained: List<Job<i64>> = new_list::<Job<i64>>(h);
@@ -81,7 +81,7 @@ let mut task = spawn(h, None, move |h| -> Res<i64> { Ok({
 ata::progress_timer(h, state, sequence, deadline)?
 }) });
 state.read(h).timers.push(h, task);
-watch_host::watch_host_IOFacts_call(h, state.read(h).server.read(h).transport, watch_host::request(h, h.text("lsp_wake"), h.bytes(b""), h.text(""), 0i64, 0i128)?)?;
+watch_host::watch_host_IOFacts_call(h, state.read(h).server.read(h).transport, watch_host::request(h, h.text("lsp_wake"), h.bytes(b""), h.text(""), 0i64, Big(0i128))?)?;
 Ok(())
 }
 
@@ -106,7 +106,7 @@ Ok(if (state.read(h).loading.length(h) == 0i64) {
 if state.read(h).begun {
 ata::progress_send(h, state, h.bytes(b"end"), None)?;
 };
-put!(h, state, deadline, 0i128);
+put!(h, state, deadline, Big(0i128));
 put!(h, state, token, h.bytes(b""));
 } else { if state.read(h).fired {
 ata::progress_send(h, state, h.bytes(b"report"), Some(state.read(h).order.item(h, 0i64).to_utf8(h)))?;
@@ -156,12 +156,12 @@ _ => return Err(error),
 Ok(())
 }
 
-pub fn progress_tick(h: &Heap, mut state: Option<Id<ata::Progress>>, mut time: i128) -> Res<()> {
-if ((((state).is_none() || (state).unwrap().read(h).closed) || ((state).unwrap().read(h).deadline == 0i128)) || (time < (state).unwrap().read(h).deadline)) {
+pub fn progress_tick(h: &Heap, mut state: Option<Id<ata::Progress>>, mut time: Big) -> Res<()> {
+if ((((state).is_none() || (state).unwrap().read(h).closed) || same_big(h, (state).unwrap().read(h).deadline, Big(0i128))) || (time.compare(h, (state).unwrap().read(h).deadline) < 0)) {
 return Ok(());
 
 };
-put!(h, (state).unwrap(), deadline, 0i128);
+put!(h, (state).unwrap(), deadline, Big(0i128));
 put!(h, (state).unwrap(), fired, true);
 Ok(if (((state).unwrap().read(h).token.length(h) != 0i64) && ((state).unwrap().read(h).order.length(h) != 0i64)) {
 ata::progress_create(h, (state).unwrap())?;
@@ -173,7 +173,7 @@ pub fn progress_close(h: &Heap, mut state: Option<Id<ata::Progress>>) -> Res<()>
 
 Ok(if (state).is_some() {
 put!(h, (state).unwrap(), closed, true);
-put!(h, (state).unwrap(), deadline, 0i128);
+put!(h, (state).unwrap(), deadline, Big(0i128));
 put!(h, (state).unwrap(), loading, new_map::<Text, i64>(h));
 put!(h, (state).unwrap(), order, new_list::<Text>(h));
 for mut task in (state).unwrap().read(h).timers.walk(h) {
@@ -186,9 +186,9 @@ put!(h, (state).unwrap(), timers, new_list::<Job<i64>>(h));
 })
 }
 
-pub fn progress_timer(h: &Heap, mut state: Id<ata::Progress>, mut sequence: i64, mut deadline: i128) -> Res<i64> {
+pub fn progress_timer(h: &Heap, mut state: Id<ata::Progress>, mut sequence: i64, mut deadline: Big) -> Res<i64> {
 watch_host::watch_host_IOFacts_call(h, state.read(h).server.read(h).transport, watch_host::request(h, h.text("ata_delay"), h.bytes(b""), h.text(""), 0i64, deadline)?)?;
-if ((state.read(h).closed || (state.read(h).sequence != sequence)) || (state.read(h).deadline != deadline)) {
+if ((state.read(h).closed || (state.read(h).sequence != sequence)) || !same_big(h, state.read(h).deadline, deadline)) {
 return Ok(0i64);
 
 };

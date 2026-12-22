@@ -296,17 +296,21 @@ class Parser:
             else:
                 left = ("id", name)
 
+        # A single ?. short-circuits the rest of this member/call chain.
+        safe = False
         while True:
             op = self.word
             if (
-                left[0] in ("if", "match", "block")
-                and op in ("[", "(", "-", "+")
+                tok != "("
+                and left[0] in ("if", "match", "block")
+                and op in ("[", "(", "-")
                 and self.lines[self.pos] > self.lines[self.pos - 1]
             ):
                 return left
             if op in (".", "?."):
                 self.take()
-                left = ("field", left, self.ident(), op == "?.")
+                safe = safe or op == "?."
+                left = ("field", left, self.ident(), safe)
             elif op == "[":
                 self.take()
                 left = ("index", left, self.expr())
@@ -326,6 +330,7 @@ class Parser:
                         break
                 left = ("call", left, args, targs)
             elif PRIORITY.get(op, 0) >= precedence:
+                safe = False
                 self.take()
                 if op == "is":
                     left = ("is", left, self.type_atom())

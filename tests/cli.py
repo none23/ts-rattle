@@ -1,0 +1,121 @@
+"""Run projects from source through the CLI and compare every emitted byte."""
+
+import argparse
+from difflib import unified_diff
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+NUMBERS = (ROOT / "tests/cases/numeric.ts").read_text()
+BASE = dict(
+    target="es2022",
+    module="commonjs",
+    strict=True,
+    skipLibCheck=True,
+    lib=["es2022"],
+    declaration=True,
+    outDir="out",
+)
+
+
+def config(files, refs=(), **options):
+    return json.dumps(
+        dict(
+            compilerOptions={**BASE, **options}, files=files, references=[dict(path=ref) for ref in refs]
+        )
+    )
+
+
+def invoke(compiler, directory, *args, code=0):
+    result = subprocess.run([compiler, *args], cwd=directory, capture_output=True, timeout=120)
+    assert result.returncode == code, (args, result.returncode, result.stdout[:500], result.stderr[:500])
+    return result.stdout, result.stderr
+
+
+def emit(compiler, d):
+    (d / "numeric.ts").write_text(NUMBERS)
+    (d / "main.tsx").write_text("""import { big } from "./numeric";
+declare function h(tag: string, props: unknown, ...children: unknown[]): unknown;
+declare global { namespace JSX { interface IntrinsicElements { label: { title: string } } } }
+export const el = <label title="α">💡 {big}</label>;
+export const select = <T,>(o: { v?: T }, fallback: T) => o?.v ?? fallback;
+""")
+    (d / "tsconfig.json").write_text(
+        config(
+            ["numeric.ts", "main.tsx"], sourceMap=True, declarationMap=True, jsx="react", jsxFactory="h"
+        )
+    )
+    yield invoke(compiler, d, "--version")
+    yield invoke(compiler, d, "--help")
+    yield invoke(compiler, d, "--showConfig")
+    yield invoke(compiler, d, "--pretty", "false", "-p", ".")
+    assert len(list((d / "out").iterdir())) == 8
+    assert b"59891398441363832831n;" in (d / "out/numeric.d.ts").read_bytes()
+    (d / "numeric.ts").write_text(NUMBERS + 'const error: number = "text";\n')
+    error = invoke(compiler, d, "--pretty", "false", "--noEmit", code=2)
+    assert b"TS2322" in error[0]
+    yield error
+
+
+def project(compiler, d):
+    (d / "lib").mkdir()
+    (d / "app").mkdir()
+    (d / "lib/index.ts").write_text("export const answer = 42;\n")
+    (d / "lib/tsconfig.json").write_text(config(["index.ts"], composite=True))
+    (d / "app/tsconfig.json").write_text(config(["index.ts"], ["../lib"], composite=True))
+    (d / "app/index.ts").write_text(
+        'import { answer } from "../lib"; export const twice = answer * 2;\n'
+    )
+    (d / "tsconfig.json").write_text(json.dumps(dict(files=[], references=[dict(path="app")])))
+    yield invoke(compiler, d, "-b", "--pretty", "false")
+    assert (d / "lib/out/index.d.ts").exists() and (d / "app/out/index.js").exists()
+    assert len(list(d.rglob("*.tsbuildinfo"))) == 2
+    yield invoke(compiler, d, "-b", "--pretty", "false")
+    (d / "lib/index.ts").write_text("export const answer = 43;\n")
+    yield invoke(compiler, d, "-b", "--pretty", "false")
+    assert "43" in (d / "lib/out/index.d.ts").read_text()
+    yield {str(f.relative_to(d)): f.read_bytes() for f in d.rglob("*") if f.is_file()}
+    yield invoke(compiler, d, "-b", "--clean")
+    assert not list(d.rglob("*.tsbuildinfo")) and not list(d.rglob("*.js"))
+
+
+def check(work, compiler, scenario):
+    work.mkdir()
+    results = list(scenario(compiler, work))
+    results.append({str(f.relative_to(work)): f.read_bytes() for f in work.rglob("*") if f.is_file()})
+    shutil.rmtree(work)
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path, nargs="?", default=ROOT / "ts-rattle")
+    parser.add_argument("--oracle", type=Path, default=ROOT / "target/ts-go")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as root:
+        directory = Path(root) / "test"
+        for case in (emit, project):
+            expected = check(directory, args.oracle.resolve(), case)
+            got = check(directory, args.compiler.resolve(), case)
+            for n, (a, b) in enumerate(zip(expected, got, strict=True)):
+                if a == b:
+                    continue
+                if isinstance(a, tuple):
+                    a, b = dict(enumerate(a)), dict(enumerate(b))
+                assert a.keys() == b.keys(), (a.keys(), b.keys())
+                for name in a:
+                    if a[name] != b[name]:
+                        diff = unified_diff(
+                            a[name].decode().splitlines(True), b[name].decode().splitlines(True)
+                        )
+                        raise AssertionError(
+                            f"{case.__name__}, step {n}, {name}\n{''.join(diff)[:1200]}"
+                        )
+            print(f"{case.__name__} matched", flush=True)
+
+
+if __name__ == "__main__":
+    main()
