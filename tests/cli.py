@@ -88,27 +88,23 @@ def removed_options(compiler, d):
     yield output
 
 
-def import_source(compiler, d):
-    # importSource18.ts exposes a difference between the two test harnesses.
-    # Compare the public CLI before and after turning on type checking.
-    (d / "index.ts").write_text('import source a from "./a.wasm";\na;\nimport.source("./a.wasm");\n')
-    args = (
-        "index.ts",
-        "--target",
-        "esnext",
-        "--module",
-        "esnext",
-        "--lib",
-        "es2020",
-        "--pretty",
-        "false",
-    )
-    output = invoke(compiler, d, *args, "--noCheck")
-    assert output == (b"", b"") and (d / "index.js").stat().st_size
-    yield output
-    error = invoke(compiler, d, *args, "--noEmit", code=2)
-    assert b"TS2318" in error[0] and b"AbstractModuleSource" in error[0]
-    yield error
+def import_diagnostics(compiler, d):
+    # Both emit resolvers can discover missing globals after the CLI has
+    # collected diagnostics. The Go test harness wraps that late diagnostic.
+    (d / "source.ts").write_text('import source a from "./a.wasm";\na;\nimport.source("./a.wasm");\n')
+    (d / "loaded.ts").write_text("export const value = 1;\n")
+    (d / "dynamic.ts").write_text('export const load = async () => import("./loaded");\n')
+    for file, target, module, lib, diagnostic, name in [
+        ("source", "esnext", "esnext", "es2020", b"TS2318", b"AbstractModuleSource"),
+        ("dynamic", "es2015", "commonjs", "es5", b"TS2468", b"Promise"),
+    ]:
+        args = (file + ".ts", "--target", target, "--module", module, "--lib", lib, "--pretty", "false")
+        output = invoke(compiler, d, *args, "--noCheck")
+        assert output == (b"", b"") and (d / (file + ".js")).stat().st_size
+        yield output
+        error = invoke(compiler, d, *args, "--noEmit", code=2)
+        assert diagnostic in error[0] and name in error[0]
+        yield error
 
 
 def project(compiler, d):
@@ -189,7 +185,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as root:
         directory = Path(root) / "test"
-        for case in (emit, project, removed_options, import_source):
+        for case in (emit, project, removed_options, import_diagnostics):
             expected = check(directory, args.oracle.resolve(), case)
             got = check(directory, args.compiler.resolve(), case)
             for n, (a, b) in enumerate(zip(expected, got, strict=True)):
