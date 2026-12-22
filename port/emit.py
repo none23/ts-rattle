@@ -821,8 +821,9 @@ class Lower:
             }
             if op in ("<", ">", "<=", ">="):
                 return Expr("bool", f"({a.code}.compare(h, {b.code}) {op} 0)")
-            if self.ns == "hash":
-                # XXH3 consumes only the two 64-bit halves of any product.
+            if self.ns == "hash" or self.sig.path == "ns_runtime_profiling/trace_hash.baml":
+                # Both XXH3 implementations pass products to hash.wrap64 as
+                # raw u128 bits. A handle to a wide integer is not a product.
                 x, y = f"({a.code}.0 as u128)", f"({b.code}.0 as u128)" if b.ty == "bigint" else b.code
                 if op in shifts or op in ("+", "-", "*"):
                     y = f"({y} as u32)" if op in shifts else y
@@ -1004,6 +1005,13 @@ class Lower:
             return "{ " + self.step + " continue; }"
         return kind
 
+    def forget_assignments(self, node):
+        # A nested block restores lexical bindings, but assignments to an
+        # enclosing local persist. Its earlier null check no longer applies.
+        if self.flow:
+            for name in assigned(node):
+                self.flow.pop(repr(("id", name)), None)
+
     def statements(self, stmts, tail, hint):
         lines = []
         for i, s in enumerate(stmts):
@@ -1014,10 +1022,13 @@ class Lower:
                 rest = self.statements(stmts[i + 1 :], tail, hint)
                 self.control.pop()
                 self.restore(state)
+                self.forget_assignments((stmts[i + 1 :], tail))
                 finish = self.value(s[1], "void")
                 value = self.protected(rest, finish, None)
                 return lines, value
             line = self.statement(s)
+            if s[0] in ("eval", "let", "assign"):
+                self.forget_assignments(s)
             if line:
                 lines.append(line)
         if not tail and stmts and terminates(stmts[-1]):
@@ -1119,6 +1130,8 @@ class Lower:
         if mode in ("break", "continue"):
             return self.jump(mode) + ";"
         if mode in ("for", "loop"):
+            # Even the condition can observe a value written by the last iteration.
+            self.forget_assignments(s)
             state = self.save()
             if mode == "for":
                 name, items, body = args
