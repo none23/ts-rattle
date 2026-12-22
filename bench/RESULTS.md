@@ -61,6 +61,14 @@ The full check includes the frontend. An entry is one value appended to a typed 
 
 Together the changes add **2,562,428 entries**. With both old modules, the rest of the newer snapshot saves **1,071,001 entries** relative to the older snapshot. That explains the observed net increase of 1,491,427. The intervening history includes functional changes too. Only the module swaps isolate these particular edits.
 
+### The same operations on the Rust path
+
+The 12 lines of `has_matching_recursion_identity` are byte-identical in [Theo's Rust source](https://github.com/pingdotgg/ts-rust/blob/c816e7c52171bf8da40db6a4e0e3febcfe086288/crates/ts_goport/src/checker/relater_p1.rs#L2668-L2679), [his first Rattle port](https://github.com/pingdotgg/ts-rattle/blob/8b3c3541572c84c2cc52c5ad210a009c75c7e3d9/crates/goport_core/src/checker/relater_p1.rs#L2738-L2749) and [his plain Rattle port](https://github.com/pingdotgg/ts-rattle/blob/7816fdbcce30d89ebb68157f62fccedd50874434/crates/goport_core/src/checker/relater_p1.rt#L2802-L2813). It visits intersection members recursively and compares other types directly. [Our source](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/baml_src/ns_checker/recursion_identity.baml#L130-L163) keeps the traversal on an explicit stack. That avoids a native call for each level of nesting, but a single-element stack costs a whole list even for a simple type.
+
+The module scan shows the same advantage for Rust. [The original](https://github.com/pingdotgg/ts-rust/blob/c816e7c52171bf8da40db6a4e0e3febcfe086288/crates/ts_goport/src/ast/utilities_p3.rs#L1618-L1646) and [the plain Rattle version](https://github.com/pingdotgg/ts-rattle/blob/7816fdbcce30d89ebb68157f62fccedd50874434/crates/goport_core/src/ast/utilities_p3.rt#L1631-L1659) search for either initial byte and compare borrowed slices. Neither needs to construct a buffer for a miss. Both choices were already present in Rust before the port.
+
+These examples explain a fraction of the cost. In the refactored port, the full check stored 6,173,039 explicit frame records occupying 389.7 MiB, about a quarter of its typed pool space. The older port used 393.3 MiB for frames. This larger cost is shared by the two BAML versions and depends on how our runtime represents them.
+
 For a maintained port I would keep the split into named helpers, use a numeric or optional result for a scan miss, and defer building the work list until an intersection actually needs it. The main build keeps the refactored source behavior so these costs remain visible.
 
 ## What happens in watch mode

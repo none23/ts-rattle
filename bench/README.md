@@ -161,7 +161,9 @@ for name in references recursion both; do
 done
 ```
 
-`--sites` traces two types of entries through the [collection constructors](pools.py) to the generated code. It writes `frontend-sites.json` and `check-sites.json` with counts by file, line and column. The runner checks that the counts add up to the observed pool lengths for both byte buffers and lists of checker types. This instrumentation is excluded from the timing binaries.
+`--sites` traces two types of entries through the [collection constructors](pools.py) to the generated code. It writes `frontend-sites.json` and `check-sites.json` with counts by file, line and column. The runner checks that locations are present and counts add up to the observed pool lengths for both byte buffers and lists of checker types.
+
+Rattle [only records caller locations for an unconfined crate](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/driver/src/passes/locations.rt#L4-L7). For tracing, we give the instrumented copy an [`.rs` root](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/dialect/README.md#rs-files) that still calls the plain Rattle modules. The complete per-type entry counts and sizes matched the plain-root builds for both snapshots and both modes. The release and timing binaries have no instrumentation.
 
 ### Memory across watch edits
 

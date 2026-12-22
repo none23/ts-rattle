@@ -49,6 +49,16 @@ def trace_sites(dest):
         path.write_text(re.sub(pattern, r"\1#[track_caller]\n\1\2", path.read_text()))
 
 
+def enable_locations(dest):
+    # A confined Rattle crate reports an empty Location even with track_caller.
+    # An .rs root opts in to locations for the whole crate while keeping each
+    # .rt child in plain Rattle. Only the instrumented copy uses this entry.
+    main = dest / "src/main.rt"
+    main.with_suffix(".rs").write_text(main.read_text().replace("#[unconfined]\n", ""))
+    build = dest / "scripts/build"
+    build.write_text(build.read_text().replace("src/main.rt", "src/main.rs"))
+
+
 def meter(source, dest, sites=False):
     shutil.copytree(source / "src", dest / "src")
     shutil.copytree(source / "scripts", dest / "scripts")
@@ -100,6 +110,8 @@ def summarize(report, sites=False):
         if sites and name.startswith("@"):
             group, path = name[1:].split("|", 1)
             key = path.rsplit("/src/", 1)[-1]
+            if not key:
+                raise ValueError("Compiler omitted the allocation site")
             locations.setdefault(group, {})[key] = int(n)
             continue
         counts[name] = dict(count=int(n), item_bytes=int(size))
@@ -140,6 +152,8 @@ def main():
     dest = ROOT / "target" / ("pools-" + args.name)
     dest.mkdir()
     meter(args.source, dest, args.sites)
+    if args.sites and not args.rust:
+        enable_locations(dest)
     env = dict(os.environ)
     env.setdefault("RATTLE", str(ROOT / ".tools/rattle-src/rattle/build/rattle"))
     script = "build-rust" if args.rust else "build"
