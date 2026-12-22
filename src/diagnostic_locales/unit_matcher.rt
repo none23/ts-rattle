@@ -23,16 +23,17 @@ pub struct MatcherTables {
 }
 // Tables store unsigned 40-bit words in little-endian order.
 pub fn packed_word(h: &Heap, data: Bytes, offset: i64) -> Res<i64> {
-    Ok(
-        ((((data.byte(h, offset) | (data.byte(h, (offset + 1i64))).wrapping_shl(8i64 as u32))
-            | (data.byte(h, (offset + 2i64))).wrapping_shl(16i64 as u32))
-            | (data.byte(h, (offset + 3i64))).wrapping_shl(24i64 as u32))
-            | (data.byte(h, (offset + 4i64))).wrapping_shl(32i64 as u32)),
-    )
+    Ok(((((data.byte(h, offset)
+        | (data.byte(h, (offset).checked_add(1i64).unwrap())).wrapping_shl((8i64 & 63) as u32))
+        | (data.byte(h, (offset).checked_add(2i64).unwrap())).wrapping_shl((16i64 & 63) as u32))
+        | (data.byte(h, (offset).checked_add(3i64).unwrap())).wrapping_shl((24i64 & 63) as u32))
+        | (data.byte(h, (offset).checked_add(4i64).unwrap())).wrapping_shl((32i64 & 63) as u32)))
 }
 
 pub fn word(h: &Heap, data: Bytes, row: i64, width: i64, column: i64) -> Res<i64> {
-    let offset = (((row * width) + column) * 5i64);
+    let offset = (((row).checked_mul(width).unwrap()).checked_add(column).unwrap())
+        .checked_mul(5i64)
+        .unwrap();
     diagnostic_locales::packed_word(h, data, offset)
 }
 
@@ -64,10 +65,23 @@ pub fn language_id(h: &Heap, name: Text, tables: Id<diagnostic_locales::MatcherT
     };
     if (name.byte_length(h) == 3i64) {
         let bytes = name.to_utf8(h);
-        return Ok(((((1330i64 + ((bytes.byte(h, 0i64) - 97i64) * 676i64))
-            + ((bytes.byte(h, 1i64) - 97i64) * 26i64))
-            + bytes.byte(h, 2i64))
-            - 97i64));
+        return Ok(((((1330i64)
+            .checked_add(
+                ((bytes.byte(h, 0i64)).checked_sub(97i64).unwrap())
+                    .checked_mul(676i64)
+                    .unwrap(),
+            )
+            .unwrap())
+        .checked_add(
+            ((bytes.byte(h, 1i64)).checked_sub(97i64).unwrap())
+                .checked_mul(26i64)
+                .unwrap(),
+        )
+        .unwrap())
+        .checked_add(bytes.byte(h, 2i64))
+        .unwrap())
+        .checked_sub(97i64)
+        .unwrap());
     };
     return Ok(0i64);
 }
@@ -115,12 +129,12 @@ pub fn tag_from_locale(
     let script = diagnostic_locales::named_subtag(h, parts, index, tables.read(h).script_names)?;
     if (script).is_some() {
         put!(h, tag, script, (script).unwrap());
-        index = (index + 1i64);
+        index = (index).checked_add(1i64).unwrap();
     };
     let region = diagnostic_locales::named_subtag(h, parts, index, tables.read(h).region_names)?;
     if (region).is_some() {
         put!(h, tag, region, (region).unwrap());
-        index = (index + 1i64);
+        index = (index).checked_add(1i64).unwrap();
     };
     // VariantOrPrivateUseTags excludes extensions. A pure private-use tag has
     // no language and never enters approximate matching.
@@ -198,10 +212,11 @@ pub fn maximize_script_region(
     };
     let mut rows = tables.read(h).likely_region;
     let mut start = tag.read(h).region;
-    let mut end = (start + 1i64);
+    let mut end = (start).checked_add(1i64).unwrap();
     if ((diagnostic_locales::word(h, rows, start, 3i64, 2i64)? & 1i64) != 0i64) {
-        end = (diagnostic_locales::word(h, rows, start, 3i64, 0i64)?
-            + diagnostic_locales::word(h, rows, start, 3i64, 1i64)?);
+        end = (diagnostic_locales::word(h, rows, start, 3i64, 0i64)?)
+            .checked_add(diagnostic_locales::word(h, rows, start, 3i64, 1i64)?)
+            .unwrap();
         start = diagnostic_locales::word(h, rows, start, 3i64, 0i64)?;
         rows = tables.read(h).likely_region_list;
     };
@@ -214,7 +229,7 @@ pub fn maximize_script_region(
                     return Ok(true);
                 }
             };
-            i = (i + 1i64);
+            i = (i).checked_add(1i64).unwrap();
         }
     }
     Ok(false)
@@ -242,7 +257,7 @@ pub fn match_language_region(
                     || (!diagnostic_locales::region_contains(h, tag.read(h).region, region, tables)?))
                 {
                     {
-                        i = (i + 1i64);
+                        i = (i).checked_add(1i64).unwrap();
                         continue;
                     };
                 };
@@ -252,9 +267,9 @@ pub fn match_language_region(
                 } else {
                     None
                 };
-                count = (count + 1i64);
+                count = (count).checked_add(1i64).unwrap();
             };
-            i = (i + 1i64);
+            i = (i).checked_add(1i64).unwrap();
         }
     }
     // Several regions can still agree on the script used by the default fill.
@@ -281,7 +296,15 @@ pub fn maximize_language_list(
 ) -> Res<bool> {
     // A list header stores its start in the region column and its length in the script column.
     let start = diagnostic_locales::word(h, tables.read(h).likely_lang, tag.read(h).language, 3i64, 1i64)?;
-    let end = (start + diagnostic_locales::word(h, tables.read(h).likely_lang, tag.read(h).language, 3i64, 0i64)?);
+    let end = (start)
+        .checked_add(diagnostic_locales::word(
+            h,
+            tables.read(h).likely_lang,
+            tag.read(h).language,
+            3i64,
+            0i64,
+        )?)
+        .unwrap();
     if (tag.read(h).script == 0i64) {
         return Ok(
             ((tag.read(h).region != 0i64) && diagnostic_locales::match_language_region(h, tag, tables, start, end)?)
@@ -299,7 +322,7 @@ pub fn maximize_language_list(
                     return Ok(true);
                 }
             };
-            i = (i + 1i64);
+            i = (i).checked_add(1i64).unwrap();
         }
     }
     Ok(false)
@@ -446,7 +469,7 @@ pub struct RegionDistance {
 }
 // The high bit selects a rule for two non-members. Otherwise both regions must be members.
 pub fn regions_match_group(h: &Heap, group: i64, a_group: i64, b_group: i64) -> Res<bool> {
-    let bit = (1i64).wrapping_shl((group & 127i64) as u32);
+    let bit = (1i64).wrapping_shl(((group & 127i64) & 63) as u32);
     if ((group & 128i64) != 0i64) {
         return Ok((((a_group | b_group) & bit) == 0i64));
     };
@@ -461,30 +484,30 @@ pub fn region_distance(
     language: i64,
     tables: Id<diagnostic_locales::MatcherTables>,
 ) -> Res<Id<diagnostic_locales::RegionDistance>> {
-    let a_group = (diagnostic_locales::word(h, tables.read(h).groups, a, 1i64, 0i64)?).wrapping_shl(1i64 as u32);
-    let b_group = (diagnostic_locales::word(h, tables.read(h).groups, b, 1i64, 0i64)?).wrapping_shl(1i64 as u32);
+    let a_group = (diagnostic_locales::word(h, tables.read(h).groups, a, 1i64, 0i64)?).wrapping_shl((1i64 & 63) as u32);
+    let b_group = (diagnostic_locales::word(h, tables.read(h).groups, b, 1i64, 0i64)?).wrapping_shl((1i64 & 63) as u32);
     let rows = tables.read(h).match_region;
-    let last = (rows.length(h) - 20i64);
+    let last = (rows.length(h)).checked_sub(20i64).unwrap();
     {
         let mut offset = 0i64;
         while (offset <= last) {
             {
                 if (diagnostic_locales::packed_word(h, rows, offset)? != language) {
                     {
-                        offset = (offset + 20i64);
+                        offset = (offset).checked_add(20i64).unwrap();
                         continue;
                     };
                 };
-                let matched_script = diagnostic_locales::packed_word(h, rows, (offset + 5i64))?;
+                let matched_script = diagnostic_locales::packed_word(h, rows, (offset).checked_add(5i64).unwrap())?;
                 if ((matched_script != 0i64) && (matched_script != script)) {
                     {
-                        offset = (offset + 20i64);
+                        offset = (offset).checked_add(20i64).unwrap();
                         continue;
                     };
                 };
-                let group = diagnostic_locales::packed_word(h, rows, (offset + 10i64))?;
+                let group = diagnostic_locales::packed_word(h, rows, (offset).checked_add(10i64).unwrap())?;
                 if diagnostic_locales::regions_match_group(h, group, a_group, b_group)? {
-                    let distance = diagnostic_locales::packed_word(h, rows, (offset + 15i64))?;
+                    let distance = diagnostic_locales::packed_word(h, rows, (offset).checked_add(15i64).unwrap())?;
                     return Ok(alloc(
                         h,
                         diagnostic_locales::RegionDistance {
@@ -494,7 +517,7 @@ pub fn region_distance(
                     ));
                 }
             };
-            offset = (offset + 20i64);
+            offset = (offset).checked_add(20i64).unwrap();
         }
     }
     Ok(alloc(
@@ -508,19 +531,19 @@ pub fn region_distance(
 
 pub fn paradigm(h: &Heap, language: i64, region: i64, tables: Id<diagnostic_locales::MatcherTables>) -> Res<bool> {
     let rows = tables.read(h).paradigms;
-    let last = (rows.length(h) - 15i64);
+    let last = (rows.length(h)).checked_sub(15i64).unwrap();
     {
         let mut offset = 0i64;
         while (offset <= last) {
             {
                 if ((diagnostic_locales::packed_word(h, rows, offset)? == language)
-                    && ((diagnostic_locales::packed_word(h, rows, (offset + 5i64))? == region)
-                        || (diagnostic_locales::packed_word(h, rows, (offset + 10i64))? == region)))
+                    && ((diagnostic_locales::packed_word(h, rows, (offset).checked_add(5i64).unwrap())? == region)
+                        || (diagnostic_locales::packed_word(h, rows, (offset).checked_add(10i64).unwrap())? == region)))
                 {
                     return Ok(true);
                 }
             };
-            offset = (offset + 15i64);
+            offset = (offset).checked_add(15i64).unwrap();
         }
     }
     Ok(false)
@@ -749,7 +772,7 @@ pub fn match_header(
         },
     );
     let mut next = 0i64;
-    let count = (have.length(h) / 45i64);
+    let count = (have.length(h)).checked_div(45i64).unwrap();
     {
         let mut i = 0i64;
         while (i < count) {
@@ -760,7 +783,7 @@ pub fn match_header(
                     break;
                 }
             };
-            i = (i + 1i64);
+            i = (i).checked_add(1i64).unwrap();
         }
     }
     // After an exact match, only its nextMax chain can replace the winner.
