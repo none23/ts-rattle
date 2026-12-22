@@ -87,7 +87,7 @@ Both servers get EOF after replying to shutdown. The Go reference can report `co
 
 ### Internal tests and inferred types
 
-The original BAML fixtures live in a separate build under `target/controls`. This adds a dispatcher for 325 suites and a test-only walker for the native type and symbol baselines. Run the reference setup above first.
+The original BAML fixtures live in a separate build under `target/controls`. This adds a dispatcher and a test-only walker for the native type and symbol baselines. [All 325 suites](tests/results/controls.jsonl) passed on both the Rust-dialect and plain Rattle builds, covering 1,143 calls and 5,634 expected labels in order. Run the reference setup above first.
 
 ```sh
 python3 -B tests/controls.py prepare
@@ -96,6 +96,7 @@ export RATTLE="$PWD/.tools/rattle-src/rattle/build/rattle"  # or your existing c
 target/controls/scripts/build --release
 ulimit -s 131072
 python3 -B tests/controls.py test
+cmp tests/results/controls.jsonl target/controls/results.jsonl
 python3 -B tests/corpus.py target/controls/target/ts-rattle --lane types \
   --output target/types --limit 100
 ```
@@ -111,6 +112,8 @@ The unchanged `jsdoc_type_resolution` suite launches 16 concurrent lookups of a 
 ### CLI, build and watch scenarios
 
 Microsoft's `tsctests` supplies a virtual filesystem, queued edits, comparisons to fresh builds and expected baselines. [The observer](tests/observer.py) connects that filesystem to a test build of the port. Rattle runs the commands and reports which files it checked, cached and wrote. The Go bridge refuses a missing external compiler. Each run checks the exact list of scenarios and a separate receipt for every compiler invocation.
+
+[All 555 scenarios passed](tests/results/scenarios.json) on plain Rattle. The bridge recorded 2,408 ordinary CLI and build commands, 399 watch commands and 27 commands in direct watch tests.
 
 Run the reference setup above first. Use the pinned Go checkout and the same `RATTLE` setting as for the internal tests.
 
