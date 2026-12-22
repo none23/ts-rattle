@@ -6,17 +6,22 @@ import json
 import os
 from pathlib import Path
 import resource
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 from prepare import ROOT, WORK
 
 FINGERPRINT = "1a91029785097e2f84f8c93413e06c6efa0b5c5e2e710531dd150af629726b9e"
+PROBE_FINGERPRINT = "c3b401c96edf18049951c586422671f099497451523ded1973455ed98e63943e"
+PROBE_DIAGNOSTIC = """src/projectClone.ts(113,14): error TS2322: Type '"queued"' is not assignable to type '"cancelled" | "done" | "failed" | "running"'."""
 
 
-def sample(binary, mode, transport, report=None):
+def sample(binary, mode, transport, report=None, *, probe=None):
+    work = probe or WORK
     env = dict(
         os.environ,
         GOMAXPROCS="1",
@@ -37,21 +42,27 @@ def sample(binary, mode, transport, report=None):
     if mode == "frontend":
         args.append("--noCheck")
     start = time.perf_counter()
-    response = subprocess.run(args, cwd=WORK, env=env, capture_output=True, timeout=1200)
+    response = subprocess.run(args, cwd=work, env=env, capture_output=True, timeout=1200)
     wall = time.perf_counter() - start
     use = resource.getrusage(resource.RUSAGE_CHILDREN)
     if report is not None:
         if any(not row.startswith(b"POOL\t") for row in response.stderr.splitlines()):
             raise ValueError(response.stderr[:400])
         report.write_bytes(response.stderr)
-    if response.returncode or (response.stderr and report is None):
+    invalid = probe is not None and mode == "check"
+    if response.returncode != (2 if invalid else 0) or (response.stderr and report is None):
         raise ValueError((response.returncode, response.stdout[:800], response.stderr[:800]))
     files = response.stdout.decode().splitlines()
+    if invalid:
+        if files[:1] != [PROBE_DIAGNOSTIC]:
+            raise ValueError(f"Unexpected type diagnostic from {binary}: {files[:1]}")
+        files.pop(0)
     fingerprint = sha256()
     for path in files:
-        name = Path(path).relative_to(WORK).as_posix()
+        name = Path(path).relative_to(work).as_posix()
         fingerprint.update(name.encode() + b"\0" + sha256(Path(path).read_bytes()).digest())
-    if len(files) != 395 or fingerprint.hexdigest() != FINGERPRINT:
+    expected = PROBE_FINGERPRINT if probe is not None else FINGERPRINT
+    if len(files) != 395 or fingerprint.hexdigest() != expected:
         raise ValueError(f"File list or content differs, {len(files)} files {fingerprint.hexdigest()}")
     return dict(
         mode=mode,
@@ -63,17 +74,39 @@ def sample(binary, mode, transport, report=None):
     )
 
 
+def probe_types(compilers):
+    # The project's schema computes the set of accepted phases via Effect.
+    # Both modes must read the same altered inputs. Only the checker rejects it.
+    with tempfile.TemporaryDirectory() as directory:
+        work = shutil.copytree(WORK, Path(directory).resolve() / "contracts")
+        with (work / "src/projectClone.ts").open("ab") as f:
+            f.write(b'\nexport const probe: ProjectClonePhase = "queued";\n')
+        for name, (binary, transport, digest) in compilers.items():
+            for mode in ("frontend", "check"):
+                sample(binary, mode, transport, probe=work)
+            record = dict(
+                name=name, sha256=digest, transport=transport, frontend=[], check=[PROBE_DIAGNOSTIC]
+            )
+            print(json.dumps(record), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--host", action="append", default=[], metavar="NAME=BINARY", help="Use this repo's OS transport"
     )
     parser.add_argument(
-        "--shared", action="append", default=[], metavar="NAME=BINARY",
+        "--shared",
+        action="append",
+        default=[],
+        metavar="NAME=BINARY",
         help="Use the same port with synchronized storage for one batch",
     )
     parser.add_argument(
         "--native", action="append", default=[], metavar="NAME=BINARY", help="Use a standalone CLI"
+    )
+    parser.add_argument(
+        "--probe", action="store_true", help="Verify inference and --noCheck in a temporary copy, then exit"
     )
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=1)
@@ -93,6 +126,8 @@ def main():
                 parser.error(f"Duplicate name {name}")
             binary = Path(path).resolve(strict=True)
             compilers[name] = (str(binary), transport, sha256(binary.read_bytes()).hexdigest())
+    if args.probe:
+        return probe_types(compilers)
     results = {(name, mode): [] for name in compilers for mode in modes}
     with args.output.open("w") as file:
         for n in range(-args.warmup, args.rounds):
@@ -117,9 +152,7 @@ def main():
                         results[name, mode].append(row)
     print("Medians for measured rounds")
     for (name, mode), rows in results.items():
-        wall, cpu, rss = (
-            statistics.median(r[k] for r in rows) for k in ("wall_s", "cpu_s", "max_rss_kib")
-        )
+        wall, cpu, rss = (statistics.median(r[k] for r in rows) for k in ("wall_s", "cpu_s", "max_rss_kib"))
         print(f"{name} {mode}  {wall:.3f} s wall  {cpu:.3f} s CPU  {rss/1024:.1f} MiB")
 
 

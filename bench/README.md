@@ -56,6 +56,16 @@ The fixture inherits T3's strict options, `noEmit` and `skipLibCheck`, omits tes
 
 The runner pins processes to one logical CPU with `--singleThreaded` and `GOMAXPROCS=1`. Each measurement uses a fresh process, warm OS file caches and no persistent build info. The frontend run adds `--noCheck`. The check run includes the frontend. Processes rotate order each round and the two modes alternate order. JSON Lines records wall seconds, process CPU seconds, peak RSS in KiB, executable hash, input fingerprint and round. Negative rounds are warmups.
 
+### Verify inference
+
+Run `bench/run.py` with the same compiler arguments and `--probe` to check behavior without timing it. This copies the project to a temporary directory and adds one assignment to `src/projectClone.ts`.
+
+```ts
+export const probe: ProjectClonePhase = "queued";
+```
+
+The phase type is inferred from Effect's schema. The full check must return exit code 2 and the exact TS2322 diagnostic from the pinned Go compiler, including all four valid phases. With `--noCheck` the same assignment must produce no diagnostic and exit successfully. Both modes must list the same 395 paths and pass a separate content hash for the altered project. The runner prints a JSON record per passing compiler and leaves the timed project and results alone.
+
 ## Measurements outside the timer
 
 - [lineage.py](lineage.py) counts branch points in each concrete BAML function body. It counts conditions, loops, logical short circuits, null coalescing and alternatives after the first arm of a match or catch. Percentiles use nearest rank. Frame counts cover class names ending in `Frame` in both checkouts.
