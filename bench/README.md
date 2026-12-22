@@ -23,6 +23,8 @@ For example, [one BAML method for decoding arrays](https://github.com/none23/ts-
 Start with the [build and reference setup](../README.md). Run from the repository root. Export `RATTLE` as the absolute path of the pinned compiler, and put the pinned `rustfmt` on `PATH`. Use a recent Git with `clone --revision` or check out those commits manually. Theo's two releases need `musl-gcc` here. With this machine's glibc the prestarted compiler failed its startup check. Both passed with musl 1.2.6.
 
 ```sh
+ulimit -s 131072
+export RUST_MIN_STACK=67108864
 python3 -B bench/prepare.py
 python3 -B port/source.py ../ts-baml
 python3 -B bench/before.py
@@ -32,6 +34,18 @@ done
 target/before/scripts/build-rust --release
 python3 -B bench/pack.py --before
 python3 -B bench/pack.py
+
+# The same BAML inputs through our earlier Rust-dialect translator.
+baml=$(realpath ../ts-baml)
+mkdir target/dialect
+git archive f0178c65a63bf75e57137dc0c3b3eb3c2ddb24eb | tar -xf - -C target/dialect
+(
+  cd target/dialect
+  scripts/build --release
+  scripts/build-rust --release
+  python3 -B bench/before.py "$baml"
+  target/before/scripts/build-rust --release
+)
 
 git clone --revision=c816e7c52171bf8da40db6a4e0e3febcfe086288 https://github.com/pingdotgg/ts-rust .tools/base-ts-rust
 git clone --revision=780dc512d64f40afebffa6a7028207649fb7ed1c https://github.com/pingdotgg/ts-rust .tools/ts-rust71
@@ -73,15 +87,19 @@ python3 -B bench/run.py \
   --shared shared=target/ts-rattle \
   --host before-rust=target/before/target/ts-rust \
   --host rustc=target/ts-rust \
+  --host before-dialect=target/dialect/target/before/target/ts-rattle \
+  --host dialect=target/dialect/target/ts-rattle \
+  --host before-dialect-rust=target/dialect/target/before/target/ts-rust \
+  --host dialect-rust=target/dialect/target/ts-rust \
   --host before-baml=target/before/target/ts-baml \
   --host baml=target/ts-baml \
   --host old-parser=target/restore-references/target/ts-rattle \
   --host old-checker=target/restore-recursion/target/ts-rattle \
   --host old-both=target/restore-both/target/ts-rattle \
-  --rounds 5 --warmup 1 --output target/samples.jsonl
+  --rounds 6 --warmup 1 --cpu 4 --output target/samples.jsonl
 ```
 
-Each participant is optional. `--native` invokes a standalone CLI. `--host` selects the program behind our [launcher](../ts-rattle), including its Python startup and OS transport in the measurement. `bench/before.py --rust` makes a rustc build of the older BAML source. The local Rust builds are backend controls. Theo's published benchmark uses its own build and projects.
+Each participant is optional. Select an available logical CPU with `--cpu`. `--native` invokes a standalone CLI. `--host` selects the program behind our [launcher](../ts-rattle), including its Python startup and OS transport in the measurement. Our hosted `dialect` builds use the earlier translator. The standalone `theo-dialect` builds use Theo's original port. The local rustc builds are backend controls. Theo's published benchmark uses its own build and projects.
 
 `rust71` is [the Rust port at our exact TypeScript revision](https://github.com/pingdotgg/ts-rust/blob/780dc512d64f40afebffa6a7028207649fb7ed1c/UPSTREAM.md). `theo-rust` is the later Rust input to Theo's experiment. `theo-dialect-rust` builds his initial Rattle port with rustc. Run Cargo from this repo as shown, so all three use the same Linux host target. Theo's port looks for declarations beside its executable even for `--version`.
 
@@ -97,7 +115,9 @@ The `shared` comparison uses the **same binary** as `after`. [The driver](../src
 
 The fixture inherits T3's strict options, `noEmit` and `skipLibCheck`, omits tests and the editor plugin, and provides the same 99 [declaration libraries](libraries.txt) as explicit inputs with `noLib`. This prevents either version from substituting its bundled libraries. Every invocation must exit successfully, write no diagnostics and return the same ordered 395 paths and content hashes from `--listFiles`. The digest uses project-relative paths. [run.py](run.py) rejects even a one-file difference. The independent correctness tests exercise error cases and emit separately.
 
-The runner pins processes to one logical CPU with `--singleThreaded` and `GOMAXPROCS=1`. Each measurement uses a fresh process, warm OS file caches and no persistent build info. The frontend run adds `--noCheck`. The check run includes the frontend. Processes rotate order each round and the two modes alternate order. JSON Lines records wall seconds, process CPU seconds, peak RSS in KiB, executable hash, input fingerprint and round. Negative rounds are warmups.
+The runner pins processes to one logical CPU with `--singleThreaded` and `GOMAXPROCS=1`. Each measurement uses a fresh process, warm OS file caches and no persistent build info. The frontend run adds `--noCheck`. The check run includes the frontend. Each pair of measured rounds uses a reproducibly shuffled compiler order and then its reverse, including the order of the two modes. JSON Lines records wall seconds, process CPU seconds, peak RSS in KiB, executable hash, input fingerprint and round. Negative rounds are warmups.
+
+Use an unused output path. To continue an interrupted run, first make sure the previous process has stopped. Repeat the command with `--resume`. The runner checks the saved rows against the requested schedule, binary hashes, CPU, input and transport before appending any missing samples.
 
 ### Verify inference
 
@@ -115,6 +135,8 @@ Run `python3 -B bench/check_emit.py` after preparing the project and the Go refe
 
 - With `--rootDir src --sourceMap`, both compilers wrote 79 JavaScript files and their 79 maps with no errors.
 - With declarations, both kinds of map and the project's original root settings, five inferred types are too large to serialize (TS7056) and the project needs an explicit root directory (TS5011). Both compilers exited with status 1 and still wrote the same 308 files. This checks which files survive a failed build.
+
+The standalone Rust 7.1 and later Rust builds, Theo's first port built with rustc, and both of his Rattle versions with and without profile optimization also matched Go in both cases. Use `--native` for standalone executables, for example `python3 -B bench/check_emit.py --native --compiler .tools/theo/build/ts-rattle`.
 
 ## Measurements outside the timer
 

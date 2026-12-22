@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import random
 import resource
 import shutil
 import statistics
@@ -90,6 +91,33 @@ def probe_types(compilers):
             print(json.dumps(record), flush=True)
 
 
+def schedule(args, compilers, modes):
+    # Pair each order with its reverse so one compiler doesn't always follow
+    # the slowest participant. Keep the order reproducible after interruption.
+    for n in range(-args.warmup, args.rounds):
+        order = list(compilers)
+        random.Random(f"ts-rattle:{n // 2}").shuffle(order)
+        if n % 2:
+            order.reverse()
+        for name in order:
+            _, transport, digest = compilers[name]
+            for mode in modes if n % 2 == 0 else reversed(modes):
+                yield dict(name=name, mode=mode, transport=transport, sha256=digest, cpu=args.cpu, round=n)
+
+
+def recorded(path, plan):
+    data = path.read_text()
+    if data and not data.endswith("\n"):
+        raise ValueError("Incomplete final row in sample file")
+    rows = [json.loads(line) for line in data.splitlines()]
+    if len(rows) > len(plan):
+        raise ValueError("More measurements than scheduled")
+    for row, task in zip(rows, plan):
+        if row["fingerprint"] != FINGERPRINT or any(row[k] != v for k, v in task.items()):
+            raise ValueError("Recorded compiler, CPU, input or schedule differs")
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -108,11 +136,12 @@ def main():
     parser.add_argument(
         "--probe", action="store_true", help="Verify inference and --noCheck in a temporary copy, then exit"
     )
-    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
     parser.add_argument("--mode", choices=("frontend", "check", "both"), default="both")
     parser.add_argument("--output", type=Path, default=ROOT / "target/samples.jsonl")
+    parser.add_argument("--resume", action="store_true", help="Continue a matching interrupted run")
     args = parser.parse_args()
     if not (args.host or args.shared or args.native) or args.rounds < 1 or args.warmup < 0:
         parser.error("Specify at least one compiler and one timed round")
@@ -128,28 +157,27 @@ def main():
             compilers[name] = (str(binary), transport, sha256(binary.read_bytes()).hexdigest())
     if args.probe:
         return probe_types(compilers)
+    plan = list(schedule(args, compilers, modes))
+    samples = recorded(args.output, plan) if args.resume else []
+    with args.output.open("a" if args.resume else "x") as file:
+        for task in plan[len(samples) :]:
+            n, name, mode = task["round"], task["name"], task["mode"]
+            binary, transport, _ = compilers[name]
+            # Isolate getrusage's high water mark from earlier compilers.
+            row = json.loads(
+                subprocess.check_output([sys.executable, "-B", __file__, "sample", binary, mode, transport])
+            )
+            row.update(task)
+            samples.append(row)
+            print(json.dumps(row), file=file, flush=True)
+            print(
+                f"{n:2} {name} {mode}  {row['wall_s']:.3f} s  {row['max_rss_kib']/1024:.1f} MiB",
+                flush=True,
+            )
     results = {(name, mode): [] for name in compilers for mode in modes}
-    with args.output.open("w") as file:
-        for n in range(-args.warmup, args.rounds):
-            order = list(compilers)
-            pos = n % len(order)
-            for name in order[pos:] + order[:pos]:
-                binary, transport, digest = compilers[name]
-                for mode in modes if n % 2 == 0 else reversed(modes):
-                    # Isolate getrusage's high water mark from earlier compilers.
-                    row = json.loads(
-                        subprocess.check_output(
-                            [sys.executable, "-B", __file__, "sample", binary, mode, transport]
-                        )
-                    )
-                    row.update(name=name, transport=transport, sha256=digest, cpu=args.cpu, round=n)
-                    print(json.dumps(row), file=file, flush=True)
-                    print(
-                        f"{n:2} {name} {mode}  {row['wall_s']:.3f} s  {row['max_rss_kib']/1024:.1f} MiB",
-                        flush=True,
-                    )
-                    if n >= 0:
-                        results[name, mode].append(row)
+    for row in samples:
+        if row["round"] >= 0:
+            results[row["name"], row["mode"]].append(row)
     print("Medians for measured rounds")
     for (name, mode), rows in results.items():
         wall, cpu, rss = (statistics.median(r[k] for r in rows) for k in ("wall_s", "cpu_s", "max_rss_kib"))

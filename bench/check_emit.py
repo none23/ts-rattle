@@ -50,8 +50,11 @@ def compile_project(work, cli, flags, **env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "target/ts-rattle")
+    parser.add_argument("--native", action="store_true", help="Invoke a standalone CLI directly")
     args = parser.parse_args()
     binary = str(args.compiler.resolve(strict=True))
+    cli = binary if args.native else ROOT / "ts-rattle"
+    env = {} if args.native else {"TS_RATTLE_BIN": binary}
     modes = {
         "js": ["--rootDir", "src"],
         "declarations": ["--declaration", "--declarationMap"],
@@ -66,7 +69,7 @@ def main():
                 raise ValueError(f"Unexpected reference result for {mode}: {expected}")
             if mode == "declarations" and (status != 1 or codes != ["TS7056"] * 5 + ["TS5011"]):
                 raise ValueError(f"Unexpected reference diagnostics: {expected}")
-            actual, outputs = compile_project(work, ROOT / "ts-rattle", flags, TS_RATTLE_BIN=binary)
+            actual, outputs = compile_project(work, cli, flags, **env)
             if actual != expected:
                 raise ValueError(f"{mode}: expected {expected}, got {actual}")
             if outputs != files:
