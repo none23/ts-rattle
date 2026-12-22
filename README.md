@@ -1,7 +1,55 @@
 # ts-rattle
 
-An independent TypeScript 7 port from [ts-baml](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68) to [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56).
+An independent port of [Nick's refactored BAML compiler](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68) to [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). It targets TypeScript **7.1.0-dev.20261008.1**. The [experiment](bench) compares this starting point with the BAML source before the refactor and with [Theo's Rust-derived port](https://github.com/pingdotgg/ts-rattle).
 
-The experiment asks which parts of the refactored BAML compiler transfer well to a systems language and what we have to change to make them fast. The compatibility target is TypeScript 7.1.0-dev.20261008.1. The TypeScript, ts-rust and Effect source credits are in [UPSTREAM.json](UPSTREAM.json) and [third_party](third_party). The standard library declaration files in [lib](lib) come from that TypeScript revision.
+## Build and run
 
-The Rust-derived [ts-rattle](https://github.com/pingdotgg/ts-rattle) is an independent comparison. Its compiler source is excluded from this port.
+Use x86-64 Linux with AVX2, Python 3.12+, and a C compiler with static libc. An existing Rattle compiler should be at `rattle/build/rattle` in a checkout of the [pinned revision](UPSTREAM.json). Set `RATTLE` to its absolute path or run `scripts/bootstrap` to build it here. Bootstrapping takes hours and also needs rustup, Git 2.49+, Bash, GNU utilities, network access and about 32 GiB of RAM.
+
+```sh
+scripts/bootstrap          # once, if RATTLE is unset
+scripts/build --release
+./ts-rattle --version
+./ts-rattle -p ./tsconfig.json --noEmit
+./ts-rattle -b ./tsconfig.json
+./ts-rattle --watch -p ./tsconfig.json
+./ts-rattle --lsp --stdio
+./ts-rattle --api
+```
+
+`scripts/build --check` stops after checking the source. `scripts/build` makes a development build. `THREADS` controls compile jobs. The release build asks Rattle to optimize the entire program at O3 and fails if that optimization falls back.
+
+The executable includes the scanner, parser, binder, type checker, emitters, build planner, incremental and watch code, native API, language services and Effect extensions. The [launcher](ts-rattle) and [Python host](host) provide OS services and transport. Keep them and [lib](lib) beside the compiler. No BAML runtime, Go or Rust compiler, or external TypeScript implementation runs when compiling a project.
+
+## How the port works
+
+- [port/sources.json](port/sources.json) pins the 1,740 BAML files selected by the original nine production entry points. Each generated [source module](src) names its origin. The checked-in files build without the original repository.
+- [port](port) parses this BAML source, resolves calls and types, specializes generics, and generates Rattle modules in the Rust dialect. The original function boundaries, iterative work stacks and caches stay visible in the generated code. The [checker](src/checker), [parser](src/parser) and [transformers](src/transformers) are good starting points.
+- [src/runtime.rt](src/runtime.rt) implements the operations the BAML VM supplied. Mutable records use typed handles. Identity comparisons use the handles, while ordinary equality follows the contents. Plain batch invocations have local storage. Concurrent sessions share synchronized pools. The regexp matcher uses the BAML compiler's own state machine.
+- [src/host.c](src/host.c) handles polling and child processes. The C helper and `--unproved` link mean there is no formal safety claim. Use the experimental compiler on trusted inputs. Memory is reclaimed at process exit, and long-lived services can grow. BAML VM allocation and GC counters are unavailable.
+- The compatibility scope follows the source project. This covers the TypeScript 7 native API. The TypeScript 6 JavaScript API, WebAssembly and non-Linux distribution are outside that scope. The [inherited source notes](third_party/README.md) give upstream attribution.
+
+## Verification
+
+```sh
+python3 -B tests/services.py
+python3 -B tests/prepare.py
+python3 -B tests/cli.py
+python3 -B tests/corpus.py target/ts-rattle --limit 100
+```
+
+`tests/services.py` exercises both native API transports, an editor session and a watch edit. The other tests use the pinned Go compiler as an independent oracle. `tests/prepare.py` uses the sibling `../ts-baml` Git checkout and its cached Go 1.27.1 and Microsoft TypeScript Git tree. Override these paths with `--baml`, `--go` and `--reference`. Supply the same `--reference` to the corpus runner if needed. Only committed source at the recorded revisions is read. The harness is built separately from the unmodified CLI.
+
+The CLI test compares output paths and bytes, diagnostics, source maps, incremental builds, edits and clean. The corpus runner compares native test fixtures in SHA-256 order by case name. `--limit 0` selects the full corpus. It records per-variant results and diff artifacts under `target/corpus`. An oracle error means the native harness could not supply a comparison. Exit status is 1 for mismatches and 2 for oracle errors alone.
+
+## Regenerate
+
+Keep changes to the translation in [port](port) and the handwritten runtime. Regeneration uses a clean archive at the BAML pin, independent of the sibling working tree. Use `rustfmt` from `nightly-2026-08-15` to reproduce the formatting.
+
+```sh
+python3 -B port/source.py ../ts-baml
+python3 -B port/generate.py
+git diff --exit-code -- src port/sources.json
+```
+
+For the backend control, `scripts/build-rust --release` compiles the same modules under rustc. `TS_RATTLE_BIN="$PWD/target/ts-rust" ./ts-rattle --version` selects that executable explicitly. The launcher never falls back to it.

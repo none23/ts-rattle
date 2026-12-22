@@ -1,5 +1,16 @@
 # Source attribution
 
+This repository translates the production compiler from
+[ts-baml at ee21f18d](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68).
+The Python OS transport is adapted from its launchers. Each translated source
+module names its original BAML file. The declaration libraries in `lib/` are
+from the Microsoft revision below. This repository preserves the original
+upstream notices and licenses.
+
+## Attribution from ts-baml
+
+The paths and implementation notes below refer to that BAML checkout.
+
 `baml_src/ns_effect_*` ports the Effect-TS diagnostics, configuration and editor
 extensions from the pinned ts-rust Effect implementation and Effect-TS/tsgo
 `47cb1ed7704aff44cacaa0f4d2ef24de990cba0e` (0.51.1). The TypeScript compiler
