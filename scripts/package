@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Archive a built compiler with the files needed to run it outside this checkout."""
+
+from hashlib import file_digest
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+RATTLE = Path(os.environ.get("RATTLE", ROOT / ".tools/rattle-src/rattle/build/rattle")).resolve()
+UPSTREAM = Path(os.environ.get("RATTLE_ROOT", RATTLE.parent.parent)).resolve().parent
+OUT = ROOT / "target/ts-rattle-linux-x86_64.tar.gz"
+
+
+def copy(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+
+
+def package(dest):
+    # Explicit inputs keep caches, local configs and benchmark projects out of the archive.
+    for name in ("ts-rattle", "target/ts-rattle", "UPSTREAM.json"):
+        copy(ROOT / name, dest / name)
+    for pattern in ("lib/*.d.ts", "host/*.py", "third_party/*"):
+        for path in ROOT.glob(pattern):
+            if path.is_file():
+                copy(path, dest / path.relative_to(ROOT))
+    notices = dest / "third_party/rattle"
+    for name in ("LICENSE", "NOTICE", "rattle/NOTICE"):
+        copy(UPSTREAM / name, notices / name)
+    for path in (UPSTREAM / "rattle/library").rglob("*"):
+        if path.name.startswith(("LICENSE", "UNLICENSE", "COPYING", "COPYRIGHT", "NOTICE", "AUTHORS")):
+            copy(path, notices / path.relative_to(UPSTREAM))
+
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    (dest / "README.md").write_text(f"""# ts-rattle
+
+An experimental TypeScript compiler built with Rattle from the BAML implementation.
+Use x86-64 Linux with AVX2 and Python 3.12 or later. Keep this directory together.
+
+```sh
+sha256sum -c SHA256SUMS
+./ts-rattle --version
+./ts-rattle -p path/to/tsconfig.json --noEmit
+```
+
+The compiler also supports --watch, --build, --lsp --stdio and --api.
+Use trusted inputs. The build is unproved. Long-running sessions retain their
+allocations until exit.
+
+[Source and build instructions](https://github.com/none23/ts-rattle/tree/{revision})
+""")
+    files = sorted(path for path in dest.rglob("*") if path.is_file())
+    with (dest / "SHA256SUMS").open("w") as out:
+        for path in files:
+            with path.open("rb") as src:
+                digest = file_digest(src, "sha256").hexdigest()
+            print(f"{digest}  {path.relative_to(dest)}", file=out)
+
+
+def main():
+    if not (ROOT / "target/ts-rattle").is_file():
+        raise SystemExit("Run scripts/build --release first")
+    with TemporaryDirectory(dir=OUT.parent) as tmp:
+        dest = Path(tmp) / "ts-rattle"
+        package(dest)
+        archive = Path(tmp) / OUT.name
+        with tarfile.open(archive, "w:gz", compresslevel=6) as tar:
+            tar.add(dest, arcname=dest.name)
+        archive.replace(OUT)
+    print(OUT)
+
+
+if __name__ == "__main__":
+    main()

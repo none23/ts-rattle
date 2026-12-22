@@ -21,6 +21,8 @@ scripts/build --release
 
 The executable includes the scanner, parser, binder, type checker, emitters, build planner, incremental and watch code, native API, language services and Effect extensions. The [launcher](ts-rattle) and [Python host](host) provide OS services and transport. Keep them and [lib](lib) beside the compiler. No BAML runtime, Go or Rust compiler, or external TypeScript implementation runs when compiling a project.
 
+To move the build to another x86-64 Linux machine, run `scripts/package` with the same Rattle checkout. Extract `target/ts-rattle-linux-x86_64.tar.gz` and run `sha256sum -c SHA256SUMS` inside the extracted directory. The package includes the launcher, native executable, Python host, declarations and notices. It needs Python 3.12+ and AVX2 at runtime.
+
 ## How the port works
 
 - [port/sources.json](port/sources.json) pins the 1,740 BAML files selected by the original nine production entry points. Each generated [source module](src) names its origin. The checked-in files build without the original repository.
