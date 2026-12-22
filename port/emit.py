@@ -360,7 +360,8 @@ class Lower:
                 return Expr(ty, f"Big({value} as i128)")
             if old == "bigint":
                 return Expr(ty, f"{value}.as_{ty}(h)")
-            return Expr(ty, f"({value} as {self.rt(ty)})")
+            method = "float_from_int" if ty == "float" else "float_to_int"
+            return Expr(ty, f"{method}({value})")
         if old.endswith("[]") and ty.endswith("[]"):
             item = self.cast(Expr(element(old), "it"), element(ty))
             return Expr(ty, f"({value}).convert(h, |it| {item.code})")
@@ -462,6 +463,10 @@ class Lower:
             if val.ty == "bigint":
                 operation = "negated" if op == "-" else "complement"
                 return Expr(val.ty, f"{val.code}.{operation}(h)")
+            if op == "-" and val.ty == "int":
+                return Expr("int", f"({val.code}).checked_neg().unwrap()")
+            if op == "-" and val.ty == "float":
+                return Expr("float", f"float_neg({val.code})")
             return Expr(val.ty, f"({'!' if op == '~' else op}{val.code})")
         if mode == "is":
             return Expr("bool", self.test(self.make(args[0]), self.ty(args[1])))
@@ -835,37 +840,35 @@ class Lower:
             elif "bigint" in (a.ty, b.ty):
                 ty = "bigint"
             a, b = self.cast(a, ty), self.cast(b, ty)
+        arithmetic = {"+": "add", "-": "sub", "*": "mul", "%": "rem", "/": "div"}
+        shifts = {"<<": "shl", ">>": "shr"}
         if ty == "bigint":
             self.port.casts[self.ns, op] += 1
-            shifts = {"<<": "shl", ">>": "shr"}
-            ops = {
-                "+": "add",
-                "-": "sub",
-                "*": "mul",
-                "&": "and",
-                "|": "or",
-                "^": "xor",
-                "%": "rem",
-                "/": "div",
-                **shifts,
-            }
+            ops = {**arithmetic, **shifts, "&": "and", "|": "or", "^": "xor"}
             if op in ("<", ">", "<=", ">="):
                 return Expr("bool", f"({a.code}.compare(h, {b.code}) {op} 0)")
             if self.ns == "hash" or self.sig.path == "ns_runtime_profiling/trace_hash.baml":
                 # Both XXH3 implementations pass products to hash.wrap64 as
                 # raw u128 bits. A handle to a wide integer is not a product.
-                x, y = f"({a.code}.0 as u128)", f"({b.code}.0 as u128)" if b.ty == "bigint" else b.code
+                x = f"{a.code}.0.cast_unsigned()"
+                y = f"{b.code}.0.cast_unsigned()" if b.ty == "bigint" else b.code
                 if op in shifts or op in ("+", "-", "*"):
-                    y = f"({y} as u32)" if op in shifts else y
+                    y = f"(({y} & 127) as u32)" if op in shifts else y
                     result = f"{x}.wrapping_{ops[op]}({y})"
+                elif op in ("/", "%"):
+                    result = f"{x}.checked_{ops[op]}({y}).unwrap()"
                 else:
                     result = f"({x} {op} {y})"
-                return Expr(ty, f"Big({result} as i128)")
+                return Expr(ty, f"Big::from_product({result})")
             b = self.cast(b, ty)
             return Expr(ty, f"{a.code}.big_{ops[op]}(h, {b.code})")
-        if op in ("<<", ">>"):
-            direction = "shl" if op == "<<" else "shr"
-            return Expr(ty, f"({a.code}).wrapping_{direction}({b.code} as u32)")
+        if op in shifts:
+            return Expr(ty, f"({a.code}).wrapping_{shifts[op]}(({b.code} & 63) as u32)")
+        if op in arithmetic:
+            if ty == "float":
+                return Expr(ty, f"float_{arithmetic[op]}({a.code}, {b.code})")
+            if ty == "int":
+                return Expr(ty, f"({a.code}).checked_{arithmetic[op]}({b.code}).unwrap()")
         return Expr("bool" if op in ("<", ">", "<=", ">=") else ty, f"({a.code} {op} {b.code})")
 
     def test(self, val, ty):
@@ -1465,6 +1468,10 @@ class Lower:
         if t == "bigint" and name in ("max", "min", "abs"):
             return native(t, "big_" + name, t)
         if t in ("bigint", "int", "float"):
+            if t == "float" and name == "sqrt":
+                return Expr(t, f"float_sqrt({r.code})")
+            if t == "int" and name == "abs":
+                return Expr(t, f"({r.code}).checked_abs().unwrap()")
             if name in (
                 "min",
                 "max",
@@ -1482,7 +1489,9 @@ class Lower:
                 result = "bool" if name.startswith("is_") else t
                 return Expr(result, f"({r.code}).{name}({values(t)})")
             if name in ("to_int", "itrunc"):
-                return Expr("int", f"to_int(h, {r.code})?" if name == "to_int" else f"({r.code} as i64)")
+                return Expr(
+                    "int", f"to_int(h, {r.code})?" if name == "to_int" else f"float_to_int({r.code})"
+                )
             if name in ("ilog", "pow"):
                 return native(t, "big_" + name, t, fail=True)
             if name == "cmp":
