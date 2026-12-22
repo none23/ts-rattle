@@ -34,8 +34,13 @@ def compare(args, suite, case, content, request, adapter):
         )
     )
     oracle = args.oracle / "harness.test"
-    prepared = adapter.harness(request, oracle, prepare=True)
-    expected = adapter.harness(request, oracle)["variants"]
+    try:
+        prepared = adapter.harness(request, oracle, prepare=True)
+        expected = adapter.harness(request, oracle)["variants"]
+    except adapter.AdapterError as exc:
+        # A few old directive tests are rejected by the pinned Go harness itself.
+        yield dict(case=case, oracle_error=str(exc))
+        return
     if not expected or len(expected) != len(prepared["fixtures"]):
         raise ValueError("Mismatched number of native fixtures and results")
     for fixture, reference in zip(prepared["fixtures"], expected, strict=True):
@@ -108,7 +113,7 @@ def main():
         parser.error("Empty selection")
     signal.signal(signal.SIGALRM, alarm)
     args.output.mkdir(parents=True, exist_ok=True)
-    matches = total = 0
+    matches = total = oracle_errors = 0
     with tempfile.TemporaryDirectory() as tmp, (args.output / "results.jsonl").open("w") as out:
         for i, case in enumerate(cases, 1):
             data = subprocess.check_output(
@@ -121,14 +126,20 @@ def main():
                 ]
             )
             for result in compare(args, suite, case, data, Path(tmp) / "request.json", baml_adapter):
+                print(json.dumps(result), file=out, flush=True)
+                if "oracle_error" in result:
+                    oracle_errors += 1
+                    print(result, flush=True)
+                    continue
                 total += 1
                 matches += result["match"]
-                print(json.dumps(result), file=out, flush=True)
                 if not result["match"]:
                     print(result, flush=True)
             if i % 25 == 0 or i == len(cases):
                 print(f"{i}/{len(cases)} cases, {matches}/{total} exact variants", flush=True)
-    return int(matches != total)
+    if oracle_errors:
+        print(f"Native harness could not prepare or compile {oracle_errors} cases", flush=True)
+    return 1 if matches != total else 2 if oracle_errors else 0
 
 
 if __name__ == "__main__":
