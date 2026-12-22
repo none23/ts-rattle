@@ -101,14 +101,18 @@ For a maintained port I would keep the split into named helpers, use a numeric o
 
 ## What happens in watch mode
 
-**Long-lived sessions are the main limitation of this port.** In a [one-file watch project](README.md#memory-across-watch-edits) we alternated between valid and invalid assignments. All 4,995 initial builds and edits across the two experiments gave the expected diagnostic count.
+**Long-lived sessions are the main limitation of this port.** In a [one-file watch project](README.md#memory-across-watch-edits) we alternated between valid and invalid assignments. All 6,303 initial builds and edits across the two experiments gave the expected diagnostic count.
 
-Growth in anonymous memory since the initial compile, in MiB. The first column is the median of [three independent sessions](results/watch.jsonl) per build. The last two columns come from [a separate longer session](results/watch-long.jsonl) on six builds.
+The port started smaller than the original BAML VM. With the refactored source, the port went from **29.5 to 290.5 MiB** over 500 edits. The VM went from **698.9 to 716.8 MiB**. During the last 250 edits the VM grew by 44 KiB and the port grew by 130.8 MiB. Both ran the same BAML logic behind our Python host. The port's arenas keep temporary records, strings and buffers until exit.
+
+The table shows **growth** in anonymous memory since the initial compile, in MiB. The first column is the median of [three independent sessions](results/watch.jsonl) per build. The last two columns come from [a separate longer session](results/watch-long.jsonl) on eight builds.
 
 | Implementation | 50 edits | 250 edits | 500 edits |
 | --- | ---: | ---: | ---: |
 | Refactored BAML → plain Rattle | 26.0 | 130.2 | 261.0 |
 | Earlier BAML → plain Rattle | 25.9 | 130.4 | 260.6 |
+| Refactored BAML in its VM | 22.8 | 17.8 | 17.8 |
+| Earlier BAML in its VM | 12.0 | 13.6 | 13.7 |
 | Theo's plain Rattle port | 2.2 | 3.1 | 3.3 |
 | Microsoft Go, same TypeScript revision | 5.3 | 5.2 | 5.4 |
 | Rust, same TypeScript revision | 4.7 | 6.3 | 8.3 |
@@ -121,6 +125,6 @@ Growth in anonymous memory since the initial compile, in MiB. The first column i
 | Theo's initial Rattle port, rustc | 1.8 | — | — |
 | Theo's initial Rattle port, Rattle | 2.2 | — | — |
 
-Changing the BAML snapshot barely moved this result. Changing the way we store one table did. Each checker used to decode three integer arrays and a byte buffer from generated Unicode data. The arrays alone occupied about 8.8 MB more after 50 edits. In the earlier dialect build, [sharing the data per heap](../src/text/unit_js_case.rt#L106) while allocating a fresh table record for each checker cut median growth **31%**. The plain Rattle compiler also uses that cache.
+Changing the BAML snapshot barely moved the Rattle result. Changing the way we store one table did. Each checker used to decode three integer arrays and a byte buffer from generated Unicode data. The arrays alone occupied about 8.8 MB more after 50 edits. In the earlier dialect build, [sharing the data per heap](../src/text/unit_js_case.rt#L106) while allocating a fresh table record for each checker cut median growth **31%**. The plain Rattle compiler also uses that cache.
 
-The current port still grew by another 130.8 MiB over the last 250 edits. Its arenas keep temporary records, strings and buffers until exit. For an editor or a watch service, I would prioritize reclaiming that storage over further changes to the BAML helpers. These growth rates apply to this project and edit sequence.
+For an editor or a watch service, I would prioritize reclaiming that storage over further changes to the BAML helpers. These growth rates apply to this project and edit sequence.

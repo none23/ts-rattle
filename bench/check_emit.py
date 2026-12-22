@@ -33,7 +33,7 @@ def compile_project(work, cli, flags, **env):
             *flags,
         ],
         cwd=work,
-        env=dict(os.environ, GOMAXPROCS="1", **env),
+        env=dict(os.environ, GOMAXPROCS="1", BAML_TELEMETRY="off", TS_BAML_RECORDING="off", **env),
         capture_output=True,
         timeout=1200,
     )
@@ -50,7 +50,9 @@ def compile_project(work, cli, flags, **env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "target/ts-rattle")
-    parser.add_argument("--native", action="store_true", help="Invoke a standalone CLI directly")
+    transport = parser.add_mutually_exclusive_group()
+    transport.add_argument("--native", action="store_true", help="Invoke a standalone CLI directly")
+    transport.add_argument("--shared", action="store_true", help="Use the synchronized batch control")
     args = parser.parse_args()
     binary = str(args.compiler.resolve(strict=True))
     cli = binary if args.native else ROOT / "ts-rattle"
@@ -69,7 +71,8 @@ def main():
                 raise ValueError(f"Unexpected reference result for {mode}: {expected}")
             if mode == "declarations" and (status != 1 or codes != ["TS7056"] * 5 + ["TS5011"]):
                 raise ValueError(f"Unexpected reference diagnostics: {expected}")
-            actual, outputs = compile_project(work, cli, flags, **env)
+            extra = ["--watch", "false"] if args.shared else []
+            actual, outputs = compile_project(work, cli, flags + extra, **env)
             if actual != expected:
                 raise ValueError(f"{mode}: expected {expected}, got {actual}")
             if outputs != files:

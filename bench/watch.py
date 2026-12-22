@@ -83,7 +83,14 @@ def main():
         config = dict(compilerOptions=opts, files=[*libs, "x.ts"])
         (work / "tsconfig.json").write_text(json.dumps(config))
         edit(work, 0)
-        env = dict(os.environ, GOMAXPROCS="1", RAYON_NUM_THREADS="1", DO_NOT_TRACK="1")
+        env = dict(
+            os.environ,
+            GOMAXPROCS="1",
+            RAYON_NUM_THREADS="1",
+            DO_NOT_TRACK="1",
+            BAML_TELEMETRY="off",
+            TS_BAML_RECORDING="off",
+        )
         if args.host:
             env["TS_RATTLE_BIN"] = str(binary)
         exe = ROOT / "ts-rattle" if args.host else binary

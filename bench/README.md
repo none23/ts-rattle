@@ -131,7 +131,7 @@ Run `bench/run.py` with the same compiler arguments and `--probe` to check behav
 export const probe: ProjectClonePhase = "queued";
 ```
 
-The phase type is inferred from Effect's schema. The full check must return exit code 2 and the exact TS2322 diagnostic from the pinned Go compiler, including all four valid phases. With `--noCheck` the same assignment must produce no diagnostic and exit successfully. Both modes must list the same 395 paths and pass a separate content hash for the altered project. The runner prints a JSON record per passing compiler and leaves the timed project and results alone.
+The phase type is inferred from Effect's schema. The full check must return exit code 2 and the exact TS2322 diagnostic from the pinned Go compiler, including all four valid phases. With `--noCheck` the same assignment must produce no diagnostic and exit successfully. Both modes must list the same 395 paths and pass a separate content hash for the altered project. The runner prints a JSON record per passing compiler and leaves the timed project and results alone. [All 22 configurations passed](results/probes.jsonl), including both packed BAML programs.
 
 ### Verify project output
 
@@ -140,7 +140,7 @@ Run `python3 -B bench/check_emit.py` after preparing the project and the Go refe
 - With `--rootDir src --sourceMap`, both compilers wrote 79 JavaScript files and their 79 maps with no errors.
 - With declarations, both kinds of map and the project's original root settings, five inferred types are too large to serialize (TS7056) and the project needs an explicit root directory (TS5011). Both compilers exited with status 1 and still wrote the same 308 files. This checks which files survive a failed build.
 
-The standalone Rust 7.1 and later Rust builds, Theo's first port built with rustc, and both of his Rattle versions with and without profile optimization also matched Go in both cases. Use `--native` for standalone executables, for example `python3 -B bench/check_emit.py --native --compiler .tools/theo/build/ts-rattle`.
+All 21 configurations compared against Go matched in both cases. Use `--native` for standalone executables, for example `python3 -B bench/check_emit.py --native --compiler .tools/theo/build/ts-rattle`. For the hosted builds use just `--compiler` with the executable path. Add `--shared` for the synchronized storage control. Each successful comparison prints the same two records as the file above.
 
 ## Measurements outside the timer
 
@@ -198,8 +198,10 @@ taskset -c 2 python3 -B bench/watch.py before target/uncached/target/before/targ
 taskset -c 2 python3 -B bench/watch.py shared-tables target/cached/target/ts-rattle --host
 taskset -c 2 python3 -B bench/watch.py plain-after target/ts-rattle --host
 taskset -c 2 python3 -B bench/watch.py plain-before target/before/target/ts-rattle --host
+taskset -c 2 python3 -B bench/watch.py baml target/ts-baml --host
+taskset -c 2 python3 -B bench/watch.py before-baml target/before/target/ts-baml --host
 taskset -c 2 python3 -B bench/watch.py go target/ts-go
 taskset -c 2 python3 -B bench/watch.py theo .tools/theo/build/ts-rattle
 ```
 
-We ran three rounds on CPU 2, reversing compiler order in the second round. For each process the growth is the last reading minus the first. The report uses the median of those three differences. The script emits one JSON line. The stored samples also record the round number. Add `--steps 500` for [the longer runs](results/watch-long.jsonl), one independent process per selected build.
+We ran three rounds on CPU 2, reversing compiler order in the second round. We measured the two packed VM builds together in a separate set of rounds with the same settings. For each process the growth is the last reading minus the first. The report uses the median of those three differences. The script emits one JSON line. The stored samples also record the round number. Add `--steps 500` for [the longer runs](results/watch-long.jsonl), one independent process per selected build.
