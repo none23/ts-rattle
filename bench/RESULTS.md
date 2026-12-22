@@ -36,3 +36,25 @@ The full check includes the frontend. An entry is one value appended to a typed 
 Together the changes add **2,562,428 entries**. With both old modules, the rest of the newer snapshot saves **1,071,001 entries** relative to the older snapshot. That explains the observed net increase of 1,491,427. The intervening history includes functional changes too. Only the module swaps isolate these particular edits.
 
 For a maintained port I would keep the split into named helpers, use a numeric or optional result for a scan miss, and defer building the work list until an intersection actually needs it. The main build keeps the refactored source behavior so these costs remain visible.
+
+## What happens in watch mode
+
+In a [separate watch test](README.md#memory-across-watch-edits) we alternated between valid and invalid source in one file. All 11 configurations gave the expected diagnostic count on the initial compile and every edit in each of three runs.
+
+| Implementation | Median growth after 50 edits, MiB |
+| --- | ---: |
+| Older BAML port, Rattle | 37.6 |
+| Refactored BAML port, Rattle | 37.6 |
+| Older BAML port, rustc | 36.1 |
+| Refactored BAML port, rustc | 35.7 |
+| Refactored BAML port, Rattle with shared Unicode data | 25.8 |
+| Microsoft Go, same TypeScript revision | 3.7 |
+| Rust, same TypeScript revision | 4.0 |
+| Theo's later Rust starting point | 10.0 |
+| Theo's initial Rattle port, rustc | 8.0 |
+| Theo's initial Rattle port, Rattle | 8.2 |
+| Theo's plain Rattle port | 8.1 |
+
+Changing the BAML snapshot barely moved this result. Changing the way we store a single table did. Each checker used to decode three integer arrays and a byte buffer from generated Unicode data. The arrays alone occupied about 8.8 MB more after 50 edits. [Sharing the data per heap](../src/text/unit_js_case.rt#L101) while allocating a fresh table record for each checker cut median growth **31%**. This change is in the main compiler.
+
+This is still a limitation of our port. Its arenas keep other temporary records, strings and buffers until exit. A longer session, a bigger project or a different set of edits can change both the size and rate of growth. [All 51 readings per run](results/watch.jsonl) are available in KiB.

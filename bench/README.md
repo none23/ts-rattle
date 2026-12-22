@@ -34,6 +34,7 @@ python3 -B bench/pack.py --before
 python3 -B bench/pack.py
 
 git clone --revision=c816e7c52171bf8da40db6a4e0e3febcfe086288 https://github.com/pingdotgg/ts-rust .tools/base-ts-rust
+git clone --revision=780dc512d64f40afebffa6a7028207649fb7ed1c https://github.com/pingdotgg/ts-rust .tools/ts-rust71
 git clone --revision=8b3c3541572c84c2cc52c5ad210a009c75c7e3d9 https://github.com/pingdotgg/ts-rattle .tools/theo-dialect
 git clone --revision=7816fdbcce30d89ebb68157f62fccedd50874434 https://github.com/pingdotgg/ts-rattle .tools/theo
 python3 -B bench/lineage.py >target/lineage.json
@@ -41,6 +42,12 @@ diff bench/results/lineage.json target/lineage.json
 
 cargo build --release --locked --manifest-path .tools/base-ts-rust/Cargo.toml \
   --target-dir "$PWD/target/ts-rust-release" -p ts_goport --bin tsgo
+cargo build --release --locked --manifest-path .tools/ts-rust71/Cargo.toml \
+  --target-dir "$PWD/target/ts-rust71" -p ts_goport --bin tsgo
+cargo build --release --locked --manifest-path .tools/theo-dialect/Cargo.toml \
+  --target-dir "$PWD/target/theo-dialect-rust" -p tsgo --bin tsgo
+cp .tools/theo-dialect/lib/lib*.d.ts target/theo-dialect-rust/release/
+cp -r .tools/theo-dialect/lib/loc target/theo-dialect-rust/release/
 for tree in .tools/theo-dialect .tools/theo; do
   (
     cd "$tree"
@@ -54,7 +61,9 @@ done
 scripts/build-rust --release
 python3 -B bench/run.py \
   --native go=target/ts-go \
+  --native rust71=target/ts-rust71/release/tsgo \
   --native theo-rust=target/ts-rust-release/release/tsgo \
+  --native theo-dialect-rust=target/theo-dialect-rust/release/tsgo \
   --native theo-dialect=.tools/theo-dialect/build/ts-rattle \
   --native theo=.tools/theo/build/ts-rattle \
   --native theo-dialect-nopgo=.tools/theo-dialect/build/ts-rattle-nopgo \
@@ -73,6 +82,8 @@ python3 -B bench/run.py \
 ```
 
 Each participant is optional. `--native` invokes a standalone CLI. `--host` selects the program behind our [launcher](../ts-rattle), including its Python startup and OS transport in the measurement. `bench/before.py --rust` makes a rustc build of the older BAML source. The local Rust builds are backend controls. Theo's published benchmark uses its own build and projects.
+
+`rust71` is [the Rust port at our exact TypeScript revision](https://github.com/pingdotgg/ts-rust/blob/780dc512d64f40afebffa6a7028207649fb7ed1c/UPSTREAM.md). `theo-rust` is the later Rust input to Theo's experiment. `theo-dialect-rust` builds his initial Rattle port with rustc. Run Cargo from this repo as shown, so all three use the same Linux host target. Theo's port looks for declarations beside its executable even for `--version`.
 
 The two `-nopgo` builds turn off both the profile and the profile-based code layout. They keep the rest of the upstream release machinery, including prebound libraries and startup work done during the build. The comparison only measures the combined effect of those two flags.
 
@@ -127,3 +138,29 @@ done
 ```
 
 `--sites` traces two types of entries through the [collection constructors](pools.py) to the generated code. It writes `frontend-sites.json` and `check-sites.json` with counts by file, line and column. The runner checks that the counts add up to the observed pool lengths for both byte buffers and lists of checker types. This instrumentation is excluded from the timing binaries.
+
+### Memory across watch edits
+
+[watch.py](watch.py) opens a fresh watched project with one source and three explicit library files. It alternates between a type error and a valid assignment for 50 edits. Each sample waits for the correct TS2322 count and completion message. On Linux it sums `Pss_Anon` and `SwapPss` in KiB over the process tree, including the launcher. This measures anonymous memory and any swapped pages at the end of each cycle. It excludes resident file mappings such as code.
+
+For this experiment only, the `after` and `before` names in [the raw samples](results/watch.jsonl) are controls from [the build before caching](https://github.com/none23/ts-rattle/tree/cbf9f6d80a891d6e6e8b3a5c3c839e82dcd9850a). The `shared-tables` build contains the [Unicode table change](https://github.com/none23/ts-rattle/commit/8a9ddfb48cf7fb4c55a072a748686cb4d608fe9b). The other compiler names follow the setup above.
+
+```sh
+baml=$(realpath ../ts-baml)
+mkdir target/uncached
+git archive cbf9f6d | tar -xf - -C target/uncached
+(
+  cd target/uncached
+  scripts/build --release
+  scripts/build-rust --release
+  python3 -B bench/before.py "$baml"
+  target/before/scripts/build-rust --release
+)
+python3 -B bench/watch.py after target/uncached/target/ts-rattle --host
+python3 -B bench/watch.py before target/uncached/target/before/target/ts-rattle --host
+python3 -B bench/watch.py shared-tables target/ts-rattle --host
+python3 -B bench/watch.py go target/ts-go
+python3 -B bench/watch.py theo .tools/theo/build/ts-rattle
+```
+
+We ran three rounds on CPU 2, reversing compiler order in the second round. For each process the growth is the last reading minus the first. The report uses the median of those three differences. The script emits one JSON line. The stored samples also record the round number.
