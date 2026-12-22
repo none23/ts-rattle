@@ -1,4 +1,4 @@
-"""Lower the pinned compiler's expressions to Rattle's Rust dialect."""
+"""Lower the pinned compiler's expressions to plain Rattle."""
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass

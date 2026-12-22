@@ -18,6 +18,17 @@ The second step was much more local for us. Between [our dialect build](https://
 
 For the BAML source the reusable part was the compiler's structure. We could keep its parser, work stacks, caches, interfaces and ordered diagnostic checks. One [translator](../port) handles all 1,740 production files and the older snapshot. It also translates the original internal test functions and two observers used to run Microsoft's build and watch scenarios.
 
+The [module check](../tests/translation.py) gives a second way to measure reuse. It pairs each source function with the public definitions in the corresponding Rattle module by owner and name. It checks which functions have separate definitions, which were specialized and which implement reference identity. It also accounts for the generated interface dispatchers. A matching definition establishes coverage. The behavioral tests check its meaning.
+
+| How the translator handled the source | [Before](results/translation-before.json) | [Refactored](results/translation-after.json) |
+| --- | ---: | ---: |
+| Source function and method bodies | 13,444 | 17,376 |
+| One named Rattle function per body | 13,438 | 17,363 |
+| Generic bodies → concrete functions | 2 → 7 | 9 → 70 |
+| Identity helpers implemented at call sites | 4 | 4 |
+| Total translated definitions | 13,445 | 17,433 |
+| Additional interface dispatchers | 486 | 486 |
+
 The cost was implementing behavior the BAML VM supplied. For example, two mutable records can have equal fields while still denoting distinct syntax nodes. [Typed handles](../src/runtime.rt) keep identity stable when a pool grows. [Generated comparisons](../src/equality.rt) can also follow record contents. This design works under both Rattle and rustc. It retains temporary records for the life of the process.
 
 ### Moving from the Rust dialect to plain Rattle

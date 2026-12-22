@@ -25,7 +25,7 @@ To move the build to another x86-64 Linux machine, run `scripts/package` with th
 
 ## How the port works
 
-- [port/sources.json](port/sources.json) pins the 1,740 BAML files selected by the original nine production entry points. Each generated [source module](src) names its origin. The checked-in files build without the original repository.
+- [port/sources.json](port/sources.json) pins the 1,740 BAML files selected by the original nine production entry points. Each of the 1,739 generated [source modules](src) names its origin. The remaining file defines four identity helpers. [Their callers](port/emit.py#L674) compare handles directly. The checked-in files build without the original repository.
 - [port](port) parses the BAML source, resolves calls and types, specializes generics, and generates **plain Rattle**. The original function boundaries, iterative work stacks and caches stay visible in the [checker](src/checker), [parser](src/parser) and [transformers](src/transformers). The [entry point](src/main.rt) and runtime also use plain Rattle. The first version of the port used [Rattle's Rust dialect](https://github.com/none23/ts-rattle/tree/f0178c65a63bf75e57137dc0c3b3eb3c2ddb24eb).
 - Plain Rattle leaves arithmetic and indexing obligations to the programmer. Generated integer operations check overflow explicitly, shifts mask the count, and [floating-point operations](src/runtime/floats.rt) use `MaybeNan` for JavaScript semantics. Reads and writes to [BAML lists](src/runtime/collections.rt) check positions, including negative indices. The runtime uses Rattle's Rust-compatible standard library modules for hash maps and timed condition-variable waits.
 - [src/runtime.rt](src/runtime.rt) implements the operations the BAML VM supplied. Mutable records use typed handles. Identity comparisons use the handles, while ordinary equality follows the contents. Plain batch invocations have local storage. Concurrent sessions share synchronized pools. The regexp matcher uses the BAML compiler's own state machine.
@@ -137,6 +137,7 @@ Keep changes to the translation in [port](port) and the handwritten runtime. Reg
 ```sh
 python3 -B port/source.py ../ts-baml
 python3 -B port/generate.py
+python3 -B tests/translation.py
 git diff --exit-code -- src port/sources.json
 ```
 

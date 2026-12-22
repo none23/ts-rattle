@@ -1,0 +1,79 @@
+"""Account for the source bodies and the public functions in each translated module."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tree", nargs="?", type=Path, default=ROOT)
+    tree = parser.parse_args().tree.resolve()
+    sys.path.insert(0, str(tree / "port"))
+    from emit import fn_name
+    from inventory import Catalog
+
+    catalog = Catalog()
+    modules = {}
+    for path in (tree / "src").glob("*/unit_*.rt"):
+        text = path.read_text()
+        origin = text.partition("\n")[0].removeprefix("// Ported from ")
+        names = re.findall(r"^pub fn (\w+)\(", text, re.M)
+        if origin in modules or len(names) != len(set(names)):
+            raise ValueError(f"Duplicate module or function in {path}")
+        modules[origin] = set(names)
+    # This file implements reference identity through bound-method equality.
+    # The port compares handles at the call sites instead.
+    intrinsic = "ns_identity/reference.baml"
+    if set(catalog.files) - {intrinsic} != modules.keys():
+        raise ValueError("Unexpected source coverage")
+    inlined = set()
+    direct = 0
+    specializations = {}
+    for sig in catalog.index:
+        if sig.path == intrinsic:
+            inlined.add(sig.key)
+            continue
+        names = modules[sig.path]
+        name = fn_name(sig)
+        if sig.fn.generic:
+            instances = {s for s in names if re.fullmatch(re.escape(name) + r"_\d+", s)}
+            if not instances:
+                raise ValueError(f"Missing specializations for {sig.key}")
+            specializations[sig.key] = len(instances)
+            names.difference_update(instances)
+        else:
+            if name not in names:
+                raise ValueError(f"Missing {sig.key} from {sig.path}")
+            names.remove(name)
+            direct += 1
+    if inlined != {"identity.marker", "identity.same", "identity.index_of", "identity.contains"}:
+        raise ValueError(f"Unexpected identity helpers: {inlined}")
+    dispatch = 0
+    for methods in catalog.faces.values():
+        for sig in methods.values():
+            if sig.fn.body is None and fn_name(sig) in modules[sig.path]:
+                modules[sig.path].remove(fn_name(sig))
+                dispatch += 1
+    for origin, extra in modules.items():
+        if extra:
+            raise ValueError(f"Unaccounted functions in {origin}: {extra}")
+    result = dict(
+        source_files=len(catalog.files),
+        modules=len(modules),
+        bodies=len(catalog.index),
+        direct=direct,
+        inlined=sorted(inlined),
+        specializations=specializations,
+        definitions=direct + sum(specializations.values()),
+        dispatch=dispatch,
+    )
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

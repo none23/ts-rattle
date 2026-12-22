@@ -28,6 +28,8 @@ export RUST_MIN_STACK=67108864
 python3 -B bench/prepare.py
 python3 -B port/source.py ../ts-baml
 python3 -B bench/before.py
+python3 -B tests/translation.py | diff bench/results/translation-after.json -
+python3 -B tests/translation.py target/before | diff bench/results/translation-before.json -
 for name in references recursion both; do
   python3 -B bench/variant.py "$name"
 done
@@ -140,6 +142,7 @@ The standalone Rust 7.1 and later Rust builds, Theo's first port built with rust
 
 ## Measurements outside the timer
 
+- [The module check](../tests/translation.py) reads the pinned signatures and scans each generated file for its source name and top-level functions. It checks the full set in both directions. Generic bodies here exclude the two generic [identity helpers](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/baml_src/ns_identity/reference.baml), which are handled at call sites along with two non-generic helpers. Source syntax counts below include all four.
 - [lineage.py](lineage.py) counts branch points in each concrete BAML function body. It counts conditions, loops, logical short circuits, null coalescing, alternatives after the first arm of a match or catch, guards on those arms, and `let` with an `else` block. Each field guarded by an optional chain counts once, so `a?.b.c` contributes two. This is a measure of source structure. It does not count executed branches. Percentiles use nearest rank. Frame counts cover class names ending in `Frame` in both checkouts.
 - The [source comparison](results/lineage.json) counts overlapping runs of five trimmed lines within each file, omitting blank and line-comment-only lines. Moving a function between files keeps its internal matches. Repeated runs match at most as many times as they occur in both trees. Each denominator is the number of runs in the earlier tree.
 - For Rust we include `crates/ts_goport/src` and the `parts/*/src` trees. For both of Theo's Rattle builds we use the `src` trees in `crates/goport*`, `crates/ts_goport` and `crates/tsgo`. This omits separate test and support crates.
