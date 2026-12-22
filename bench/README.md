@@ -121,6 +121,8 @@ The runner pins processes to one logical CPU with `--singleThreaded` and `GOMAXP
 
 Use an unused output path. To continue an interrupted run, first make sure the previous process has stopped. Repeat the command with `--resume`. The runner checks the saved rows against the requested schedule, binary hashes, CPU, input and transport before appending any missing samples.
 
+The timing and watch runners request ordinary 4 KiB pages for every compiler. [Theo's allocator](https://github.com/pingdotgg/ts-rattle/blob/7816fdbcce30d89ebb68157f62fccedd50874434/crates/goport_cell/src/thp.rt#L64-L103) can switch page size as available memory changes. In an initial watch run the same `theo-dialect-rust` executable started at 17.4 MiB in one session and 4.1 MiB in the next. Holding page size fixed removed that variation. The [Linux setting](https://man7.org/linux/man-pages/man2/PR_SET_THP_DISABLE.2const.html) applies to the measurement process and its children. Normal use of the compiler keeps system defaults.
+
 ### Verify inference
 
 Run `bench/run.py` with the same compiler arguments and `--probe` to check behavior without timing it. This copies the project to a temporary directory and adds one assignment to `src/projectClone.ts`.
@@ -172,12 +174,16 @@ Rattle [only records caller locations for an unconfined crate](https://github.co
 
 [watch.py](watch.py) opens a fresh watched project with one source and three explicit library files. It alternates between a type error and a valid assignment for 50 edits. Each sample waits for the correct TS2322 count and completion message. On Linux it sums `Pss_Anon` and `SwapPss` in KiB over the process tree, including the launcher. This measures anonymous memory and any swapped pages at the end of each cycle. It excludes resident file mappings such as code.
 
-For this experiment only, the `after` and `before` names in [the raw samples](results/watch.jsonl) are controls from [the build before caching](https://github.com/none23/ts-rattle/tree/cbf9f6d80a891d6e6e8b3a5c3c839e82dcd9850a). The `shared-tables` build contains the [Unicode table change](https://github.com/none23/ts-rattle/commit/8a9ddfb48cf7fb4c55a072a748686cb4d608fe9b). The other compiler names follow the setup above.
+Each edit overwrites the source in one write. The valid assignment uses spaces in place of quotes, so the source never shrinks. Truncating first could produce a separate rebuild of the empty file. Holding the file open between truncation and writing reproduced both notifications in Go and both plain Rattle builds.
+
+For the watch measurements, `after`, `before`, `rustc` and `before-rust` in [the raw samples](results/watch.jsonl) are controls from [the build before caching](https://github.com/none23/ts-rattle/tree/cbf9f6d80a891d6e6e8b3a5c3c839e82dcd9850a). The `shared-tables` build contains the [Unicode table change](https://github.com/none23/ts-rattle/commit/8a9ddfb48cf7fb4c55a072a748686cb4d608fe9b). The current builds are `plain-after` and `plain-before`. The standalone compiler names follow the setup above.
 
 ```sh
 baml=$(realpath ../ts-baml)
-mkdir target/uncached
+mkdir target/uncached target/cached
 git archive cbf9f6d | tar -xf - -C target/uncached
+git archive 8a9ddfb | tar -xf - -C target/cached
+target/cached/scripts/build --release
 (
   cd target/uncached
   scripts/build --release
@@ -185,11 +191,13 @@ git archive cbf9f6d | tar -xf - -C target/uncached
   python3 -B bench/before.py "$baml"
   target/before/scripts/build-rust --release
 )
-python3 -B bench/watch.py after target/uncached/target/ts-rattle --host
-python3 -B bench/watch.py before target/uncached/target/before/target/ts-rattle --host
-python3 -B bench/watch.py shared-tables target/ts-rattle --host
-python3 -B bench/watch.py go target/ts-go
-python3 -B bench/watch.py theo .tools/theo/build/ts-rattle
+taskset -c 2 python3 -B bench/watch.py after target/uncached/target/ts-rattle --host
+taskset -c 2 python3 -B bench/watch.py before target/uncached/target/before/target/ts-rattle --host
+taskset -c 2 python3 -B bench/watch.py shared-tables target/cached/target/ts-rattle --host
+taskset -c 2 python3 -B bench/watch.py plain-after target/ts-rattle --host
+taskset -c 2 python3 -B bench/watch.py plain-before target/before/target/ts-rattle --host
+taskset -c 2 python3 -B bench/watch.py go target/ts-go
+taskset -c 2 python3 -B bench/watch.py theo .tools/theo/build/ts-rattle
 ```
 
-We ran three rounds on CPU 2, reversing compiler order in the second round. For each process the growth is the last reading minus the first. The report uses the median of those three differences. The script emits one JSON line. The stored samples also record the round number.
+We ran three rounds on CPU 2, reversing compiler order in the second round. For each process the growth is the last reading minus the first. The report uses the median of those three differences. The script emits one JSON line. The stored samples also record the round number. Add `--steps 500` for [the longer runs](results/watch-long.jsonl), one independent process per selected build.

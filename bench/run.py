@@ -1,6 +1,7 @@
 """Time one cold compiler process per run on identical inputs and one logical CPU."""
 
 import argparse
+import ctypes
 from hashlib import sha256
 import json
 import os
@@ -19,6 +20,18 @@ from prepare import ROOT, WORK
 FINGERPRINT = "1a91029785097e2f84f8c93413e06c6efa0b5c5e2e710531dd150af629726b9e"
 PROBE_FINGERPRINT = "c3b401c96edf18049951c586422671f099497451523ded1973455ed98e63943e"
 PROBE_DIAGNOSTIC = """src/projectClone.ts(113,14): error TS2322: Type '"queued"' is not assignable to type '"cancelled" | "done" | "failed" | "running"'."""
+
+
+def use_base_pages():
+    # Otherwise a compiler can switch page size between rounds according to
+    # how fragmented free RAM happens to be. This is local to our process tree.
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    PR_SET_THP_DISABLE = 41
+    if prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return os.sysconf("SC_PAGE_SIZE")
 
 
 def sample(binary, mode, transport, report=None, *, probe=None):
@@ -91,7 +104,7 @@ def probe_types(compilers):
             print(json.dumps(record), flush=True)
 
 
-def schedule(args, compilers, modes):
+def schedule(args, compilers, modes, page_bytes):
     # Pair each order with its reverse so one compiler doesn't always follow
     # the slowest participant. Keep the order reproducible after interruption.
     for n in range(-args.warmup, args.rounds):
@@ -102,7 +115,10 @@ def schedule(args, compilers, modes):
         for name in order:
             _, transport, digest = compilers[name]
             for mode in modes if n % 2 == 0 else reversed(modes):
-                yield dict(name=name, mode=mode, transport=transport, sha256=digest, cpu=args.cpu, round=n)
+                yield dict(
+                    name=name, mode=mode, transport=transport, sha256=digest,
+                    cpu=args.cpu, round=n, page_bytes=page_bytes,
+                )
 
 
 def recorded(path, plan):
@@ -157,7 +173,7 @@ def main():
             compilers[name] = (str(binary), transport, sha256(binary.read_bytes()).hexdigest())
     if args.probe:
         return probe_types(compilers)
-    plan = list(schedule(args, compilers, modes))
+    plan = list(schedule(args, compilers, modes, use_base_pages()))
     samples = recorded(args.output, plan) if args.resume else []
     with args.output.open("a" if args.resume else "x") as file:
         for task in plan[len(samples) :]:

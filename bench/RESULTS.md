@@ -84,22 +84,26 @@ For a maintained port I would keep the split into named helpers, use a numeric o
 
 ## What happens in watch mode
 
-In a [separate watch test](README.md#memory-across-watch-edits) we alternated between valid and invalid source in one file. All 11 configurations gave the expected diagnostic count on the initial compile and every edit in each of three runs.
+**Long-lived sessions are the main limitation of this port.** In a [one-file watch project](README.md#memory-across-watch-edits) we alternated between valid and invalid assignments. All 4,995 initial builds and edits across the two experiments gave the expected diagnostic count.
 
-| Implementation | Median growth after 50 edits, MiB |
-| --- | ---: |
-| Older BAML port, Rattle | 37.6 |
-| Refactored BAML port, Rattle | 37.6 |
-| Older BAML port, rustc | 36.1 |
-| Refactored BAML port, rustc | 35.7 |
-| Refactored BAML port, Rattle with shared Unicode data | 25.8 |
-| Microsoft Go, same TypeScript revision | 3.7 |
-| Rust, same TypeScript revision | 4.0 |
-| Theo's later Rust starting point | 10.0 |
-| Theo's initial Rattle port, rustc | 8.0 |
-| Theo's initial Rattle port, Rattle | 8.2 |
-| Theo's plain Rattle port | 8.1 |
+Growth in anonymous memory since the initial compile, in MiB. The first column is the median of [three independent sessions](results/watch.jsonl) per build. The last two columns come from [a separate longer session](results/watch-long.jsonl) on six builds.
 
-Changing the BAML snapshot barely moved this result. Changing the way we store a single table did. Each checker used to decode three integer arrays and a byte buffer from generated Unicode data. The arrays alone occupied about 8.8 MB more after 50 edits. [Sharing the data per heap](../src/text/unit_js_case.rt#L106) while allocating a fresh table record for each checker cut median growth **31%**. This change is in the main compiler.
+| Implementation | 50 edits | 250 edits | 500 edits |
+| --- | ---: | ---: | ---: |
+| Refactored BAML → plain Rattle | 26.0 | 130.2 | 261.0 |
+| Earlier BAML → plain Rattle | 25.9 | 130.4 | 260.6 |
+| Theo's plain Rattle port | 2.2 | 3.1 | 3.3 |
+| Microsoft Go, same TypeScript revision | 5.3 | 5.2 | 5.4 |
+| Rust, same TypeScript revision | 4.7 | 6.3 | 8.3 |
+| Refactored BAML → Rattle, before caching | 37.5 | 180.7 | 357.6 |
+| Earlier BAML → Rattle, before caching | 37.5 | — | — |
+| Refactored BAML → Rattle, after caching | 25.8 | — | — |
+| Refactored BAML → rustc, before caching | 35.9 | — | — |
+| Earlier BAML → rustc, before caching | 35.9 | — | — |
+| Theo's later Rust starting point | 1.9 | — | — |
+| Theo's initial Rattle port, rustc | 1.8 | — | — |
+| Theo's initial Rattle port, Rattle | 2.2 | — | — |
 
-This is still a limitation of our port. Its arenas keep other temporary records, strings and buffers until exit. A longer session, a bigger project or a different set of edits can change both the size and rate of growth. [All 51 readings per run](results/watch.jsonl) are available in KiB.
+Changing the BAML snapshot barely moved this result. Changing the way we store one table did. Each checker used to decode three integer arrays and a byte buffer from generated Unicode data. The arrays alone occupied about 8.8 MB more after 50 edits. In the earlier dialect build, [sharing the data per heap](../src/text/unit_js_case.rt#L106) while allocating a fresh table record for each checker cut median growth **31%**. The plain Rattle compiler also uses that cache.
+
+The current port still grew by another 130.8 MiB over the last 250 edits. Its arenas keep temporary records, strings and buffers until exit. For an editor or a watch service, I would prioritize reclaiming that storage over further changes to the BAML helpers. These growth rates apply to this project and edit sequence.

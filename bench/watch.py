@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 from prepare import ROOT
+from run import use_base_pages
 
 
 def memory(pid):
@@ -30,8 +31,13 @@ def memory(pid):
 
 
 def edit(work, n):
-    value = str(n) if n % 2 else f'"{n}"'
-    (work / "x.ts").write_text(f"let answer: number = {value};\n")
+    # Truncating first can trigger a separate rebuild of an empty file.
+    # Pad the valid literals so successive writes never shrink the source.
+    value = f" {n} " if n % 2 else f'"{n}"'
+    data = f"let answer: number = {value};\n".encode()
+    with (work / "x.ts").open("r+b" if n else "wb", buffering=0) as source:
+        if source.write(data) != len(data):
+            raise OSError("Short write to the watched source")
 
 
 def observe(work, process, steps):
@@ -66,6 +72,7 @@ def main():
     parser.add_argument("--steps", type=int, default=50)
     args = parser.parse_args()
     binary = args.compiler.resolve(strict=True)
+    page_bytes = use_base_pages()
     signal.signal(signal.SIGALRM, timeout)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -96,7 +103,8 @@ def main():
                     raise
         if process.returncode not in (0, -signal.SIGINT, 130):
             raise ValueError(process.returncode)
-    print(json.dumps(dict(name=args.name, sha256=sha256(binary.read_bytes()).hexdigest(), kib=values)))
+    digest = sha256(binary.read_bytes()).hexdigest()
+    print(json.dumps(dict(name=args.name, sha256=digest, page_bytes=page_bytes, kib=values)))
 
 
 if __name__ == "__main__":
