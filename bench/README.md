@@ -18,12 +18,15 @@ For example, [one BAML method for decoding arrays](https://github.com/none23/ts-
 
 ## Reproduce
 
-Start with the [build and reference setup](../README.md). Run from the repository root. Set `RATTLE` to the absolute path of the pinned compiler, and put the pinned `rustfmt` on `PATH`. Use a recent Git with `clone --revision` or check out those commits manually.
+Start with the [build and reference setup](../README.md). Run from the repository root. Export `RATTLE` as the absolute path of the pinned compiler, and put the pinned `rustfmt` on `PATH`. Use a recent Git with `clone --revision` or check out those commits manually. Theo's two releases need `musl-gcc` here. With this machine's glibc the prestarted compiler failed its startup check. Both passed with musl 1.2.6.
 
 ```sh
 python3 -B bench/prepare.py
 python3 -B port/source.py ../ts-baml
 python3 -B bench/before.py
+for name in references recursion both; do
+  python3 -B bench/variant.py "$name"
+done
 target/before/scripts/build-rust --release
 python3 -B bench/pack.py --before
 python3 -B bench/pack.py
@@ -36,25 +39,40 @@ diff bench/results/lineage.json target/lineage.json
 
 cargo build --release --locked --manifest-path .tools/base-ts-rust/Cargo.toml \
   --target-dir "$PWD/target/ts-rust-release" -p ts_goport --bin tsgo
-(cd .tools/theo-dialect && CC=gcc tools/release.sh)
-(cd .tools/theo && CC=gcc tools/release.sh)
+for tree in .tools/theo-dialect .tools/theo; do
+  (
+    cd "$tree"
+    export CC=musl-gcc
+    tools/release.sh
+    export OUT="$PWD/.work/no-profile" PROFILE=no LAYOUT=no
+    tools/build.sh o3 tsgo -- --no-fallback
+    cp "$OUT/tsgo.o3" build/ts-rattle-nopgo
+  )
+done
 scripts/build-rust --release
 python3 -B bench/run.py \
   --native go=target/ts-go \
   --native theo-rust=target/ts-rust-release/release/tsgo \
   --native theo-dialect=.tools/theo-dialect/build/ts-rattle \
   --native theo=.tools/theo/build/ts-rattle \
+  --native theo-dialect-nopgo=.tools/theo-dialect/build/ts-rattle-nopgo \
+  --native theo-nopgo=.tools/theo/build/ts-rattle-nopgo \
   --host before=target/before/target/ts-rattle \
   --host after=target/ts-rattle \
   --shared shared=target/ts-rattle \
   --host before-rust=target/before/target/ts-rust \
+  --host rustc=target/ts-rust \
   --host before-baml=target/before/target/ts-baml \
   --host baml=target/ts-baml \
-  --host rustc=target/ts-rust \
+  --host old-parser=target/restore-references/target/ts-rattle \
+  --host old-checker=target/restore-recursion/target/ts-rattle \
+  --host old-both=target/restore-both/target/ts-rattle \
   --rounds 5 --warmup 1 --output target/samples.jsonl
 ```
 
 Each participant is optional. `--native` invokes a standalone CLI. `--host` selects the program behind our [launcher](../ts-rattle), including its Python startup and OS transport in the measurement. `bench/before.py --rust` makes a rustc build of the older BAML source. The local Rust builds are backend controls. Theo's published benchmark uses its own build and projects.
+
+The two `-nopgo` builds turn off both the profile and the profile-based code layout. They keep the rest of the upstream release machinery, including prebound libraries and startup work done during the build. The comparison only measures the combined effect of those two flags.
 
 [pack.py](pack.py) stages the same files the translator reads, verifying every file against that snapshot's manifest. It packs the nine entry points with the VM pinned in each snapshot's `baml.toml`. Both use `0.26.1-nightly.20261201.a`. The default CLI location comes from the sibling BAML checkout's `scripts/setup-baml.py`. Use `--cli` to specify another path. Invoking the packed binary directly keeps the optional generated Go checker out of the VM timings.
 
@@ -92,3 +110,18 @@ Run `python3 -B bench/check_emit.py` after preparing the project and the Go refe
 - [pools.py](pools.py) instruments a **copy** of a build. A batch starts with empty typed pools, appends records and retains them until exit. The length of a pool counts entries created. The frame group uses names ending in `Frame`. These counts exclude the interner, spare capacity, nested buffers and the host. They differ from both malloc counts and peak memory. Run `python3 -B bench/pools.py after --rust` and `python3 -B bench/pools.py before --source target/before --rust` to write per-type counts in `frontend.json` and `check.json` under `target/pools-{after,before}`. Pick a fresh name on a repeat run.
 
 Each instrumented run starts a fresh process. `slot_bytes` multiplies the number of entries in each pool by the size of its element type. For example, it includes each vector header and excludes the elements allocated behind that header. This lets us separate changes in the number of work items from changes in their layout.
+
+### Isolate two changes to the BAML source
+
+[variant.py](variant.py) copies the refactored Rattle program to a new directory. The `references` build restores the parser module from before [the module reference refactor](https://github.com/none23/ts-baml/commit/9158f28b0958227a57f4088da4c48e7e6a759367). The `recursion` build restores the checker module from before [the recursion identity refactor](https://github.com/none23/ts-baml/commit/827aacfe019d017350002f863e49f8fbe0cf313e). The `both` build restores both modules. Each source file changed in just one commit between the pins. Keeping the rest of the refactored compiler fixed lets us ask which costs those changes explain.
+
+```sh
+python3 -B bench/pools.py after-sites --sites
+python3 -B bench/pools.py before-sites --source target/before --sites
+for name in references recursion both; do
+  python3 -B bench/pools.py "restored-$name" --source "target/restore-$name"
+  python3 -B bench/check_emit.py --compiler "target/restore-$name/target/ts-rattle"
+done
+```
+
+`--sites` traces two types of entries through the [collection constructors](pools.py) to the generated code. It writes `frontend-sites.json` and `check-sites.json` with counts by file, line and column. The runner checks that the counts add up to the observed pool lengths for both byte buffers and lists of checker types. This instrumentation is excluded from the timing binaries.
