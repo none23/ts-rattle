@@ -1,0 +1,108 @@
+// Ported from ns_compiler/program_clone.baml
+use crate::*;
+
+// Native ReuseProgram: never builds a discarded fallback Program. The caller
+// releases the exact speculative acquisition when it selects a full rebuild.
+#[derive(Clone, Copy)]
+pub struct ProgramReuseResult {
+pub state: Option<Id<compiler::ProgramFileState>>,
+pub new_file: Option<Id<ast::SourceFile>>,
+pub reused: bool,
+}
+pub fn program_clone_is_redirect(h: &Heap, mut files: Id<compiler::ProcessedFiles>, mut key: Text) -> Res<bool> {
+let mut redirects = files.read(h).redirect_files;
+let mut targets = files.read(h).redirect_targets;
+return Ok((((redirects).is_some() && (redirects).unwrap().has(h, key)) || ((targets).is_some() && (targets).unwrap().has(h, key))));
+unreachable!()
+}
+
+pub fn program_can_replace_supplemental(h: &Heap, mut previous: Id<compiler::ProgramFileState>, mut old: List<Id<ast::SourceFile>>, mut next: List<Id<ast::SourceFile>>) -> Res<bool> {
+if (old.length(h) != next.length(h)) {
+return Ok(false);
+unreachable!()
+};
+{
+let mut index = 0i64;
+while (index < old.length(h)) {
+{
+let mut a = old.item(h, index);
+let mut b = next.item(h, index);
+if ((!same_bytes(h, a.read(h).path_key, b.read(h).path_key) || (!compiler::program_can_replace_file(h, previous, a, Some(b))?)) || (!compiler::program_clone_synthetic_imports(h, previous, a, b)?)) {
+return Ok(false);
+unreachable!()
+}
+};
+index = (index + 1i64);
+}
+}
+Ok(true)
+}
+
+pub fn program_reuse(h: &Heap, mut previous: Id<compiler::ProgramFileState>, mut changed_path: Bytes, mut host: Variant) -> Res<Id<compiler::ProgramReuseResult>> {
+let mut old = match previous.read(h).includes.read(h).files.read(h).files_by_path.lookup(h, changed_path.to_hex(h)) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Program changed file missing"))) };
+let mut next: Option<Id<ast::SourceFile>> = None;
+let mut old_supplemental: List<Id<ast::SourceFile>> = new_list::<Id<ast::SourceFile>>(h);
+let mut next_supplemental: List<Id<ast::SourceFile>> = new_list::<Id<ast::SourceFile>>(h);
+let mut info = old.read(h).content_mapper_info;
+if ((info).is_some() && ((info).unwrap().read(h).content_mapper.length(h) != 0i64)) {
+let mut mapper = match options::options_ParsedCommandLine_get_content_mapper_for_file_name(h, previous.read(h).includes.read(h).config, old.read(h).file_name)? { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Content mapper missing for Program file"))) };
+let mut mapped: Option<Id<contentmapper::SourceFilesResult>> = {
+let _scope4 = (|| -> Res<Jump<Id<compiler::ProgramReuseResult>, Option<Id<contentmapper::SourceFilesResult>>>> {
+Ok(Jump::Next({
+Some(compiler::compiler_CompilerHost_get_content_mapped_source_files(h, host, compiler::program_clone_parse_options(h, old)?, mapper)?)
+}))
+})();
+match _scope4 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case3 if _case3.reason == Reason::InvalidArgument => None,
+_case3 if _case3.reason == Reason::ParseError => None,
+_ => return Err(error),
+},
+}
+};
+if ((mapped).is_none() || ((mapped).unwrap().read(h).error).is_some()) {
+return Ok(alloc(h, compiler::ProgramReuseResult { state: None, new_file: None, reused: false }));
+unreachable!()
+};
+next = (mapped).unwrap().read(h).canonical;
+old_supplemental = match (info).unwrap().read(h).supplemental_source_files { Some(_value5) => _value5, None => new_list::<Id<ast::SourceFile>>(h) };
+next_supplemental = match (mapped).unwrap().read(h).supplemental { Some(_value6) => _value6, None => new_list::<Id<ast::SourceFile>>(h) };
+} else {
+next = compiler::compiler_CompilerHost_get_source_file(h, host, compiler::program_clone_parse_options(h, old)?)?;
+};
+let mut rejected = alloc(h, compiler::ProgramReuseResult { state: None, new_file: next, reused: false });
+let mut files = previous.read(h).includes.read(h).files;
+if compiler::program_clone_is_redirect(h, files, changed_path.to_hex(h))? {
+return Ok(rejected);
+unreachable!()
+};
+if ((previous.read(h).resolution_error).is_some() || (!compiler::program_can_replace_file(h, previous, old, next)?)) {
+return Ok(rejected);
+unreachable!()
+};
+let mut replacement = match next { Some(_value7) => _value7, None => return Err(Fault::new(Reason::UserPanic, h.text("Reusable changed file missing"))) };
+if (!compiler::program_clone_synthetic_imports(h, previous, old, replacement)?) {
+return Ok(rejected);
+unreachable!()
+};
+if (!compiler::program_can_replace_supplemental(h, previous, old_supplemental, next_supplemental)?) {
+return Ok(rejected);
+unreachable!()
+};
+let mut copied = compiler::program_clone_processed(h, files)?;
+compiler::program_clone_replace(h, copied, old, replacement, false)?;
+{
+let mut index = 0i64;
+while (index < old_supplemental.length(h)) {
+{
+compiler::program_clone_replace(h, copied, old_supplemental.item(h, index), next_supplemental.item(h, index), true)?;
+};
+index = (index + 1i64);
+}
+}
+Ok(alloc(h, compiler::ProgramReuseResult { state: Some(compiler::program_clone_state(h, previous, copied, host)?), new_file: Some(replacement), reused: true }))
+}

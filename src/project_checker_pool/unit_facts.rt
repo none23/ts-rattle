@@ -1,0 +1,240 @@
+// Ported from ns_project_checker_pool/facts.baml
+use crate::*;
+
+// OS capabilities only. Pool selection and lifetime policy stay in the
+// canonical project checker pool. The root owner outlives every retained pool.
+#[derive(Clone, Copy)]
+pub struct FactsSemaphore {
+pub facts: Variant,
+pub id: i64,
+}
+pub fn project_checker_pool_FactsSemaphore_project_checker_pool_Semaphore_acquire(h: &Heap, mut self_: Id<project_checker_pool::FactsSemaphore>) -> Res<()> {
+watch_host::checked(h, watch_host::watch_host_IOFacts_call(h, self_.read(h).facts, watch_host::request(h, h.text("checker_semaphore_acquire"), h.bytes(b""), h.text(""), self_.read(h).id, 0i128)?)?)?;
+Ok(())
+}
+
+
+pub fn project_checker_pool_FactsSemaphore_project_checker_pool_Semaphore_release(h: &Heap, mut self_: Id<project_checker_pool::FactsSemaphore>) -> Res<()> {
+watch_host::checked(h, watch_host::watch_host_IOFacts_call(h, self_.read(h).facts, watch_host::request(h, h.text("checker_semaphore_release"), h.bytes(b""), h.text(""), self_.read(h).id, 0i128)?)?)?;
+Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct FactsTimerRun {
+pub entered: bool,
+pub stopped: bool,
+pub task: Option<Job<i64>>,
+}
+#[derive(Clone, Copy)]
+pub struct FactsTimer {
+pub host: Id<project_checker_pool::FactsHost>,
+pub callback: Variant,
+pub run: Option<Id<project_checker_pool::FactsTimerRun>>,
+}
+#[derive(Clone, Copy)]
+pub struct FactsHost {
+pub facts: Variant,
+pub mutexes: List<Id<watch_host::Mutex>>,
+pub semaphores: List<Id<project_checker_pool::FactsSemaphore>>,
+pub timers: List<Id<project_checker_pool::FactsTimer>>,
+pub tasks: List<Job<i64>>,
+pub closed: bool,
+}
+pub fn facts_host(h: &Heap, mut facts: Variant) -> Res<Id<project_checker_pool::FactsHost>> {
+
+Ok(alloc(h, project_checker_pool::FactsHost { facts, mutexes: new_list::<Id<watch_host::Mutex>>(h), semaphores: new_list::<Id<project_checker_pool::FactsSemaphore>>(h), timers: new_list::<Id<project_checker_pool::FactsTimer>>(h), tasks: new_list::<Job<i64>>(h), closed: false }))
+}
+
+pub fn facts_prune_tasks(h: &Heap, mut host: Id<project_checker_pool::FactsHost>) -> Res<()> {
+let mut retained: List<Job<i64>> = new_list::<Job<i64>>(h);
+for mut task in host.read(h).tasks.walk(h) {
+if task.is_settled(h) {
+let mut joined = {
+let _scope2 = (|| -> Res<Jump<(), i64>> {
+Ok(Jump::Next(task.wait(h)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => break,
+Ok(Jump::Continue) => continue,
+Err(error) => match error {
+_case1 if _case1.reason == Reason::Cancelled => 0i64,
+_ => return Err(error),
+},
+}
+};
+} else {
+retained.push(h, task);
+}
+}
+put!(h, host, tasks, retained);
+Ok(())
+}
+
+// Completed/canceled callbacks must not keep their captured Program alive
+// until transport teardown. No wait or OS call occurs in this final unlink.
+pub fn facts_retire_run(h: &Heap, mut host: Id<project_checker_pool::FactsHost>, mut run: Id<project_checker_pool::FactsTimerRun>) -> Res<()> {
+let mut current = run.read(h).task;
+if (current).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut retained: List<Job<i64>> = new_list::<Job<i64>>(h);
+for mut task in host.read(h).tasks.walk(h) {
+if (!(task == (current).unwrap())) {
+retained.push(h, task);
+}
+}
+put!(h, host, tasks, retained);
+Ok(())
+}
+
+pub fn project_checker_pool_FactsTimer_project_checker_pool_Timer_stop(h: &Heap, mut self_: Id<project_checker_pool::FactsTimer>) -> Res<()> {
+let mut run = self_.read(h).run;
+put!(h, self_, run, None);
+let mut retained: List<Id<project_checker_pool::FactsTimer>> = new_list::<Id<project_checker_pool::FactsTimer>>(h);
+for mut timer in self_.read(h).host.read(h).timers.walk(h) {
+if (!(timer == self_)) {
+retained.push(h, timer);
+}
+}
+put!(h, self_.read(h).host, timers, retained);
+if (run).is_none() {
+return Ok(());
+unreachable!()
+};
+// Go Timer.Stop does not cancel an already entered callback.
+Ok(if (!(run).unwrap().read(h).entered) {
+put!(h, (run).unwrap(), stopped, true);
+let mut task = (run).unwrap().read(h).task;
+if ((task).is_some() && (!(task).unwrap().is_settled(h))) {
+(task).unwrap().cancel(h);
+}
+})
+}
+
+
+pub fn project_checker_pool_FactsTimer_project_checker_pool_Timer_reset(h: &Heap, mut self_: Id<project_checker_pool::FactsTimer>, mut delay_ns: i128) -> Res<()> {
+project_checker_pool::project_checker_pool_FactsTimer_project_checker_pool_Timer_stop(h, self_)?;
+let mut host = self_.read(h).host;
+if host.read(h).closed {
+return Err(Fault::new(Reason::UserPanic, h.text("Reset on retired checker-pool host")));
+unreachable!()
+};
+project_checker_pool::facts_prune_tasks(h, host)?;
+host.read(h).timers.push(h, self_);
+let mut run = alloc(h, project_checker_pool::FactsTimerRun { entered: false, stopped: false, task: None });
+put!(h, self_, run, Some(run));
+let mut callback = self_.read(h).callback;
+let mut task = spawn(h, None, move |h| -> Res<i64> { Ok({
+{
+let _scope2 = (|| -> Res<Jump<i64, i64>> {
+if (delay_ns > 0i128) {
+sleep(h, delay_ns);
+};
+if ((!run.read(h).stopped) && (!host.read(h).closed)) {
+put!(h, run, entered, true);
+project_checker_pool::project_checker_pool_Callback_run(h, callback)?;
+};
+Ok(Jump::Next(0i64))
+})();
+{
+project_checker_pool::facts_retire_run(h, host, run)?;
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+put!(h, run, task, Some(task));
+host.read(h).tasks.push(h, task);
+Ok(())
+}
+
+pub fn project_checker_pool_FactsHost_project_checker_pool_Host_new_mutex(h: &Heap, mut self_: Id<project_checker_pool::FactsHost>) -> Res<Variant> {
+if self_.read(h).closed {
+return Err(Fault::new(Reason::UserPanic, h.text("New mutex on retired checker-pool host")));
+unreachable!()
+};
+let mut mutex = watch_host::new_mutex(h, self_.read(h).facts)?;
+self_.read(h).mutexes.push(h, mutex);
+Ok(pack(mutex))
+}
+
+
+pub fn project_checker_pool_FactsHost_project_checker_pool_Host_new_semaphore(h: &Heap, mut self_: Id<project_checker_pool::FactsHost>, mut capacity: i64) -> Res<Variant> {
+if self_.read(h).closed {
+return Err(Fault::new(Reason::UserPanic, h.text("New semaphore on retired checker-pool host")));
+unreachable!()
+};
+let mut reply = watch_host::checked(h, watch_host::watch_host_IOFacts_call(h, self_.read(h).facts, watch_host::request(h, h.text("checker_semaphore_new"), h.bytes(b""), crate::display(h, capacity), 0i64, 0i128)?)?)?;
+let mut semaphore = alloc(h, project_checker_pool::FactsSemaphore { facts: self_.read(h).facts, id: reply.read(h).value });
+self_.read(h).semaphores.push(h, semaphore);
+Ok(pack(semaphore))
+}
+
+
+pub fn project_checker_pool_FactsHost_project_checker_pool_Host_now(h: &Heap, mut self_: Id<project_checker_pool::FactsHost>) -> Res<i128> {
+
+Ok(watch_host::number(h, watch_host::watch_host_IOFacts_call(h, self_.read(h).facts, watch_host::request(h, h.text("clock"), h.bytes(b""), h.text(""), 0i64, 0i128)?)?.read(h).monotonic)?)
+}
+
+
+pub fn project_checker_pool_FactsHost_project_checker_pool_Host_after(h: &Heap, mut self_: Id<project_checker_pool::FactsHost>, mut delay_ns: i128, mut callback: Variant) -> Res<Variant> {
+if self_.read(h).closed {
+return Err(Fault::new(Reason::UserPanic, h.text("New timer on retired checker-pool host")));
+unreachable!()
+};
+let mut timer = alloc(h, project_checker_pool::FactsTimer { host: self_, callback, run: None });
+project_checker_pool::project_checker_pool_FactsTimer_project_checker_pool_Timer_reset(h, timer, delay_ns)?;
+Ok(pack(timer))
+}
+
+// Call only after requests/leases/retained snapshots are retired and all pools
+// discarded. Never call while holding a pool, project, mapper or transport lock.
+pub fn close_facts_host(h: &Heap, mut host: Id<project_checker_pool::FactsHost>) -> Res<()> {
+if host.read(h).closed {
+return Ok(());
+unreachable!()
+};
+put!(h, host, closed, true);
+let mut timers = host.read(h).timers;
+put!(h, host, timers, new_list::<Id<project_checker_pool::FactsTimer>>(h));
+for mut timer in timers.walk(h) {
+project_checker_pool::project_checker_pool_FactsTimer_project_checker_pool_Timer_stop(h, timer)?;
+}
+let mut tasks = host.read(h).tasks;
+put!(h, host, tasks, new_list::<Job<i64>>(h));
+for mut task in tasks.walk(h) {
+let mut joined = {
+let _scope2 = (|| -> Res<Jump<(), i64>> {
+Ok(Jump::Next(task.wait(h)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => break,
+Ok(Jump::Continue) => continue,
+Err(error) => match error {
+_case1 if _case1.reason == Reason::Cancelled => 0i64,
+_ => return Err(error),
+},
+}
+};
+}
+for mut semaphore in host.read(h).semaphores.walk(h) {
+watch_host::checked(h, watch_host::watch_host_IOFacts_call(h, host.read(h).facts, watch_host::request(h, h.text("checker_semaphore_free"), h.bytes(b""), h.text(""), semaphore.read(h).id, 0i128)?)?)?;
+}
+for mut mutex in host.read(h).mutexes.walk(h) {
+watch_host::checked(h, watch_host::watch_host_IOFacts_call(h, host.read(h).facts, watch_host::request(h, h.text("mutex_free"), h.bytes(b""), h.text(""), mutex.read(h).id, 0i128)?)?)?;
+}
+put!(h, host, semaphores, new_list::<Id<project_checker_pool::FactsSemaphore>>(h));
+put!(h, host, mutexes, new_list::<Id<watch_host::Mutex>>(h));
+put!(h, host, timers, new_list::<Id<project_checker_pool::FactsTimer>>(h));
+Ok(())
+}

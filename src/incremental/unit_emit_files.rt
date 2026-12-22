@@ -1,0 +1,427 @@
+// Ported from ns_incremental/emit_files.baml
+use crate::*;
+
+// Native emitfileshandler.go. Pending work and diagnostics commit after a
+// generation finishes; ordinary Emit owns transformation and declaration text.
+#[derive(Clone, Copy)]
+pub struct ProgramEmitUpdate {
+pub pending_kind: i64,
+pub result: Id<incremental::ProgramEmitResult>,
+pub diagnostics_from_cache: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OutputWrite {
+Write,
+Skip,
+PreserveTime,
+}
+pub fn pending_emit_only(h: &Heap, mut pending: i64) -> Res<i64> {
+let mut js = ((pending & 7i64) != 0i64);
+let mut declarations = ((pending & 56i64) != 0i64);
+if (js == declarations) {
+return Ok(0i64);
+unreachable!()
+};
+Ok(if js {
+1i64
+} else {
+2i64
+})
+}
+
+pub fn prepare_output_diagnostics(h: &Heap, mut outputs: List<Id<incremental::ProgramOutput>>, mut index: i64, mut write_errors: Map<Text, List<Id<diagnostics::Diagnostic>>>) -> Res<Bytes> {
+let mut output = outputs.item(h, index);
+let mut file = output.read(h).source_file;
+if path::file_extension_is(h, output.read(h).file_name, h.bytes(b".map"))? {
+// The emitter writes each map immediately before its generated
+// output, even when mapRoot puts them in different directories.
+let mut generated = outputs.item(h, (index + 1i64));
+let mut generated_source = generated.read(h).source_file;
+if (((file).is_none() || (generated_source).is_none()) || (!((file).unwrap() == (generated_source).unwrap()))) {
+return Err(Fault::new(Reason::UserPanic, h.text("Source map has no following generated output")));
+unreachable!()
+};
+return Ok(generated.read(h).file_name);
+unreachable!()
+};
+if (file).is_some() {
+put!(h, output, diagnostics, match diagnostics::sort_and_deduplicate(h, Some(output.read(h).diagnostics.concat(h, match write_errors.lookup(h, (file).unwrap().read(h).path_key.to_hex(h)) { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) })))? { Some(_value2) => _value2, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+};
+Ok(output.read(h).file_name)
+}
+
+pub fn previous_emit_signature(h: &Heap, mut previous: Option<Id<incremental::SnapshotEmitSignature>>) -> Res<Bytes> {
+if (previous).is_none() {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+if ((previous).unwrap().read(h).signature.length(h) != 0i64) {
+return Ok((previous).unwrap().read(h).signature);
+unreachable!()
+};
+Ok(match (previous).unwrap().read(h).signature_with_different_options { Some(_value1) => _value1, None => new_list::<Bytes>(h) }.item(h, 0i64))
+}
+
+pub fn write_program_output(h: &Heap, mut writer: Variant, mut output: Id<incremental::ProgramOutput>, mut action: incremental::OutputWrite) -> Res<Option<Bytes>> {
+if (action != incremental::OutputWrite::PreserveTime) {
+return Ok(incremental::incremental_ProgramWriter_write(h, writer, output)?);
+unreachable!()
+};
+let mut time = incremental::incremental_ProgramWriter_get_mtime(h, writer, output.read(h).file_name)?;
+let mut error = incremental::incremental_ProgramWriter_write(h, writer, output)?;
+if (error).is_some() {
+return Ok(Some((error).unwrap()));
+unreachable!()
+};
+Ok(incremental::incremental_ProgramWriter_set_mtime(h, writer, output.read(h).file_name, time)?)
+}
+
+// Ordinary and incremental emission use the same write order and attach
+// source-map errors to the following output. Only incremental emission
+// decides whether an output can be skipped or must keep its timestamp.
+pub fn write_program_outputs(h: &Heap, mut result: Id<incremental::ProgramEmitResult>, mut writer: Variant, mut incremental: Option<Id<incremental::EmitFilesHandler>>) -> Res<()> {
+let mut written: List<Id<incremental::ProgramOutput>> = new_list::<Id<incremental::ProgramOutput>>(h);
+let mut omitted: Map<Text, bool> = new_map::<Text, bool>(h);
+let mut write_errors: Map<Text, List<Id<diagnostics::Diagnostic>>> = new_map::<Text, List<Id<diagnostics::Diagnostic>>>(h);
+{
+let mut index = 0i64;
+while (index < result.read(h).outputs.length(h)) {
+{
+let mut output = result.read(h).outputs.item(h, index);
+let mut diagnostic_name = incremental::prepare_output_diagnostics(h, result.read(h).outputs, index, write_errors)?;
+let mut file = output.read(h).source_file;
+let mut action = if (incremental).is_none() {
+incremental::OutputWrite::Write
+} else {
+incremental::incremental_EmitFilesHandler_prepare_output_write(h, (incremental).unwrap(), output)?
+};
+if (action == incremental::OutputWrite::Skip) {
+omitted.insert(h, output.read(h).file_name.to_hex(h), true);
+{ index = (index + 1i64); continue; };
+unreachable!()
+};
+let mut error = incremental::write_program_output(h, writer, output, action)?;
+if (error).is_none() {
+written.push(h, output);
+{ index = (index + 1i64); continue; };
+unreachable!()
+};
+let mut diagnostic = incremental::program_write_error(h, diagnostic_name, (error).unwrap())?;
+result.read(h).diagnostics.push(h, diagnostic);
+if (file).is_some() {
+let mut key = (file).unwrap().read(h).path_key.to_hex(h);
+let mut errors = match write_errors.lookup(h, key) { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) };
+errors.push(h, diagnostic);
+write_errors.insert(h, key, errors);
+};
+omitted.insert(h, output.read(h).file_name.to_hex(h), true);
+};
+index = (index + 1i64);
+}
+}
+put!(h, result, outputs, written);
+let mut emitted: List<Bytes> = new_list::<Bytes>(h);
+for mut name in result.read(h).emitted_files.walk(h) {
+if (!omitted.has(h, name.to_hex(h))) {
+emitted.push(h, name);
+}
+}
+put!(h, result, emitted_files, emitted);
+Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct EmitFilesHandler {
+pub program: Id<incremental::Program>,
+pub declaration_errors_only: bool,
+pub signatures: Map<Text, Bytes>,
+pub emit_signatures: Map<Text, Id<incremental::SnapshotEmitSignature>>,
+pub latest_declarations: Map<Text, Bytes>,
+pub deleted_pending: Map<Text, bool>,
+pub updates: Map<Text, Id<incremental::ProgramEmitUpdate>>,
+pub has_diagnostics: bool,
+}
+
+pub fn incremental_EmitFilesHandler_pending(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>, mut kind: i64, mut options: Id<incremental::ProgramEmitOptions>) -> Res<i64> {
+let mut result = incremental::pending_emit_kind(h, kind, 0i64)?;
+if (options.read(h).emit_only == 2i64) {
+result = (result & 56i64);
+};
+if self_.read(h).declaration_errors_only {
+result = (result & 8i64);
+};
+Ok(result)
+}
+
+
+pub fn incremental_EmitFilesHandler_record_diagnostics(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>, mut result: Id<incremental::ProgramEmitResult>) -> Res<()> {
+
+Ok(if (result.read(h).diagnostics.length(h) != 0i64) {
+put!(h, self_, has_diagnostics, true);
+})
+}
+
+
+pub fn incremental_EmitFilesHandler_prepare_output_write(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>, mut output: Id<incremental::ProgramOutput>) -> Res<incremental::OutputWrite> {
+let mut file = output.read(h).source_file;
+let mut snapshot = self_.read(h).program.read(h).snapshot;
+if ((((file).is_none() || (!path::is_declaration_file_name(h, output.read(h).file_name)?)) || (!options::emit_declarations(h, snapshot.read(h).options)?)) || (!incremental::incremental_Program_can_use_state(h, self_.read(h).program)?)) {
+return Ok(incremental::OutputWrite::Write);
+unreachable!()
+};
+let mut key = (file).unwrap().read(h).path_key.to_hex(h);
+let mut info = match snapshot.read(h).file_infos.lookup(h, key) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Emitted source has no incremental info"))) };
+let mut emit_signature = h.bytes(b"");
+if same_bytes(h, info.read(h).signature, info.read(h).version) {
+let mut signature = incremental::signature_with_diagnostics(h, self_.read(h).program, (file).unwrap(), output)?;
+if (output.read(h).diagnostics.length(h) == 0i64) {
+emit_signature = signature;
+};
+if !same_bytes(h, signature, info.read(h).version) {
+self_.read(h).signatures.insert(h, key, signature);
+}
+};
+if (snapshot.read(h).options.read(h).composite != 2i64) {
+return Ok(incremental::OutputWrite::Write);
+unreachable!()
+};
+let mut previous = snapshot.read(h).emit_signatures.lookup(h, key);
+let mut old_signature = incremental::previous_emit_signature(h, previous)?;
+if (emit_signature.length(h) == 0i64) {
+emit_signature = incremental::compute_hash(h, incremental::signature_text(h, output.read(h).text, output.read(h).source_map_url_pos)?, self_.read(h).program.read(h).hash_with_text)?;
+};
+let mut unchanged = same_bytes(h, emit_signature, old_signature);
+if ((unchanged && (previous).is_some()) && same_bytes(h, (previous).unwrap().read(h).signature, old_signature)) {
+put!(h, output, skipped_dts_write, true);
+return Ok(incremental::OutputWrite::Skip);
+unreachable!()
+};
+if (!unchanged) {
+self_.read(h).latest_declarations.insert(h, key, output.read(h).file_name);
+};
+self_.read(h).emit_signatures.insert(h, key, alloc(h, incremental::SnapshotEmitSignature { signature: emit_signature, signature_with_different_options: None }));
+if (unchanged && (snapshot.read(h).options.read(h).build == 2i64)) {
+return Ok(incremental::OutputWrite::PreserveTime);
+unreachable!()
+};
+Ok(incremental::OutputWrite::Write)
+}
+
+
+pub fn incremental_EmitFilesHandler_base_emit(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>, mut options: Id<incremental::ProgramEmitOptions>) -> Res<Id<incremental::ProgramEmitResult>> {
+let mut result = compiler::compiler_incremental_base_emit(h, self_.read(h).program, options.read(h).targets, options.read(h).emit_only, options.read(h).force_emit, None, None)?;
+incremental::write_program_outputs(h, result, options.read(h).writer, Some(self_))?;
+incremental::incremental_EmitFilesHandler_record_diagnostics(h, self_, result)?;
+Ok(result)
+}
+
+
+pub fn incremental_EmitFilesHandler_pending_file(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>, mut key: Text) -> Res<Option<Id<ast::SourceFile>>> {
+let mut file = incremental::incremental_Program_source_file(h, self_.read(h).program, incremental::snapshot_path_bytes(h, key)?)?;
+if ((file).is_none() || (!compiler::source_file_may_be_emitted(h, (file).unwrap(), pack(incremental::incremental_Program_current(h, self_.read(h).program)?), false, false)?)) {
+self_.read(h).deleted_pending.insert(h, key, true);
+return Ok(None);
+unreachable!()
+};
+Ok(Some((file).unwrap()))
+}
+
+
+pub fn incremental_EmitFilesHandler_emit_pending(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>, mut options: Id<incremental::ProgramEmitOptions>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<()> {
+let mut snapshot = self_.read(h).program.read(h).snapshot;
+for mut key in snapshot.read(h).affected_files_pending_emit.keys(h).walk(h) {
+let mut kind = snapshot.read(h).affected_files_pending_emit.lookup(h, key).unwrap();
+let mut file = incremental::incremental_EmitFilesHandler_pending_file(h, self_, key)?;
+if (file).is_none() {
+continue;
+unreachable!()
+};
+let mut pending = incremental::incremental_EmitFilesHandler_pending(h, self_, kind, options)?;
+if (pending == 0i64) {
+continue;
+unreachable!()
+};
+let mut emitted = if self_.read(h).declaration_errors_only {
+compiler::compiler_incremental_declaration_diagnostics(h, self_.read(h).program, Some(crate::list(h, vec![(file).unwrap()])), checker_request)?
+} else {
+incremental::incremental_EmitFilesHandler_base_emit(h, self_, alloc(h, incremental::ProgramEmitOptions { targets: Some(crate::list(h, vec![(file).unwrap()])), emit_only: incremental::pending_emit_only(h, pending)?, force_emit: false, writer: options.read(h).writer }))?
+};
+incremental::incremental_EmitFilesHandler_record_diagnostics(h, self_, emitted)?;
+self_.read(h).updates.insert(h, key, alloc(h, incremental::ProgramEmitUpdate { pending_kind: incremental::pending_emit_kind(h, kind, pending)?, result: emitted, diagnostics_from_cache: false }));
+}
+Ok(())
+}
+
+
+pub fn incremental_EmitFilesHandler_restore_cached_diagnostics(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>) -> Res<()> {
+let mut snapshot = self_.read(h).program.read(h).snapshot;
+for mut key in snapshot.read(h).emit_diagnostics.keys(h).walk(h) {
+if self_.read(h).updates.has(h, key) {
+continue;
+unreachable!()
+};
+let mut file = incremental::incremental_EmitFilesHandler_pending_file(h, self_, key)?;
+if (file).is_none() {
+continue;
+unreachable!()
+};
+let mut cached = incremental::empty_program_emit_result(h)?;
+put!(h, cached, emit_skipped, true);
+put!(h, cached, diagnostics, match compiler::compiler_incremental_cached_diagnostics(h, self_.read(h).program, (file).unwrap(), snapshot.read(h).emit_diagnostics.lookup(h, key).unwrap())? { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+self_.read(h).updates.insert(h, key, alloc(h, incremental::ProgramEmitUpdate { pending_kind: match snapshot.read(h).affected_files_pending_emit.lookup(h, key) { Some(_value2) => _value2, None => 0i64 }, result: cached, diagnostics_from_cache: true }));
+}
+Ok(())
+}
+
+
+pub fn incremental_EmitFilesHandler_target_diagnostics(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>, mut targets: List<Id<ast::SourceFile>>) -> Res<Id<incremental::ProgramEmitResult>> {
+let mut result = incremental::empty_program_emit_result(h)?;
+put!(h, result, emit_skipped, true);
+for mut file in targets.walk(h) {
+let mut cached = self_.read(h).program.read(h).snapshot.read(h).emit_diagnostics.lookup(h, file.read(h).path_key.to_hex(h));
+if (cached).is_some() {
+put!(h, result, diagnostics, result.read(h).diagnostics.concat(h, match compiler::compiler_incremental_cached_diagnostics(h, self_.read(h).program, file, (cached).unwrap())? { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) }));
+}
+}
+Ok(result)
+}
+
+
+pub fn incremental_EmitFilesHandler_emit_affected(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>, mut options: Id<incremental::ProgramEmitOptions>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Option<Id<incremental::ProgramEmitResult>>> {
+incremental::collect_all_affected_files(h, self_.read(h).program)?;
+if incremental::incremental_Program_cancelled(h, self_.read(h).program)? {
+return Ok(None);
+unreachable!()
+};
+incremental::incremental_EmitFilesHandler_emit_pending(h, self_, options, checker_request)?;
+if incremental::incremental_Program_cancelled(h, self_.read(h).program)? {
+return Ok(None);
+unreachable!()
+};
+incremental::incremental_EmitFilesHandler_restore_cached_diagnostics(h, self_)?;
+let mut results = incremental::incremental_EmitFilesHandler_commit(h, self_)?;
+let mut targets = options.read(h).targets;
+let mut result = if (self_.read(h).declaration_errors_only && (targets).is_some()) {
+incremental::incremental_EmitFilesHandler_target_diagnostics(h, self_, (targets).unwrap())?
+} else {
+incremental::combine_program_emit_results(h, results)?
+};
+incremental::incremental_EmitFilesHandler_record_diagnostics(h, self_, result)?;
+Ok(Some(result))
+}
+
+
+pub fn incremental_EmitFilesHandler_commit_signatures_and_deletions(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>) -> Res<()> {
+let mut snapshot = self_.read(h).program.read(h).snapshot;
+for mut key in self_.read(h).signatures.keys(h).walk(h) {
+let mut info = match snapshot.read(h).file_infos.lookup(h, key) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing emitted file info"))) };
+put!(h, info, signature, self_.read(h).signatures.lookup(h, key).unwrap());
+put!(h, snapshot, build_info_emit_pending, true);
+let mut testing = self_.read(h).program.read(h).testing_data;
+if (testing).is_some() {
+(testing).unwrap().read(h).updated_signature_kinds.insert(h, key, 1i64);
+}
+}
+for mut key in self_.read(h).emit_signatures.keys(h).walk(h) {
+snapshot.read(h).emit_signatures.insert(h, key, self_.read(h).emit_signatures.lookup(h, key).unwrap());
+put!(h, snapshot, build_info_emit_pending, true);
+}
+for mut key in self_.read(h).deleted_pending.keys(h).walk(h) {
+snapshot.read(h).affected_files_pending_emit.delete(h, key);
+put!(h, snapshot, build_info_emit_pending, true);
+}
+Ok(())
+}
+
+
+pub fn incremental_EmitFilesHandler_commit(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>) -> Res<List<Id<incremental::ProgramEmitResult>>> {
+if (!incremental::incremental_Program_can_use_state(h, self_.read(h).program)?) {
+if self_.read(h).has_diagnostics {
+put!(h, self_.read(h).program, has_emit_diagnostics, true);
+};
+return Ok(new_list::<Id<incremental::ProgramEmitResult>>(h));
+unreachable!()
+};
+incremental::incremental_EmitFilesHandler_commit_signatures_and_deletions(h, self_)?;
+Ok(incremental::incremental_EmitFilesHandler_commit_updates(h, self_)?)
+}
+
+
+pub fn incremental_EmitFilesHandler_commit_updates(h: &Heap, mut self_: Id<incremental::EmitFilesHandler>) -> Res<List<Id<incremental::ProgramEmitResult>>> {
+let mut snapshot = self_.read(h).program.read(h).snapshot;
+let mut results: List<Id<incremental::ProgramEmitResult>> = new_list::<Id<incremental::ProgramEmitResult>>(h);
+for mut file in incremental::incremental_Program_source_files(h, self_.read(h).program)?.walk(h) {
+let mut key = file.read(h).path_key.to_hex(h);
+let mut declaration = self_.read(h).latest_declarations.lookup(h, key);
+if (declaration).is_some() {
+put!(h, snapshot, latest_changed_dts_file, (declaration).unwrap());
+put!(h, self_.read(h).program, has_changed_dts_file, true);
+put!(h, snapshot, build_info_emit_pending, true);
+};
+let mut update = self_.read(h).updates.lookup(h, key);
+if (update).is_none() {
+continue;
+unreachable!()
+};
+if (!(update).unwrap().read(h).diagnostics_from_cache) {
+if ((update).unwrap().read(h).pending_kind == 0i64) {
+snapshot.read(h).affected_files_pending_emit.delete(h, key);
+} else {
+snapshot.read(h).affected_files_pending_emit.insert(h, key, (update).unwrap().read(h).pending_kind);
+};
+put!(h, snapshot, build_info_emit_pending, true);
+};
+results.push(h, (update).unwrap().read(h).result);
+if ((update).unwrap().read(h).result.read(h).diagnostics.length(h) != 0i64) {
+snapshot.read(h).emit_diagnostics.insert(h, key, alloc(h, incremental::SnapshotDiagnostics { diagnostics: Some((update).unwrap().read(h).result.read(h).diagnostics), build_info_diagnostics: None }));
+}
+}
+Ok(results)
+}
+
+pub fn emit_program_files(h: &Heap, mut program: Id<incremental::Program>, mut options: Id<incremental::ProgramEmitOptions>, mut declaration_errors_only: bool, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Id<incremental::ProgramEmitResult>> {
+if incremental::incremental_Program_cancelled(h, program)? {
+return Ok(incremental::empty_program_emit_result(h)?);
+unreachable!()
+};
+let mut handler = alloc(h, incremental::EmitFilesHandler { program, declaration_errors_only, signatures: new_map::<Text, Bytes>(h), emit_signatures: new_map::<Text, Id<incremental::SnapshotEmitSignature>>(h), latest_declarations: new_map::<Text, Bytes>(h), deleted_pending: new_map::<Text, bool>(h), updates: new_map::<Text, Id<incremental::ProgramEmitUpdate>>(h), has_diagnostics: false });
+if ((!declaration_errors_only) && (options.read(h).targets).is_some()) {
+let mut result = incremental::incremental_EmitFilesHandler_base_emit(h, handler, options)?;
+if (!incremental::incremental_Program_cancelled(h, program)?) {
+incremental::incremental_EmitFilesHandler_commit(h, handler)?;
+};
+return Ok(result);
+unreachable!()
+};
+let mut use_state = incremental::incremental_Program_can_use_state(h, program)?;
+if ((!use_state) && declaration_errors_only) {
+let mut result = compiler::compiler_incremental_declaration_diagnostics(h, program, options.read(h).targets, checker_request)?;
+if (result.read(h).diagnostics.length(h) != 0i64) {
+put!(h, program, has_emit_diagnostics, true);
+};
+return Ok(result);
+unreachable!()
+};
+let mut result = if use_state {
+incremental::incremental_EmitFilesHandler_emit_affected(h, handler, options, checker_request)?
+} else { Some({
+let mut emitted = incremental::incremental_EmitFilesHandler_base_emit(h, handler, options)?;
+incremental::incremental_EmitFilesHandler_commit(h, handler)?;
+emitted
+}) };
+if (result).is_none() {
+return Ok(incremental::empty_program_emit_result(h)?);
+unreachable!()
+};
+if declaration_errors_only {
+return Ok((result).unwrap());
+unreachable!()
+};
+let mut info = incremental::emit_program_build_info(h, program, options)?;
+if (info).is_some() {
+put!(h, (result).unwrap(), outputs, (result).unwrap().read(h).outputs.concat(h, (info).unwrap().read(h).outputs));
+put!(h, (result).unwrap(), diagnostics, (result).unwrap().read(h).diagnostics.concat(h, (info).unwrap().read(h).diagnostics));
+put!(h, (result).unwrap(), emitted_files, (result).unwrap().read(h).emitted_files.concat(h, (info).unwrap().read(h).emitted_files));
+};
+Ok((result).unwrap())
+}

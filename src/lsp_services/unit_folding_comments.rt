@@ -1,0 +1,142 @@
+// Ported from ns_lsp_services/folding_comments.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct FoldingRegionDelimiter {
+pub is_start: bool,
+pub name: Bytes,
+}
+#[derive(Clone, Copy)]
+pub struct FoldingRegionStart {
+pub position: i64,
+pub collapsed: Bytes,
+}
+pub fn folding_region_delimiter(h: &Heap, mut text: Bytes) -> Res<Option<Id<lsp_services::FoldingRegionDelimiter>>> {
+let mut value = options::trim_option_value(h, text, true)?;
+if (!path::starts_with(h, value, h.bytes(b"//"))?) {
+return Ok(None);
+unreachable!()
+};
+value = options::trim_option_value(h, value.slice(h, 2i64, value.length(h)), true)?;
+if path::ends_with(h, value, h.bytes(b"\r"))? {
+value = value.slice(h, 0i64, (value.length(h) - 1i64));
+};
+if (!path::starts_with(h, value, h.bytes(b"#"))?) {
+return Ok(None);
+unreachable!()
+};
+value = value.slice(h, 1i64, value.length(h));
+let mut is_start = true;
+if path::starts_with(h, value, h.bytes(b"end"))? {
+is_start = false;
+value = value.slice(h, 3i64, value.length(h));
+};
+if (!path::starts_with(h, value, h.bytes(b"region"))?) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(alloc(h, lsp_services::FoldingRegionDelimiter { is_start, name: options::trim_option_value(h, value.slice(h, 6i64, value.length(h)), true)? })))
+}
+
+pub fn folding_comment_group(h: &Heap, mut context: Id<lsp_services::FoldingContext>, mut first: i64, mut last: i64, mut count: i64) -> Res<()> {
+
+Ok(if (count > 1i64) {
+lsp_services::folding_add(h, context, lsp_services::folding_bounds(h, context, first, last, h.bytes(b"comment"), h.bytes(b""))?)?;
+})
+}
+
+pub fn folding_comments(h: &Heap, mut context: Id<lsp_services::FoldingContext>, mut pos: i64) -> Res<()> {
+let mut first = (-1i64);
+let mut last = (-1i64);
+let mut count = 0i64;
+let mut saved = context.read(h).ranges;
+put!(h, context, ranges, new_list::<Id<lsp_services::FoldingRange>>(h));
+Ok({
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+for mut comment in scanner::comment_ranges(h, context.read(h).file.read(h).text, pos, false, (-1i64))?.walk(h) {
+if lsp_services::folding_cancelled(h, context)? {
+put!(h, context, ranges, new_list::<Id<lsp_services::FoldingRange>>(h));
+return Ok(Jump::Return(()));
+unreachable!()
+};
+let mut single = (comment.read(h).kind == ast::Kind::SingleLineCommentTrivia);
+if (single && (lsp_services::folding_region_delimiter(h, context.read(h).file.read(h).text.slice(h, comment.read(h).start, comment.read(h).end))?).is_none()) {
+if (count == 0i64) {
+first = comment.read(h).start;
+};
+last = comment.read(h).end;
+count = (count + 1i64);
+continue;
+unreachable!()
+};
+if ((!single) && (comment.read(h).kind != ast::Kind::MultiLineCommentTrivia)) {
+return Err(Fault::new(Reason::UserPanic, h.text("Unexpected comment trivia kind")));
+unreachable!()
+};
+lsp_services::folding_comment_group(h, context, first, last, count)?;
+count = 0i64;
+if (!single) {
+lsp_services::folding_add(h, context, lsp_services::folding_bounds(h, context, comment.read(h).start, comment.read(h).end, h.bytes(b"comment"), h.bytes(b""))?)?;
+}
+}
+lsp_services::folding_comment_group(h, context, first, last, count)?;
+Ok(Jump::Next(()))
+})();
+{
+put!(h, context, ranges, saved.concat(h, context.read(h).ranges));
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn folding_region_banner(h: &Heap, mut context: Id<lsp_services::FoldingContext>, mut delimiter: Id<lsp_services::FoldingRegionDelimiter>) -> Res<Bytes> {
+if (!context.read(h).collapsed_text) {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+Ok(if (delimiter.read(h).name.length(h) == 0i64) {
+h.bytes(b"#region")
+} else {
+delimiter.read(h).name
+})
+}
+
+pub fn folding_regions(h: &Heap, mut context: Id<lsp_services::FoldingContext>) -> Res<()> {
+let mut starts = ast_navigation::ast_navigation_Context_line_starts(h, context.read(h).navigation, context.read(h).file)?;
+let mut stack: List<Id<lsp_services::FoldingRegionStart>> = new_list::<Id<lsp_services::FoldingRegionStart>>(h);
+{
+let mut i = 0i64;
+while (i < starts.length(h)) {
+{
+let mut start = starts.item(h, i);
+let mut end = ast_navigation::line_end(h, context.read(h).file.read(h).text, starts, i)?;
+let mut text = context.read(h).file.read(h).text.slice(h, start, end);
+let mut delimiter = lsp_services::folding_region_delimiter(h, text)?;
+if (delimiter).is_none() {
+{ i = (i + 1i64); continue; };
+unreachable!()
+};
+let mut token = ast_navigation::get_token_at_position(h, context.read(h).file, start, context.read(h).navigation)?;
+if lsp_services::hover_in_comment(h, context.read(h).file, start, token, context.read(h).navigation)? {
+{ i = (i + 1i64); continue; };
+unreachable!()
+};
+if (delimiter).unwrap().read(h).is_start {
+let mut collapsed = lsp_services::folding_region_banner(h, context, (delimiter).unwrap())?;
+stack.push(h, alloc(h, lsp_services::FoldingRegionStart { position: (start + path::index_sequence(h, text, h.bytes(b"//"), 0i64)?), collapsed }));
+} else { if (stack.length(h) > 0i64) {
+let mut region = match stack.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing folding region start"))) };
+lsp_services::folding_add(h, context, lsp_services::folding_bounds(h, context, region.read(h).position, end, h.bytes(b"region"), region.read(h).collapsed)?)?;
+} }
+};
+i = (i + 1i64);
+}
+}
+Ok(())
+}

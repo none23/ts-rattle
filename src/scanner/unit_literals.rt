@@ -1,0 +1,337 @@
+// Ported from ns_scanner/literals.baml
+use crate::*;
+
+// String and template scanning from the pinned Microsoft TypeScript scanner.
+// Values retain the upstream UTF-8 encoding, including lone-surrogate sentinels.
+pub fn high_surrogate(h: &Heap, mut point: i64) -> Res<bool> {
+
+Ok(((point >= 0xD800i64) && (point <= 0xDBFFi64)))
+}
+
+pub fn low_surrogate(h: &Heap, mut point: i64) -> Res<bool> {
+
+Ok(((point >= 0xDC00i64) && (point <= 0xDFFFi64)))
+}
+
+// A braced Unicode escape has no fixed width, but still needs at least one digit.
+pub fn scan_escape_digits(h: &Heap, mut s: Id<scanner::Scanner>, mut width: Option<i64>, mut report_errors: bool) -> Res<i64> {
+let mut start = s.read(h).state.read(h).pos;
+let mut value = 0i64;
+while ((width).is_none() || ((s.read(h).state.read(h).pos - start) < (width).unwrap())) {
+{
+let mut digit_value = scanner::hex_digit_value(h, scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)?)?;
+if (digit_value < 0i64) {
+break;
+unreachable!()
+};
+// Keep consuming digits after overflow so the diagnostic spans the whole number.
+if (value <= 0x10FFFFi64) {
+value = ((value * 16i64) + digit_value);
+};
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+};
+
+}
+if ((s.read(h).state.read(h).pos - start) < match width { Some(_value1) => _value1, None => 1i64 }) {
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::ContainsInvalidEscape)?));
+if report_errors {
+scanner::scanner_Scanner_report(h, s, 1125i64, s.read(h).state.read(h).pos, 0i64)?;
+};
+return Ok((-1i64));
+unreachable!()
+};
+Ok(value)
+}
+
+pub fn scan_unicode_escape(h: &Heap, mut s: Id<scanner::Scanner>, mut report_errors: bool) -> Res<i64> {
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 2i64));
+if (scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)? != 123i64) {
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::UnicodeEscape)?));
+return Ok(scanner::scan_escape_digits(h, s, Some(4i64), report_errors)?);
+unreachable!()
+};
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+let mut start = s.read(h).state.read(h).pos;
+let mut value = scanner::scan_escape_digits(h, s, None, report_errors)?;
+if (value < 0i64) {
+return Ok((-1i64));
+unreachable!()
+};
+let mut overflow = (value > 0x10FFFFi64);
+if (overflow && report_errors) {
+scanner::scanner_Scanner_report(h, s, 1198i64, start, (s.read(h).state.read(h).pos - start))?;
+};
+if (scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)? == 125i64) {
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+} else {
+if report_errors {
+scanner::scanner_Scanner_report(h, s, if (s.read(h).state.read(h).pos >= s.read(h).end) {
+1126i64
+} else {
+1199i64
+}, s.read(h).state.read(h).pos, 0i64)?;
+};
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::ContainsInvalidEscape)?));
+return Ok((-1i64));
+unreachable!()
+};
+if overflow {
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::ContainsInvalidEscape)?));
+return Ok((-1i64));
+unreachable!()
+};
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::ExtendedUnicodeEscape)?));
+Ok(value)
+}
+
+pub fn scan_low_surrogate_escape(h: &Heap, mut s: Id<scanner::Scanner>, mut high: i64) -> Res<Option<i64>> {
+if ((scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)? != 92i64) || (scanner::scanner_Scanner_byte_at(h, s, (s.read(h).state.read(h).pos + 1i64))? != 117i64)) {
+return Ok(None);
+unreachable!()
+};
+let mut saved_pos = s.read(h).state.read(h).pos;
+let mut saved_flags = s.read(h).state.read(h).flags;
+let mut low = scanner::scan_unicode_escape(h, s, false)?;
+if scanner::low_surrogate(h, low)? {
+return Ok(Some(((((high - 0xD800i64)).wrapping_shl(10i64 as u32) + (low - 0xDC00i64)) + 0x10000i64)));
+unreachable!()
+};
+put!(h, s.read(h).state, pos, saved_pos);
+put!(h, s.read(h).state, flags, saved_flags);
+Ok(None)
+}
+
+pub fn octal_digit(h: &Heap, mut ch: i64) -> Res<bool> {
+
+Ok(((ch >= 48i64) && (ch <= 55i64)))
+}
+
+pub fn scan_numeric_escape(h: &Heap, mut s: Id<scanner::Scanner>, mut ch: i64, mut start: i64, mut report_errors: bool, mut regex_class: bool) -> Res<Bytes> {
+let mut octal = scanner::octal_digit(h, ch)?;
+let mut code = ch;
+if octal {
+code = (ch - 48i64);
+// Only a leading 0–3 allows a third octal digit.
+let mut end = (start + if (ch <= 51i64) {
+4i64
+} else {
+3i64
+});
+while ((s.read(h).state.read(h).pos < end) && scanner::octal_digit(h, scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)?)?) {
+{
+code = (((code * 8i64) + scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)?) - 48i64);
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+};
+
+}
+};
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::ContainsInvalidEscape)?));
+if (!report_errors) {
+return Ok(scanner::token_bytes(h, s.read(h).source, start, s.read(h).state.read(h).pos)?);
+unreachable!()
+};
+let mut length = (s.read(h).state.read(h).pos - start);
+if octal {
+let mut diagnostic = if (regex_class && (ch != 48i64)) {
+1536i64
+} else {
+1487i64
+};
+scanner::scanner_Scanner_report_args(h, s, diagnostic, start, length, crate::list(h, vec![h.text("\\x").plus(h, bytes::pack(h, crate::list(h, vec![code]))?.to_hex(h))]))?;
+} else { if regex_class {
+scanner::scanner_Scanner_report(h, s, 1537i64, start, length)?;
+} else {
+scanner::scanner_Scanner_report_args(h, s, 1488i64, start, length, crate::list(h, vec![crate::display(h, scanner::token_bytes(h, s.read(h).source, start, s.read(h).state.read(h).pos)?)]))?;
+} };
+Ok(text::encode_js_string_rune(h, code)?)
+}
+
+pub fn scan_unicode_escape_bytes(h: &Heap, mut s: Id<scanner::Scanner>, mut start: i64, mut report_errors: bool, mut regex: bool, mut unicode: bool) -> Res<Bytes> {
+let mut extended = (scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)? == 123i64);
+put!(h, s.read(h).state, pos, start);
+let mut point = scanner::scan_unicode_escape(h, s, report_errors)?;
+if ((extended && regex) && (!unicode)) {
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::ContainsInvalidEscape)?));
+if report_errors {
+scanner::scanner_Scanner_report(h, s, 1538i64, start, (s.read(h).state.read(h).pos - start))?;
+}
+};
+if (point < 0i64) {
+return Ok(scanner::token_bytes(h, s.read(h).source, start, s.read(h).state.read(h).pos)?);
+unreachable!()
+};
+if (!scanner::high_surrogate(h, point)?) {
+return Ok(text::encode_js_string_rune(h, point)?);
+unreachable!()
+};
+if (!regex) {
+return Ok(text::encode_js_string_rune(h, match scanner::scan_low_surrogate_escape(h, s, point)? { Some(_value1) => _value1, None => point })?);
+unreachable!()
+};
+// Unicode regexes pair only fixed-width escapes and retain diagnostics on a failed probe.
+if (((((!extended) && unicode) && (scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)? == 92i64)) && (scanner::scanner_Scanner_byte_at(h, s, (s.read(h).state.read(h).pos + 1i64))? == 117i64)) && (scanner::scanner_Scanner_byte_at(h, s, (s.read(h).state.read(h).pos + 2i64))? != 123i64)) {
+let mut saved = s.read(h).state.read(h).pos;
+let mut low = scanner::scan_unicode_escape(h, s, report_errors)?;
+if scanner::low_surrogate(h, low)? {
+point = (((((point - 0xD800i64)).wrapping_shl(10i64 as u32) + low) - 0xDC00i64) + 0x10000i64);
+} else {
+put!(h, s.read(h).state, pos, saved);
+}
+};
+Ok(text::encode_js_string_rune(h, point)?)
+}
+
+pub fn consume_optional_lf(h: &Heap, mut s: Id<scanner::Scanner>) -> Res<()> {
+
+Ok(if (scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)? == 10i64) {
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+})
+}
+
+pub fn scan_string_escape(h: &Heap, mut s: Id<scanner::Scanner>, mut report_errors: bool, mut regex: bool, mut unicode: bool, mut atom: bool) -> Res<Bytes> {
+let mut start = s.read(h).state.read(h).pos;
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+let mut ch = scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)?;
+if (ch < 0i64) {
+scanner::scanner_Scanner_report(h, s, 1126i64, s.read(h).state.read(h).pos, 0i64)?;
+return Ok(h.bytes(b""));
+unreachable!()
+};
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+Ok(match ch {
+_case1 if (_case1 == 98i64) => h.bytes(b"\x08"),
+_case1 if (_case1 == 116i64) => h.bytes(b"\x09"),
+_case1 if (_case1 == 110i64) => h.bytes(b"\x0A"),
+_case1 if (_case1 == 118i64) => h.bytes(b"\x0B"),
+_case1 if (_case1 == 102i64) => h.bytes(b"\x0C"),
+_case1 if (_case1 == 114i64) => h.bytes(b"\x0D"),
+_case1 if (_case1 == 117i64) => scanner::scan_unicode_escape_bytes(h, s, start, report_errors, regex, unicode)?,
+_case1 if (_case1 == 120i64) => {
+let mut value = scanner::scan_escape_digits(h, s, Some(2i64), report_errors)?;
+if (value < 0i64) {
+return Ok(scanner::token_bytes(h, s.read(h).source, start, s.read(h).state.read(h).pos)?);
+unreachable!()
+};
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::HexEscape)?));
+text::encode_js_string_rune(h, value)?
+},
+_case1 if (_case1 == 39i64) || (_case1 == 34i64) => text::encode_js_string_rune(h, ch)?,
+_case1 if (_case1 == 13i64) => {
+scanner::consume_optional_lf(h, s)?;
+h.bytes(b"")
+},
+_case1 if (_case1 == 10i64) => h.bytes(b""),
+_case1 if ((_case1 == 48i64)) && (!scanner::digit(h, scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)?)?) => h.bytes(b"\x00"),
+_case1 if (true) && scanner::digit(h, ch)? => scanner::scan_numeric_escape(h, s, ch, start, report_errors, (regex && (!atom)))?,
+_case1 => {
+if (ch >= 128i64) {
+let mut rune = scanner::scanner_Scanner_rune_at(h, s, (s.read(h).state.read(h).pos - 1i64))?;
+ch = rune.read(h).code_point;
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + (rune.read(h).width - 1i64)));
+};
+if ((ch == 0x2028i64) || (ch == 0x2029i64)) {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+if unicode {
+scanner::scanner_Scanner_report(h, s, 1535i64, start, (s.read(h).state.read(h).pos - start))?;
+};
+text::encode_js_string_rune(h, ch)?
+},
+})
+}
+
+pub fn scan_string(h: &Heap, mut s: Id<scanner::Scanner>, mut jsx_attribute: bool) -> Res<Bytes> {
+let mut quote = scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)?;
+if (quote == 39i64) {
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::SingleQuote)?));
+};
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+let mut start = s.read(h).state.read(h).pos;
+let mut value = h.bytes(b"");
+while true {
+{
+let mut ch = scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)?;
+if ((ch < 0i64) || ((!jsx_attribute) && ((ch == 10i64) || (ch == 13i64)))) {
+value = value.concat(h, scanner::token_bytes(h, s.read(h).source, start, s.read(h).state.read(h).pos)?);
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::Unterminated)?));
+scanner::scanner_Scanner_report(h, s, 1002i64, s.read(h).state.read(h).pos, 0i64)?;
+break;
+unreachable!()
+};
+if (ch == quote) {
+value = value.concat(h, scanner::token_bytes(h, s.read(h).source, start, s.read(h).state.read(h).pos)?);
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+break;
+unreachable!()
+};
+if ((ch == 92i64) && (!jsx_attribute)) {
+value = value.concat(h, scanner::token_bytes(h, s.read(h).source, start, s.read(h).state.read(h).pos)?);
+value = value.concat(h, scanner::scan_string_escape(h, s, true, false, false, false)?);
+start = s.read(h).state.read(h).pos;
+} else {
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+}
+};
+
+}
+Ok(value)
+}
+
+pub fn scan_template(h: &Heap, mut s: Id<scanner::Scanner>, mut report_errors: bool) -> Res<ast::Kind> {
+let mut backtick = (scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)? == 96i64);
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+let mut start = s.read(h).state.read(h).pos;
+let mut value: List<i64> = new_list::<i64>(h);
+let mut ch = scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)?;
+while ((ch >= 0i64) && (ch != 96i64)) {
+{
+match ch {
+_case1 if ((_case1 == 36i64)) && (scanner::scanner_Scanner_byte_at(h, s, (s.read(h).state.read(h).pos + 1i64))? == 123i64) => {
+break;
+unreachable!()
+},
+_case1 if (_case1 == 92i64) => {
+bytes::append(h, value, scanner::token_bytes(h, s.read(h).source, start, s.read(h).state.read(h).pos)?)?;
+bytes::append(h, value, scanner::scan_string_escape(h, s, report_errors, false, false, false)?)?;
+start = s.read(h).state.read(h).pos;
+},
+_case1 if (_case1 == 13i64) => {
+bytes::append(h, value, scanner::token_bytes(h, s.read(h).source, start, s.read(h).state.read(h).pos)?)?;
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+scanner::consume_optional_lf(h, s)?;
+value.push(h, 10i64);
+start = s.read(h).state.read(h).pos;
+},
+_case1 => {
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+},
+};
+ch = scanner::scanner_Scanner_byte_at(h, s, s.read(h).state.read(h).pos)?;
+};
+
+}
+bytes::append(h, value, scanner::token_bytes(h, s.read(h).source, start, s.read(h).state.read(h).pos)?)?;
+if (ch == 36i64) {
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 2i64));
+put!(h, s.read(h).state, value, bytes::pack(h, value)?);
+return Ok(if backtick {
+ast::Kind::TemplateHead
+} else {
+ast::Kind::TemplateMiddle
+});
+unreachable!()
+};
+if (ch == 96i64) {
+put!(h, s.read(h).state, pos, (s.read(h).state.read(h).pos + 1i64));
+} else {
+put!(h, s.read(h).state, flags, (s.read(h).state.read(h).flags | scanner::bit(h, scanner::Flag::Unterminated)?));
+scanner::scanner_Scanner_report(h, s, 1160i64, s.read(h).state.read(h).pos, 0i64)?;
+};
+put!(h, s.read(h).state, value, bytes::pack(h, value)?);
+Ok(if backtick {
+ast::Kind::NoSubstitutionTemplateLiteral
+} else {
+ast::Kind::TemplateTail
+})
+}

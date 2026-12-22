@@ -1,0 +1,194 @@
+// Ported from ns_lsp_server/completion_requests.baml
+use crate::*;
+
+// Native registerLanguageServiceWithAutoImportsRequestHandler. Only the first
+// acquisition flushes document changes; preparation clones that exact snapshot.
+#[derive(Clone, Copy)]
+pub struct CompletionServerRequest {
+pub snapshot: Id<project_manager::Snapshot>,
+pub program: Id<api::Program>,
+pub file: Id<ast::SourceFile>,
+pub uri: Bytes,
+}
+pub fn completion_default_request(h: &Heap, mut server: Id<lsp_server::Server>, mut snapshot: Id<project_manager::Snapshot>, mut uri: Bytes) -> Res<Id<lsp_server::CompletionServerRequest>> {
+let mut name = document_uri::file_name(h, uri)?;
+let mut project = lsp_server::requested_default_project(h, snapshot, uri, server.read(h).request_panic_scope)?;
+let mut program = project.read(h).program;
+if (program).is_none() {
+return Err(Fault::new(Reason::InvalidArgument, h.text("project has no program")));
+unreachable!()
+};
+let mut file = api::program_file(h, (program).unwrap(), name)?;
+if (file).is_none() {
+return Err(Fault::new(Reason::InvalidArgument, h.text("source file not found")));
+unreachable!()
+};
+Ok(alloc(h, lsp_server::CompletionServerRequest { snapshot, program: (program).unwrap(), file: (file).unwrap(), uri }))
+}
+
+pub fn completion_request_preferences(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<Id<options::OptionObject>> {
+let mut value = lsp_preferences::normalized_preferences(h, server.read(h).user_preferences)?;
+options::options_OptionObject_set(h, value, h.bytes(b"capabilities"), Some(pack(server.read(h).capabilities)))?;
+Ok(value)
+}
+
+pub fn completion_request_run(h: &Heap, mut server: Id<lsp_server::Server>, mut request: Id<lsp_server::CompletionServerRequest>, mut params: Id<options::OptionObject>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Option<Variant>> {
+let mut owner = match server.read(h).owner { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing language server resource owner"))) };
+let mut position = lsp_server::decode_position(h, options::options_OptionObject_value(h, params, h.bytes(b"position"))?)?;
+let mut trigger: Option<Bytes> = None;
+let mut context = options::options_OptionObject_value(h, params, h.bytes(b"context"))?;
+if ((context).is_some() && (lsp_server::at(h, Some((context).unwrap()), crate::list(h, vec![h.bytes(b"triggerCharacter")]))?).is_some()) {
+trigger = Some(lsp_server::text(h, lsp_server::at(h, Some((context).unwrap()), crate::list(h, vec![h.bytes(b"triggerCharacter")]))?)?);
+};
+Ok(lsp_services::completion(h, owner, request.read(h).program, request.read(h).file, lsp_server::original_offset(h, request.read(h).file, position, server.read(h).encoding)?, server.read(h).encoding, Some(lsp_server::completion_request_preferences(h, server)?), trigger, Some(server.read(h).localizer), Some(request.read(h).snapshot.read(h).resource), Some(request.read(h).snapshot), checker_request)?)
+}
+
+pub fn code_action_request_run(h: &Heap, mut context: Id<lsp_services::CodeActionContext>, mut uri: Bytes, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Option<Variant>> {
+
+Ok(lsp_services::code_action_provide(h, context, uri, checker_request)?)
+}
+
+pub fn document_completion(h: &Heap, mut server: Id<lsp_server::Server>, mut params: Id<options::OptionObject>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Option<Variant>> {
+let mut editor = match server.read(h).editor { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Language server editor not initialized"))) };
+let mut uri = lsp_server::text(h, lsp_server::at(h, Some(pack(params)), crate::list(h, vec![h.bytes(b"textDocument"), h.bytes(b"uri")]))?)?;
+let mut snapshot = lsp_server::acquire_document_snapshot(h, server, uri)?;
+Ok({
+let _scope8 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+let mut request = lsp_server::completion_default_request(h, server, snapshot, uri)?;
+lsp_server::arm_request_panic_recovery(h, server)?;
+let mut result: Option<Variant> = None;
+let mut needs_imports = false;
+{
+let _scope3 = (|| -> Res<Jump<Option<Variant>, ()>> {
+Ok(Jump::Next({
+result = lsp_server::completion_request_run(h, server, request, params, checker_request)?;
+}))
+})();
+match _scope3 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+Ok(Jump::Break) => return Ok(Jump::Break),
+Ok(Jump::Continue) => return Ok(Jump::Continue),
+Err(error) => match error {
+_case2 if _case2.reason == Reason::InvalidArgument => {
+if (error.message != h.text("completion list needs auto imports")) {
+return Err(error);
+unreachable!()
+};
+needs_imports = true;
+},
+_ => return Err(error),
+},
+}
+};
+if (!needs_imports) {
+return Ok(Jump::Return(result));
+unreachable!()
+};
+let mut owner = match server.read(h).owner { Some(_value4) => _value4, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing language server resource owner"))) };
+let mut prepared = auto_import::prepare_imports(h, owner, snapshot.read(h).resource, request.read(h).program, request.read(h).file, Some(snapshot))?;
+Ok(Jump::Next({
+let _scope7 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+let mut retry = lsp_server::completion_default_request(h, server, prepared.read(h).project_snapshot, uri)?;
+auto_import::queue_prepared_adoption(h, prepared, snapshot, editor.read(h).projects, pack(server.read(h).adoption_queue))?;
+if checker::checker_CheckerCancellation_is_canceled(h, compiler::program_checker_cancellation(h, pack(alloc(h, lsp_server::RequestCancellation { server, id: server.read(h).active_id })), checker_request)?)? {
+return Ok(Jump::Return(None));
+unreachable!()
+};
+{
+let _scope6 = (|| -> Res<Jump<Option<Variant>, ()>> {
+Ok(Jump::Next({
+result = lsp_server::completion_request_run(h, server, retry, params, checker_request)?;
+}))
+})();
+match _scope6 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+Ok(Jump::Break) => return Ok(Jump::Break),
+Ok(Jump::Continue) => return Ok(Jump::Continue),
+Err(error) => match error {
+_case5 if _case5.reason == Reason::InvalidArgument => {
+if (error.message == h.text("completion list needs auto imports")) {
+return Err(Fault::new(Reason::UserPanic, h.text("textDocument/completion returned ErrNeedsAutoImports even after enabling auto imports")));
+unreachable!()
+};
+return Err(error);
+unreachable!()
+},
+_ => return Err(error),
+},
+}
+};
+Ok(Jump::Next(result))
+})();
+{
+auto_import::release_prepared(h, prepared)?;
+};
+match _scope7 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+Ok(Jump::Break) => return Ok(Jump::Break),
+Ok(Jump::Continue) => return Ok(Jump::Continue),
+Err(e) => return Err(e),
+}
+}))
+})();
+{
+project_manager::project_manager_Manager_release(h, editor.read(h).projects, snapshot)?;
+};
+match _scope8 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn completion_resolve_uri(h: &Heap, mut data: Id<options::OptionObject>) -> Res<Bytes> {
+let mut file = path::try_rooted_from_absolute(h, lsp_server::text(h, options::options_OptionObject_value(h, data, h.bytes(b"fileName"))?)?)?;
+if (file).is_none() {
+return Err(Fault::new(Reason::InvalidArgument, h.text("completion item data fileName must be absolute")));
+unreachable!()
+};
+if path::is_dynamic_file_name(h, (file).unwrap())? {
+let mut uri = document_uri::dynamic_file_name_to_uri(h, (file).unwrap(), true)?;
+if (!uri.read(h).ok) {
+return Err(Fault::new(Reason::InvalidArgument, h.text("completion item data fileName must be a valid dynamic path")));
+unreachable!()
+};
+return Ok(uri.read(h).uri);
+unreachable!()
+};
+Ok(document_uri::file_name_to_uri(h, (file).unwrap())?)
+}
+
+pub fn document_completion_resolve(h: &Heap, mut server: Id<lsp_server::Server>, mut params: Id<options::OptionObject>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Option<Variant>> {
+let mut data = options::options_OptionObject_value(h, params, h.bytes(b"data"))?;
+if (data).is_none() {
+return Err(Fault::new(Reason::InvalidArgument, h.text("completion item data is nil")));
+unreachable!()
+};
+let mut uri = lsp_server::completion_resolve_uri(h, lsp_server::object(h, Some((data).unwrap()))?)?;
+let mut snapshot = lsp_server::acquire_document_snapshot(h, server, uri)?;
+let mut editor = match server.read(h).editor { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Language server editor not initialized"))) };
+Ok({
+let _scope3 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+let mut request = lsp_server::completion_default_request(h, server, snapshot, uri)?;
+let mut owner = match server.read(h).owner { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing language server resource owner"))) };
+lsp_server::arm_request_panic_recovery(h, server)?;
+Ok(Jump::Next(lsp_services::completion_resolve(h, owner, request.read(h).program, request.read(h).file, params, server.read(h).encoding, Some(lsp_server::completion_request_preferences(h, server)?), Some(server.read(h).localizer), Some(snapshot.read(h).resource), Some(snapshot), checker_request)?))
+})();
+{
+project_manager::project_manager_Manager_release(h, editor.read(h).projects, snapshot)?;
+};
+match _scope3 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}

@@ -1,0 +1,278 @@
+// Ported from ns_lsp_server/watch_registry.baml
+use crate::*;
+
+// project/watch.go watchRegistry and session.go updateWatch. New watches are
+// acquired before old watches are released. Client errors roll back precisely
+// the newly registered resources and leave the group pending for a later snapshot.
+pub fn watcher_key(h: &Heap, mut watcher: Id<options::OptionObject>) -> Res<Text> {
+let mut glob = options::options_OptionObject_value(h, watcher, h.bytes(b"globPattern"))?;
+let mut pattern = h.bytes(b"");
+match glob {
+_case1 if matches!(_case1, Some(it) if is::<Bytes>(it)) => {
+pattern = unpack::<Bytes>((glob).unwrap());
+},
+_case1 if matches!(_case1, Some(it) if is::<Id<options::OptionObject>>(it)) => {
+let mut base = options::options_OptionObject_value(h, unpack::<Id<options::OptionObject>>((glob).unwrap()), h.bytes(b"baseUri"))?;
+match base {
+_case2 if matches!(_case2, Some(it) if is::<Bytes>(it)) => {
+pattern = unpack::<Bytes>((base).unwrap()).concat(h, h.bytes(b"/")).concat(h, lsp_server::text(h, options::options_OptionObject_value(h, unpack::<Id<options::OptionObject>>((glob).unwrap()), h.bytes(b"pattern"))?)?);
+},
+_case2 => {
+return Err(Fault::new(Reason::UserPanic, h.text("workspace folder-based relative patterns not implemented")));
+unreachable!()
+},
+}
+},
+_case1 => {
+return Err(Fault::new(Reason::InvalidArgument, h.text("Invalid filesystem watcher glob")));
+unreachable!()
+},
+};
+Ok(pattern.to_hex(h).plus(h, h.text(":")).plus(h, crate::display(h, lsp_server::integer(h, match options::options_OptionObject_value(h, watcher, h.bytes(b"kind"))? { Some(_value3) => Some(_value3), None => Some(pack(7i128)) })?)))
+}
+
+pub fn registered_resource(h: &Heap, mut server: Id<lsp_server::Server>, mut key: Text) -> Res<Option<Id<lsp_server::WatchRegistration>>> {
+for mut value in server.read(h).registrations.walk(h) {
+if (value.read(h).key == key) {
+return Ok(Some(value));
+unreachable!()
+}
+}
+Ok(None)
+}
+
+pub fn remove_registration(h: &Heap, mut server: Id<lsp_server::Server>, mut value: Id<lsp_server::WatchRegistration>) -> Res<()> {
+let mut kept: List<Id<lsp_server::WatchRegistration>> = new_list::<Id<lsp_server::WatchRegistration>>(h);
+for mut entry in server.read(h).registrations.walk(h) {
+if (!(value == entry)) {
+kept.push(h, entry);
+}
+}
+put!(h, server, registrations, kept);
+Ok(())
+}
+
+pub fn release_registration(h: &Heap, mut server: Id<lsp_server::Server>, mut watcher: Id<options::OptionObject>) -> Res<Option<Id<lsp_server::WatchRegistration>>> {
+let mut value = lsp_server::registered_resource(h, server, lsp_server::watcher_key(h, watcher)?)?;
+if (value).is_none() {
+return Ok(None);
+unreachable!()
+};
+put!(h, (value).unwrap(), refs, ((value).unwrap().read(h).refs - 1i64));
+if ((value).unwrap().read(h).refs > 0i64) {
+return Ok(None);
+unreachable!()
+};
+lsp_server::remove_registration(h, server, (value).unwrap())?;
+Ok(Some((value).unwrap()))
+}
+
+pub fn registration_params(h: &Heap, mut id: Bytes, mut watcher: Id<options::OptionObject>) -> Res<Id<options::OptionObject>> {
+let mut options = api::record(h)?;
+options::options_OptionObject_set(h, options, h.bytes(b"watchers"), Some(pack(api::array(h, crate::list(h, vec![Some(pack(watcher))]))?)))?;
+let mut entry = api::record(h)?;
+options::options_OptionObject_set(h, entry, h.bytes(b"id"), Some(pack(id)))?;
+options::options_OptionObject_set(h, entry, h.bytes(b"method"), Some(pack(h.bytes(b"workspace/didChangeWatchedFiles"))))?;
+options::options_OptionObject_set(h, entry, h.bytes(b"registerOptions"), Some(pack(options)))?;
+let mut result = api::record(h)?;
+options::options_OptionObject_set(h, result, h.bytes(b"registrations"), Some(pack(api::array(h, crate::list(h, vec![Some(pack(entry))]))?)))?;
+Ok(result)
+}
+
+pub fn unregister_params(h: &Heap, mut id: Bytes) -> Res<Id<options::OptionObject>> {
+let mut entry = api::record(h)?;
+options::options_OptionObject_set(h, entry, h.bytes(b"id"), Some(pack(id)))?;
+options::options_OptionObject_set(h, entry, h.bytes(b"method"), Some(pack(h.bytes(b"workspace/didChangeWatchedFiles"))))?;
+let mut result = api::record(h)?;
+options::options_OptionObject_set(h, result, h.bytes(b"unregisterations"), Some(pack(api::array(h, crate::list(h, vec![Some(pack(entry))]))?)))?;
+Ok(result)
+}
+
+pub fn group(h: &Heap, mut server: Id<lsp_server::Server>, mut key: Text, mut name: Bytes, mut patterns: List<Id<options::OptionObject>>) -> Res<Id<lsp_server::WatchGroup>> {
+let mut keys: List<Bytes> = new_list::<Bytes>(h);
+for mut watcher in patterns.walk(h) {
+keys.push(h, lsp_server::watcher_key(h, watcher)?.to_utf8(h));
+}
+Ok(alloc(h, lsp_server::WatchGroup { key, name, id: h.bytes(b""), patterns, signature: api::json(h, Some(pack(options::json_string_array(h, keys)?)))?, pending: false, generation: server.read(h).watch_generation }))
+}
+
+pub fn finish_watch_registration(h: &Heap, mut server: Id<lsp_server::Server>, mut transaction: Id<lsp_server::WatchTransaction>) -> Res<()> {
+let mut next = transaction.read(h).next;
+if (next).is_some() {
+put!(h, (next).unwrap(), pending, transaction.read(h).failed);
+if transaction.read(h).failed {
+for mut resource in transaction.read(h).fresh.walk(h) {
+put!(h, resource, refs, (resource.read(h).refs - 1i64));
+if (resource.read(h).refs <= 0i64) {
+lsp_server::remove_registration(h, server, resource)?;
+}
+}
+}
+};
+put!(h, transaction, phase, 1i64);
+put!(h, transaction, index, 0i64);
+Ok(())
+}
+
+pub fn publish_watch_group(h: &Heap, mut server: Id<lsp_server::Server>, mut transaction: Id<lsp_server::WatchTransaction>) -> Res<()> {
+let mut next = transaction.read(h).next;
+let mut key = if (next).is_none() {
+match transaction.read(h).previous { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Empty watch transaction"))) }.read(h).key
+} else {
+(next).unwrap().read(h).key
+};
+let mut kept: List<Id<lsp_server::WatchGroup>> = new_list::<Id<lsp_server::WatchGroup>>(h);
+for mut old in server.read(h).watch_groups.walk(h) {
+if (old.read(h).key != key) {
+kept.push(h, old);
+}
+}
+if (next).is_some() {
+kept.push(h, (next).unwrap());
+};
+put!(h, server, watch_groups, kept);
+put!(h, server, watch_transaction, None);
+Ok(())
+}
+
+pub fn advance_watch_transaction(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<()> {
+let mut transaction = server.read(h).watch_transaction;
+if (transaction).is_none() {
+return Ok(());
+unreachable!()
+};
+if ((transaction).unwrap().read(h).phase == 0i64) {
+if ((transaction).unwrap().read(h).index < (transaction).unwrap().read(h).fresh.length(h)) {
+let mut resource = (transaction).unwrap().read(h).fresh.item(h, (transaction).unwrap().read(h).index);
+lsp_server::request_client(h, server, h.bytes(b"client/registerCapability"), Some(pack(lsp_server::registration_params(h, resource.read(h).id, resource.read(h).watcher)?)), h.text("watch-registration"), resource.read(h).key)?;
+return Ok(());
+unreachable!()
+};
+lsp_server::finish_watch_registration(h, server, (transaction).unwrap())?;
+};
+let mut previous = (transaction).unwrap().read(h).previous;
+if (previous).is_some() {
+while ((transaction).unwrap().read(h).index < (previous).unwrap().read(h).patterns.length(h)) {
+{
+let mut watcher = (previous).unwrap().read(h).patterns.item(h, (transaction).unwrap().read(h).index);
+put!(h, (transaction).unwrap(), index, ((transaction).unwrap().read(h).index + 1i64));
+let mut removed = lsp_server::release_registration(h, server, watcher)?;
+if ((removed).is_some() && (removed).unwrap().read(h).registered) {
+lsp_server::request_client(h, server, h.bytes(b"client/unregisterCapability"), Some(pack(lsp_server::unregister_params(h, (removed).unwrap().read(h).id)?)), h.text("watch-unregistration"), (removed).unwrap().read(h).key)?;
+return Ok(());
+unreachable!()
+}
+};
+
+}
+};
+lsp_server::publish_watch_group(h, server, (transaction).unwrap())?;
+Ok(())
+}
+
+pub fn watch_response(h: &Heap, mut server: Id<lsp_server::Server>, mut key: Text, mut failed: bool) -> Res<()> {
+let mut transaction = server.read(h).watch_transaction;
+if (transaction).is_none() {
+return Ok(());
+unreachable!()
+};
+if ((transaction).unwrap().read(h).phase == 0i64) {
+if failed {
+put!(h, (transaction).unwrap(), failed, true);
+} else {
+put!(h, (transaction).unwrap().read(h).fresh.item(h, (transaction).unwrap().read(h).index), registered, true);
+};
+put!(h, (transaction).unwrap(), index, ((transaction).unwrap().read(h).index + 1i64));
+};
+if failed {
+lsp_server::log(h, server, 1i64, h.bytes(b"File watcher client request failed"))?;
+};
+lsp_server::advance_watch_transaction(h, server)?;
+lsp_server::advance_watches(h, server)?;
+Ok(())
+}
+
+pub fn find_watch_group(h: &Heap, mut groups: List<Id<lsp_server::WatchGroup>>, mut key: Text) -> Res<Option<Id<lsp_server::WatchGroup>>> {
+for mut group in groups.walk(h) {
+if (group.read(h).key == key) {
+return Ok(Some(group));
+unreachable!()
+}
+}
+Ok(None)
+}
+
+pub fn acquire_watch_registrations(h: &Heap, mut server: Id<lsp_server::Server>, mut desired: Id<lsp_server::WatchGroup>) -> Res<List<Id<lsp_server::WatchRegistration>>> {
+let mut fresh: List<Id<lsp_server::WatchRegistration>> = new_list::<Id<lsp_server::WatchRegistration>>(h);
+{
+let mut index = 0i64;
+while (index < desired.read(h).patterns.length(h)) {
+{
+let mut watcher = desired.read(h).patterns.item(h, index);
+let mut key = lsp_server::watcher_key(h, watcher)?;
+let mut resource = lsp_server::registered_resource(h, server, key)?;
+if (resource).is_none() {
+let mut id = desired.read(h).id.concat(h, h.bytes(b".")).concat(h, crate::display(h, index).to_utf8(h));
+resource = Some(alloc(h, lsp_server::WatchRegistration { id, watcher, key, refs: 0i64, registered: false }));
+server.read(h).registrations.push(h, (resource).unwrap());
+};
+put!(h, (resource).unwrap(), refs, ((resource).unwrap().read(h).refs + 1i64));
+if ((resource).unwrap().read(h).refs == 1i64) {
+fresh.push(h, (resource).unwrap());
+}
+};
+index = (index + 1i64);
+}
+}
+Ok(fresh)
+}
+
+pub fn next_watch_transaction(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<Option<Id<lsp_server::WatchTransaction>>> {
+for mut desired in server.read(h).desired_watch_groups.walk(h) {
+let mut previous = lsp_server::find_watch_group(h, server.read(h).watch_groups, desired.read(h).key)?;
+if ((previous).is_some() && ((previous).unwrap().read(h).signature == desired.read(h).signature)) {
+if ((!(previous).unwrap().read(h).pending) || ((previous).unwrap().read(h).generation >= server.read(h).watch_generation)) {
+continue;
+unreachable!()
+};
+// A retry keeps its group ID. Rollback already removed the resources.
+put!(h, desired, id, (previous).unwrap().read(h).id);
+previous = None;
+} else {
+put!(h, server, watcher_sequence, (server.read(h).watcher_sequence + 1i64));
+put!(h, desired, id, desired.read(h).name.concat(h, h.bytes(b" watcher ")).concat(h, crate::display(h, server.read(h).watcher_sequence).to_utf8(h)));
+};
+put!(h, desired, generation, server.read(h).watch_generation);
+let mut fresh = lsp_server::acquire_watch_registrations(h, server, desired)?;
+return Ok(Some(alloc(h, lsp_server::WatchTransaction { previous, next: Some(desired), fresh, phase: 0i64, index: 0i64, failed: false })));
+unreachable!()
+}
+for mut previous in server.read(h).watch_groups.walk(h) {
+if (lsp_server::find_watch_group(h, server.read(h).desired_watch_groups, previous.read(h).key)?).is_none() {
+return Ok(Some(alloc(h, lsp_server::WatchTransaction { previous: Some(previous), next: None, fresh: new_list::<Id<lsp_server::WatchRegistration>>(h), phase: 1i64, index: 0i64, failed: false })));
+unreachable!()
+}
+}
+Ok(None)
+}
+
+pub fn advance_watches(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<()> {
+if (!server.read(h).dynamic_watches) {
+return Ok(());
+unreachable!()
+};
+// A pending client reply leaves the transaction in place until watch_response.
+while (server.read(h).watch_transaction).is_none() {
+{
+let mut transaction = lsp_server::next_watch_transaction(h, server)?;
+if (transaction).is_none() {
+return Ok(());
+unreachable!()
+};
+put!(h, server, watch_transaction, Some((transaction).unwrap()));
+lsp_server::advance_watch_transaction(h, server)?;
+};
+
+}
+Ok(())
+}

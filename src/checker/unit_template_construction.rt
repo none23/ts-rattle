@@ -1,0 +1,302 @@
+// Ported from ns_checker/template_construction.baml
+use crate::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TypeConstructionError {
+UnionTooComplex,
+TypeTooDeep,
+}
+pub fn checker_TypeConstructionReporter_report_type_construction_error(h: &Heap, self_: Variant, error: checker::TypeConstructionError) -> Res<()> {
+match self_.tag {
+<checker::CheckerHost as Stored>::TAG => checker::checker_CheckerHost_checker_TypeConstructionReporter_report_type_construction_error(h, unpack(self_), error),
+_ => unreachable!("invalid receiver for checker.TypeConstructionReporter.report_type_construction_error"),
+}
+}
+#[derive(Clone, Copy)]
+pub struct TemplateConstructionFrame {
+pub texts: List<Bytes>,
+pub types: List<Id<checker::Type>>,
+pub union_index: i64,
+pub mapping: Option<Id<checker::UnionMappingFrame>>,
+pub waiting: bool,
+pub child: Option<Id<checker::Type>>,
+}
+pub fn template_construction_frame(h: &Heap, mut texts: List<Bytes>, mut types: List<Id<checker::Type>>) -> Res<Id<checker::TemplateConstructionFrame>> {
+
+Ok(alloc(h, checker::TemplateConstructionFrame { texts, types, union_index: (-1i64), mapping: None, waiting: false, child: None }))
+}
+
+pub fn template_union_frame(h: &Heap, mut texts: List<Bytes>, mut types: List<Id<checker::Type>>, mut union_index: i64, mut type_: Id<checker::Type>) -> Res<Id<checker::TemplateConstructionFrame>> {
+
+Ok(alloc(h, checker::TemplateConstructionFrame { texts, types, union_index, mapping: Some(checker::union_mapping_frame(h, type_)?), waiting: false, child: None }))
+}
+
+pub fn append_mapped_union_member(h: &Heap, mut mapping: Id<checker::UnionMappingFrame>, mut mapped: Id<checker::Type>) -> Res<()> {
+if (!checker::same_type(h, Some(mapped), Some(mapping.read(h).members.item(h, mapping.read(h).index)))?) {
+put!(h, mapping, changed, true);
+};
+mapping.read(h).mapped.push(h, mapped);
+put!(h, mapping, index, (mapping.read(h).index + 1i64));
+Ok(())
+}
+
+pub fn first_distributive_placeholder(h: &Heap, mut types: List<Id<checker::Type>>) -> Res<Option<i64>> {
+{
+let mut i = 0i64;
+while (i < types.length(h)) {
+{
+if ((types.item(h, i).read(h).flags & (checker::type_bit(h, checker::TypeFlag::Never)? | checker::type_bit(h, checker::TypeFlag::Union)?)) != 0i64) {
+return Ok(Some(i));
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(None)
+}
+
+#[derive(Clone, Copy)]
+pub struct TemplateSpanFrame {
+pub texts: List<Bytes>,
+pub types: List<Id<checker::Type>>,
+pub index: i64,
+pub following_text: Option<Bytes>,
+}
+
+pub fn checker_TemplateSpanFrame_next_type(h: &Heap, mut self_: Id<checker::TemplateSpanFrame>) -> Res<Option<Id<checker::Type>>> {
+if (self_.read(h).index == self_.read(h).types.length(h)) {
+return Ok(None);
+unreachable!()
+};
+let mut type_ = self_.read(h).types.item(h, self_.read(h).index);
+put!(h, self_, index, (self_.read(h).index + 1i64));
+Ok(Some(type_))
+}
+
+#[derive(Clone, Copy)]
+pub struct TemplateTypeConstructor {
+pub unions: Id<checker::UnionTypeConstructor>,
+pub generics: Id<checker::GenericTypeQueries>,
+pub reporter: Variant,
+pub string_type: Id<checker::Type>,
+pub types: Map<Text, Id<checker::Type>>,
+}
+
+pub fn checker_TemplateTypeConstructor_get_template_literal_type(h: &Heap, mut self_: Id<checker::TemplateTypeConstructor>, mut texts: List<Bytes>, mut types: List<Id<checker::Type>>) -> Res<Id<checker::Type>> {
+let mut frame = checker::template_construction_frame(h, texts, types)?;
+let mut stack: List<Id<checker::TemplateConstructionFrame>> = new_list::<Id<checker::TemplateConstructionFrame>>(h);
+while true {
+{
+let mut mapping = frame.read(h).mapping;
+let mut next = if (mapping).is_some() {
+checker::checker_TemplateTypeConstructor_advance_union(h, self_, frame, (mapping).unwrap())?
+} else { if frame.read(h).waiting { pack({
+match frame.read(h).child { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Template union expansion did not return a type"))) }
+}) } else {
+checker::checker_TemplateTypeConstructor_expand_template(h, self_, frame)?
+} };
+if is::<Id<checker::TemplateConstructionFrame>>(next) {
+stack.push(h, frame);
+frame = unpack::<Id<checker::TemplateConstructionFrame>>(next);
+continue;
+unreachable!()
+};
+if (stack.length(h) == 0i64) {
+return Ok(unpack::<Id<checker::Type>>(next));
+unreachable!()
+};
+frame = match stack.pop(h) { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Template construction ended without a result"))) };
+put!(h, frame, child, Some(unpack::<Id<checker::Type>>(next)));
+};
+
+}
+unreachable!()
+}
+
+
+pub fn checker_TemplateTypeConstructor_advance_union(h: &Heap, mut self_: Id<checker::TemplateTypeConstructor>, mut frame: Id<checker::TemplateConstructionFrame>, mut mapping: Id<checker::UnionMappingFrame>) -> Res<Variant> {
+if frame.read(h).waiting {
+let mut mapped = match frame.read(h).child { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Template mapping child did not return a type"))) };
+checker::append_mapped_union_member(h, mapping, mapped)?;
+put!(h, frame, waiting, false);
+put!(h, frame, child, None);
+};
+if (mapping.read(h).index >= mapping.read(h).members.length(h)) {
+return Ok(if mapping.read(h).changed {
+pack(checker::checker_UnionTypeConstructor_get_union_type(h, self_.read(h).unions, Some(mapping.read(h).mapped), checker::UnionReduction::Literal, None, None)?)
+} else {
+pack(mapping.read(h).type_)
+});
+unreachable!()
+};
+let mut member = mapping.read(h).members.item(h, mapping.read(h).index);
+put!(h, frame, waiting, true);
+if ((member.read(h).flags & checker::type_bit(h, checker::TypeFlag::Union)?) != 0i64) {
+return Ok(pack(checker::template_union_frame(h, frame.read(h).texts, frame.read(h).types, frame.read(h).union_index, member)?));
+unreachable!()
+};
+let mut replaced = frame.read(h).types.slice(h, 0i64, frame.read(h).types.length(h));
+replaced.replace(h, frame.read(h).union_index, member);
+Ok(pack(checker::template_construction_frame(h, frame.read(h).texts, replaced)?))
+}
+
+
+pub fn checker_TemplateTypeConstructor_expand_template(h: &Heap, mut self_: Id<checker::TemplateTypeConstructor>, mut frame: Id<checker::TemplateConstructionFrame>) -> Res<Variant> {
+let mut index = checker::first_distributive_placeholder(h, frame.read(h).types)?;
+if (index).is_none() {
+if frame.read(h).types.identity_index(h, self_.read(h).unions.read(h).wildcard_type).is_some() {
+return Ok(pack(self_.read(h).unions.read(h).wildcard_type));
+unreachable!()
+};
+return Ok(pack(checker::checker_TemplateTypeConstructor_normalize_spans(h, self_, frame.read(h).texts, frame.read(h).types)?));
+unreachable!()
+};
+let mut product = checker::cross_product_union_size(h, Some(frame.read(h).types))?;
+if (product >= 100000i128) {
+let mut recorder = self_.read(h).string_type.read(h).factory.read(h).observer;
+if (recorder).is_some() {
+runtime_profiling::runtime_profiling_TypeRecorder_cross_product_limit(h, (recorder).unwrap(), product)?;
+};
+checker::checker_TypeConstructionReporter_report_type_construction_error(h, self_.read(h).reporter, checker::TypeConstructionError::UnionTooComplex)?;
+return Ok(pack(self_.read(h).unions.read(h).error_type));
+unreachable!()
+};
+let mut selected = frame.read(h).types.item(h, (index).unwrap());
+if ((selected.read(h).flags & checker::type_bit(h, checker::TypeFlag::Never)?) != 0i64) {
+return Ok(pack(selected));
+unreachable!()
+};
+put!(h, frame, waiting, true);
+Ok(pack(checker::template_union_frame(h, frame.read(h).texts, frame.read(h).types, (index).unwrap(), selected)?))
+}
+
+
+pub fn checker_TemplateTypeConstructor_normalize_spans(h: &Heap, mut self_: Id<checker::TemplateTypeConstructor>, mut texts: List<Bytes>, mut types: List<Id<checker::Type>>) -> Res<Id<checker::Type>> {
+let mut new_types: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
+let mut new_texts: List<Bytes> = new_list::<Bytes>(h);
+let mut text = texts.item(h, 0i64);
+let mut text_length = 0i64;
+let mut stack = crate::list(h, vec![alloc(h, checker::TemplateSpanFrame { texts, types, index: 0i64, following_text: None })]);
+while (stack.length(h) > 0i64) {
+{
+let mut frame = stack.item(h, (stack.length(h) - 1i64));
+let mut type_ = checker::checker_TemplateSpanFrame_next_type(h, frame)?;
+let mut following = if (type_).is_none() {
+stack.pop(h);
+frame.read(h).following_text
+} else { Some({
+frame.read(h).texts.item(h, frame.read(h).index)
+}) };
+if (following).is_none() {
+break;
+unreachable!()
+};
+match type_ {
+_case1 if (_case1).is_none() => {
+text = text.concat(h, (following).unwrap());
+},
+_case1 if (true) && (((type_).unwrap().read(h).flags & (checker::type_bit(h, checker::TypeFlag::Literal)? | checker::type_bit(h, checker::TypeFlag::Nullable)?)) != 0i64) => {
+text = text.concat(h, checker::template_string_for_type(h, (type_).unwrap())?).concat(h, (following).unwrap());
+},
+_case1 if (true) && (((type_).unwrap().read(h).flags & checker::type_bit(h, checker::TypeFlag::TemplateLiteral)?) != 0i64) => {
+let mut data = checker::template_relation_payload(h, (type_).unwrap())?;
+let mut inner_texts = match data.read(h).texts { Some(_value2) => _value2, None => new_list::<Bytes>(h) };
+text = text.concat(h, inner_texts.item(h, 0i64));
+stack.push(h, alloc(h, checker::TemplateSpanFrame { texts: inner_texts, types: match data.read(h).types { Some(_value3) => _value3, None => new_list::<Id<checker::Type>>(h) }, index: 0i64, following_text: Some((following).unwrap()) }));
+continue;
+unreachable!()
+},
+_case1 if (true) && (checker::checker_GenericTypeQueries_is_generic_index_type(h, self_.read(h).generics, (type_).unwrap())? || checker::is_pattern_literal_placeholder_type(h, (type_).unwrap())?) => {
+new_types.push(h, (type_).unwrap());
+new_texts.push(h, text::combine_surrogate_pairs(h, text)?);
+text_length = (text_length + text.length(h));
+text = (following).unwrap();
+},
+_case1 => {
+return Ok(self_.read(h).string_type);
+unreachable!()
+},
+};
+// Native limits count raw bytes before surrogate-pair normalization.
+if (((text_length + text.length(h)) > 50000000i64) || (new_types.length(h) > 100000i64)) {
+checker::checker_TypeConstructionReporter_report_type_construction_error(h, self_.read(h).reporter, checker::TypeConstructionError::TypeTooDeep)?;
+return Ok(self_.read(h).unions.read(h).error_type);
+unreachable!()
+}
+};
+
+}
+let mut tail = text::combine_surrogate_pairs(h, text)?;
+if (new_types.length(h) == 0i64) {
+return Ok(checker::checker_TypeFactory_string_literal_type(h, self_.read(h).unions.read(h).cache.read(h).factory, tail)?);
+unreachable!()
+};
+new_texts.push(h, tail);
+Ok(checker::checker_TemplateTypeConstructor_finish_template(h, self_, new_texts, new_types)?)
+}
+
+
+pub fn checker_TemplateTypeConstructor_finish_template(h: &Heap, mut self_: Id<checker::TemplateTypeConstructor>, mut texts: List<Bytes>, mut types: List<Id<checker::Type>>) -> Res<Id<checker::Type>> {
+let mut simplified = checker::checker_TemplateTypeConstructor_simplify_placeholders(h, self_, texts, types)?;
+if (simplified).is_some() {
+return Ok((simplified).unwrap());
+unreachable!()
+};
+let mut key = hash::hash_Hash128_bytes(h, checker::template_type_key(h, Some(texts), Some(types))?)?.to_hex(h);
+let mut cached = self_.read(h).types.lookup(h, key);
+if (cached).is_some() {
+return Ok((cached).unwrap());
+unreachable!()
+};
+let mut result = checker::checker_TypeFactory_new_template_literal_type(h, self_.read(h).unions.read(h).cache.read(h).factory, Some(texts), Some(types))?;
+self_.read(h).types.insert(h, key, result);
+Ok(result)
+}
+
+
+pub fn checker_TemplateTypeConstructor_simplify_placeholders(h: &Heap, mut self_: Id<checker::TemplateTypeConstructor>, mut texts: List<Bytes>, mut types: List<Id<checker::Type>>) -> Res<Option<Id<checker::Type>>> {
+for mut part in texts.walk(h) {
+if (part.length(h) != 0i64) {
+return Ok(None);
+unreachable!()
+}
+}
+let mut all_strings = true;
+for mut type_ in types.walk(h) {
+if (!checker::checker_Type_is_string(h, type_)?) {
+all_strings = false;
+break;
+unreachable!()
+}
+}
+if all_strings {
+return Ok(Some(self_.read(h).string_type));
+unreachable!()
+};
+if ((types.length(h) == 1i64) && checker::is_pattern_literal_type(h, types.item(h, 0i64))?) {
+return Ok(Some(types.item(h, 0i64)));
+unreachable!()
+};
+Ok(None)
+}
+
+pub fn template_string_for_type(h: &Heap, mut type_: Id<checker::Type>) -> Res<Bytes> {
+if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Literal)?) != 0i64) {
+let mut data = type_.read(h).data;
+return Ok(match data {
+_case1 if is::<Id<checker::LiteralType>>(_case1) => evaluator::any_to_string(h, unpack::<Id<checker::LiteralType>>(data).read(h).value)?,
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Literal type has no literal payload"))),
+});
+unreachable!()
+};
+if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Nullable)?) != 0i64) {
+let mut data = type_.read(h).data;
+return Ok(match data {
+_case2 if is::<Id<checker::IntrinsicType>>(_case2) => unpack::<Id<checker::IntrinsicType>>(data).read(h).intrinsic_name,
+_case2 => return Err(Fault::new(Reason::UserPanic, h.text("Nullable type has no intrinsic payload"))),
+});
+unreachable!()
+};
+Ok(h.bytes(b""))
+}

@@ -1,0 +1,158 @@
+// Ported from ns_printer/change_tracker_positions.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct PositionedChild {
+pub original_node: Option<Id<ast::Node>>,
+pub original_list: Option<Id<ast::NodeList>>,
+pub node: Option<Id<ast::Node>>,
+pub list: Option<Id<ast::NodeList>>,
+pub consumed: bool,
+}
+pub fn position_node_slot(h: &Heap, mut node: Id<ast::Node>) -> Res<Id<printer::PositionedChild>> {
+
+Ok(alloc(h, printer::PositionedChild { original_node: Some(node), original_list: None, node: None, list: None, consumed: false }))
+}
+
+#[derive(Clone, Copy)]
+pub struct PositionChildren {
+pub children: List<Id<printer::PositionedChild>>,
+pub modifiers: Option<Id<ast::NodeList>>,
+pub collecting: bool,
+}
+
+pub fn printer_PositionChildren_take_list(h: &Heap, mut self_: Id<printer::PositionChildren>, mut nodes: Id<ast::NodeList>) -> Res<Id<ast::NodeList>> {
+for mut child in self_.read(h).children.walk(h) {
+if ((!child.read(h).consumed) && (child.read(h).original_list == Some(nodes))) {
+put!(h, child, consumed, true);
+return Ok(match child.read(h).list { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Positioned list absent"))) });
+unreachable!()
+}
+}
+return Err(Fault::new(Reason::UserPanic, h.text("Position assignment has no visited list")))
+}
+
+pub fn printer_PositionChildren_ast_ChildVisitor_visit_node(h: &Heap, mut self_: Id<printer::PositionChildren>, mut node: Id<ast::Node>) -> Res<Option<Id<ast::Node>>> {
+if self_.read(h).collecting {
+self_.read(h).children.push(h, printer::position_node_slot(h, node)?);
+return Ok(Some(node));
+unreachable!()
+};
+for mut child in self_.read(h).children.walk(h) {
+if ((!child.read(h).consumed) && ast::same_node(h, child.read(h).original_node, Some(node))?) {
+put!(h, child, consumed, true);
+return Ok(child.read(h).node);
+unreachable!()
+}
+}
+return Err(Fault::new(Reason::UserPanic, h.text("Position assignment has no visited child")))
+}
+
+
+pub fn printer_PositionChildren_ast_ChildVisitor_visit_nodes(h: &Heap, mut self_: Id<printer::PositionChildren>, mut nodes: Option<Id<ast::NodeList>>) -> Res<Option<Id<ast::NodeList>>> {
+if (nodes).is_none() {
+return Ok(None);
+unreachable!()
+};
+if self_.read(h).collecting {
+self_.read(h).children.push(h, alloc(h, printer::PositionedChild { original_node: None, original_list: Some((nodes).unwrap()), node: None, list: None, consumed: false }));
+return Ok(Some((nodes).unwrap()));
+unreachable!()
+};
+let mut result = printer::printer_PositionChildren_take_list(h, self_, (nodes).unwrap())?;
+// Native wraps the positioned array in NewModifierList, dropping its range.
+if (self_.read(h).modifiers == Some((nodes).unwrap())) {
+return Ok(Some(alloc(h, ast::NodeList { nodes: result.read(h).nodes, start: (-1i64), end: (-1i64), missing: false })));
+unreachable!()
+};
+Ok(Some(result))
+}
+
+#[derive(Clone, Copy)]
+pub struct PositionFrame {
+pub value: Id<printer::PositionedChild>,
+pub started: bool,
+pub next: i64,
+pub children: List<Id<printer::PositionedChild>>,
+}
+pub fn position_frame(h: &Heap, mut value: Id<printer::PositionedChild>) -> Res<Id<printer::PositionFrame>> {
+
+Ok(alloc(h, printer::PositionFrame { value, started: false, next: 0i64, children: new_list::<Id<printer::PositionedChild>>(h) }))
+}
+
+pub fn start_position_frame(h: &Heap, mut frame: Id<printer::PositionFrame>, mut factory: Id<ast::Factory>) -> Res<Id<printer::PositionFrame>> {
+put!(h, frame, started, true);
+let mut original = frame.read(h).value.read(h).original_node;
+if (original).is_some() {
+let mut collector = alloc(h, printer::PositionChildren { children: frame.read(h).children, modifiers: ast::ast_Node_modifiers(h, (original).unwrap())?, collecting: true });
+ast::visit_each_child(h, factory, (original).unwrap(), pack(collector), None)?;
+return Ok(frame);
+unreachable!()
+};
+let mut list = frame.read(h).value.read(h).original_list;
+if (list).is_none() {
+return Ok(frame);
+unreachable!()
+};
+for mut node in (list).unwrap().read(h).nodes.walk(h) {
+frame.read(h).children.push(h, printer::position_node_slot(h, node)?);
+}
+Ok(frame)
+}
+
+pub fn finish_positioned_node(h: &Heap, mut writer: Id<printer::ChangeTrackerWriter>, mut original: Id<ast::Node>, mut children: List<Id<printer::PositionedChild>>, mut factory: Id<ast::Factory>, mut hooks: Option<Variant>) -> Res<Id<ast::Node>> {
+let mut visitor = alloc(h, printer::PositionChildren { children, modifiers: ast::ast_Node_modifiers(h, original)?, collecting: false });
+let mut visited = ast::visit_each_child(h, factory, original, pack(visitor), hooks)?;
+let mut result = if ast::same_node(h, Some(visited), Some(original))? {
+ast::shallow_clone_node(h, factory, visited, hooks)?
+} else {
+visited
+};
+let mut positioned = ast::ast_Node_children(h, result)?;
+// Native's ForEachChild callback returns true after the first child.
+if (positioned.length(h) != 0i64) {
+put!(h, positioned.item(h, 0i64), parent, Some(result));
+};
+let mut range = printer::printer_ChangeTrackerWriter_range(h, writer, Some(original), None)?;
+put!(h, result, start, range.read(h).start);
+put!(h, result, end, range.read(h).end);
+Ok(result)
+}
+
+pub fn finish_positioned_list(h: &Heap, mut writer: Id<printer::ChangeTrackerWriter>, mut list: Id<ast::NodeList>, mut children: List<Id<printer::PositionedChild>>) -> Res<Id<ast::NodeList>> {
+let mut nodes: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+for mut child in children.walk(h) {
+nodes.push(h, match child.read(h).node { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Positioned list child absent"))) });
+}
+let mut range = printer::printer_ChangeTrackerWriter_range(h, writer, None, Some(list))?;
+Ok(alloc(h, ast::NodeList { nodes, start: range.read(h).start, end: range.read(h).end, missing: list.read(h).missing }))
+}
+
+// Native assigns fresh descendants without changing the input. Heap frames also
+// preserve separate clones when the same input node appears more than once.
+pub fn change_tracker_assign_positions(h: &Heap, mut writer: Id<printer::ChangeTrackerWriter>, mut node: Id<ast::Node>, mut factory: Id<ast::Factory>, mut hooks: Option<Variant>) -> Res<Id<ast::Node>> {
+let mut root_slot = printer::position_node_slot(h, node)?;
+let mut stack: List<Id<printer::PositionFrame>> = crate::list(h, vec![printer::start_position_frame(h, printer::position_frame(h, root_slot)?, factory)?]);
+while (stack.length(h) != 0i64) {
+{
+let mut frame = stack.item(h, (stack.length(h) - 1i64));
+if (frame.read(h).next < frame.read(h).children.length(h)) {
+let mut child = frame.read(h).children.item(h, frame.read(h).next);
+put!(h, frame, next, (frame.read(h).next + 1i64));
+stack.push(h, printer::start_position_frame(h, printer::position_frame(h, child)?, factory)?);
+continue;
+unreachable!()
+};
+let mut original = frame.read(h).value.read(h).original_node;
+let mut list = frame.read(h).value.read(h).original_list;
+if (original).is_some() {
+put!(h, frame.read(h).value, node, Some(printer::finish_positioned_node(h, writer, (original).unwrap(), frame.read(h).children, factory, hooks)?));
+} else { if (list).is_some() {
+put!(h, frame.read(h).value, list, Some(printer::finish_positioned_list(h, writer, (list).unwrap(), frame.read(h).children)?));
+} };
+stack.pop(h);
+};
+
+}
+Ok(match root_slot.read(h).node { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Positioned root absent"))) })
+}

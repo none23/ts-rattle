@@ -1,0 +1,203 @@
+// Ported from ns_lsp_services/selection.baml
+use crate::*;
+
+// ls/selectionranges.go: broad-to-specific ranges, retaining the nearest 999
+// discoveries plus the original root. Native positions include their end stop.
+#[derive(Clone, Copy)]
+pub struct SelectionBuilder {
+pub coordinates: Id<lsp_server::SourceCoordinates>,
+pub file: Id<ast::SourceFile>,
+pub navigation: Id<ast_navigation::Context>,
+pub position: i64,
+pub ranges: List<Id<project_documents::Range>>,
+pub oldest: i64,
+pub last: Id<project_documents::Range>,
+}
+pub fn selection_push(h: &Heap, mut builder: Id<lsp_services::SelectionBuilder>, mut start: i64, mut end: i64) -> Res<()> {
+if ((start == end) || (!((start <= builder.read(h).position) && (builder.read(h).position <= end)))) {
+return Ok(());
+unreachable!()
+};
+let mut mapped = lsp_server::lsp_server_SourceCoordinates_range(h, builder.read(h).coordinates, alloc(h, text::TextRange { start, end }), Some(32768i64))?;
+if ((mapped.read(h).fidelity == 3i64) || (project_documents::project_documents_Range_compare(h, builder.read(h).last, mapped.read(h).range)? == 0i64)) {
+return Ok(());
+unreachable!()
+};
+put!(h, builder, last, mapped.read(h).range);
+Ok(if (builder.read(h).ranges.length(h) < 999i64) {
+builder.read(h).ranges.push(h, mapped.read(h).range);
+} else {
+builder.read(h).ranges.replace(h, builder.read(h).oldest, mapped.read(h).range);
+put!(h, builder, oldest, ((builder.read(h).oldest + 1i64) % builder.read(h).ranges.length(h)));
+})
+}
+
+pub fn selection_comment(h: &Heap, mut builder: Id<lsp_services::SelectionBuilder>, mut start: i64, mut end: i64) -> Res<()> {
+lsp_services::selection_push(h, builder, start, end)?;
+let mut inner = start;
+while (((inner < end) && (inner < builder.read(h).file.read(h).text.length(h))) && (builder.read(h).file.read(h).text.byte(h, inner) == 47i64)) {
+{
+inner = (inner + 1i64);
+};
+
+}
+lsp_services::selection_push(h, builder, inner, end)?;
+Ok(())
+}
+
+pub fn selection_start(h: &Heap, mut builder: Id<lsp_services::SelectionBuilder>, mut node: Id<ast::Node>, mut include_jsdoc: bool) -> Res<i64> {
+
+Ok(ast_navigation::get_start_of_node(h, node, builder.read(h).file, include_jsdoc, builder.read(h).navigation)?)
+}
+
+pub fn selection_template_span(h: &Heap, mut builder: Id<lsp_services::SelectionBuilder>, mut node: Id<ast::Node>, mut parent: Id<ast::Node>) -> Res<()> {
+let mut template = parent.read(h).data;
+match template {
+_case1 if is::<Id<ast::TemplateSpan>>(_case1) => {
+let mut start = (node.read(h).start - 2i64);
+let mut end = (lsp_services::selection_start(h, builder, unpack::<Id<ast::TemplateSpan>>(template).read(h).literal, false)? + 1i64);
+if (((start >= 0i64) && (end <= builder.read(h).file.read(h).text.length(h))) && (start < end)) {
+lsp_services::selection_push(h, builder, start, end)?;
+}
+},
+_case1 => {
+
+},
+};
+Ok(())
+}
+
+pub fn selection_visit(h: &Heap, mut builder: Id<lsp_services::SelectionBuilder>, mut node: Id<ast::Node>, mut parent: Id<ast::Node>, mut factory: Id<ast::Factory>) -> Res<bool> {
+let mut comments = scanner::comment_ranges(h, builder.read(h).file.read(h).text, node.read(h).end, true, (-1i64))?;
+if ((comments.length(h) > 0i64) && (comments.item(h, 0i64).read(h).kind == ast::Kind::SingleLineCommentTrivia)) {
+lsp_services::selection_comment(h, builder, comments.item(h, 0i64).read(h).start, comments.item(h, 0i64).read(h).end)?;
+};
+let mut start = lsp_services::selection_start(h, builder, node, true)?;
+if (!((start <= builder.read(h).position) && (builder.read(h).position < node.read(h).end))) {
+return Ok(false);
+unreachable!()
+};
+if ((node.read(h).kind == ast::Kind::Block) && ast::is_function_like_declaration(h, Some(parent))?) {
+start = lsp_services::selection_start(h, builder, node, false)?;
+if (!ast_navigation::ast_navigation_Context_same_line(h, builder.read(h).navigation, builder.read(h).file, start, node.read(h).end)?) {
+lsp_services::selection_push(h, builder, start, node.read(h).end)?;
+}
+};
+if (parent.read(h).kind == ast::Kind::TemplateSpan) {
+lsp_services::selection_template_span(h, builder, node, parent)?;
+};
+if lsp_services::selection_skip(h, node, parent)? {
+return Ok(true);
+unreachable!()
+};
+start = lsp_services::selection_start(h, builder, node, false)?;
+lsp_services::selection_push(h, builder, start, node.read(h).end)?;
+if (node.read(h).kind == ast::Kind::MappedType) {
+lsp_services::selection_mapped_ranges(h, builder, node, factory)?;
+};
+if (ast::kind_in(h, node.read(h).kind, crate::list(h, vec![ast::Kind::StringLiteral, ast::Kind::TemplateExpression, ast::Kind::NoSubstitutionTemplateLiteral]))? && ((start + 1i64) < (node.read(h).end - 1i64))) {
+lsp_services::selection_push(h, builder, (start + 1i64), (node.read(h).end - 1i64))?;
+};
+Ok(true)
+}
+
+pub fn selection_visit_list(h: &Heap, mut builder: Id<lsp_services::SelectionBuilder>, mut parent: Id<ast::Node>, mut list: Id<ast::NodeList>, mut factory: Id<ast::Factory>, mut next: Option<Id<ast::Node>>) -> Res<Option<Id<ast::Node>>> {
+// Native records the list even when an earlier child selected the descent.
+if (((list.read(h).nodes.length(h) > 0i64) && (parent.read(h).kind != ast::Kind::VariableDeclarationList)) && (parent.read(h).kind != ast::Kind::TemplateExpression)) {
+let mut start = lsp_services::selection_start(h, builder, list.read(h).nodes.item(h, 0i64), false)?;
+let mut end = list.read(h).nodes.item(h, (list.read(h).nodes.length(h) - 1i64)).read(h).end;
+if ((start <= builder.read(h).position) && (builder.read(h).position < end)) {
+lsp_services::selection_push(h, builder, start, end)?;
+}
+};
+if (next).is_some() {
+return Ok(Some((next).unwrap()));
+unreachable!()
+};
+for mut entry in list.read(h).nodes.walk(h) {
+if lsp_services::selection_visit(h, builder, entry, parent, factory)? {
+return Ok(Some(entry));
+unreachable!()
+}
+}
+Ok(None)
+}
+
+pub fn selection_next(h: &Heap, mut builder: Id<lsp_services::SelectionBuilder>, mut parent: Id<ast::Node>, mut factory: Id<ast::Factory>) -> Res<Option<Id<ast::Node>>> {
+let mut next: Option<Id<ast::Node>> = None;
+for mut child in ast_navigation::children(h, parent, builder.read(h).file, builder.read(h).navigation, true, false)?.walk(h) {
+let mut node = child.read(h).node;
+let mut list = child.read(h).list;
+if (node).is_some() {
+if ((next).is_none() && lsp_services::selection_visit(h, builder, (node).unwrap(), parent, factory)?) {
+next = Some((node).unwrap());
+}
+} else { if (list).is_some() {
+next = lsp_services::selection_visit_list(h, builder, parent, (list).unwrap(), factory, next)?;
+} }
+}
+Ok(next)
+}
+
+pub fn selection_smart(h: &Heap, mut coordinates: Id<lsp_server::SourceCoordinates>, mut position: i64, mut navigation: Id<ast_navigation::Context>) -> Res<Option<Variant>> {
+let mut file = coordinates.read(h).file;
+let mut zero = alloc(h, project_documents::Position { line: 0i64, character: 0i64 });
+let mut builder = alloc(h, lsp_services::SelectionBuilder { file, coordinates, navigation, position, ranges: new_list::<Id<project_documents::Range>>(h), oldest: 0i64, last: alloc(h, project_documents::Range { start: zero, end: zero }) });
+let mut source = match file.read(h).node { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("SourceFile has no canonical node"))) };
+let mut result: Option<Variant> = None;
+let mut info = file.read(h).content_mapper_info;
+if ((info).is_none() || ((info).unwrap().read(h).content_mapper.length(h) == 0i64)) {
+let mut mapped = lsp_server::lsp_server_SourceCoordinates_range(h, coordinates, alloc(h, text::TextRange { start: source.read(h).start, end: source.read(h).end }), None)?;
+let mut value = api::record(h)?;
+options::options_OptionObject_set(h, value, h.bytes(b"range"), Some(pack(lsp_server::range_json(h, mapped.read(h).range)?)))?;
+result = Some(pack(value));
+put!(h, builder, last, mapped.read(h).range);
+};
+let mut factory = ast::factory(h)?;
+let mut current: Option<Id<ast::Node>> = Some(source);
+while (current).is_some() {
+{
+current = lsp_services::selection_next(h, builder, (current).unwrap(), factory)?;
+};
+
+}
+{
+let mut i = 0i64;
+while (i < builder.read(h).ranges.length(h)) {
+{
+let mut range = builder.read(h).ranges.item(h, ((builder.read(h).oldest + i) % builder.read(h).ranges.length(h)));
+let mut value = api::record(h)?;
+options::options_OptionObject_set(h, value, h.bytes(b"range"), Some(pack(lsp_server::range_json(h, range)?)))?;
+if (result).is_some() {
+options::options_OptionObject_set(h, value, h.bytes(b"parent"), Some((result).unwrap()))?;
+};
+result = Some(pack(value));
+};
+i = (i + 1i64);
+}
+}
+Ok(result)
+}
+
+pub fn selection_ranges(h: &Heap, mut owner: Id<api::Session>, mut program: Id<api::Program>, mut file: Id<ast::SourceFile>, mut positions: List<Id<project_documents::Position>>, mut encoding: i64, mut preferences: Option<Id<options::OptionObject>>) -> Res<Option<Variant>> {
+let mut result: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+if (positions.length(h) == 0i64) {
+return Ok(Some(pack(api::array(h, result)?)));
+unreachable!()
+};
+let mut coordinates = lsp_server::source_coordinates(h, file, encoding)?;
+for mut position in positions.walk(h) {
+let mut projections = ast::projected_positions(h, file, project_documents::project_documents_LSPLineMap_offset(h, coordinates.read(h).lines, position, encoding)?, 32768i64)?;
+if ((projections.length(h) != 1i64) || (projections.item(h, 0i64).read(h).fidelity > 1i64)) {
+return Ok(None);
+unreachable!()
+};
+let mut source = projections.item(h, 0i64).read(h).file;
+let mut navigation = api::location_source_cache(h, owner, source)?.read(h).navigation;
+let mut range = lsp_services::selection_smart(h, lsp_server::lsp_server_SourceCoordinates_for_file(h, coordinates, source)?, projections.item(h, 0i64).read(h).position, navigation)?;
+if (range).is_some() {
+result.push(h, Some((range).unwrap()));
+}
+}
+Ok(Some(pack(api::array(h, result)?)))
+}

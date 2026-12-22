@@ -1,0 +1,290 @@
+// Ported from ns_effect_ls/fixes_effect_fn_opportunity.baml
+use crate::*;
+
+pub fn effect_fn_signature_range(h: &Heap, mut file: Id<ast::SourceFile>, mut target: Id<ast::Node>) -> Res<Id<text::TextRange>> {
+let mut data = effect_ls::function_data(h, target)?;
+let mut parameters = match data.read(h).parameters { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Effect function parameter list absent"))) };
+let mut start = parameters.read(h).start;
+let mut end = parameters.read(h).end;
+if ((start > 0i64) && (file.read(h).text.byte(h, (start - 1i64)) == 40i64)) {
+start = (start - 1i64);
+end = (scanner::skip_trivia(h, file.read(h).text, end, None, (-1i64))? + 1i64);
+} else {
+return Ok(text::text_range(h, scanner::skip_trivia(h, file.read(h).text, start, None, (-1i64))?, end)?);
+unreachable!()
+};
+let mut type_parameters = data.read(h).type_parameters;
+if (type_parameters).is_some() {
+start = ((type_parameters).unwrap().read(h).start - 1i64);
+};
+Ok(text::text_range(h, start, end)?)
+}
+
+pub fn effect_fn_moved_end(h: &Heap, mut context: Id<effect_ls::ActionContext>, mut moved: Option<Id<ast::Node>>, mut position: i64) -> Res<Option<i64>> {
+if (((moved).is_some() && (position >= ast_navigation::get_start_of_node(h, (moved).unwrap(), context.read(h).source_file, false, context.read(h).navigation)?)) && (position < (moved).unwrap().read(h).end)) {
+return Ok(Some((moved).unwrap().read(h).end));
+unreachable!()
+};
+Ok(None)
+}
+
+pub fn effect_fn_skip_original_token(h: &Heap, mut context: Id<effect_ls::ActionContext>, mut scanner: Id<scanner::Scanner>, mut start: i64, mut end: i64) -> Res<i64> {
+let mut original = ast_navigation::get_token_at_position(h, context.read(h).source_file, (start + scanner.read(h).state.read(h).start), context.read(h).navigation)?;
+if (original.read(h).end <= (start + scanner.read(h).state.read(h).pos)) {
+return Ok(scanner.read(h).state.read(h).pos);
+unreachable!()
+};
+let mut next = ((original.read(h).end).min(end) - start);
+scanner::scanner_Scanner_reset_token_state(h, scanner, next)?;
+Ok(next)
+}
+
+pub fn effect_fn_scan_comments(h: &Heap, mut context: Id<effect_ls::ActionContext>, mut start: i64, mut end: i64, mut moved: Option<Id<ast::Node>>) -> Res<Bytes> {
+let mut slice = context.read(h).source_file.read(h).text.slice(h, start, end);
+let mut scanner = scanner::create(h, slice, false, false, context.read(h).navigation.read(h).characters)?;
+let mut comments = h.bytes(b"");
+let mut trivia_start = 0i64;
+let mut has_comment = false;
+let mut token = scanner::scanner_Scanner_scan(h, scanner)?;
+while (token != ast::Kind::EndOfFile) {
+{
+let mut moved_end = effect_ls::effect_fn_moved_end(h, context, moved, (start + scanner.read(h).state.read(h).start))?;
+if (moved_end).is_some() {
+if has_comment {
+comments = comments.concat(h, slice.slice(h, trivia_start, scanner.read(h).state.read(h).start));
+};
+trivia_start = (((moved_end).unwrap()).min(end) - start);
+scanner::scanner_Scanner_reset_token_state(h, scanner, trivia_start)?;
+has_comment = false;
+} else { if ((token == ast::Kind::SingleLineCommentTrivia) || (token == ast::Kind::MultiLineCommentTrivia)) {
+comments = comments.concat(h, slice.slice(h, trivia_start, scanner.read(h).state.read(h).pos));
+trivia_start = scanner.read(h).state.read(h).pos;
+has_comment = true;
+} else { if ((token != ast::Kind::WhitespaceTrivia) && (token != ast::Kind::NewLineTrivia)) {
+if has_comment {
+comments = comments.concat(h, slice.slice(h, trivia_start, scanner.read(h).state.read(h).start));
+};
+trivia_start = effect_ls::effect_fn_skip_original_token(h, context, scanner, start, end)?;
+has_comment = false;
+} } };
+token = scanner::scanner_Scanner_scan(h, scanner)?;
+};
+
+}
+if has_comment {
+comments = comments.concat(h, slice.slice(h, trivia_start, slice.length(h)));
+};
+Ok(comments)
+}
+
+pub fn effect_fn_comments(h: &Heap, mut context: Id<effect_ls::ActionContext>, mut start: i64, mut end: i64, mut moved: Option<Id<ast::Node>>) -> Res<Bytes> {
+let mut file = context.read(h).source_file;
+let mut text = file.read(h).text;
+if (((start < 0i64) || (end < start)) || (end > text.length(h))) {
+return Err(Fault::new(Reason::UserPanic, h.text("runtime error: slice bounds out of range")));
+unreachable!()
+};
+if (start == end) {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+if ((start < text.length(h)) && ((text.byte(h, start) & 192i64) == 128i64)) {
+let mut moved_end = effect_ls::effect_fn_moved_end(h, context, moved, start)?;
+if (moved_end).is_some() {
+return Ok(effect_ls::effect_fn_comments(h, context, ((moved_end).unwrap()).min(end), end, moved)?);
+unreachable!()
+};
+ast_navigation::get_token_at_position(h, file, start, context.read(h).navigation)?;
+return Ok(h.bytes(b""));
+unreachable!()
+};
+Ok(effect_ls::effect_fn_scan_comments(h, context, start, end, moved)?)
+}
+
+pub fn effect_fn_pipe_argument_text(h: &Heap, mut argument: Id<ast::Node>, mut text: Bytes) -> Res<Bytes> {
+if (ast::skip_parentheses(h, argument)?.read(h).kind == ast::Kind::CallExpression) {
+return Ok(text);
+unreachable!()
+};
+let mut identifiers: Map<Text, bool> = new_map::<Text, bool>(h);
+let mut stack = crate::list(h, vec![argument]);
+while (stack.length(h) > 0i64) {
+{
+let mut current = match stack.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Effect pipe argument stack empty"))) };
+if (current.read(h).kind == ast::Kind::Identifier) {
+identifiers.insert(h, ast::ast_Node_text(h, current)?.to_hex(h), true);
+};
+for mut child in ast::ast_Node_children(h, current)?.walk(h) {
+stack.push(h, child);
+}
+};
+
+}
+let mut parameter = h.bytes(b"_");
+let mut suffix = 1i64;
+while identifiers.has(h, parameter.to_hex(h)) {
+{
+parameter = h.bytes(b"_").concat(h, crate::display(h, suffix).to_utf8(h));
+suffix = (suffix + 1i64);
+};
+
+}
+let mut callee_text = text;
+if ((((argument.read(h).kind != ast::Kind::Identifier) && (argument.read(h).kind != ast::Kind::PropertyAccessExpression)) && (argument.read(h).kind != ast::Kind::ElementAccessExpression)) && (argument.read(h).kind != ast::Kind::ParenthesizedExpression)) {
+callee_text = h.bytes(b"(").concat(h, text).concat(h, h.bytes(b")"));
+};
+Ok(parameter.concat(h, h.bytes(b" => ")).concat(h, callee_text).concat(h, h.bytes(b"(")).concat(h, parameter).concat(h, h.bytes(b")")))
+}
+
+pub fn effect_fn_call_prefix(h: &Heap, mut context: Id<effect_ls::ActionContext>, mut result: Id<effect_typeparser::EffectFnOpportunityResult>, mut variant: Bytes, mut trace: Bytes) -> Res<Bytes> {
+let mut file = context.read(h).source_file;
+let mut module_name = effect_typeparser::find_effect_module_identifier(h, file.read(h).node)?;
+let mut effect_module = result.read(h).effect_module;
+if (effect_module).is_some() {
+module_name = effect_ls::node_text(h, (effect_module).unwrap(), file, context.read(h).navigation)?;
+};
+let mut prefix = module_name.concat(h, h.bytes(b".")).concat(h, variant);
+if (trace.length(h) > 0i64) {
+prefix = prefix.concat(h, h.bytes(b"(")).concat(h, trace).concat(h, h.bytes(b")"));
+};
+Ok(prefix.concat(h, h.bytes(b"(")))
+}
+
+pub fn effect_fn_signature_text(h: &Heap, mut context: Id<effect_ls::ActionContext>, mut target: Id<ast::Node>, mut start: i64, mut body_start: i64, mut is_declaration: bool) -> Res<Bytes> {
+let mut file = context.read(h).source_file;
+let mut signature = effect_ls::effect_fn_signature_range(h, file, target)?;
+let mut signature_text = file.read(h).text.slice(h, signature.read(h).start, signature.read(h).end);
+if (signature_text.length(h) == 0i64) {
+return Err(Fault::new(Reason::UserPanic, h.text("runtime error: index out of range [0] with length 0")));
+unreachable!()
+};
+if ((signature_text.byte(h, 0i64) != 40i64) && (signature_text.byte(h, 0i64) != 60i64)) {
+signature_text = h.bytes(b"(").concat(h, signature_text).concat(h, h.bytes(b")"));
+};
+let mut comment_start = start;
+let mut modifiers = ast::ast_Node_modifiers(h, target)?;
+if (is_declaration && (modifiers).is_some()) {
+comment_start = (modifiers).unwrap().read(h).end;
+};
+let mut prefix = effect_ls::effect_fn_comments(h, context, comment_start, signature.read(h).start, None)?.concat(h, signature_text);
+let mut comments = effect_ls::effect_fn_comments(h, context, signature.read(h).end, body_start, None)?;
+Ok(if (comments.length(h) > 0i64) {
+prefix.concat(h, comments)
+} else {
+prefix.concat(h, h.bytes(b" "))
+})
+}
+
+pub fn effect_fn_pipe_suffix(h: &Heap, mut context: Id<effect_ls::ActionContext>, mut pipe_args: List<Id<ast::Node>>, mut start: i64, mut end: i64, mut moved: Option<Id<ast::Node>>) -> Res<Bytes> {
+let mut file = context.read(h).source_file;
+let mut text = file.read(h).text;
+let mut cursor = start;
+let mut suffix = h.bytes(b"");
+for mut argument in pipe_args.walk(h) {
+let mut argument_end = scanner::skip_trivia(h, text, argument.read(h).end, None, (-1i64))?;
+let mut argument_start = ast_navigation::get_start_of_node(h, argument, file, false, context.read(h).navigation)?;
+suffix = suffix.concat(h, h.bytes(b",")).concat(h, effect_ls::effect_fn_comments(h, context, cursor, argument.read(h).start, None)?).concat(h, text.slice(h, argument.read(h).start, argument_start)).concat(h, effect_ls::effect_fn_pipe_argument_text(h, argument, text.slice(h, argument_start, argument.read(h).end))?).concat(h, text.slice(h, argument.read(h).end, argument_end));
+cursor = argument_end;
+}
+Ok(suffix.concat(h, effect_ls::effect_fn_comments(h, context, cursor, end, moved)?).concat(h, h.bytes(b")")))
+}
+
+pub fn effect_fn_declaration_prefix(h: &Heap, mut context: Id<effect_ls::ActionContext>, mut target: Id<ast::Node>, mut start: i64) -> Res<Bytes> {
+let mut file = context.read(h).source_file;
+let mut modifiers = ast::ast_Node_modifiers(h, target)?;
+let mut prefix = h.bytes(b"");
+if (modifiers).is_some() {
+prefix = file.read(h).text.slice(h, start, (modifiers).unwrap().read(h).end).concat(h, h.bytes(b" "));
+};
+let mut name = match ast::node_name(h, target)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Effect function declaration name absent"))) };
+Ok(prefix.concat(h, h.bytes(b"const ")).concat(h, effect_ls::node_text(h, name, file, context.read(h).navigation)?).concat(h, h.bytes(b" = ")))
+}
+
+pub fn effect_fn_build_replacement(h: &Heap, mut context: Id<effect_ls::ActionContext>, mut tracker: Id<effect_ls::RewriterTracker>, mut result: Id<effect_typeparser::EffectFnOpportunityResult>, mut variant: Bytes, mut trace: Bytes, mut pipe_args: List<Id<ast::Node>>, mut is_declaration: bool) -> Res<()> {
+let mut file = context.read(h).source_file;
+let mut target = result.read(h).target_node;
+let mut body = ast::node_body(h, target)?;
+let mut generator_function = result.read(h).generator_function;
+if (result.read(h).has_gen_body && (generator_function).is_some()) {
+body = ast::node_body(h, (generator_function).unwrap())?;
+};
+if (body).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut text = file.read(h).text;
+let mut start = ast_navigation::get_start_of_node(h, target, file, false, context.read(h).navigation)?;
+let mut body_start = ast_navigation::get_start_of_node(h, (body).unwrap(), file, false, context.read(h).navigation)?;
+let mut prefix = effect_ls::effect_fn_call_prefix(h, context, result, variant, trace)?;
+let mut suffix = h.bytes(b"");
+if ((!result.read(h).has_gen_body) && (target.read(h).kind == ast::Kind::FunctionExpression)) {
+prefix = prefix.concat(h, text.slice(h, start, body_start));
+} else {
+prefix = prefix.concat(h, h.bytes(b"function"));
+if result.read(h).has_gen_body {
+prefix = prefix.concat(h, h.bytes(b"*"));
+};
+prefix = prefix.concat(h, effect_ls::effect_fn_signature_text(h, context, target, start, body_start, is_declaration)?);
+if ((body).unwrap().read(h).kind != ast::Kind::Block) {
+prefix = prefix.concat(h, h.bytes(b"{ return "));
+suffix = suffix.concat(h, h.bytes(b" }"));
+}
+};
+if is_declaration {
+prefix = effect_ls::effect_fn_declaration_prefix(h, context, target, start)?.concat(h, prefix);
+};
+let mut moved = if (trace.length(h) == 0i64) { None } else {
+result.read(h).explicit_trace_expression
+};
+suffix = suffix.concat(h, effect_ls::effect_fn_pipe_suffix(h, context, pipe_args, (body).unwrap().read(h).end, target.read(h).end, moved)?);
+if is_declaration {
+suffix = suffix.concat(h, h.bytes(b";"));
+};
+lsp_change::lsp_change_Tracker_replace_range_with_text(h, tracker.read(h).raw, file, alloc(h, project_documents::Range { start: effect_ls::action_position(h, context, start)?, end: effect_ls::action_position(h, context, body_start)? }), prefix)?;
+lsp_change::lsp_change_Tracker_replace_range_with_text(h, tracker.read(h).raw, file, alloc(h, project_documents::Range { start: effect_ls::action_position(h, context, (body).unwrap().read(h).end)?, end: effect_ls::action_position(h, context, target.read(h).end)? }), suffix)?;
+Ok(())
+}
+
+pub fn add_effect_fn_conversion(h: &Heap, mut actions: List<Id<effect_ls::EffectAction>>, mut context: Id<effect_ls::ActionContext>, mut result: Id<effect_typeparser::EffectFnOpportunityResult>, mut description: Bytes, mut variant: Bytes, mut trace: Bytes, mut arguments: List<Id<ast::Node>>) -> Res<()> {
+let mut tracker = effect_ls::new_rewriter(h, context)?;
+effect_ls::effect_fn_build_replacement(h, context, tracker, result, variant, trace, arguments, (result.read(h).target_node.read(h).kind == ast::Kind::FunctionDeclaration))?;
+let mut action = effect_ls::finish_rewriter_action(h, context, tracker, description, None)?;
+Ok(if (action).is_some() {
+actions.push(h, (action).unwrap());
+})
+}
+
+pub fn effect_fn_actions(h: &Heap, mut context: Id<effect_ls::ActionContext>, mut result: Id<effect_typeparser::EffectFnOpportunityResult>) -> Res<List<Id<effect_ls::EffectAction>>> {
+let mut options = context.read(h).options;
+let mut actions: List<Id<effect_ls::EffectAction>> = new_list::<Id<effect_ls::EffectAction>>(h);
+let mut explicit_trace = result.read(h).explicit_trace_expression;
+if (effect_options::effect_options_ResolvedEffectPluginOptions_effect_fn_includes(h, options, h.bytes(b"span"))? && (explicit_trace).is_some()) {
+let mut args = result.read(h).pipe_arguments.slice(h, 0i64, ((result.read(h).pipe_arguments.length(h) - 1i64)).max(0i64));
+effect_ls::add_effect_fn_conversion(h, actions, context, result, h.bytes(b"Convert to Effect.fn (with span from withSpan)"), h.bytes(b"fn"), effect_ls::node_text(h, (explicit_trace).unwrap(), context.read(h).source_file, context.read(h).navigation)?, args)?;
+};
+if (effect_options::effect_options_ResolvedEffectPluginOptions_effect_fn_includes(h, options, h.bytes(b"untraced"))? && (result.read(h).generator_function).is_some()) {
+effect_ls::add_effect_fn_conversion(h, actions, context, result, h.bytes(b"Convert to Effect.fnUntraced"), h.bytes(b"fnUntraced"), h.bytes(b""), result.read(h).pipe_arguments)?;
+};
+if effect_options::effect_options_ResolvedEffectPluginOptions_effect_fn_includes(h, options, h.bytes(b"no-span"))? {
+effect_ls::add_effect_fn_conversion(h, actions, context, result, h.bytes(b"Convert to Effect.fn (no span)"), h.bytes(b"fn"), h.bytes(b""), result.read(h).pipe_arguments)?;
+};
+if ((effect_options::effect_options_ResolvedEffectPluginOptions_effect_fn_includes(h, options, h.bytes(b"inferred-span"))? && (result.read(h).explicit_trace_expression).is_none()) && (result.read(h).inferred_trace_name.length(h) > 0i64)) {
+effect_ls::add_effect_fn_conversion(h, actions, context, result, h.bytes(b"Convert to Effect.fn(\"").concat(h, result.read(h).inferred_trace_name).concat(h, h.bytes(b"\")")), h.bytes(b"fn"), effect_ls::quote_go(h, result.read(h).inferred_trace_name)?, result.read(h).pipe_arguments)?;
+};
+if (((effect_options::effect_options_ResolvedEffectPluginOptions_effect_fn_includes(h, options, h.bytes(b"suggested-span"))? && (result.read(h).explicit_trace_expression).is_none()) && (result.read(h).suggested_trace_name.length(h) > 0i64)) && ((!effect_options::effect_options_ResolvedEffectPluginOptions_effect_fn_includes(h, options, h.bytes(b"inferred-span"))?) || !same_bytes(h, result.read(h).suggested_trace_name, result.read(h).inferred_trace_name))) {
+effect_ls::add_effect_fn_conversion(h, actions, context, result, h.bytes(b"Convert to Effect.fn(\"").concat(h, result.read(h).suggested_trace_name).concat(h, h.bytes(b"\")")), h.bytes(b"fn"), effect_ls::quote_go(h, result.read(h).suggested_trace_name)?, result.read(h).pipe_arguments)?;
+};
+Ok(actions)
+}
+
+pub fn run_effect_fn_opportunity_fix(h: &Heap, mut context: Id<effect_ls::ActionContext>) -> Res<List<Id<effect_ls::EffectAction>>> {
+for mut matched in effect_rules::analyze_effect_fn_opportunity(h, context.read(h).tp, context.read(h).source_file)?.walk(h) {
+if (!effect_ls::span_matches(h, context.read(h).span, matched.read(h).location)?) {
+continue;
+unreachable!()
+};
+return Ok(effect_ls::effect_fn_actions(h, context, matched.read(h).result)?);
+unreachable!()
+}
+Ok(new_list::<Id<effect_ls::EffectAction>>(h))
+}

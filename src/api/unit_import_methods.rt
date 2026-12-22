@@ -1,0 +1,139 @@
+// Ported from ns_api/import_methods.baml
+use crate::*;
+
+// Pinned Session.handleGetImportAdderEdits. Registry preparation owns its actual
+// temporary snapshot/acquisition lifetime; symbol ownership stays with the caller.
+pub fn import_source_file(h: &Heap, mut program: Id<api::Program>, mut value: Option<Variant>) -> Res<Id<ast::SourceFile>> {
+let mut file = api::program_file(h, program, api::document(h, value, program.read(h).config.read(h).base_directory)?)?;
+if (file).is_none() {
+api::client_error(h, h.text("source file not found: ").plus(h, crate::display(h, api::location_document_display(h, value)?)))?;
+};
+Ok(match file { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Unreachable missing import source"))) })
+}
+
+pub fn import_original_offset(h: &Heap, mut map: Id<project_documents::LSPLineMap>, mut position: Id<project_documents::Position>, mut length: i64) -> Res<Option<i64>> {
+if ((position.read(h).line < 0i64) || (position.read(h).line >= map.read(h).line_starts.length(h))) {
+return Ok(None);
+unreachable!()
+};
+let mut start = map.read(h).line_starts.item(h, position.read(h).line);
+let mut offset = (start + position.read(h).character);
+if ((offset < start) || (offset > length)) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(offset))
+}
+
+pub fn import_api_text_edits(h: &Heap, mut file: Id<ast::SourceFile>, mut edits: List<Id<lsp_change::Edit>>) -> Res<Option<Variant>> {
+let mut original = ast::original_text(h, file)?;
+let mut lines = project_documents::compute_lsp_line_map(h, original)?;
+let mut positions = api_encoder::position_map(h, original)?;
+let mut result: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+for mut edit in edits.walk(h) {
+let mut start = api::import_original_offset(h, lines, edit.read(h).range.read(h).start, original.length(h))?;
+let mut end = api::import_original_offset(h, lines, edit.read(h).range.read(h).end, original.length(h))?;
+if ((start).is_none() || (end).is_none()) {
+return Ok(None);
+unreachable!()
+};
+let mut value = api::record(h)?;
+options::options_OptionObject_set(h, value, h.bytes(b"pos"), api::number(h, api_encoder::api_encoder_PositionMap_utf16(h, positions, (start).unwrap())?)?)?;
+options::options_OptionObject_set(h, value, h.bytes(b"end"), api::number(h, api_encoder::api_encoder_PositionMap_utf16(h, positions, (end).unwrap())?)?)?;
+options::options_OptionObject_set(h, value, h.bytes(b"newText"), Some(pack(edit.read(h).new_text)))?;
+result.push(h, Some(pack(value)));
+}
+Ok(Some(pack(api::array(h, result)?)))
+}
+
+pub fn import_method(h: &Heap, mut owner: Id<api::Session>, mut input: Id<options::OptionObject>, mut adoption_queue: Option<Variant>) -> Res<Option<Variant>> {
+let mut request_slot = api::api_checker_slot(h, owner)?;
+Ok({
+let _scope3 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+let mut snapshot = api::parameter_query_snapshot(h, owner, api::parameter_handle(h, options::options_OptionObject_value(h, input, h.bytes(b"snapshot"))?)?, request_slot)?;
+let mut project = crate::display(h, api::text(h, options::options_OptionObject_value(h, input, h.bytes(b"project"))?)?);
+let mut original_program = api::api_Session_program(h, owner, snapshot, project)?;
+let mut original_file = api::import_source_file(h, original_program, options::options_OptionObject_value(h, input, h.bytes(b"file"))?)?;
+let mut prepared = auto_import::prepare_imports(h, owner, snapshot, original_program, original_file, None)?;
+auto_import::queue_connected_prepared_adoption(h, owner, prepared, adoption_queue)?;
+Ok(Jump::Next({
+let _scope2 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+let mut registry = prepared.read(h).registry;
+if (registry).is_none() {
+return Ok(Jump::Return(Some(pack(api::array(h, new_list::<Option<Variant>>(h))?))));
+unreachable!()
+};
+let mut program = prepared.read(h).program;
+let mut file = prepared.read(h).file;
+let mut checker_slot = api::api_checker_slot(h, owner)?;
+Ok(Jump::Next({
+let _scope1 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+let mut checker = compiler::program_acquire_checker(h, program.read(h).state, owner.read(h).context.read(h).characters, project_checker_pool::request(h, project_checker_pool::Lifetime::Temporary, h.text(""), None)?, api::api_checker_hold(h, checker_slot, program)?, None)?;
+let mut preferences = prepared.read(h).preferences;
+let mut view = auto_import::new_view(h, (registry).unwrap(), file, project, program, checker, lsp_preferences::module_specifier_preferences(h, preferences)?)?;
+// Native API's SnapshotHost converters are UTF8; the response then maps those
+// original byte positions to the public UTF16 offsets exactly once.
+let mut adder = lsp_services::new_import_adder(h, view, preferences.read(h).format, lsp_services::import_preferences(h, lsp_preferences::normalized_preferences(h, preferences)?)?, 8i64)?;
+let mut actions = api::items(h, options::options_OptionObject_value(h, input, h.bytes(b"actions"))?)?;
+{
+let mut index = 0i64;
+while (index < actions.length(h)) {
+{
+let mut action = api::object(h, actions.item(h, index))?;
+let mut kind = api::text(h, options::options_OptionObject_value(h, action, h.bytes(b"kind"))?)?;
+if !same_bytes(h, kind, h.bytes(b"importSymbol")) {
+api::client_error(h, h.text("unknown import adder action kind ").plus(h, crate::display(h, options::quote_option_json(h, kind)?)))?;
+};
+let mut reference = options::options_OptionObject_value(h, action, h.bytes(b"symbol"))?;
+if (reference).is_none() {
+api::client_error(h, h.text("import adder action ").plus(h, crate::display(h, index)).plus(h, h.text(" missing symbol")))?;
+};
+let mut symbol = api::resolve_symbol(h, owner, snapshot, program, reference)?;
+let mut valid = !same_value(h, options::options_OptionObject_value(h, action, h.bytes(b"isValidTypeOnlyUseSite"))?, Some(pack(false)));
+lsp_services::lsp_services_ImportAdder_add_symbol(h, adder, symbol, valid)?;
+};
+index = (index + 1i64);
+}
+}
+if (!lsp_services::lsp_services_ImportAdder_has_fixes(h, adder)?) {
+return Ok(Jump::Return(Some(pack(api::array(h, new_list::<Option<Variant>>(h))?))));
+unreachable!()
+};
+Ok(Jump::Next(api::import_api_text_edits(h, file, lsp_services::lsp_services_ImportAdder_edits(h, adder)?)?))
+})();
+{
+api::api_APICheckerSlot_release(h, checker_slot)?;
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+Ok(Jump::Break) => return Ok(Jump::Break),
+Ok(Jump::Continue) => return Ok(Jump::Continue),
+Err(e) => return Err(e),
+}
+}))
+})();
+{
+auto_import::release_prepared(h, prepared)?;
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+Ok(Jump::Break) => return Ok(Jump::Break),
+Ok(Jump::Continue) => return Ok(Jump::Continue),
+Err(e) => return Err(e),
+}
+}))
+})();
+{
+api::api_APICheckerSlot_release(h, request_slot)?;
+};
+match _scope3 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}

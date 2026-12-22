@@ -1,0 +1,191 @@
+// Ported from ns_lsp_services/string_completion_paths_patterns.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct StringPathPattern {
+pub text: Bytes,
+pub star: i64,
+pub valid: bool,
+}
+#[derive(Clone, Copy)]
+pub struct StringPathMapping {
+pub key: Bytes,
+pub patterns: List<Bytes>,
+}
+#[derive(Clone, Copy)]
+pub struct StringPathResult {
+pub entries: List<Id<lsp_services::ModuleCompletion>>,
+pub matched: bool,
+}
+pub fn string_path_pattern(h: &Heap, mut text: Bytes) -> Res<Id<lsp_services::StringPathPattern>> {
+let mut star = path::index_byte(h, text, 42i64, 0i64)?;
+Ok(alloc(h, lsp_services::StringPathPattern { text, star, valid: ((star < 0i64) || (path::index_byte(h, text, 42i64, (star + 1i64))? < 0i64)) }))
+}
+
+pub fn string_path_matches(h: &Heap, mut pattern: Id<lsp_services::StringPathPattern>, mut fragment: Bytes) -> Res<bool> {
+if (!pattern.read(h).valid) {
+return Ok(false);
+unreachable!()
+};
+if (pattern.read(h).star < 0i64) {
+return Ok(same_bytes(h, pattern.read(h).text, fragment));
+unreachable!()
+};
+Ok((((fragment.length(h) >= (pattern.read(h).text.length(h) - 1i64)) && path::starts_with(h, fragment, pattern.read(h).text.slice(h, 0i64, pattern.read(h).star))?) && path::ends_with(h, fragment, pattern.read(h).text.slice(h, (pattern.read(h).star + 1i64), pattern.read(h).text.length(h)))?))
+}
+
+pub fn string_path_compare(h: &Heap, mut a: Bytes, mut b: Bytes, mut exports: bool) -> Res<i64> {
+if exports {
+return Ok(module::compare_pattern_keys(h, a, b)?);
+unreachable!()
+};
+let mut aa = lsp_services::string_path_pattern(h, a)?;
+let mut bb = lsp_services::string_path_pattern(h, b)?;
+Ok((if (bb.read(h).star < 0i64) {
+b.length(h)
+} else {
+bb.read(h).star
+} - if (aa.read(h).star < 0i64) {
+a.length(h)
+} else {
+aa.read(h).star
+}))
+}
+
+pub fn string_path_add_paths(h: &Heap, mut context: Id<lsp_services::CompletionContext>, mut result: Id<lsp_services::ModuleCompletionSet>, mut fragment: Bytes, mut directory: Bytes, mut extensions: Id<lsp_services::CompletionExtensionOptions>, mut paths: List<Id<options::PathMapping>>) -> Res<bool> {
+let mut mappings: List<Id<lsp_services::StringPathMapping>> = new_list::<Id<lsp_services::StringPathMapping>>(h);
+for mut path in paths.walk(h) {
+mappings.push(h, alloc(h, lsp_services::StringPathMapping { key: path.read(h).key, patterns: match path.read(h).value { Some(_value1) => _value1, None => new_list::<Bytes>(h) } }));
+}
+Ok(lsp_services::string_path_add_mappings(h, context, result, fragment, directory, extensions, mappings, false, false)?)
+}
+
+pub fn string_path_mapping_pattern(h: &Heap, mut mapping: Id<lsp_services::StringPathMapping>, mut package_mapping: bool) -> Res<Option<Id<lsp_services::StringPathPattern>>> {
+if same_bytes(h, mapping.read(h).key, h.bytes(b".")) {
+return Ok(None);
+unreachable!()
+};
+let mut key = lsp_services::string_path_strip_prefix(h, mapping.read(h).key, h.bytes(b"./"))?;
+if (package_mapping && path::ends_with(h, mapping.read(h).key, h.bytes(b"/"))?) {
+key = key.concat(h, h.bytes(b"*"));
+};
+if (mapping.read(h).patterns.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut pattern = lsp_services::string_path_pattern(h, key)?;
+if (!pattern.read(h).valid) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(pattern))
+}
+
+pub fn string_path_unmatched(h: &Heap, mut results: List<Id<lsp_services::StringPathResult>>) -> Res<List<Id<lsp_services::StringPathResult>>> {
+let mut kept: List<Id<lsp_services::StringPathResult>> = new_list::<Id<lsp_services::StringPathResult>>(h);
+for mut previous in results.walk(h) {
+if (!previous.read(h).matched) {
+kept.push(h, previous);
+}
+}
+Ok(kept)
+}
+
+pub fn string_path_add_mappings(h: &Heap, mut context: Id<lsp_services::CompletionContext>, mut result: Id<lsp_services::ModuleCompletionSet>, mut fragment: Bytes, mut directory: Bytes, mut extensions: Id<lsp_services::CompletionExtensionOptions>, mut mappings: List<Id<lsp_services::StringPathMapping>>, mut exports: bool, mut imports: bool) -> Res<bool> {
+let mut results: List<Id<lsp_services::StringPathResult>> = new_list::<Id<lsp_services::StringPathResult>>(h);
+let mut matched: Option<Bytes> = None;
+let mut package_mapping = (exports || imports);
+for mut mapping in mappings.walk(h) {
+let mut pattern = lsp_services::string_path_mapping_pattern(h, mapping, package_mapping)?;
+if (pattern).is_none() {
+continue;
+unreachable!()
+};
+let mut key = (pattern).unwrap().read(h).text;
+let mut is_match = lsp_services::string_path_matches(h, (pattern).unwrap(), fragment)?;
+if (is_match && ((matched).is_none() || (lsp_services::string_path_compare(h, key, (matched).unwrap(), package_mapping)? < 0i64))) {
+matched = Some(key);
+results = lsp_services::string_path_unmatched(h, results)?;
+};
+if ((((pattern).unwrap().read(h).star < 0i64) || (matched).is_none()) || (lsp_services::string_path_compare(h, key, (matched).unwrap(), package_mapping)? <= 0i64)) {
+let mut entries = lsp_services::string_path_mapping(h, context, key, mapping.read(h).patterns, fragment, directory, exports, imports, extensions)?;
+results.push(h, alloc(h, lsp_services::StringPathResult { matched: is_match, entries }));
+}
+}
+for mut previous in results.walk(h) {
+for mut entry in previous.read(h).entries.walk(h) {
+lsp_services::lsp_services_ModuleCompletionSet_add(h, result, entry)?;
+}
+}
+Ok((matched).is_some())
+}
+
+pub fn string_path_mapping_name(h: &Heap, mut name: Bytes, mut fragment: Bytes, mut directory_fragment: Bytes, mut kind: i64, mut extension: Bytes) -> Res<List<Id<lsp_services::ModuleCompletion>>> {
+if (!path::starts_with(h, name, fragment)?) {
+return Ok(new_list::<Id<lsp_services::ModuleCompletion>>(h));
+unreachable!()
+};
+let mut normalized: Bytes = path::remove_trailing_separator(h, name)?;
+if (directory_fragment.length(h) > 0i64) {
+normalized = lsp_services::string_path_strip_prefix(h, normalized, directory_fragment)?;
+};
+return Ok(crate::list(h, vec![alloc(h, lsp_services::ModuleCompletion { name: normalized, kind, extension })]));
+unreachable!()
+}
+
+pub fn string_path_mapping(h: &Heap, mut context: Id<lsp_services::CompletionContext>, mut path: Bytes, mut patterns: List<Bytes>, mut fragment: Bytes, mut directory: Bytes, mut exports: bool, mut imports: bool, mut extensions: Id<lsp_services::CompletionExtensionOptions>) -> Res<List<Id<lsp_services::ModuleCompletion>>> {
+let mut fragment_directory = lsp_services::string_path_fragment_directory(h, fragment)?;
+if (fragment_directory.length(h) > 0i64) {
+fragment_directory = path::ensure_trailing_separator(h, fragment_directory)?;
+};
+let mut parsed = lsp_services::string_path_pattern(h, path)?;
+if (!parsed.read(h).valid) {
+return Ok(new_list::<Id<lsp_services::ModuleCompletion>>(h));
+unreachable!()
+};
+if (parsed.read(h).star < 0i64) {
+let mut first: Bytes = h.bytes(b"");
+if (patterns.length(h) > 0i64) {
+first = patterns.item(h, 0i64);
+};
+return Ok(lsp_services::string_path_mapping_name(h, path, fragment, fragment_directory, 1i64, lsp_services::string_path_extension(h, first)?)?);
+unreachable!()
+};
+let mut prefix = path.slice(h, 0i64, parsed.read(h).star);
+let mut suffix = path.slice(h, (parsed.read(h).star + 1i64), path.length(h));
+let mut remaining_fragment = h.bytes(b"");
+let mut remaining_directory = h.bytes(b"");
+if (!path::starts_with(h, fragment, prefix)?) {
+if (!path::starts_with(h, prefix, fragment)?) {
+return Ok(new_list::<Id<lsp_services::ModuleCompletion>>(h));
+unreachable!()
+};
+if path::ends_with(h, path, h.bytes(b"/*"))? {
+return Ok(lsp_services::string_path_mapping_name(h, prefix, fragment, fragment_directory, 0i64, h.bytes(b""))?);
+unreachable!()
+};
+remaining_directory = prefix.slice(h, fragment_directory.length(h), prefix.length(h));
+} else {
+remaining_fragment = fragment.slice(h, prefix.length(h), fragment.length(h));
+if (!path::starts_with(h, fragment_directory, prefix)?) {
+remaining_directory = prefix.slice(h, fragment_directory.length(h), prefix.length(h));
+}
+};
+let mut result: List<Id<lsp_services::ModuleCompletion>> = new_list::<Id<lsp_services::ModuleCompletion>>(h);
+for mut pattern in patterns.walk(h) {
+let mut modules = lsp_services::string_path_pattern_modules(h, context, remaining_fragment, directory, pattern, exports, imports, extensions)?;
+lsp_services::string_path_append_matches(h, result, modules, remaining_directory, suffix)?;
+}
+Ok(result)
+}
+
+pub fn string_path_append_matches(h: &Heap, mut result: List<Id<lsp_services::ModuleCompletion>>, mut modules: List<Id<lsp_services::ModuleCompletion>>, mut directory: Bytes, mut suffix: Bytes) -> Res<()> {
+for mut entry in modules.walk(h) {
+put!(h, entry, name, directory.concat(h, entry.read(h).name));
+if (entry.read(h).kind == 1i64) {
+put!(h, entry, name, entry.read(h).name.concat(h, suffix));
+};
+result.push(h, entry);
+}
+Ok(())
+}

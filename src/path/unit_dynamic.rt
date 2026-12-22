@@ -1,0 +1,415 @@
+// Ported from ns_path/dynamic.baml
+use crate::*;
+
+pub fn index_sequence(h: &Heap, mut text: Bytes, mut value: Bytes, mut start: i64) -> Res<i64> {
+let mut width = value.length(h);
+let mut length = text.length(h);
+if (width == 0i64) {
+return Ok(if (start <= length) {
+start
+} else {
+(-1i64)
+});
+unreachable!()
+};
+let mut limit = (length - width);
+let mut position = start;
+// Retain slice's negative-bound behavior outside the nonnegative caller domain.
+while ((position < 0i64) && (position <= limit)) {
+{
+if same_bytes(h, text.slice(h, position, (position + width)), value) {
+return Ok(position);
+unreachable!()
+};
+position = (position + 1i64);
+};
+
+}
+if (position > limit) {
+return Ok((-1i64));
+unreachable!()
+};
+if (width > 1i64) {
+return Ok(path::index_multibyte_sequence(h, text, value, position, limit)?);
+unreachable!()
+};
+if (position == 0i64) {
+return Ok(match text.index_of(h, value.byte(h, 0i64)) { Some(_value1) => _value1, None => (-1i64) });
+unreachable!()
+};
+// The pinned native byte search has no offset argument. Copy once per
+// search, rather than allocating a slice at each candidate position.
+let mut found = text.slice(h, position, length).index_of(h, value.byte(h, 0i64));
+Ok(if (found).is_none() {
+(-1i64)
+} else {
+(position + (found).unwrap())
+})
+}
+
+pub fn index_multibyte_sequence(h: &Heap, mut text: Bytes, mut value: Bytes, mut position: i64, mut limit: i64) -> Res<i64> {
+let mut first = value.byte(h, 0i64);
+let mut last = (value.length(h) - 1i64);
+let mut final_ = value.byte(h, last);
+{
+let mut i = position;
+while (i <= limit) {
+{
+if ((text.byte(h, i) != first) || (text.byte(h, (i + last)) != final_)) {
+{ i = (i + 1i64); continue; };
+unreachable!()
+};
+let mut j = 1i64;
+while ((j < last) && (text.byte(h, (i + j)) == value.byte(h, j))) {
+{
+j = (j + 1i64);
+};
+
+}
+if (j == last) {
+return Ok(i);
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok((-1i64))
+}
+
+pub fn split_slashes(h: &Heap, mut text: Bytes) -> Res<List<Bytes>> {
+let mut result: List<Bytes> = new_list::<Bytes>(h);
+let mut start = 0i64;
+{
+let mut i = 0i64;
+while (i < text.length(h)) {
+{
+if (text.byte(h, i) == 47i64) {
+result.push(h, text.slice(h, start, i));
+start = (i + 1i64);
+}
+};
+i = (i + 1i64);
+}
+}
+result.push(h, text.slice(h, start, text.length(h)));
+Ok(result)
+}
+
+pub fn join_slashes(h: &Heap, mut parts: List<Bytes>) -> Res<Bytes> {
+let mut result = h.bytes(b"");
+{
+let mut i = 0i64;
+while (i < parts.length(h)) {
+{
+if (i != 0i64) {
+result = result.concat(h, h.bytes(b"/"));
+};
+result = result.concat(h, parts.item(h, i));
+};
+i = (i + 1i64);
+}
+}
+Ok(result)
+}
+
+pub fn is_encoded_dynamic_file_name(h: &Heap, mut path: Bytes) -> Res<bool> {
+
+Ok(path::starts_with(h, path, h.bytes(b"^/~ts-uri~/"))?)
+}
+
+pub fn canonical_dynamic_uri_path(h: &Heap, mut path: Bytes) -> Res<Bytes> {
+if ((path::is_encoded_dynamic_file_name(h, path)? && (path::root_length(h, path)? == path.length(h))) && (!path::has_trailing_separator(h, path)?)) {
+return Ok(path.concat(h, h.bytes(b"/")));
+unreachable!()
+};
+Ok(path)
+}
+
+pub fn dynamic_segment_needs_encoding(h: &Heap, mut segment: Bytes) -> Res<bool> {
+
+Ok((((((((segment.length(h) == 0i64) || same_bytes(h, segment, h.bytes(b"."))) || same_bytes(h, segment, h.bytes(b".."))) || path::starts_with(h, segment, h.bytes(b"~ts-uri-escape~"))?) || path::starts_with(h, segment, h.bytes(b"~ts-uri-spec~"))?) || path::starts_with(h, segment, h.bytes(b"~ts-uri-no-path~"))?) || (path::index_byte(h, segment, 92i64, 0i64)? >= 0i64)))
+}
+
+pub fn dynamic_file_extension(h: &Heap, mut segment: Bytes) -> Res<Bytes> {
+let mut base = segment.slice(h, (path::last_index_byte(h, segment, 92i64)? + 1i64), segment.length(h));
+let mut ext = path::declaration_extension(h, base)?;
+if (ext.length(h) == 0i64) {
+ext = path::any_extension_normalized(h, path::normalize_slashes(h, base)?)?;
+};
+Ok(ext)
+}
+
+pub fn force_encode_dynamic_segment(h: &Heap, mut segment: Bytes, mut preserve_extension: bool) -> Res<Bytes> {
+let mut ext = h.bytes(b"");
+if ((preserve_extension && !same_bytes(h, segment, h.bytes(b"."))) && !same_bytes(h, segment, h.bytes(b".."))) {
+ext = path::dynamic_file_extension(h, segment)?;
+segment = path::remove_extension(h, segment, ext)?;
+};
+Ok(h.bytes(b"~ts-uri-escape~").concat(h, segment.to_hex(h).to_utf8(h)).concat(h, h.bytes(b"~")).concat(h, ext))
+}
+
+// Virtual URI components must survive filesystem-style normalization without
+// changing empty segments, literal dots, backslashes, or escape-looking names.
+pub fn encode_dynamic_uri_path(h: &Heap, mut path: Bytes, mut preserve_final_extension: bool) -> Res<Bytes> {
+let mut parts = path::split_slashes(h, path)?;
+{
+let mut i = 0i64;
+while (i < parts.length(h)) {
+{
+if path::dynamic_segment_needs_encoding(h, parts.item(h, i))? {
+parts.replace(h, i, path::force_encode_dynamic_segment(h, parts.item(h, i), (preserve_final_extension && (i == (parts.length(h) - 1i64))))?);
+}
+};
+i = (i + 1i64);
+}
+}
+let mut encoded = path::join_slashes(h, parts)?;
+if (!path::is_absolute(h, encoded)?) {
+return Ok(encoded);
+unreachable!()
+};
+let mut slash = path::index_byte(h, encoded, 47i64, 0i64)?;
+if (slash < 0i64) {
+return Ok(path::force_encode_dynamic_segment(h, encoded, preserve_final_extension)?);
+unreachable!()
+};
+Ok(path::force_encode_dynamic_segment(h, encoded.slice(h, 0i64, slash), false)?.concat(h, encoded.slice(h, slash, encoded.length(h))))
+}
+
+pub fn encode_dynamic_uri_path_with_suffix(h: &Heap, mut path: Bytes, mut suffix: Bytes) -> Res<Bytes> {
+if (suffix.length(h) == 0i64) {
+return Ok(path::encode_dynamic_uri_path(h, path, true)?);
+unreachable!()
+};
+let mut slash = path::last_index_byte(h, path, 47i64)?;
+let mut before = h.bytes(b"");
+if (slash >= 0i64) {
+before = path::encode_dynamic_uri_path(h, path.slice(h, 0i64, slash), false)?.concat(h, h.bytes(b"/"));
+};
+let mut segment = path.slice(h, (slash + 1i64), path.length(h));
+let mut ext = path::dynamic_file_extension(h, segment)?;
+let mut payload = path::remove_extension(h, segment, ext)?.concat(h, h.bytes(b"\x00")).concat(h, suffix);
+Ok(before.concat(h, h.bytes(b"~ts-uri-escape~")).concat(h, payload.to_hex(h).to_utf8(h)).concat(h, h.bytes(b"~")).concat(h, ext))
+}
+
+pub fn decode_dynamic_hex(h: &Heap, mut encoded: Bytes) -> Res<Option<Bytes>> {
+// from_hex rejects malformed input. Decoding URI payloads also requires UTF-8.
+let mut decoded = {
+let _scope2 = (|| -> Res<Jump<Option<Bytes>, Option<Bytes>>> {
+Ok(Jump::Next(Some({
+from_hex(h, crate::display(h, encoded))?
+})))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => None,
+}
+};
+if (decoded).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut i = 0i64;
+while (i < (decoded).unwrap().length(h)) {
+{
+let mut rune = text::decode_rune(h, (decoded).unwrap(), i, (decoded).unwrap().length(h))?;
+if ((rune.read(h).width == 1i64) && ((decoded).unwrap().byte(h, i) >= 128i64)) {
+return Ok(None);
+unreachable!()
+};
+i = (i + rune.read(h).width);
+};
+
+}
+Ok(Some((decoded).unwrap()))
+}
+
+pub fn try_decode_dynamic_segment(h: &Heap, mut segment: Bytes) -> Res<Option<Bytes>> {
+let mut prefix = h.bytes(b"~ts-uri-escape~");
+if (!path::starts_with(h, segment, prefix)?) {
+if path::dynamic_segment_needs_encoding(h, segment)? {
+return Ok(None);
+unreachable!()
+};
+return Ok(Some(segment));
+unreachable!()
+};
+let mut end = path::index_byte(h, segment, 126i64, prefix.length(h))?;
+if (end < 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut decoded = path::decode_dynamic_hex(h, segment.slice(h, prefix.length(h), end))?;
+if (decoded).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut extension = segment.slice(h, (end + 1i64), segment.length(h));
+let mut nul = path::index_byte(h, (decoded).unwrap(), 0i64, 0i64)?;
+if (nul >= 0i64) {
+return Ok(Some((decoded).unwrap().slice(h, 0i64, nul).concat(h, extension).concat(h, (decoded).unwrap().slice(h, (nul + 1i64), (decoded).unwrap().length(h)))));
+unreachable!()
+};
+Ok(Some((decoded).unwrap().concat(h, extension)))
+}
+
+pub fn decode_dynamic_segment(h: &Heap, mut segment: Bytes) -> Res<Bytes> {
+let mut decoded = path::try_decode_dynamic_segment(h, segment)?;
+Ok(if (decoded).is_some() {
+(decoded).unwrap()
+} else {
+segment
+})
+}
+
+pub fn decode_dynamic_uri_path(h: &Heap, mut path: Bytes) -> Res<Bytes> {
+let mut parts = path::split_slashes(h, path)?;
+{
+let mut i = 0i64;
+while (i < parts.length(h)) {
+{
+parts.replace(h, i, path::decode_dynamic_segment(h, parts.item(h, i))?);
+};
+i = (i + 1i64);
+}
+}
+Ok(path::join_slashes(h, parts)?)
+}
+
+pub fn try_decode_dynamic_uri_path(h: &Heap, mut path: Bytes) -> Res<Option<Bytes>> {
+let mut parts = path::split_slashes(h, path)?;
+{
+let mut i = 0i64;
+while (i < parts.length(h)) {
+{
+let mut decoded = path::try_decode_dynamic_segment(h, parts.item(h, i))?;
+if (decoded).is_none() {
+return Ok(None);
+unreachable!()
+};
+parts.replace(h, i, (decoded).unwrap());
+};
+i = (i + 1i64);
+}
+}
+Ok(Some(path::join_slashes(h, parts)?))
+}
+
+pub fn decode_dynamic_uri_path_for_disk(h: &Heap, mut path: Bytes) -> Res<Option<Bytes>> {
+let mut decoded = path::decode_dynamic_uri_path(h, path)?;
+if path::is_absolute(h, decoded)? {
+return Ok(None);
+unreachable!()
+};
+let mut parts = path::split_slashes(h, decoded)?;
+{
+let mut i = 0i64;
+while (i < parts.length(h)) {
+{
+let mut part = parts.item(h, i);
+if ((part.length(h) == 0i64) && (i != (parts.length(h) - 1i64))) {
+return Ok(None);
+unreachable!()
+};
+if ((same_bytes(h, part, h.bytes(b".")) || same_bytes(h, part, h.bytes(b".."))) || (path::index_byte(h, part, 92i64, 0i64)? >= 0i64)) {
+return Ok(None);
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(Some(decoded))
+}
+
+pub fn encode_dynamic_no_path(h: &Heap, mut suffix: Bytes) -> Res<Bytes> {
+
+Ok(h.bytes(b"~ts-uri-no-path~").concat(h, suffix.to_hex(h).to_utf8(h)).concat(h, h.bytes(b"~")))
+}
+
+pub fn decode_dynamic_no_path(h: &Heap, mut path: Bytes) -> Res<Option<Bytes>> {
+let mut prefix = h.bytes(b"~ts-uri-no-path~");
+if (!path::starts_with(h, path, prefix)?) {
+return Ok(None);
+unreachable!()
+};
+let mut end = path::index_byte(h, path, 126i64, prefix.length(h))?;
+if ((end < 0i64) || (end != (path.length(h) - 1i64))) {
+return Ok(None);
+unreachable!()
+};
+Ok(path::decode_dynamic_hex(h, path.slice(h, prefix.length(h), end))?)
+}
+
+pub fn encode_dynamic_specifier_segment(h: &Heap, mut segment: Bytes, mut preserve_extension: bool) -> Res<Bytes> {
+let mut prefix = h.bytes(b"~ts-uri-spec~");
+if path::starts_with(h, segment, prefix)? {
+let mut physical = h.bytes(b"~ts-uri-escape~").concat(h, segment.slice(h, prefix.length(h), segment.length(h)));
+if !same_bytes(h, path::decode_dynamic_segment(h, physical)?, physical) {
+return Ok(physical);
+unreachable!()
+}
+};
+if path::starts_with(h, segment, h.bytes(b"~ts-uri-escape~"))? {
+return Ok(path::force_encode_dynamic_segment(h, segment, preserve_extension)?);
+unreachable!()
+};
+Ok(segment)
+}
+
+pub fn encode_dynamic_module_specifier(h: &Heap, mut specifier: Bytes, mut preserve_final_extension: bool) -> Res<Bytes> {
+let mut result: List<i64> = new_list::<i64>(h);
+let mut start = 0i64;
+{
+let mut i = 0i64;
+while (i < specifier.length(h)) {
+{
+if path::separator(h, specifier.byte(h, i))? {
+bytes::append(h, result, path::encode_dynamic_specifier_segment(h, specifier.slice(h, start, i), false)?)?;
+result.push(h, specifier.byte(h, i));
+start = (i + 1i64);
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(bytes::pack(h, result)?.concat(h, path::encode_dynamic_specifier_segment(h, specifier.slice(h, start, specifier.length(h)), preserve_final_extension)?))
+}
+
+pub fn dynamic_uri_path_to_module_specifier(h: &Heap, mut path: Bytes) -> Res<Bytes> {
+let mut parts = path::split_slashes(h, path)?;
+let mut prefix = h.bytes(b"~ts-uri-escape~");
+{
+let mut i = 0i64;
+while (i < parts.length(h)) {
+{
+let mut part = parts.item(h, i);
+if (path::starts_with(h, part, prefix)? && !same_bytes(h, path::decode_dynamic_segment(h, part)?, part)) {
+parts.replace(h, i, h.bytes(b"~ts-uri-spec~").concat(h, part.slice(h, prefix.length(h), part.length(h))));
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(path::join_slashes(h, parts)?)
+}
+
+pub fn encode_dynamic_logical_module_specifier(h: &Heap, mut specifier: Bytes) -> Res<Bytes> {
+if (specifier.length(h) == 0i64) {
+return Ok(specifier);
+unreachable!()
+};
+let mut trailing = path::has_trailing_separator(h, specifier)?;
+if trailing {
+specifier = path::remove_trailing_separator(h, specifier)?;
+};
+let mut encoded = path::dynamic_uri_path_to_module_specifier(h, path::encode_dynamic_uri_path(h, specifier, true)?)?;
+if trailing {
+encoded = encoded.concat(h, h.bytes(b"/"));
+};
+Ok(encoded)
+}

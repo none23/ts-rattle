@@ -1,0 +1,159 @@
+// Ported from ns_checker/checker_flow_equality_binary.baml
+use crate::*;
+
+// Equality arm of native narrowTypeByBinaryExpression, flow.go475–518.
+pub fn checker_flow_equality_binary(h: &Heap, mut checker: Id<checker::Checker>, mut context: Id<checker::CheckerFlowCondition>, mut type_: Id<checker::Type>, mut expression: Id<ast::Node>, mut assume_true: bool) -> Res<Id<checker::Type>> {
+let mut data = expression.read(h).data;
+let mut binary = match data {
+_case1 if is::<Id<ast::BinaryExpression>>(_case1) => unpack::<Id<ast::BinaryExpression>>(data),
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Equality expression has no binary payload"))),
+};
+let mut operator = binary.read(h).operator_token.read(h).kind;
+let mut left = checker::checker_flow_condition_reference_candidate(h, binary.read(h).left)?;
+let mut right = checker::checker_flow_condition_reference_candidate(h, binary.read(h).right)?;
+if checker::is_typeof_flow_comparison(h, left, right)? {
+return Ok(checker::narrow_flow_typeof_comparison(h, checker, context.read(h).reference, type_, left, right, operator, assume_true, Some(context.read(h).declared_type))?);
+unreachable!()
+};
+if checker::flow_matching_reference(h, checker, context.read(h).reference, left)? {
+return Ok(checker::checker_flow_narrow_type_by_equality(h, checker, type_, operator, right, assume_true)?);
+unreachable!()
+};
+if checker::flow_matching_reference(h, checker, context.read(h).reference, right)? {
+return Ok(checker::checker_flow_narrow_type_by_equality(h, checker, type_, operator, left, assume_true)?);
+unreachable!()
+};
+let mut current = type_;
+let mut compared_value = checker::checker_flow_equality_optional_value(h, checker, context.read(h).reference, left, right)?;
+if (compared_value).is_some() {
+current = checker::checker_flow_equality_optional(h, checker, current, operator, (compared_value).unwrap(), assume_true)?;
+};
+let mut left_access = checker::checker_flow_condition_discriminant_access(h, checker, context, left, current)?;
+if (left_access).is_some() {
+return Ok(checker::checker_flow_narrow_type_by_discriminant_equality(h, checker, current, (left_access).unwrap(), operator, right, assume_true)?);
+unreachable!()
+};
+let mut right_access = checker::checker_flow_condition_discriminant_access(h, checker, context, right, current)?;
+if (right_access).is_some() {
+return Ok(checker::checker_flow_narrow_type_by_discriminant_equality(h, checker, current, (right_access).unwrap(), operator, left, assume_true)?);
+unreachable!()
+};
+if checker::checker_flow_equality_constructor_reference(h, checker, context.read(h).reference, left)? {
+return Ok(checker::checker_flow_equality_constructor(h, checker, current, operator, right, assume_true)?);
+unreachable!()
+};
+if checker::checker_flow_equality_constructor_reference(h, checker, context.read(h).reference, right)? {
+return Ok(checker::checker_flow_equality_constructor(h, checker, current, operator, left, assume_true)?);
+unreachable!()
+};
+let mut unequal = ((operator == ast::Kind::ExclamationEqualsEqualsToken) || (operator == ast::Kind::ExclamationEqualsToken));
+let mut equal = (assume_true != unequal);
+Ok(match right {
+_case2 if (true) && (binder::boolean_literal(h, right)? && (!ast::is_access_expression(h, left)?)) => checker::narrow_flow_condition(h, checker, context.read(h).reference, current, left, (equal == (right.read(h).kind == ast::Kind::TrueKeyword)), Some(context.read(h).declared_type))?,
+_case2 if (true) && (binder::boolean_literal(h, left)? && (!ast::is_access_expression(h, right)?)) => checker::narrow_flow_condition(h, checker, context.read(h).reference, current, right, (equal == (left.read(h).kind == ast::Kind::TrueKeyword)), Some(context.read(h).declared_type))?,
+_case2 => current,
+})
+}
+
+pub fn checker_flow_equality_optional_value(h: &Heap, mut checker: Id<checker::Checker>, mut reference: Id<ast::Node>, mut left: Id<ast::Node>, mut right: Id<ast::Node>) -> Res<Option<Id<ast::Node>>> {
+if (!checker.read(h).strict_null_checks) {
+return Ok(None);
+unreachable!()
+};
+if checker::flow_optional_chain_contains_reference(h, checker, left, reference)? {
+return Ok(Some(right));
+unreachable!()
+};
+if checker::flow_optional_chain_contains_reference(h, checker, right, reference)? {
+return Ok(Some(left));
+unreachable!()
+};
+Ok(None)
+}
+
+// Native optional-chain containment, flow.go1032–1058.
+pub fn checker_flow_equality_optional(h: &Heap, mut checker: Id<checker::Checker>, mut type_: Id<checker::Type>, mut operator: ast::Kind, mut value: Id<ast::Node>, mut assume_true: bool) -> Res<Id<checker::Type>> {
+let mut equals = ((operator == ast::Kind::EqualsEqualsToken) || (operator == ast::Kind::EqualsEqualsEqualsToken));
+let mut loose = ((operator == ast::Kind::EqualsEqualsToken) || (operator == ast::Kind::ExclamationEqualsToken));
+let mut flags = checker::type_bit(h, if loose {
+checker::TypeFlag::Nullable
+} else {
+checker::TypeFlag::Undefined
+})?;
+let mut value_type = checker::type_of_expression(h, checker, value)?;
+let mut excludes_undefined = if (equals == assume_true) {
+(!checker::some_type(h, value_type, pack(alloc(h, checker::CheckerFlowEqualityKind { flags: (checker::type_bit(h, checker::TypeFlag::AnyOrUnknown)? | flags) })))?)
+} else {
+checker::every_type(h, value_type, pack(alloc(h, checker::CheckerFlowEqualityKind { flags })))?
+};
+if (!excludes_undefined) {
+return Ok(type_);
+unreachable!()
+};
+Ok(checker::adjusted_flow_type_with_facts(h, checker, type_, checker::TypeFact::NEUndefinedOrNull)?)
+}
+
+// Native constructor comparison helpers, flow.go749–798.
+pub fn checker_flow_equality_constructor_reference(h: &Heap, mut checker: Id<checker::Checker>, mut reference: Id<ast::Node>, mut expression: Id<ast::Node>) -> Res<bool> {
+let mut name: Option<Id<ast::Node>> = None;
+if (expression.read(h).kind == ast::Kind::PropertyAccessExpression) {
+name = ast::node_name(h, expression)?;
+} else { if (expression.read(h).kind == ast::Kind::ElementAccessExpression) {
+let mut argument = ast::node_element_argument(h, expression)?;
+if ((argument).is_some() && ast::is_string_literal_like(h, Some((argument).unwrap()))?) {
+name = Some((argument).unwrap());
+}
+} };
+if ((name).is_none() || !same_bytes(h, ast::ast_Node_text(h, (name).unwrap())?, h.bytes(b"constructor"))) {
+return Ok(false);
+unreachable!()
+};
+Ok(checker::flow_matching_reference(h, checker, reference, match ast::node_expression(h, expression)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Constructor comparison has no receiver"))) })?)
+}
+
+pub fn checker_flow_equality_constructor(h: &Heap, mut checker: Id<checker::Checker>, mut type_: Id<checker::Type>, mut operator: ast::Kind, mut identifier: Id<ast::Node>, mut assume_true: bool) -> Res<Id<checker::Type>> {
+let mut matches = match operator {
+_case1 if (_case1 == ast::Kind::EqualsEqualsToken) || (_case1 == ast::Kind::EqualsEqualsEqualsToken) => assume_true,
+_case1 if (_case1 == ast::Kind::ExclamationEqualsToken) || (_case1 == ast::Kind::ExclamationEqualsEqualsToken) => (!assume_true),
+_case1 => false,
+};
+if (!matches) {
+return Ok(type_);
+unreachable!()
+};
+let mut identifier_type = checker::type_of_expression(h, checker, identifier)?;
+let mut callable = (((identifier_type.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64) && (match checker::checker_get_signatures_of_type(h, checker, identifier_type, checker::SignatureKind::Call)? { Some(_value2) => _value2, None => new_list::<Id<checker::Signature>>(h) }.length(h) != 0i64));
+if ((!callable) && (!checker::checker_structured_is_constructor_type(h, checker, identifier_type)?)) {
+return Ok(type_);
+unreachable!()
+};
+let mut prototype = checker::checker_get_property_of_type(h, checker, identifier_type, h.bytes(b"prototype"))?;
+if (prototype).is_none() {
+return Ok(type_);
+unreachable!()
+};
+let mut candidate = checker::get_type_of_symbol(h, checker, (prototype).unwrap())?;
+let mut global = match checker.read(h).global { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Checker globals are not initialized"))) };
+if ((checker::is_type_any(h, Some(candidate))? || checker::same_type(h, Some(candidate), Some(global.read(h).object_type))?) || checker::same_type(h, Some(candidate), Some(global.read(h).function_type))?) {
+return Ok(type_);
+unreachable!()
+};
+if checker::is_type_any(h, Some(type_))? {
+return Ok(candidate);
+unreachable!()
+};
+Ok(checker::checker_UnionTypeCache_filter_type(h, checker.read(h).unions.read(h).cache, type_, pack(alloc(h, checker::CheckerFlowEqualityConstructed { checker, candidate })))?)
+}
+
+#[derive(Clone, Copy)]
+pub struct CheckerFlowEqualityConstructed {
+pub checker: Id<checker::Checker>,
+pub candidate: Id<checker::Type>,
+}
+pub fn checker_CheckerFlowEqualityConstructed_checker_TypeTest_test_type(h: &Heap, mut self_: Id<checker::CheckerFlowEqualityConstructed>, mut source: Id<checker::Type>) -> Res<bool> {
+if ((((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64) && checker::checker_Type_is_class(h, source)?) || (((self_.read(h).candidate.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64) && checker::checker_Type_is_class(h, self_.read(h).candidate)?)) {
+return Ok(ast::same_symbol(h, source.read(h).symbol, self_.read(h).candidate.read(h).symbol)?);
+unreachable!()
+};
+Ok(checker::checker_type_related_to(h, self_.read(h).checker, source, self_.read(h).candidate, checker::TypeRelationKind::Subtype)?)
+}

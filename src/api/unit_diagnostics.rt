@@ -1,0 +1,173 @@
+// Ported from ns_api/diagnostics.baml
+use crate::*;
+
+pub fn diagnostic_position(h: &Heap, mut position: Id<text::LineAndCharacter>) -> Res<Id<options::OptionObject>> {
+let mut result = api::record(h)?;
+options::options_OptionObject_set(h, result, h.bytes(b"line"), api::number(h, position.read(h).line)?)?;
+options::options_OptionObject_set(h, result, h.bytes(b"character"), api::number(h, position.read(h).character)?)?;
+Ok(result)
+}
+
+pub fn diagnostic_source_lines(h: &Heap, mut text: Bytes, mut lines: List<i64>, mut first: i64, mut last: i64) -> Res<List<Option<Variant>>> {
+let mut rows: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+{
+let mut line = first;
+while (line <= last) {
+{
+// Long ranges include only the first and last two lines.
+if (((last - first) >= 4i64) && (line == (first + 2i64))) {
+line = (last - 1i64);
+};
+let mut limit = if ((line + 1i64) < lines.length(h)) {
+lines.item(h, (line + 1i64))
+} else {
+text.length(h)
+};
+let mut row = api::record(h)?;
+options::options_OptionObject_set(h, row, h.bytes(b"line"), api::number(h, line)?)?;
+options::options_OptionObject_set(h, row, h.bytes(b"text"), Some(pack(text.slice(h, lines.item(h, line), limit))))?;
+rows.push(h, Some(pack(row)));
+};
+line = (line + 1i64);
+}
+}
+Ok(rows)
+}
+
+pub fn diagnostic_response(h: &Heap, mut diagnostic: Id<diagnostics::Diagnostic>) -> Res<Id<options::OptionObject>> {
+let mut result = api::record(h)?;
+let mut file = diagnostic.read(h).file;
+let mut pos = diagnostic.read(h).location.read(h).start;
+let mut end = diagnostic.read(h).location.read(h).end;
+if (file).is_some() {
+pos = ((pos).min((file).unwrap().read(h).text.length(h))).max(0i64);
+end = ((end).min((file).unwrap().read(h).text.length(h))).max(pos);
+options::options_OptionObject_set(h, result, h.bytes(b"fileName"), Some(pack((file).unwrap().read(h).file_name)))?;
+let mut lines = text::compute_ecma_line_starts(h, (file).unwrap().read(h).text)?;
+let mut start = text::line_and_utf16_character(h, (file).unwrap().read(h).text, lines, pos)?;
+let mut finish = text::line_and_utf16_character(h, (file).unwrap().read(h).text, lines, end)?;
+options::options_OptionObject_set(h, result, h.bytes(b"startPosition"), Some(pack(api::diagnostic_position(h, start)?)))?;
+options::options_OptionObject_set(h, result, h.bytes(b"endPosition"), Some(pack(api::diagnostic_position(h, finish)?)))?;
+let mut source_lines = api::diagnostic_source_lines(h, (file).unwrap().read(h).text, lines, start.read(h).line, finish.read(h).line)?;
+if (source_lines.length(h) != 0i64) {
+options::options_OptionObject_set(h, result, h.bytes(b"sourceLines"), Some(pack(api::array(h, source_lines)?)))?;
+};
+pos = text::utf16_len(h, (file).unwrap().read(h).text, 0i64, pos)?;
+end = text::utf16_len(h, (file).unwrap().read(h).text, 0i64, end)?;
+};
+options::options_OptionObject_set(h, result, h.bytes(b"pos"), api::number(h, pos)?)?;
+options::options_OptionObject_set(h, result, h.bytes(b"end"), api::number(h, end)?)?;
+options::options_OptionObject_set(h, result, h.bytes(b"code"), api::number(h, diagnostic.read(h).code)?)?;
+options::options_OptionObject_set(h, result, h.bytes(b"category"), api::number(h, diagnostic.read(h).category)?)?;
+options::options_OptionObject_set(h, result, h.bytes(b"text"), Some(pack(diagnostics::diagnostics_Diagnostic_localize(h, diagnostic, diagnostics::message_catalog(h)?)?)))?;
+if (diagnostic.read(h).source.length(h) != 0i64) {
+options::options_OptionObject_set(h, result, h.bytes(b"source"), Some(pack(diagnostic.read(h).source)))?;
+};
+if diagnostic.read(h).reports_unnecessary {
+options::options_OptionObject_set(h, result, h.bytes(b"reportsUnnecessary"), Some(pack(true)))?;
+};
+if diagnostic.read(h).reports_deprecated {
+options::options_OptionObject_set(h, result, h.bytes(b"reportsDeprecated"), Some(pack(true)))?;
+};
+if (match diagnostic.read(h).chain { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) }.length(h) != 0i64) {
+options::options_OptionObject_set(h, result, h.bytes(b"messageChain"), api::diagnostic_responses(h, diagnostic.read(h).chain)?)?;
+};
+if (match diagnostic.read(h).related { Some(_value2) => _value2, None => new_list::<Id<diagnostics::Diagnostic>>(h) }.length(h) != 0i64) {
+options::options_OptionObject_set(h, result, h.bytes(b"relatedInformation"), api::diagnostic_responses(h, diagnostic.read(h).related)?)?;
+};
+Ok(result)
+}
+
+pub fn diagnostic_responses(h: &Heap, mut diagnostics: Option<List<Id<diagnostics::Diagnostic>>>) -> Res<Option<Variant>> {
+let mut values: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+for mut diagnostic in match diagnostics { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) }.walk(h) {
+values.push(h, Some(pack(api::diagnostic_response(h, diagnostic)?)));
+}
+Ok(Some(pack(api::array(h, values)?)))
+}
+
+pub fn global_diagnostics_response(h: &Heap, mut state: Id<compiler::ProgramFileState>) -> Res<Option<Variant>> {
+let mut project_diagnostics = match compiler::compiler_ProgramFileState_get_config_file_parsing_diagnostics(h, state)? { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) }.concat(h, match compiler::compiler_ProgramFileState_program_diagnostics(h, state)? { Some(_value2) => _value2, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+let mut pool = state.read(h).project_checker_pool;
+if (pool).is_some() {
+project_diagnostics = project_diagnostics.concat(h, match project_checker_pool::get_global_diagnostics(h, (pool).unwrap())? { Some(_value3) => _value3, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+};
+let mut globals: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut diagnostic in project_diagnostics.walk(h) {
+if (diagnostic.read(h).file).is_none() {
+globals.push(h, diagnostic);
+}
+}
+return Ok(api::diagnostic_responses(h, diagnostics::sort_and_deduplicate(h, Some(globals))?)?);
+unreachable!()
+}
+
+pub fn diagnostic_files(h: &Heap, mut program: Id<api::Program>, mut names: Option<Variant>) -> Res<List<Option<Id<ast::SourceFile>>>> {
+let mut files: List<Option<Id<ast::SourceFile>>> = new_list::<Option<Id<ast::SourceFile>>>(h);
+if (names).is_none() {
+files.push(h, None);
+return Ok(files);
+unreachable!()
+};
+for mut name in api::items(h, Some((names).unwrap()))?.walk(h) {
+let mut file = api::program_file(h, program, api::document(h, name, program.read(h).config.read(h).base_directory)?)?;
+if (file).is_none() {
+api::client_error(h, h.text("source file not found: ").plus(h, crate::display(h, api::location_document_display(h, name)?)))?;
+};
+files.push(h, file);
+}
+Ok(files)
+}
+
+pub fn diagnostics(h: &Heap, mut owner: Id<api::Session>, mut program: Id<api::Program>, mut method: Text, mut input: Id<options::OptionObject>) -> Res<Option<Variant>> {
+let mut request_slot = api::api_checker_slot(h, owner)?;
+Ok({
+let _scope4 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+api::api_checker_hold(h, request_slot, program)?;
+let mut checker_request = compiler::program_checker_request_for_role(h, None, project_checker_pool::Lifetime::Diagnostics)?;
+let mut state = program.read(h).state;
+let mut characters = owner.read(h).context.read(h).characters;
+if (method == h.text("getConfigFileParsingDiagnostics")) {
+return Ok(Jump::Return(api::diagnostic_responses(h, compiler::compiler_ProgramFileState_get_config_file_parsing_diagnostics(h, state)?)?));
+unreachable!()
+};
+if (method == h.text("getProgramDiagnostics")) {
+compiler::verify_compiler_options(h, state, characters)?;
+return Ok(Jump::Return(api::diagnostic_responses(h, compiler::compiler_ProgramFileState_program_diagnostics(h, state)?)?));
+unreachable!()
+};
+if (method == h.text("getGlobalDiagnostics")) {
+// Native's API queries the project's accumulated globals after checking
+// every file. Program.GetGlobalDiagnostics is only for internal pools.
+compiler::program_semantic_diagnostics_query(h, state, None, characters, None, Some(checker_request))?;
+compiler::verify_compiler_options(h, state, characters)?;
+return Ok(Jump::Return(api::global_diagnostics_response(h, state)?));
+unreachable!()
+};
+let mut files = api::diagnostic_files(h, program, options::options_OptionObject_value(h, input, h.bytes(b"files"))?)?;
+let mut result: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut file in files.walk(h) {
+if (method == h.text("getSyntacticDiagnostics")) {
+result = result.concat(h, match compiler::compiler_ProgramFileState_get_syntactic_diagnostics(h, state, file)? { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+} else { if (method == h.text("getBindDiagnostics")) {
+result = result.concat(h, match compiler::compiler_ProgramFileState_get_bind_diagnostics(h, state, file, characters)? { Some(_value2) => _value2, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+} else { if (method == h.text("getSemanticDiagnostics")) {
+result = result.concat(h, match compiler::program_semantic_diagnostics_query(h, state, file, characters, None, Some(checker_request))? { Some(_value3) => _value3, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+} else {
+api::unsupported(h, method)?;
+} } }
+}
+Ok(Jump::Next(api::diagnostic_responses(h, Some(result))?))
+})();
+{
+api::api_APICheckerSlot_release(h, request_slot)?;
+};
+match _scope4 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}

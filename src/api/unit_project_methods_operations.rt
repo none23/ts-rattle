@@ -1,0 +1,244 @@
+// Ported from ns_api/project_methods_operations.baml
+use crate::*;
+
+// Canonical synthetic staging is extracted from ns_api_cache/lifecycle.baml by
+// the integration patch. The builder delegates that service in Native order.
+pub fn project_stage_programs(h: &Heap, mut builder: Id<project_manager::Builder>, mut input: Id<options::OptionObject>, mut filesystem: Id<api_requestfs::Update>, mut updating: bool, mut api_owner: Option<Id<api::Session>>) -> Res<Id<api_cache::SnapshotPrograms>> {
+let mut previous: List<Id<api::Program>> = new_list::<Id<api::Program>>(h);
+for mut project in project_manager::sorted_projects(h, builder.read(h).collection.read(h).synthetic)?.walk(h) {
+let mut program = project.read(h).program;
+if (program).is_some() {
+previous.push(h, (program).unwrap());
+}
+}
+let mut staged = api_cache::stage_programs(h, match api_owner { Some(_value1) => _value1, None => builder.read(h).owner }, input, filesystem, if updating {
+Some(previous)
+} else {
+None
+}, filesystem.read(h).replace, builder.read(h).acquisitions, Some(builder.read(h).source), builder.read(h).logs, true)?;
+let mut retained: Map<Text, Id<project_manager::Project>> = new_map::<Text, Id<project_manager::Project>>(h);
+for mut program in staged.read(h).programs.walk(h) {
+let mut previous = builder.read(h).collection.read(h).synthetic.lookup(h, program.read(h).id);
+let mut kind = match staged.read(h).update_kinds.lookup(h, program.read(h).id) { Some(_value2) => _value2, None => if (previous).is_none() {
+0i64
+} else {
+(previous).unwrap().read(h).update_kind
+} };
+let mut project = api::synthetic_project(h, program, if ((kind == 0i64) && (previous).is_some()) {
+(previous).unwrap().read(h).last_update
+} else {
+builder.read(h).generation
+})?;
+put!(h, project, update_kind, kind);
+retained.insert(h, program.read(h).id, project);
+project_manager::program_clone_record(h, builder, program.read(h).id, kind)?;
+}
+put!(h, builder.read(h).collection, synthetic, retained);
+Ok(staged)
+}
+
+pub fn append_document_unique(h: &Heap, mut target: List<Bytes>, mut name: Bytes, mut cases: Id<path::CaseSensitivity>) -> Res<()> {
+let mut key = path::path_key(h, name, cases)?;
+for mut previous in target.walk(h) {
+if same_bytes(h, path::path_key(h, previous, cases)?, key) {
+return Ok(());
+unreachable!()
+}
+}
+target.push(h, name);
+Ok(())
+}
+
+pub fn project_api_changes(h: &Heap, mut owner: Id<api::Session>, mut input: Id<options::OptionObject>) -> Res<Id<project_manager::APIChanges>> {
+let mut current = vfs::vfs_ResolutionHost_current_directory(h, owner.read(h).context.read(h).host)?;
+let mut cases = vfs::vfs_ResolutionHost_case_sensitivity(h, owner.read(h).context.read(h).host)?;
+let mut result = project_manager::no_api_changes(h)?;
+for mut raw in api::items(h, options::options_OptionObject_value(h, input, h.bytes(b"openProjects"))?)?.walk(h) {
+let mut name = api::document(h, raw, current)?;
+let mut id = crate::display(h, path::path_key(h, name, cases)?);
+if ((id == h.text("/dev/null/inferred")) || api::is_synthetic_project_id(h, id.to_utf8(h))?) {
+api::client_error(h, h.text("invalid configured project ID: ").plus(h, crate::display(h, name)))?;
+};
+api::append_document_unique(h, result.read(h).open_projects, name, cases)?;
+if (!result.read(h).ensure_projects.includes(h, id)) {
+result.read(h).ensure_projects.push(h, id);
+}
+}
+for mut raw in api::items(h, options::options_OptionObject_value(h, input, h.bytes(b"closeProjects"))?)?.walk(h) {
+api::append_document_unique(h, result.read(h).close_projects, api::document(h, raw, current)?, cases)?;
+}
+for mut raw in api::items(h, options::options_OptionObject_value(h, input, h.bytes(b"openFiles"))?)?.walk(h) {
+let mut name = api::document(h, raw, current)?;
+api::append_document_unique(h, result.read(h).open_files, name, cases)?;
+api::append_document_unique(h, result.read(h).ensure_files, name, cases)?;
+}
+for mut raw in api::items(h, options::options_OptionObject_value(h, input, h.bytes(b"closeFiles"))?)?.walk(h) {
+api::append_document_unique(h, result.read(h).close_files, api::document(h, raw, current)?, cases)?;
+}
+let mut ensure = options::options_OptionObject_value(h, input, h.bytes(b"ensurePrograms"))?;
+put!(h, result, ensure_all, same_value(h, ensure, Some(pack(true))));
+if ((ensure).is_none() || result.read(h).ensure_all) {
+return Ok(result);
+unreachable!()
+};
+for mut raw in api::items(h, Some((ensure).unwrap()))?.walk(h) {
+let mut id = crate::display(h, api::text(h, raw)?);
+if ((!api::is_synthetic_project_id(h, id.to_utf8(h))?) && (!result.read(h).ensure_projects.includes(h, id))) {
+result.read(h).ensure_projects.push(h, id);
+}
+}
+Ok(result)
+}
+
+pub fn project_file_changes(h: &Heap, mut changes: Id<api_requestfs::ChangeSummary>, mut invalidate: bool) -> Res<Id<project_documents::ChangeSummary>> {
+let mut result = project_documents::change_summary(h)?;
+put!(h, result, invalidate_all, invalidate);
+put!(h, result, includes_watch_change_outside_node_modules, changes.read(h).includes_watch_change_outside_node_modules);
+for mut name in changes.read(h).changed.walk(h) {
+let mut uri = document_uri::file_name_to_uri(h, name)?;
+result.read(h).changed.insert(h, uri.to_hex(h), uri);
+}
+for mut name in changes.read(h).created.walk(h) {
+let mut uri = document_uri::file_name_to_uri(h, name)?;
+result.read(h).created.insert(h, uri.to_hex(h), uri);
+}
+for mut name in changes.read(h).deleted.walk(h) {
+let mut uri = document_uri::file_name_to_uri(h, name)?;
+result.read(h).deleted.insert(h, uri.to_hex(h), uri);
+}
+for mut name in changes.read(h).closed.walk(h) {
+let mut uri = document_uri::file_name_to_uri(h, name)?;
+result.read(h).closed.insert(h, uri.to_hex(h), uri);
+}
+Ok(result)
+}
+
+#[derive(Clone, Copy)]
+pub struct ProjectFileView {
+pub filesystem: Id<api_requestfs::FileSystem>,
+pub overlays: Map<Text, Id<project_documents::FileHandle>>,
+}
+// Native project.layerOverlayFileSystem. The API retains its raw request view;
+// every derived snapshot rebinds it over that snapshot's immutable overlays.
+pub fn project_file_view(h: &Heap, mut filesystem: Id<api_requestfs::FileSystem>, mut overlays: Map<Text, Id<project_documents::FileHandle>>) -> Res<Id<api::ProjectFileView>> {
+let mut request = filesystem.read(h).request;
+let mut base = if (request).is_none() {
+filesystem
+} else {
+(request).unwrap().read(h).base
+};
+let mut overlay = project_documents::overlay_filesystem(h, base, overlays, 16i64, None)?;
+let mut view = project_documents::filesystem_view(h, overlay)?;
+if (request).is_none() {
+return Ok(alloc(h, api::ProjectFileView { filesystem: view, overlays }));
+unreachable!()
+};
+let mut layered = api_requestfs::api_requestfs_RequestFS_with_base(h, (request).unwrap(), view)?;
+let mut visible: Map<Text, Id<project_documents::FileHandle>> = new_map::<Text, Id<project_documents::FileHandle>>(h);
+for mut handle in match api_requestfs::api_requestfs_RequestFS_overlay_entries(h, layered)? { Some(_value1) => _value1, None => new_list::<Variant>(h) }.walk(h) {
+let mut key = path::path_key(h, api_requestfs::api_requestfs_Overlay_file_name(h, handle)?, layered.read(h).cases)?.to_hex(h);
+let mut value = overlays.lookup(h, key);
+if (value).is_some() {
+visible.insert(h, key, (value).unwrap());
+}
+}
+Ok(alloc(h, api::ProjectFileView { filesystem: api_requestfs::filesystem_view(h, layered)?, overlays: visible }))
+}
+
+pub fn merge_project_paths(h: &Heap, mut target: Id<api_requestfs::ChangeSummary>, mut pending: Id<project_documents::ChangeSummary>) -> Res<()> {
+let mut changes = project_documents::summary_paths(h, pending)?;
+for mut path in changes.read(h).changed.walk(h) {
+api_requestfs::add_path(h, target.read(h).changed, path)?;
+}
+for mut path in changes.read(h).deleted.walk(h) {
+api_requestfs::add_path(h, target.read(h).deleted, path)?;
+}
+for mut path in changes.read(h).created.walk(h) {
+api_requestfs::add_path(h, target.read(h).created, path)?;
+}
+for mut path in changes.read(h).closed.walk(h) {
+api_requestfs::add_path(h, target.read(h).closed, path)?;
+}
+put!(h, target, includes_watch_change_outside_node_modules, (target.read(h).includes_watch_change_outside_node_modules || pending.read(h).includes_watch_change_outside_node_modules));
+Ok(())
+}
+
+pub fn project_error(h: &Heap, mut error: Fault, mut operation: Text) -> Res<Fault> {
+let mut text = error.message.to_utf8(h);
+let mut prefix = h.bytes(b"api: client error: ");
+if path::starts_with(h, text, h.bytes(b"unported:"))? {
+return Ok(error);
+unreachable!()
+};
+if path::starts_with(h, text, prefix)? {
+let mut body = text.slice(h, prefix.length(h), text.length(h));
+let mut create = h.bytes(b"failed to create snapshot: ");
+let mut update = h.bytes(b"failed to update snapshot: ");
+if path::starts_with(h, body, create)? {
+text = body.slice(h, create.length(h), body.length(h));
+} else { if path::starts_with(h, body, update)? {
+text = body.slice(h, update.length(h), body.length(h));
+} else {
+return Ok(error);
+unreachable!()
+} }
+};
+Ok(Fault::new(Reason::InvalidArgument, h.text("api: client error: failed to ").plus(h, operation).plus(h, h.text(" snapshot: ")).plus(h, crate::display(h, text))))
+}
+
+pub fn project_custom_config(h: &Heap, mut preferences: Option<Variant>) -> Res<Bytes> {
+let mut result: Bytes = h.bytes(b"");
+match preferences {
+_case1 if matches!(_case1, Some(it) if is::<Id<options::OptionObject>>(it)) => {
+let mut direct = options::options_OptionObject_value(h, unpack::<Id<options::OptionObject>>((preferences).unwrap()), h.bytes(b"customConfigFileName"))?;
+match direct {
+_case2 if matches!(_case2, Some(it) if is::<Bytes>(it)) => {
+result = unpack::<Bytes>((direct).unwrap());
+},
+_case2 => {
+
+},
+};
+let mut unstable = options::options_OptionObject_value(h, unpack::<Id<options::OptionObject>>((preferences).unwrap()), h.bytes(b"unstable"))?;
+match unstable {
+_case3 if matches!(_case3, Some(it) if is::<Id<options::OptionObject>>(it)) => {
+let mut value = options::options_OptionObject_value(h, unpack::<Id<options::OptionObject>>((unstable).unwrap()), h.bytes(b"customConfigFileName"))?;
+match value {
+_case4 if matches!(_case4, Some(it) if is::<Bytes>(it)) => {
+result = unpack::<Bytes>((value).unwrap());
+},
+_case4 => {
+
+},
+};
+},
+_case3 => {
+
+},
+};
+},
+_case1 => {
+
+},
+};
+Ok(result)
+}
+
+pub fn is_synthetic_project_id(h: &Heap, mut id: Bytes) -> Res<bool> {
+let mut parsed: Option<Text> = {
+let _scope2 = (|| -> Res<Jump<bool, Option<Text>>> {
+Ok(Jump::Next(Some(api_cache::synthetic_id(h, Some(pack(id)))?)))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => None,
+_ => return Err(error),
+},
+}
+};
+Ok((parsed).is_some())
+}

@@ -1,0 +1,152 @@
+// Ported from ns_project/debug_logging.baml
+use crate::*;
+
+// Canonical Session/LogTree connections. Installs keep the real tree until
+// snapshot construction embeds it; logging never supplies compiler decisions.
+pub fn project_LogTree_ata_Logger_write(h: &Heap, mut self_: Id<project::LogTree>, mut message: Text) -> Res<()> {
+project::log_tree_log(h, Some(self_), message.to_utf8(h))?;
+Ok(())
+}
+
+pub fn configure_lsp_logging(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<()> {
+let mut clock = alloc(h, project::HostLogClock { facts: server.read(h).transport });
+put!(h, server, log_context, Some(project::log_context(h, pack(clock))?));
+put!(h, server, project_logger, Some(pack(alloc(h, project::LSPLogger { server }))));
+Ok(())
+}
+
+pub fn manager_log_context(h: &Heap, mut owner: Id<api::Session>) -> Res<Option<Id<project::LogContext>>> {
+let mut state = owner.read(h).project_state;
+if (state).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut editor = (state).unwrap().read(h).editor;
+if (editor).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok((editor).unwrap().read(h).projects.read(h).log_context)
+}
+
+pub fn manager_logger(h: &Heap, mut owner: Id<api::Session>) -> Res<Option<Variant>> {
+let mut state = owner.read(h).project_state;
+if (state).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut editor = (state).unwrap().read(h).editor;
+if (editor).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok((editor).unwrap().read(h).projects.read(h).project_logger)
+}
+
+pub fn bind_ata_logging(h: &Heap, mut manager: Id<project_manager::Manager>) -> Res<()> {
+let mut session = manager.read(h).ata;
+if (session).is_none() {
+return Ok(());
+unreachable!()
+};
+put!(h, (session).unwrap(), log_context, manager.read(h).log_context);
+put!(h, (session).unwrap(), project_logger, manager.read(h).project_logger);
+Ok(())
+}
+
+pub fn ata_request_log(h: &Heap, mut session: Id<ata::Session>, mut project: Text) -> Res<Option<Id<project::LogTree>>> {
+let mut context = session.read(h).log_context;
+if (context).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(project::new_log_tree(h, (context).unwrap(), h.text("Triggering ATA for project ").plus(h, project).to_utf8(h))?))
+}
+
+pub fn ata_failed(h: &Heap, mut session: Id<ata::Session>, mut project: Text, mut message: Text, mut logs: Option<Id<project::LogTree>>) -> Res<()> {
+let mut logger = session.read(h).project_logger;
+Ok(if ((logger).is_some() && (logs).is_some()) {
+project::project_Logger_log(h, (logger).unwrap(), h.text("ATA installation failed for project ").plus(h, project).plus(h, h.text(": ")).plus(h, message).to_utf8(h))?;
+project::project_Logger_log(h, (logger).unwrap(), project::project_LogTree_string(h, (logs).unwrap())?)?;
+} else {
+ata::ata_SessionCallbacks_failed(h, session.read(h).callbacks, project, message)?;
+})
+}
+
+pub fn snapshot_log_tree(h: &Heap, mut manager: Id<project_manager::Manager>, mut previous: Option<Id<project_manager::Snapshot>>) -> Res<Option<Id<project::LogTree>>> {
+let mut context = manager.read(h).log_context;
+if ((context).is_none() || (manager.read(h).project_logger).is_none()) {
+return Ok(None);
+unreachable!()
+};
+let mut id = 0i64;
+if (previous).is_some() {
+id = (previous).unwrap().read(h).generation;
+};
+Ok(Some(project::new_log_tree(h, (context).unwrap(), h.text("Cloning snapshot ").plus(h, crate::display(h, id)).to_utf8(h))?))
+}
+
+pub fn ata_update_log(h: &Heap, mut logs: Option<Id<project::LogTree>>, mut changes: Map<Text, Id<ata::StateChange>>) -> Res<Option<Id<project::LogTree>>> {
+if (changes.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+Ok(project::log_tree_fork(h, logs, h.bytes(b"DidUpdateATAState"))?)
+}
+
+pub fn adopted_logs(h: &Heap, mut manager: Id<project_manager::Manager>, mut next: Id<project_manager::Snapshot>, mut previous: Option<Id<project_manager::Snapshot>>, mut include_separator: bool) -> Res<()> {
+let mut mapper_timings = project_manager::session_take_mapper_timings(h, manager)?;
+let mut logger = manager.read(h).project_logger;
+if (logger).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut old = 0i64;
+if (previous).is_some() {
+let mut parent = (previous).unwrap();
+old = parent.read(h).generation;
+};
+let mut task = spawn(h, None, move |h| -> Res<i64> { Ok({
+let mut active_logger = (logger).unwrap();
+let mut message = h.text("Adopted snapshot ").plus(h, crate::display(h, next.read(h).generation));
+message = message.plus(h, h.text(" (parent ").plus(h, crate::display(h, next.read(h).parent_generation)));
+message = message.plus(h, h.text(") as current session snapshot (replacing ").plus(h, crate::display(h, old)).plus(h, h.text(")")));
+project::project_Logger_log(h, active_logger, message.to_utf8(h))?;
+let mut logs = next.read(h).builder_logs;
+if (logs).is_some() {
+project::project_Logger_log(h, active_logger, project::project_LogTree_string(h, (logs).unwrap())?)?;
+};
+if include_separator {
+project_manager::session_log_project_changes(h, manager, previous, next)?;
+};
+project_manager::session_log_mapper_timings(h, active_logger, mapper_timings)?;
+if include_separator {
+project::project_Logger_log(h, active_logger, h.bytes(b""))?;
+};
+0i64
+}) });
+let mut session = manager.read(h).ata;
+Ok(if (session).is_some() {
+(session).unwrap().read(h).tasks.push(h, task);
+} else {
+task.wait(h)?;
+})
+}
+
+pub fn discarded_logs(h: &Heap, mut manager: Id<project_manager::Manager>, mut next: Id<project_manager::Snapshot>, mut current: Option<Id<project_manager::Snapshot>>) -> Res<()> {
+let mut logger = manager.read(h).project_logger;
+if ((logger).is_none() || (current).is_none()) {
+return Ok(());
+unreachable!()
+};
+project::project_Logger_log(h, (logger).unwrap(), h.text("Discarded snapshot ").plus(h, crate::display(h, next.read(h).generation)).plus(h, h.text(" (parent ")).plus(h, crate::display(h, next.read(h).parent_generation)).plus(h, h.text("); session has moved on to snapshot ")).plus(h, crate::display(h, (current).unwrap().read(h).generation)).to_utf8(h))?;
+let mut tree = next.read(h).builder_logs;
+Ok(if (tree).is_some() {
+let mut logs = project::project_LogTree_string(h, (tree).unwrap())?;
+if (logs.length(h) != 0i64) {
+project::project_Logger_log(h, (logger).unwrap(), h.text("--- Discarded snapshot ").plus(h, crate::display(h, next.read(h).generation)).plus(h, h.text(" builder logs (NOT adopted) ---")).to_utf8(h))?;
+project::project_Logger_log(h, (logger).unwrap(), logs)?;
+project::project_Logger_log(h, (logger).unwrap(), h.text("--- End discarded snapshot ").plus(h, crate::display(h, next.read(h).generation)).plus(h, h.text(" builder logs ---")).to_utf8(h))?;
+}
+})
+}

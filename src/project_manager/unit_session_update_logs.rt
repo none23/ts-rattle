@@ -1,0 +1,148 @@
+// Ported from ns_project_manager/session_update_logs.baml
+use crate::*;
+
+// project/session.go timer transitions. These are called at the actual schedule,
+// cancel and run boundaries, so rescheduling keeps Native's distinct messages.
+pub fn session_log(h: &Heap, mut logger: Option<Variant>, mut message: Bytes) -> Res<()> {
+
+Ok(if (logger).is_some() {
+project::project_Logger_log(h, (logger).unwrap(), message)?;
+})
+}
+
+pub fn schedule_snapshot_log(h: &Heap, mut logger: Option<Variant>, mut pending: bool) -> Res<()> {
+
+Ok(if pending {
+project_manager::session_log(h, logger, h.bytes(b"Delaying scheduled snapshot update..."))?;
+} else {
+project_manager::session_log(h, logger, h.bytes(b"Scheduling new snapshot update..."))?;
+})
+}
+
+pub fn cancel_snapshot_log(h: &Heap, mut logger: Option<Variant>, mut pending: bool) -> Res<()> {
+
+Ok(if pending {
+project_manager::session_log(h, logger, h.bytes(b"Canceled scheduled snapshot update"))?;
+})
+}
+
+pub fn run_snapshot_log(h: &Heap, mut logger: Option<Variant>) -> Res<()> {
+project_manager::session_log(h, logger, h.bytes(b"Running scheduled snapshot update"))?;
+Ok(())
+}
+
+pub fn schedule_diagnostics_log(h: &Heap, mut logger: Option<Variant>, mut pending: bool) -> Res<()> {
+
+Ok(if pending {
+project_manager::session_log(h, logger, h.bytes(b"Delaying scheduled diagnostics refresh..."))?;
+} else {
+project_manager::session_log(h, logger, h.bytes(b"Scheduling new diagnostics refresh..."))?;
+})
+}
+
+pub fn cancel_diagnostics_log(h: &Heap, mut logger: Option<Variant>, mut pending: bool) -> Res<()> {
+
+Ok(if pending {
+project_manager::session_log(h, logger, h.bytes(b"Canceled scheduled diagnostics refresh"))?;
+})
+}
+
+pub fn run_diagnostics_log(h: &Heap, mut logger: Option<Variant>) -> Res<()> {
+project_manager::session_log(h, logger, h.bytes(b"Running scheduled diagnostics refresh"))?;
+Ok(())
+}
+
+pub fn failed_diagnostics_log(h: &Heap, mut logger: Option<Variant>, mut error: Bytes) -> Res<()> {
+project_manager::session_log(h, logger, h.bytes(b"Error refreshing diagnostics: ").concat(h, error))?;
+Ok(())
+}
+
+pub fn processed_changes_log(h: &Heap, mut logger: Option<Variant>, mut count: i64, mut elapsed: i128) -> Res<()> {
+project_manager::session_log(h, logger, h.bytes(b"Processed ").concat(h, crate::display(h, count).to_utf8(h)).concat(h, h.bytes(b" file changes in ")).concat(h, lsp_protocol::envelope_duration(h, elapsed)?))?;
+Ok(())
+}
+
+pub fn editor_processed_changes(h: &Heap, mut callbacks: Variant, mut count: i64, mut elapsed: i128) -> Res<()> {
+
+Ok(match callbacks {
+_case1 if is::<Id<project_manager::EditorEvents>>(_case1) => project_manager::processed_changes_log(h, unpack::<Id<project_manager::EditorEvents>>(callbacks).read(h).manager.read(h).project_logger, count, elapsed)?,
+_case1 => {
+
+},
+})
+}
+
+// Physical timers retain their own deadlines. No second scheduling owner is
+// introduced for logging or for remembering the reason carried by that timer.
+pub fn schedule_snapshot(h: &Heap, mut server: Id<lsp_server::Server>, mut reason: i64, mut time: i128) -> Res<()> {
+project_manager::schedule_snapshot_log(h, server.read(h).project_logger, (server.read(h).snapshot_deadline != 0i128))?;
+put!(h, server, snapshot_update_reason, reason);
+put!(h, server, snapshot_deadline, (time).wrapping_add(500000000i128));
+Ok(())
+}
+
+pub fn cancel_snapshot(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<()> {
+project_manager::cancel_snapshot_log(h, server.read(h).project_logger, (server.read(h).snapshot_deadline != 0i128))?;
+put!(h, server, snapshot_deadline, 0i128);
+Ok(())
+}
+
+pub fn schedule_diagnostics(h: &Heap, mut server: Id<lsp_server::Server>, mut time: i128, mut delay: i128) -> Res<()> {
+project_manager::schedule_diagnostics_log(h, server.read(h).project_logger, (server.read(h).diagnostic_deadline != 0i128))?;
+put!(h, server, diagnostic_deadline, (time).wrapping_add(delay));
+Ok(())
+}
+
+pub fn cancel_diagnostics(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<()> {
+project_manager::cancel_diagnostics_log(h, server.read(h).project_logger, (server.read(h).diagnostic_deadline != 0i128))?;
+put!(h, server, diagnostic_deadline, 0i128);
+Ok(())
+}
+
+// lsp/server.go RefreshDiagnostics. Pinned wire capture emits NoParams as {},
+// despite the source omitzero/IsZero tags. The response is
+// deliberately unregistered: Native never waits for or inspects that response.
+pub fn refresh_diagnostics(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<()> {
+let mut supported = {
+let _scope2 = (|| -> Res<Jump<(), bool>> {
+Ok(Jump::Next(lsp_server::bool_value(h, lsp_server::at(h, Some(pack(server.read(h).capabilities)), crate::list(h, vec![h.bytes(b"workspace"), h.bytes(b"diagnostics"), h.bytes(b"refreshSupport")]))?, false)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => return Err(Fault::new(Reason::UserPanic, error.message)),
+_ => return Err(error),
+},
+}
+};
+if (!supported) {
+return Ok(());
+unreachable!()
+};
+put!(h, server, sequence, (server.read(h).sequence + 1i64));
+let mut packet = lsp_server::envelope(h)?;
+options::options_OptionObject_set(h, packet, h.bytes(b"id"), Some(pack(h.text("ts").plus(h, crate::display(h, server.read(h).sequence)).to_utf8(h))))?;
+options::options_OptionObject_set(h, packet, h.bytes(b"method"), Some(pack(h.bytes(b"workspace/diagnostic/refresh"))))?;
+options::options_OptionObject_set(h, packet, h.bytes(b"params"), Some(pack(api::record(h)?)))?;
+{
+let _scope4 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(lsp_server::send(h, server, packet)?))
+})();
+match _scope4 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case3 if _case3.reason == Reason::InvalidArgument => {
+project_manager::failed_diagnostics_log(h, server.read(h).project_logger, h.text("failed to refresh diagnostics: ").plus(h, error.message).to_utf8(h))?;
+},
+_ => return Err(error),
+},
+}
+};
+Ok(())
+}

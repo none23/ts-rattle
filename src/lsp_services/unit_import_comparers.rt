@@ -1,0 +1,479 @@
+// Ported from ns_lsp_services/import_comparers.baml
+use crate::*;
+
+// Pinned lsutil/organizeimports.go. Sorting uses Go byte strings and Unicode simple casing.
+pub fn import_lower(h: &Heap, mut text: Bytes) -> Res<Bytes> {
+
+Ok(text::to_lower(h, text, text::case_tables(h)?)?)
+}
+
+#[derive(Clone, Copy)]
+pub struct ImportUnicode {
+pub cases: Id<text::CaseTables>,
+pub stream: Map<Text, List<i64>>,
+pub decomposition: Map<Text, List<i64>>,
+pub ccc: Map<Text, i64>,
+pub upper: List<i64>,
+pub marks: List<i64>,
+}
+pub fn import_contains(h: &Heap, mut values: List<i64>, mut point: i64) -> Res<bool> {
+let mut lo = 0i64;
+let mut hi = values.length(h);
+while (lo < hi) {
+{
+let mut mid = ((lo + hi) / 2i64);
+if (values.item(h, mid) < point) {
+lo = (mid + 1i64);
+} else {
+hi = mid;
+}
+};
+
+}
+Ok(((lo < values.length(h)) && (values.item(h, lo) == point)))
+}
+
+pub fn import_append_decomposed(h: &Heap, mut tables: Id<lsp_services::ImportUnicode>, mut decomposed: List<i64>, mut value: i64) -> Res<()> {
+let mut combining = match tables.read(h).ccc.lookup(h, crate::display(h, value)) { Some(_value1) => _value1, None => 0i64 };
+decomposed.push(h, value);
+let mut index = (decomposed.length(h) - 1i64);
+// NFD's canonical reorder remains stable for equal classes.
+while ((combining != 0i64) && (index > 0i64)) {
+{
+let mut previous = match tables.read(h).ccc.lookup(h, crate::display(h, decomposed.item(h, (index - 1i64)))) { Some(_value2) => _value2, None => 0i64 };
+if ((previous == 0i64) || (previous <= combining)) {
+break;
+unreachable!()
+};
+decomposed.replace(h, index, decomposed.item(h, (index - 1i64)));
+decomposed.replace(h, (index - 1i64), value);
+index = (index - 1i64);
+};
+
+}
+Ok(())
+}
+
+pub fn import_decompose(h: &Heap, mut tables: Id<lsp_services::ImportUnicode>, mut text: Bytes) -> Res<List<i64>> {
+let mut decomposed: List<i64> = new_list::<i64>(h);
+let mut run = 0i64;
+for mut point in text::code_points(h, text)?.walk(h) {
+let mut expansion = match tables.read(h).decomposition.lookup(h, crate::display(h, point)) { Some(_value1) => _value1, None => crate::list(h, vec![point]) };
+let mut stream = match tables.read(h).stream.lookup(h, crate::display(h, point)) { Some(_value2) => _value2, None => crate::list(h, vec![0i64, 0i64]) };
+if ((point >= 44032i64) && (point <= 55203i64)) {
+let mut syllable = (point - 44032i64);
+expansion = crate::list(h, vec![(4352i64 + (syllable / 588i64)), (4449i64 + ((syllable % 588i64) / 28i64))]);
+if ((syllable % 28i64) != 0i64) {
+expansion.push(h, (4519i64 + (syllable % 28i64)));
+stream = crate::list(h, vec![0i64, 2i64]);
+} else {
+stream = crate::list(h, vec![0i64, 1i64]);
+}
+};
+// x/text counts the original rune's decomposition as one stream-safe
+// unit, including Jamo V/T. Overflow inserts CGJ before the whole rune.
+run = (run + stream.item(h, 0i64));
+if (run > 30i64) {
+decomposed.push(h, 847i64);
+run = stream.item(h, 1i64);
+} else { if (stream.item(h, 0i64) == 0i64) {
+run = stream.item(h, 1i64);
+} };
+for mut value in expansion.walk(h) {
+lsp_services::import_append_decomposed(h, tables, decomposed, value)?;
+}
+}
+Ok(decomposed)
+}
+
+pub fn import_diacritic_key(h: &Heap, mut tables: Id<lsp_services::ImportUnicode>, mut text: Bytes) -> Res<Bytes> {
+let mut decomposed = lsp_services::import_decompose(h, tables, text)?;
+let mut result = h.bytes(b"");
+let mut cases = tables.read(h).cases;
+for mut point in decomposed.walk(h) {
+if (!lsp_services::import_contains(h, tables.read(h).marks, point)?) {
+result = result.concat(h, text::encode_rune(h, text::text_CaseTables_convert(h, cases, point, true)?)?);
+}
+}
+Ok(result)
+}
+
+pub fn import_digit(h: &Heap, mut point: i64) -> Res<bool> {
+
+Ok(((point >= 48i64) && (point <= 57i64)))
+}
+
+pub fn import_numeric_text(h: &Heap, mut a: Bytes, mut b: Bytes) -> Res<i64> {
+let mut ai = 0i64;
+let mut bi = 0i64;
+while (((ai + 1i64) < a.length(h)) && (a.byte(h, ai) == 48i64)) {
+{
+ai = (ai + 1i64);
+};
+
+}
+while (((bi + 1i64) < b.length(h)) && (b.byte(h, bi) == 48i64)) {
+{
+bi = (bi + 1i64);
+};
+
+}
+let mut difference = path::compare_int(h, (a.length(h) - ai), (b.length(h) - bi))?;
+if (difference != 0i64) {
+return Ok(difference);
+unreachable!()
+};
+difference = path::compare_bytes(h, a.slice(h, ai, a.length(h)), b.slice(h, bi, b.length(h)))?;
+if (difference != 0i64) {
+return Ok(difference);
+unreachable!()
+};
+Ok(path::compare_bytes(h, a, b)?)
+}
+
+pub fn import_digit_end(h: &Heap, mut text: Bytes, mut start: i64) -> Res<i64> {
+while ((start < text.length(h)) && lsp_services::import_digit(h, text.byte(h, start))?) {
+{
+start = (start + 1i64);
+};
+
+}
+Ok(start)
+}
+
+pub fn import_compare_numeric(h: &Heap, mut a: Bytes, mut b: Bytes) -> Res<i64> {
+let mut ai = 0i64;
+let mut bi = 0i64;
+while ((ai < a.length(h)) && (bi < b.length(h))) {
+{
+if (lsp_services::import_digit(h, a.byte(h, ai))? && lsp_services::import_digit(h, b.byte(h, bi))?) {
+let mut ae = lsp_services::import_digit_end(h, a, ai)?;
+let mut be = lsp_services::import_digit_end(h, b, bi)?;
+let mut difference = lsp_services::import_numeric_text(h, a.slice(h, ai, ae), b.slice(h, bi, be))?;
+if (difference != 0i64) {
+return Ok(difference);
+unreachable!()
+};
+ai = ae;
+bi = be;
+continue;
+unreachable!()
+};
+let mut ar = text::decode_rune(h, a, ai, a.length(h))?;
+let mut br = text::decode_rune(h, b, bi, b.length(h))?;
+let mut difference = path::compare_int(h, ar.read(h).code_point, br.read(h).code_point)?;
+if (difference != 0i64) {
+return Ok(difference);
+unreachable!()
+};
+ai = (ai + ar.read(h).width);
+bi = (bi + br.read(h).width);
+};
+
+}
+Ok(path::compare_int(h, (a.length(h) - ai), (b.length(h) - bi))?)
+}
+
+pub fn import_compare_keys(h: &Heap, mut a: Bytes, mut b: Bytes, mut numeric: bool) -> Res<i64> {
+if numeric {
+return Ok(lsp_services::import_compare_numeric(h, a, b)?);
+unreachable!()
+};
+Ok(path::compare_bytes(h, a, b)?)
+}
+
+pub fn import_compare_bool(h: &Heap, mut left: bool, mut right: bool) -> Res<i64> {
+if (left == right) {
+return Ok(0i64);
+unreachable!()
+};
+if left {
+return Ok(1i64);
+unreachable!()
+};
+return Ok((-1i64));
+unreachable!()
+}
+
+#[derive(Clone, Copy)]
+pub struct ImportStringComparer {
+pub kind: i64,
+pub ignore_case: bool,
+pub numeric: bool,
+pub accents: bool,
+pub case_first: i64,
+pub unicode: Id<lsp_services::ImportUnicode>,
+}
+
+pub fn lsp_services_ImportStringComparer_case_compare(h: &Heap, mut self_: Id<lsp_services::ImportStringComparer>, mut a: Bytes, mut b: Bytes, mut first: i64) -> Res<i64> {
+let mut left = text::code_points(h, a)?;
+let mut right = text::code_points(h, b)?;
+{
+let mut i = 0i64;
+while ((i < left.length(h)) && (i < right.length(h))) {
+{
+let mut au = lsp_services::import_contains(h, self_.read(h).unicode.read(h).upper, left.item(h, i))?;
+let mut bu = lsp_services::import_contains(h, self_.read(h).unicode.read(h).upper, right.item(h, i))?;
+if (au == bu) {
+{ i = (i + 1i64); continue; };
+unreachable!()
+};
+if (first == 2i64) {
+return Ok(lsp_services::import_compare_bool(h, bu, au)?);
+unreachable!()
+};
+return Ok(lsp_services::import_compare_bool(h, au, bu)?);
+unreachable!()
+};
+i = (i + 1i64);
+}
+}
+Ok(path::compare_int(h, left.length(h), right.length(h))?)
+}
+
+
+pub fn lsp_services_ImportStringComparer_compare(h: &Heap, mut self_: Id<lsp_services::ImportStringComparer>, mut a: Bytes, mut b: Bytes) -> Res<i64> {
+let mut cases = self_.read(h).unicode.read(h).cases;
+if (self_.read(h).kind == 0i64) {
+if self_.read(h).ignore_case {
+a = text::to_lower(h, a, cases)?;
+b = text::to_lower(h, b, cases)?;
+};
+return Ok(path::compare_bytes(h, a, b)?);
+unreachable!()
+};
+let mut ak = lsp_services::import_diacritic_key(h, self_.read(h).unicode, a)?;
+let mut bk = lsp_services::import_diacritic_key(h, self_.read(h).unicode, b)?;
+let mut difference = lsp_services::import_compare_keys(h, ak, bk, ((self_.read(h).kind == 1i64) || self_.read(h).numeric))?;
+if (difference != 0i64) {
+return Ok(difference);
+unreachable!()
+};
+if ((self_.read(h).kind != 1i64) && self_.read(h).accents) {
+difference = lsp_services::import_compare_keys(h, text::to_lower(h, a, cases)?, text::to_lower(h, b, cases)?, self_.read(h).numeric)?;
+if (difference != 0i64) {
+return Ok(difference);
+unreachable!()
+}
+};
+if (!self_.read(h).ignore_case) {
+let mut first = if (self_.read(h).kind == 1i64) {
+2i64
+} else {
+self_.read(h).case_first
+};
+difference = lsp_services::lsp_services_ImportStringComparer_case_compare(h, self_, a, b, first)?;
+if (difference != 0i64) {
+return Ok(difference);
+unreachable!()
+}
+};
+Ok(path::compare_bytes(h, a, b)?)
+}
+
+pub fn import_string_comparer(h: &Heap, mut preferences: Id<lsp_services::ImportPreferences>, mut ignore: bool, mut unicode: Id<lsp_services::ImportUnicode>) -> Res<Id<lsp_services::ImportStringComparer>> {
+let mut kind = 0i64;
+let mut ignore_case = ignore;
+if (preferences.read(h).sort != 0i64) {
+ignore_case = ((preferences.read(h).sort == 2i64) || (preferences.read(h).sort == 4i64));
+if (preferences.read(h).sort >= 3i64) {
+kind = 1i64;
+}
+} else { if preferences.read(h).collation_unicode {
+kind = 2i64;
+} };
+Ok(alloc(h, lsp_services::ImportStringComparer { kind, ignore_case, numeric: preferences.read(h).numeric, accents: preferences.read(h).accents, case_first: preferences.read(h).case_first, unicode }))
+}
+
+pub fn import_resolve_sort(h: &Heap, mut preferences: Id<lsp_services::ImportPreferences>) -> Res<i64> {
+if (preferences.read(h).sort != 0i64) {
+return Ok(preferences.read(h).sort);
+unreachable!()
+};
+if (preferences.read(h).ignore_case == 0i64) {
+return Ok(0i64);
+unreachable!()
+};
+if preferences.read(h).collation_unicode {
+if (preferences.read(h).ignore_case == 2i64) {
+return Ok(4i64);
+unreachable!()
+};
+return Ok(3i64);
+unreachable!()
+};
+if (preferences.read(h).ignore_case == 2i64) {
+return Ok(2i64);
+unreachable!()
+};
+Ok(1i64)
+}
+
+pub fn import_detection_comparers(h: &Heap, mut preferences: Id<lsp_services::ImportPreferences>, mut unicode: Id<lsp_services::ImportUnicode>) -> Res<List<Id<lsp_services::ImportStringComparer>>> {
+if ((preferences.read(h).sort != 0i64) || (preferences.read(h).ignore_case != 0i64)) {
+return Ok(crate::list(h, vec![lsp_services::import_string_comparer(h, preferences, (preferences.read(h).ignore_case == 2i64), unicode)?]));
+unreachable!()
+};
+return Ok(crate::list(h, vec![lsp_services::import_string_comparer(h, preferences, true, unicode)?, lsp_services::import_string_comparer(h, preferences, false, unicode)?]));
+unreachable!()
+}
+
+pub fn import_external_name(h: &Heap, mut node: Option<Id<ast::Node>>) -> Res<Bytes> {
+if ((node).is_some() && ast::is_string_literal_like(h, Some((node).unwrap()))?) {
+return Ok(ast::ast_Node_text(h, (node).unwrap())?);
+unreachable!()
+};
+let mut empty = h.bytes(b"");
+Ok(empty)
+}
+
+pub fn import_compare_modules(h: &Heap, mut a: Option<Id<ast::Node>>, mut b: Option<Id<ast::Node>>, mut comparer: Id<lsp_services::ImportStringComparer>) -> Res<i64> {
+let mut left = lsp_services::import_external_name(h, a)?;
+let mut right = lsp_services::import_external_name(h, b)?;
+let mut result = path::compare_int(h, if (left.length(h) == 0i64) {
+1i64
+} else {
+0i64
+}, if (right.length(h) == 0i64) {
+1i64
+} else {
+0i64
+})?;
+if (result != 0i64) {
+return Ok(result);
+unreachable!()
+};
+result = path::compare_int(h, if path::external_module_name_relative(h, left)? {
+1i64
+} else {
+0i64
+}, if path::external_module_name_relative(h, right)? {
+1i64
+} else {
+0i64
+})?;
+if (result != 0i64) {
+return Ok(result);
+unreachable!()
+};
+Ok(lsp_services::lsp_services_ImportStringComparer_compare(h, comparer, left, right)?)
+}
+
+pub fn import_kind_order(h: &Heap, mut node: Id<ast::Node>) -> Res<i64> {
+if (node.read(h).kind == ast::Kind::ImportEqualsDeclaration) {
+return Ok(5i64);
+unreachable!()
+};
+if (node.read(h).kind == ast::Kind::VariableStatement) {
+return Ok(6i64);
+unreachable!()
+};
+if (node.read(h).kind != ast::Kind::ImportDeclaration) {
+return Ok(7i64);
+unreachable!()
+};
+let mut clause_node = lsp_services::import_declaration(h, node)?.read(h).clause;
+if (clause_node).is_none() {
+return Ok(0i64);
+unreachable!()
+};
+let mut clause = lsp_services::import_clause(h, (clause_node).unwrap())?;
+if (clause.read(h).phase == ast::Kind::TypeKeyword) {
+return Ok(1i64);
+unreachable!()
+};
+let mut bindings = clause.read(h).bindings;
+if ((bindings).is_some() && ((bindings).unwrap().read(h).kind == ast::Kind::NamespaceImport)) {
+return Ok(2i64);
+unreachable!()
+};
+if (clause.read(h).name).is_some() {
+return Ok(3i64);
+unreachable!()
+};
+Ok(4i64)
+}
+
+#[derive(Clone, Copy)]
+pub struct ImportNodeComparer {
+pub strings: Id<lsp_services::ImportStringComparer>,
+pub mode: i64,
+pub type_order: i64,
+}
+
+pub fn lsp_services_ImportNodeComparer_compare(h: &Heap, mut self_: Id<lsp_services::ImportNodeComparer>, mut a: Id<ast::Node>, mut b: Id<ast::Node>) -> Res<i64> {
+if (self_.read(h).mode == 0i64) {
+let mut result = lsp_services::import_compare_modules(h, lsp_services::import_module_specifier(h, a)?, lsp_services::import_module_specifier(h, b)?, self_.read(h).strings)?;
+if (result != 0i64) {
+return Ok(result);
+unreachable!()
+};
+return Ok(path::compare_int(h, lsp_services::import_kind_order(h, a)?, lsp_services::import_kind_order(h, b)?)?);
+unreachable!()
+};
+if ((self_.read(h).mode != 3i64) && (self_.read(h).type_order != 2i64)) {
+let mut result = lsp_services::import_compare_bool(h, lsp_services::import_type_only(h, a)?, lsp_services::import_type_only(h, b)?)?;
+if (self_.read(h).type_order == 3i64) {
+result = (-result);
+};
+if (result != 0i64) {
+return Ok(result);
+unreachable!()
+}
+};
+Ok(lsp_services::lsp_services_ImportStringComparer_compare(h, self_.read(h).strings, lsp_services::import_name(h, a)?, lsp_services::import_name(h, b)?)?)
+}
+
+#[derive(Clone, Copy)]
+pub struct ImportNodeSort {
+pub nodes: List<Id<ast::Node>>,
+pub comparer: Id<lsp_services::ImportNodeComparer>,
+}
+pub fn lsp_services_ImportNodeSort_sort_Data_length(h: &Heap, mut self_: Id<lsp_services::ImportNodeSort>) -> Res<i64> {
+
+Ok(self_.read(h).nodes.length(h))
+}
+
+
+pub fn lsp_services_ImportNodeSort_sort_Data_compare(h: &Heap, mut self_: Id<lsp_services::ImportNodeSort>, mut left: i64, mut right: i64) -> Res<i64> {
+
+Ok(lsp_services::lsp_services_ImportNodeComparer_compare(h, self_.read(h).comparer, self_.read(h).nodes.item(h, left), self_.read(h).nodes.item(h, right))?)
+}
+
+
+pub fn lsp_services_ImportNodeSort_sort_Data_swap(h: &Heap, mut self_: Id<lsp_services::ImportNodeSort>, mut left: i64, mut right: i64) -> Res<()> {
+let mut value = self_.read(h).nodes.item(h, left);
+self_.read(h).nodes.replace(h, left, self_.read(h).nodes.item(h, right));
+self_.read(h).nodes.replace(h, right, value);
+Ok(())
+}
+
+pub fn import_sort(h: &Heap, mut nodes: List<Id<ast::Node>>, mut comparer: Id<lsp_services::ImportNodeComparer>, mut stable: bool) -> Res<()> {
+let mut data = alloc(h, lsp_services::ImportNodeSort { nodes, comparer });
+Ok(if stable {
+sort::insertion_sort_data(h, pack(data), 0i64, nodes.length(h))?;
+} else {
+sort::sort(h, pack(data))?;
+})
+}
+
+pub fn import_insertion_index(h: &Heap, mut nodes: List<Id<ast::Node>>, mut node: Id<ast::Node>, mut comparer: Id<lsp_services::ImportNodeComparer>) -> Res<i64> {
+let mut low = 0i64;
+let mut high = nodes.length(h);
+while (low < high) {
+{
+let mut middle = ((low + high) / 2i64);
+let mut difference = lsp_services::lsp_services_ImportNodeComparer_compare(h, comparer, nodes.item(h, middle), node)?;
+if (difference < 0i64) {
+low = (middle + 1i64);
+} else { if (difference > 0i64) {
+high = middle;
+} else {
+return Ok(middle);
+unreachable!()
+} }
+};
+
+}
+Ok(low)
+}

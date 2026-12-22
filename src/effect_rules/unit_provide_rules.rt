@@ -1,0 +1,246 @@
+// Ported from ns_effect_rules/provide_rules.baml
+use crate::*;
+
+pub fn has_scope(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut type_: Id<checker::Type>) -> Res<bool> {
+for mut member in effect_typeparser::unroll_union_members(h, tp, Some(type_))?.walk(h) {
+if effect_typeparser::is_scope_type(h, tp, Some(member))? {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+#[derive(Clone, Copy)]
+pub struct ScopeInLayerEffectMatch {
+pub source_file: Id<ast::SourceFile>,
+pub location: Id<text::TextRange>,
+pub callee: Option<Id<ast::Node>>,
+pub method_identifier: Option<Id<ast::Node>>,
+}
+pub fn match_scope_layer_call(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut node: Id<ast::Node>) -> Res<Option<Id<effect_rules::ScopeInLayerEffectMatch>>> {
+let mut callee = effect_rules::node_expression(h, node)?;
+let mut matched = false;
+for mut name in crate::list(h, vec![h.bytes(b"effect"), h.bytes(b"effectDiscard"), h.bytes(b"effectContext")]).walk(h) {
+if effect_typeparser::is_node_reference_to_effect_layer_module_api(h, tp, Some(callee), name)? {
+matched = true;
+break;
+unreachable!()
+}
+}
+if (!matched) {
+return Ok(None);
+unreachable!()
+};
+let mut type_ = effect_typeparser::get_type_at_location(h, tp, Some(node))?;
+let mut layer = if (type_).is_none() { None } else {
+effect_typeparser::layer_type(h, tp, Some((type_).unwrap()))?
+};
+if ((layer).is_none() || (!effect_rules::has_scope(h, tp, (layer).unwrap().read(h).r_in)?)) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(alloc(h, effect_rules::ScopeInLayerEffectMatch { source_file: sf, location: effect_rules::rule_error_range(h, tp, sf, node)?, callee: Some(callee), method_identifier: if (callee.read(h).kind == ast::Kind::PropertyAccessExpression) {
+ast::node_name(h, callee)?
+} else {
+None
+} })))
+}
+
+pub fn match_scope_class_default(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut node: Id<ast::Node>) -> Res<Option<Id<effect_rules::ScopeInLayerEffectMatch>>> {
+let mut name = ast::node_name(h, node)?;
+let mut data = node.read(h).data;
+let mut has_heritage = match data {
+_case1 if is::<Id<ast::ClassLike>>(_case1) => (unpack::<Id<ast::ClassLike>>(data).read(h).heritage).is_some(),
+_case1 => false,
+};
+if ((name).is_none() || (!has_heritage)) {
+return Ok(None);
+unreachable!()
+};
+let mut symbol = effect_typeparser::get_symbol_at_location(h, tp, Some((name).unwrap()))?;
+if (symbol).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut type_ = checker::checker_hover_type_of_symbol_at_location(h, tp.read(h).checker, (symbol).unwrap(), Some(node))?;
+let mut property = checker::checker_get_property_of_type(h, tp.read(h).checker, type_, h.bytes(b"Default"))?;
+if (property).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut default_type = checker::checker_hover_type_of_symbol_at_location(h, tp.read(h).checker, (property).unwrap(), Some(node))?;
+let mut layer = effect_typeparser::layer_type(h, tp, Some(default_type))?;
+if ((layer).is_none() || (!effect_rules::has_scope(h, tp, (layer).unwrap().read(h).r_in)?)) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(alloc(h, effect_rules::ScopeInLayerEffectMatch { source_file: sf, location: effect_rules::rule_error_range(h, tp, sf, node)?, callee: None, method_identifier: None })))
+}
+
+pub fn analyze_scope_in_layer_effect(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>) -> Res<List<Id<effect_rules::ScopeInLayerEffectMatch>>> {
+let mut results: List<Id<effect_rules::ScopeInLayerEffectMatch>> = new_list::<Id<effect_rules::ScopeInLayerEffectMatch>>(h);
+if (effect_typeparser::supported_effect_version(h, tp)? != effect_typeparser::EffectMajorVersion::V3) {
+return Ok(results);
+unreachable!()
+};
+let mut order = effect_typeparser::node_order(h, tp, sf)?;
+let mut stack = effect_typeparser::effect_typeparser_NodeOrder_children(h, order, 0i64)?;
+while (stack.length(h) > 0i64) {
+{
+let mut index = match stack.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Layer scope stack disappeared"))) };
+let mut node = order.read(h).nodes.item(h, index);
+let mut found: Option<Id<effect_rules::ScopeInLayerEffectMatch>> = None;
+if (node.read(h).kind == ast::Kind::CallExpression) {
+found = effect_rules::match_scope_layer_call(h, tp, sf, node)?;
+} else { if (node.read(h).kind == ast::Kind::ClassDeclaration) {
+found = effect_rules::match_scope_class_default(h, tp, sf, node)?;
+} };
+if (found).is_some() {
+results.push(h, (found).unwrap());
+continue;
+unreachable!()
+};
+for mut child in effect_typeparser::effect_typeparser_NodeOrder_children(h, order, index)?.walk(h) {
+stack.push(h, child);
+}
+};
+
+}
+Ok(results)
+}
+
+pub fn run_scope_in_layer_effect(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut found in effect_rules::analyze_scope_in_layer_effect(h, ctx.read(h).tp, ctx.read(h).source_file)?.walk(h) {
+results.push(h, effect_rules::new_diagnostic(h, ctx, found.read(h).source_file, found.read(h).location, 377031i64, new_list::<Id<diagnostics::Diagnostic>>(h), new_list::<Bytes>(h))?);
+}
+Ok(results)
+}
+
+pub fn run_strict_effect_provide(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+let mut order = effect_typeparser::node_order(h, ctx.read(h).tp, ctx.read(h).source_file)?;
+let mut stack = effect_typeparser::effect_typeparser_NodeOrder_children(h, order, 0i64)?;
+while (stack.length(h) > 0i64) {
+{
+let mut index = match stack.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Provide stack disappeared"))) };
+let mut node = order.read(h).nodes.item(h, index);
+if ((node.read(h).kind == ast::Kind::CallExpression) && effect_typeparser::is_node_reference_to_effect_module_api(h, ctx.read(h).tp, Some(effect_rules::node_expression(h, node)?), h.bytes(b"provide"))?) {
+for mut arg in ast::node_arguments(h, node)?.walk(h) {
+let mut type_ = effect_typeparser::get_type_at_location(h, ctx.read(h).tp, Some(arg))?;
+if ((type_).is_some() && (effect_typeparser::layer_type(h, ctx.read(h).tp, Some((type_).unwrap()))?).is_some()) {
+results.push(h, effect_rules::report_node(h, ctx, node, 377032i64, new_list::<Bytes>(h))?);
+break;
+unreachable!()
+}
+}
+};
+for mut child in effect_typeparser::effect_typeparser_NodeOrder_children(h, order, index)?.walk(h) {
+stack.push(h, child);
+}
+};
+
+}
+Ok(results)
+}
+
+#[derive(Clone, Copy)]
+pub struct MultipleEffectProvideMatch {
+pub source_file: Id<ast::SourceFile>,
+pub location: Id<text::TextRange>,
+pub chunk: List<Id<ast::Node>>,
+pub layer_args: List<Id<ast::Node>>,
+pub effect_module_node: Option<Id<ast::Node>>,
+}
+#[derive(Clone, Copy)]
+pub struct ProvideChunk {
+pub nodes: List<Id<ast::Node>>,
+pub args: List<Id<ast::Node>>,
+pub module: Option<Id<ast::Node>>,
+}
+pub fn finalize_provide_chunk(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut results: List<Id<effect_rules::MultipleEffectProvideMatch>>, mut chunk: Id<effect_rules::ProvideChunk>) -> Res<()> {
+if (chunk.read(h).nodes.length(h) >= 2i64) {
+results.push(h, alloc(h, effect_rules::MultipleEffectProvideMatch { source_file: sf, location: effect_rules::rule_error_range(h, tp, sf, chunk.read(h).nodes.item(h, 0i64))?, chunk: chunk.read(h).nodes, layer_args: chunk.read(h).args, effect_module_node: chunk.read(h).module }));
+};
+put!(h, chunk, nodes, new_list::<Id<ast::Node>>(h));
+put!(h, chunk, args, new_list::<Id<ast::Node>>(h));
+put!(h, chunk, module, None);
+Ok(())
+}
+
+pub fn provide_is_local(h: &Heap, mut options: Id<ast::Node>) -> Res<bool> {
+if (options.read(h).kind != ast::Kind::ObjectLiteralExpression) {
+return Ok(false);
+unreachable!()
+};
+let mut data = options.read(h).data;
+match data {
+_case1 if is::<Id<ast::CollectionLiteral>>(_case1) => {
+let mut elements: List<Id<ast::Node>> = ast::node_list_nodes(h, unpack::<Id<ast::CollectionLiteral>>(data).read(h).elements)?;
+for mut node in elements.walk(h) {
+if (node.read(h).kind != ast::Kind::PropertyAssignment) {
+continue;
+unreachable!()
+};
+let mut name = ast::node_name(h, node)?;
+let mut value = ast::node_initializer(h, node)?;
+if (((((name).is_some() && ((name).unwrap().read(h).kind == ast::Kind::Identifier)) && same_bytes(h, ast::ast_Node_text(h, (name).unwrap())?, h.bytes(b"local"))) && (value).is_some()) && ((value).unwrap().read(h).kind == ast::Kind::TrueKeyword)) {
+return Ok(true);
+unreachable!()
+}
+}
+},
+_case1 => {
+
+},
+};
+Ok(false)
+}
+
+pub fn append_provide_step(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut transformation: Id<effect_typeparser::PipingFlowTransformation>, mut v4: bool, mut chunk: Id<effect_rules::ProvideChunk>) -> Res<bool> {
+if (((!effect_typeparser::is_node_reference_to_effect_module_api(h, tp, Some(transformation.read(h).callee), h.bytes(b"provide"))?) || (transformation.read(h).args.length(h) == 0i64)) || ((v4 && (transformation.read(h).args.length(h) > 1i64)) && effect_rules::provide_is_local(h, transformation.read(h).args.item(h, 1i64))?)) {
+return Ok(false);
+unreachable!()
+};
+let mut arg = transformation.read(h).args.item(h, 0i64);
+let mut type_ = effect_typeparser::get_type_at_location(h, tp, Some(arg))?;
+if ((type_).is_none() || (effect_typeparser::layer_type(h, tp, Some((type_).unwrap()))?).is_none()) {
+return Ok(false);
+unreachable!()
+};
+let mut call = effect_rules::ancestor_kind(h, Some(transformation.read(h).callee), ast::Kind::CallExpression)?;
+if (call).is_none() {
+return Ok(false);
+unreachable!()
+};
+if ((chunk.read(h).nodes.length(h) == 0i64) && (transformation.read(h).callee.read(h).kind == ast::Kind::PropertyAccessExpression)) {
+put!(h, chunk, module, ast::node_expression(h, transformation.read(h).callee)?);
+};
+chunk.read(h).nodes.push(h, (call).unwrap());
+chunk.read(h).args.push(h, arg);
+Ok(true)
+}
+
+pub fn analyze_multiple_effect_provide(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>) -> Res<List<Id<effect_rules::MultipleEffectProvideMatch>>> {
+let mut results: List<Id<effect_rules::MultipleEffectProvideMatch>> = new_list::<Id<effect_rules::MultipleEffectProvideMatch>>(h);
+let mut v4 = (effect_typeparser::supported_effect_version(h, tp)? == effect_typeparser::EffectMajorVersion::V4);
+for mut flow in effect_typeparser::piping_flows(h, tp, sf.read(h).node, true)?.walk(h) {
+let mut chunk = alloc(h, effect_rules::ProvideChunk { nodes: new_list::<Id<ast::Node>>(h), args: new_list::<Id<ast::Node>>(h), module: None });
+for mut transformation in flow.read(h).transformations.walk(h) {
+if (!effect_rules::append_provide_step(h, tp, transformation, v4, chunk)?) {
+effect_rules::finalize_provide_chunk(h, tp, sf, results, chunk)?;
+}
+}
+effect_rules::finalize_provide_chunk(h, tp, sf, results, chunk)?;
+}
+Ok(results)
+}
+
+pub fn run_multiple_effect_provide(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut found in effect_rules::analyze_multiple_effect_provide(h, ctx.read(h).tp, ctx.read(h).source_file)?.walk(h) {
+results.push(h, effect_rules::new_diagnostic(h, ctx, found.read(h).source_file, found.read(h).location, 377033i64, new_list::<Id<diagnostics::Diagnostic>>(h), new_list::<Bytes>(h))?);
+}
+Ok(results)
+}

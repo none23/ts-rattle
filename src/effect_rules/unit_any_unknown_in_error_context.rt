@@ -1,0 +1,133 @@
+// Ported from ns_effect_rules/any_unknown_in_error_context.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct AnyUnknownChannelMatch {
+pub node: Id<ast::Node>,
+pub message_text: Bytes,
+pub start: i64,
+pub end: i64,
+}
+pub fn channel_has_any_unknown(h: &Heap, mut type_: Id<checker::Type>) -> Res<bool> {
+
+Ok(((type_.read(h).flags & (checker::type_bit(h, checker::TypeFlag::Any)? | checker::type_bit(h, checker::TypeFlag::Unknown)?)) != 0i64))
+}
+
+pub fn skip_any_unknown_subtree(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut node: Id<ast::Node>) -> Res<bool> {
+if ((ast::is_type_node(h, node)? || (node.read(h).kind == ast::Kind::TypeAliasDeclaration)) || (node.read(h).kind == ast::Kind::InterfaceDeclaration)) {
+return Ok(true);
+unreachable!()
+};
+let mut annotation = ast::node_type(h, node)?;
+if (annotation).is_none() {
+return Ok(false);
+unreachable!()
+};
+if ((node.read(h).kind == ast::Kind::AsExpression) && ((annotation).unwrap().read(h).kind == ast::Kind::AnyKeyword)) {
+return Ok(true);
+unreachable!()
+};
+if (((node.read(h).kind != ast::Kind::Parameter) && (node.read(h).kind != ast::Kind::PropertyDeclaration)) && (node.read(h).kind != ast::Kind::VariableDeclaration)) {
+return Ok(false);
+unreachable!()
+};
+let mut type_ = effect_typeparser::get_type_at_location(h, tp, Some((annotation).unwrap()))?;
+Ok(((type_).is_some() && ((effect_typeparser::strict_effect_type(h, tp, Some((type_).unwrap()))?).is_some() || (effect_typeparser::layer_type(h, tp, Some((type_).unwrap()))?).is_some())))
+}
+
+pub fn any_unknown_type_name(h: &Heap, mut type_: Id<checker::Type>) -> Res<Bytes> {
+
+Ok(if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Any)?) != 0i64) {
+h.bytes(b"any")
+} else {
+h.bytes(b"unknown")
+})
+}
+
+pub fn any_unknown_channel_message(h: &Heap, mut requirements: Id<checker::Type>, mut error: Id<checker::Type>) -> Res<Option<Bytes>> {
+let mut has_requirements = effect_rules::channel_has_any_unknown(h, requirements)?;
+let mut has_error = effect_rules::channel_has_any_unknown(h, error)?;
+if ((!has_requirements) && (!has_error)) {
+return Ok(None);
+unreachable!()
+};
+let mut channels = h.bytes(b"");
+if has_requirements {
+channels = effect_rules::any_unknown_type_name(h, requirements)?.concat(h, h.bytes(b" in the requirements channel"));
+};
+if has_error {
+if (channels.length(h) > 0i64) {
+channels = channels.concat(h, h.bytes(b" and "));
+};
+channels = channels.concat(h, effect_rules::any_unknown_type_name(h, error)?).concat(h, h.bytes(b" in the error channel"));
+};
+let mut message = h.bytes(b"This has ").concat(h, channels).concat(h, h.bytes(b" which is not recommended."));
+if has_requirements {
+message = message.concat(h, h.bytes(b"\nOnly service identifiers should appear in the requirements channel."));
+};
+if has_error {
+message = message.concat(h, h.bytes(b"\nHaving an unknown or any error type is not useful. Consider instead using specific error types baked by Data.TaggedError for example."));
+};
+Ok(Some(message))
+}
+
+pub fn any_unknown_message_at_node(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut node: Id<ast::Node>) -> Res<Option<Bytes>> {
+let mut type_ = effect_typeparser::get_type_at_location(h, tp, Some(node))?;
+if (node.read(h).kind == ast::Kind::CallExpression) {
+type_ = Some(checker::checker_return_type_of_signature(h, tp.read(h).checker, checker::checker_get_resolved_signature(h, tp.read(h).checker, node, None, 0i64)?)?);
+};
+if (type_).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut effect = effect_typeparser::strict_effect_type(h, tp, Some((type_).unwrap()))?;
+if (effect).is_some() {
+return Ok(effect_rules::any_unknown_channel_message(h, (effect).unwrap().read(h).r, (effect).unwrap().read(h).e)?);
+unreachable!()
+};
+let mut layer = effect_typeparser::layer_type(h, tp, Some((type_).unwrap()))?;
+if (layer).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok(effect_rules::any_unknown_channel_message(h, (layer).unwrap().read(h).r_in, (layer).unwrap().read(h).e)?)
+}
+
+pub fn run_any_unknown_in_error_context(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut matches: List<Id<effect_rules::AnyUnknownChannelMatch>> = new_list::<Id<effect_rules::AnyUnknownChannelMatch>>(h);
+let mut order = effect_typeparser::node_order(h, ctx.read(h).tp, ctx.read(h).source_file)?;
+let mut stack = effect_typeparser::effect_typeparser_NodeOrder_children(h, order, 0i64)?;
+while (stack.length(h) > 0i64) {
+{
+let mut index = match stack.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Channel stack disappeared"))) };
+let mut node = order.read(h).nodes.item(h, index);
+if effect_rules::skip_any_unknown_subtree(h, ctx.read(h).tp, node)? {
+continue;
+unreachable!()
+};
+for mut child in effect_typeparser::effect_typeparser_NodeOrder_children(h, order, index)?.walk(h) {
+stack.push(h, child);
+}
+let mut message = effect_rules::any_unknown_message_at_node(h, ctx.read(h).tp, node)?;
+if (message).is_none() {
+continue;
+unreachable!()
+};
+let mut start = scanner::token_pos_of_node(h, node, ctx.read(h).source_file, ctx.read(h).tp.read(h).checker.read(h).characters, false)?;
+let mut remaining: List<Id<effect_rules::AnyUnknownChannelMatch>> = new_list::<Id<effect_rules::AnyUnknownChannelMatch>>(h);
+for mut previous in matches.walk(h) {
+if (!((previous.read(h).start <= start) && (previous.read(h).end >= node.read(h).end))) {
+remaining.push(h, previous);
+}
+}
+matches = remaining;
+matches.push(h, alloc(h, effect_rules::AnyUnknownChannelMatch { node, message_text: (message).unwrap(), start, end: node.read(h).end }));
+};
+
+}
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut found in matches.walk(h) {
+results.push(h, effect_rules::new_diagnostic(h, ctx, effect_rules::containing_source_file(h, ctx, found.read(h).node)?, effect_rules::get_error_range(h, ctx, found.read(h).node)?, 377030i64, new_list::<Id<diagnostics::Diagnostic>>(h), crate::list(h, vec![found.read(h).message_text]))?);
+}
+Ok(results)
+}

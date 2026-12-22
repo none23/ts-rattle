@@ -1,0 +1,630 @@
+// Ported from ns_api_requestfs/filesystem.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct RequestFS {
+pub full: bool,
+pub base: Id<api_requestfs::FileSystem>,
+pub current: Bytes,
+pub cases: Id<path::CaseSensitivity>,
+pub paths: Id<api_requestfs::PathNode>,
+}
+
+pub fn api_requestfs_RequestFS_absolute(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Bytes> {
+
+Ok(path::to_rooted_path(h, path, self_.read(h).current)?)
+}
+
+
+pub fn api_requestfs_RequestFS_key(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Bytes> {
+
+Ok(path::path_key(h, path, self_.read(h).cases)?)
+}
+
+
+pub fn api_requestfs_RequestFS_blocks_fallback(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<bool> {
+
+Ok((api_requestfs::lookup_node(h, self_.read(h).paths, api_requestfs::api_requestfs_RequestFS_key(h, self_, path)?)?.read(h).fallback == api_requestfs::Fallback::Missing))
+}
+
+
+pub fn api_requestfs_RequestFS_local(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Id<api_requestfs::Lookup>> {
+let mut found = api_requestfs::lookup_node(h, self_.read(h).paths, api_requestfs::api_requestfs_RequestFS_key(h, self_, path)?)?;
+let mut node = found.read(h).node;
+let mut entry = if (node).is_none() { None } else {
+(node).unwrap().read(h).entry
+};
+let mut info: Option<Variant> = match entry {
+_case1 if matches!(_case1, Some(it) if is::<Id<api_requestfs::FileEntry>>(it)) => Some(pack(unpack::<Id<api_requestfs::FileEntry>>((entry).unwrap()))),
+_case1 if matches!(_case1, Some(it) if is::<Id<api_requestfs::DirectoryEntry>>(it)) => Some(pack(unpack::<Id<api_requestfs::DirectoryEntry>>((entry).unwrap()))),
+_case1 => None,
+};
+Ok(alloc(h, api_requestfs::Lookup { path, entry: info, base: None, followed_symlink: false, ok: (found.read(h).fallback != api_requestfs::Fallback::Missing) }))
+}
+
+
+pub fn api_requestfs_RequestFS_register_directory(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut name: Bytes) -> Res<()> {
+let mut current = name;
+while true {
+{
+let mut node = api_requestfs::ensure(h, self_.read(h).paths, api_requestfs::api_requestfs_RequestFS_key(h, self_, current)?)?;
+if (node.read(h).entry).is_some() {
+return Ok(());
+unreachable!()
+};
+put!(h, node, entry, Some(pack(alloc(h, api_requestfs::DirectoryEntry { name: current, listing: None }))));
+let mut parent = path::directory_path(h, current)?;
+if same_bytes(h, parent, current) {
+return Ok(());
+unreachable!()
+};
+current = parent;
+};
+
+}
+Ok(())
+}
+
+
+pub fn api_requestfs_RequestFS_is_host_path(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<bool> {
+let mut canonical = api_requestfs::api_requestfs_RequestFS_key(h, self_, path)?;
+for mut link in api_requestfs::walk_symlinks(h, self_.read(h).paths)?.walk(h) {
+if (link.read(h).host && path::key_contains_path(h, api_requestfs::api_requestfs_RequestFS_key(h, self_, link.read(h).target)?, canonical, self_.read(h).cases.read(h).tables)?) {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+
+pub fn api_requestfs_RequestFS_resolve(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Id<api_requestfs::ResolvedPath>> {
+let mut result = alloc(h, api_requestfs::ResolvedPath { path, followed_symlink: false, host: false, ok: true });
+let mut seen: Map<Text, bool> = new_map::<Text, bool>(h);
+while true {
+{
+let mut key = api_requestfs::api_requestfs_RequestFS_key(h, self_, result.read(h).path)?;
+if api_requestfs::contains_file_ancestor(h, self_.read(h).paths, key)? {
+put!(h, result, ok, false);
+return Ok(result);
+unreachable!()
+};
+let mut matched = api_requestfs::first_symlink(h, self_.read(h).paths, key)?;
+let mut link = matched.read(h).link;
+if (link).is_none() {
+put!(h, result, host, api_requestfs::api_requestfs_RequestFS_is_host_path(h, self_, result.read(h).path)?);
+return Ok(result);
+unreachable!()
+};
+if seen.has(h, matched.read(h).key.to_hex(h)) {
+put!(h, result, ok, false);
+return Ok(result);
+unreachable!()
+};
+seen.insert(h, matched.read(h).key.to_hex(h), true);
+put!(h, result, followed_symlink, true);
+let mut suffix = path::path_CaseSensitivity_trim_prefix(h, self_.read(h).cases, result.read(h).path, (link).unwrap().read(h).name)?;
+if (!suffix.read(h).matched) {
+put!(h, result, ok, false);
+return Ok(result);
+unreachable!()
+};
+let mut tail = suffix.read(h).text;
+if path::starts_with(h, tail, h.bytes(b"/"))? {
+tail = tail.slice(h, 1i64, tail.length(h));
+};
+put!(h, result, path, path::rooted_from_absolute(h, path::combine_paths(h, (link).unwrap().read(h).target, crate::list(h, vec![tail]))?)?);
+if (link).unwrap().read(h).host {
+put!(h, result, host, true);
+return Ok(result);
+unreachable!()
+}
+};
+
+}
+unreachable!()
+}
+
+
+pub fn api_requestfs_RequestFS_lookup(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Id<api_requestfs::Lookup>> {
+let mut local = api_requestfs::api_requestfs_RequestFS_local(h, self_, path)?;
+if (local.read(h).entry).is_some() {
+put!(h, local, ok, true);
+return Ok(local);
+unreachable!()
+};
+if (!local.read(h).ok) {
+return Ok(api_requestfs::missing_lookup(h)?);
+unreachable!()
+};
+let mut resolved = api_requestfs::api_requestfs_RequestFS_resolve(h, self_, path)?;
+if (!resolved.read(h).ok) {
+return Ok(api_requestfs::missing_lookup(h)?);
+unreachable!()
+};
+let mut result = alloc(h, api_requestfs::Lookup { path: resolved.read(h).path, entry: None, base: None, followed_symlink: resolved.read(h).followed_symlink, ok: true });
+let mut found = api_requestfs::api_requestfs_RequestFS_local(h, self_, resolved.read(h).path)?;
+if ((!resolved.read(h).host) && (found.read(h).entry).is_some()) {
+put!(h, result, entry, found.read(h).entry);
+} else { if (resolved.read(h).host || (!self_.read(h).full)) {
+if (!found.read(h).ok) {
+return Ok(api_requestfs::missing_lookup(h)?);
+unreachable!()
+};
+put!(h, result, base, Some(self_.read(h).base));
+} };
+Ok(result)
+}
+
+
+pub fn api_requestfs_RequestFS_aliases(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<List<Bytes>> {
+let mut links = api_requestfs::walk_symlinks(h, self_.read(h).paths)?;
+let mut seen: Map<Text, bool> = new_map::<Text, bool>(h);
+seen.insert(h, api_requestfs::api_requestfs_RequestFS_key(h, self_, path)?.to_hex(h), true);
+let mut queue = crate::list(h, vec![path]);
+let mut next = 0i64;
+let mut result: List<Bytes> = new_list::<Bytes>(h);
+while (next < queue.length(h)) {
+{
+let mut candidate = queue.item(h, next);
+next = (next + 1i64);
+for mut link in links.walk(h) {
+let mut suffix = path::path_CaseSensitivity_trim_prefix(h, self_.read(h).cases, candidate, link.read(h).target)?;
+if ((!suffix.read(h).matched) || (((suffix.read(h).text.length(h) != 0i64) && (!path::ends_with(h, link.read(h).target, h.bytes(b"/"))?)) && (!path::starts_with(h, suffix.read(h).text, h.bytes(b"/"))?))) {
+continue;
+unreachable!()
+};
+let mut tail = suffix.read(h).text;
+if path::starts_with(h, tail, h.bytes(b"/"))? {
+tail = tail.slice(h, 1i64, tail.length(h));
+};
+let mut alias = path::rooted_from_absolute(h, path::combine_paths(h, link.read(h).name, crate::list(h, vec![tail]))?)?;
+let mut key = api_requestfs::api_requestfs_RequestFS_key(h, self_, alias)?.to_hex(h);
+if (seen.has(h, key) || (!api_requestfs::api_requestfs_RequestFS_resolve(h, self_, alias)?.read(h).ok)) {
+continue;
+unreachable!()
+};
+seen.insert(h, key, true);
+result.push(h, alias);
+queue.push(h, alias);
+}
+};
+
+}
+Ok(result)
+}
+
+
+pub fn api_requestfs_RequestFS_get_file(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Option<Variant>> {
+let mut lookup = api_requestfs::api_requestfs_RequestFS_lookup(h, self_, path)?;
+if (!lookup.read(h).ok) {
+return Ok(None);
+unreachable!()
+};
+let mut entry = lookup.read(h).entry;
+match entry {
+_case1 if matches!(_case1, Some(it) if is::<Id<api_requestfs::DirectoryEntry>>(it)) => {
+return Ok(None);
+unreachable!()
+},
+_case1 => {
+
+},
+};
+let mut base = lookup.read(h).base;
+if (base).is_some() {
+let mut services = (base).unwrap().read(h).services;
+if ((services).is_some() && api_requestfs::api_requestfs_HostServices_has_file_handles(h, (services).unwrap())?) {
+return Ok(api_requestfs::api_requestfs_HostServices_file_handle(h, (services).unwrap(), lookup.read(h).path)?);
+unreachable!()
+};
+let mut content = vfs::vfs_ResolutionHost_read_file(h, (base).unwrap().read(h).host, lookup.read(h).path)?;
+if (content).is_some() {
+return Ok(Some(pack(alloc(h, api_requestfs::CachedFileHandle { name: path, text: (content).unwrap() }))));
+unreachable!()
+};
+return Ok(None);
+unreachable!()
+};
+Ok(match entry {
+_case2 if matches!(_case2, Some(it) if is::<Id<api_requestfs::FileEntry>>(it)) => Some(pack(alloc(h, api_requestfs::CachedFileHandle { name: path, text: unpack::<Id<api_requestfs::FileEntry>>((entry).unwrap()).read(h).content }))),
+_case2 => None,
+})
+}
+
+
+pub fn api_requestfs_RequestFS_get_file_by_path(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut file: Bytes, mut path_key: Bytes) -> Res<Option<Variant>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_get_file(h, self_, file)?)
+}
+
+
+pub fn api_requestfs_RequestFS_read(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Option<Bytes>> {
+let mut lookup = api_requestfs::api_requestfs_RequestFS_lookup(h, self_, path)?;
+if (!lookup.read(h).ok) {
+return Ok(None);
+unreachable!()
+};
+let mut entry = lookup.read(h).entry;
+match entry {
+_case1 if matches!(_case1, Some(it) if is::<Id<api_requestfs::DirectoryEntry>>(it)) => {
+return Ok(None);
+unreachable!()
+},
+_case1 => {
+
+},
+};
+let mut base = lookup.read(h).base;
+if (base).is_some() {
+return Ok(vfs::vfs_ResolutionHost_read_file(h, (base).unwrap().read(h).host, lookup.read(h).path)?);
+unreachable!()
+};
+Ok(match entry {
+_case2 if matches!(_case2, Some(it) if is::<Id<api_requestfs::FileEntry>>(it)) => Some(unpack::<Id<api_requestfs::FileEntry>>((entry).unwrap()).read(h).content),
+_case2 => None,
+})
+}
+
+
+pub fn api_requestfs_RequestFS_exists(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes, mut directory: bool) -> Res<bool> {
+let mut lookup = api_requestfs::api_requestfs_RequestFS_lookup(h, self_, path)?;
+if (!lookup.read(h).ok) {
+return Ok(false);
+unreachable!()
+};
+let mut entry = lookup.read(h).entry;
+match entry {
+_case1 if matches!(_case1, Some(it) if is::<Id<api_requestfs::DirectoryEntry>>(it)) => {
+return Ok(directory);
+unreachable!()
+},
+_case1 if matches!(_case1, Some(it) if is::<Id<api_requestfs::FileEntry>>(it)) => {
+return Ok((!directory));
+unreachable!()
+},
+_case1 => {
+
+},
+};
+let mut base = lookup.read(h).base;
+if (base).is_none() {
+return Ok(false);
+unreachable!()
+};
+Ok(if directory {
+vfs::vfs_ResolutionHost_directory_exists(h, (base).unwrap().read(h).host, lookup.read(h).path)?
+} else {
+vfs::vfs_ResolutionHost_file_exists(h, (base).unwrap().read(h).host, lookup.read(h).path)?
+})
+}
+
+
+pub fn api_requestfs_RequestFS_keep_entry(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes, mut local_override: bool) -> Res<bool> {
+if (!local_override) {
+return Ok((!api_requestfs::api_requestfs_RequestFS_blocks_fallback(h, self_, path)?));
+unreachable!()
+};
+let mut local = api_requestfs::api_requestfs_RequestFS_local(h, self_, path)?;
+Ok(((local.read(h).entry).is_some() || local.read(h).ok))
+}
+
+
+pub fn api_requestfs_RequestFS_remove_entries(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut directory: Bytes, mut values: Id<vfs::DirectoryEntries>, mut local_override: bool) -> Res<Id<vfs::DirectoryEntries>> {
+let mut result = api_requestfs::clone_entries(h, values)?;
+let mut files: List<Bytes> = new_list::<Bytes>(h);
+let mut directories: List<Bytes> = new_list::<Bytes>(h);
+for mut name in result.read(h).files.walk(h) {
+let mut path = path::to_rooted_path(h, name, directory)?;
+if api_requestfs::api_requestfs_RequestFS_keep_entry(h, self_, path, local_override)? {
+files.push(h, name);
+}
+}
+for mut name in result.read(h).directories.walk(h) {
+let mut path = path::to_rooted_path(h, name, directory)?;
+if api_requestfs::api_requestfs_RequestFS_keep_entry(h, self_, path, local_override)? {
+directories.push(h, name);
+}
+}
+put!(h, result, files, files);
+put!(h, result, directories, directories);
+let mut links = result.read(h).symlinks;
+if (links).is_some() {
+for mut key in (links).unwrap().keys(h).walk(h) {
+let mut path = path::to_rooted_path(h, api_requestfs::entry_name(h, key)?, directory)?;
+if (!api_requestfs::api_requestfs_RequestFS_keep_entry(h, self_, path, local_override)?) {
+(links).unwrap().delete(h, key);
+}
+}
+};
+Ok(result)
+}
+
+
+pub fn api_requestfs_RequestFS_add_symlink_entries(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut directory: Bytes, mut values: Id<vfs::DirectoryEntries>) -> Res<Id<vfs::DirectoryEntries>> {
+let mut result = api_requestfs::clone_entries(h, values)?;
+let mut links = match result.read(h).symlinks { Some(_value1) => _value1, None => new_map::<Text, bool>(h) };
+put!(h, result, symlinks, Some(links));
+let mut found = api_requestfs::lookup_node(h, self_.read(h).paths, api_requestfs::api_requestfs_RequestFS_key(h, self_, directory)?)?;
+let mut node = found.read(h).node;
+if (node).is_none() {
+return Ok(result);
+unreachable!()
+};
+let mut local_links: List<Id<api_requestfs::SymlinkEntry>> = new_list::<Id<api_requestfs::SymlinkEntry>>(h);
+for mut key in (node).unwrap().read(h).children.keys(h).walk(h) {
+let mut child = match (node).unwrap().read(h).children.lookup(h, key) { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing symlink directory child"))) };
+let mut entry = child.read(h).entry;
+match entry {
+_case3 if matches!(_case3, Some(it) if is::<Id<api_requestfs::SymlinkEntry>>(it)) => {
+local_links.push(h, unpack::<Id<api_requestfs::SymlinkEntry>>((entry).unwrap()));
+},
+_case3 => {
+
+},
+};
+}
+if (local_links.length(h) == 0i64) {
+return Ok(result);
+unreachable!()
+};
+for mut entry in local_links.walk(h) {
+let mut name = path::base_file_name(h, entry.read(h).name)?;
+put!(h, result, files, api_requestfs::delete_name(h, result.read(h).files, name, self_.read(h).cases)?);
+put!(h, result, directories, api_requestfs::delete_name(h, result.read(h).directories, name, self_.read(h).cases)?);
+api_requestfs::delete_symlink_name(h, links, name, self_.read(h).cases)?;
+if api_requestfs::api_requestfs_RequestFS_exists(h, self_, entry.read(h).name, true)? {
+result.read(h).directories.push(h, name);
+links.insert(h, name.to_hex(h), true);
+} else { if api_requestfs::api_requestfs_RequestFS_exists(h, self_, entry.read(h).name, false)? {
+result.read(h).files.push(h, name);
+links.insert(h, name.to_hex(h), true);
+} }
+}
+put!(h, result, files, api_requestfs::sort_names(h, result.read(h).files)?);
+put!(h, result, directories, api_requestfs::sort_names(h, result.read(h).directories)?);
+Ok(result)
+}
+
+
+pub fn api_requestfs_RequestFS_entries(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut directory: Bytes) -> Res<Id<vfs::DirectoryEntries>> {
+let mut lookup = api_requestfs::api_requestfs_RequestFS_lookup(h, self_, directory)?;
+if (!lookup.read(h).ok) {
+return Ok(api_requestfs::empty_entries(h)?);
+unreachable!()
+};
+let mut entry = lookup.read(h).entry;
+match entry {
+_case1 if matches!(_case1, Some(it) if is::<Id<api_requestfs::FileEntry>>(it)) => {
+return Ok(api_requestfs::empty_entries(h)?);
+unreachable!()
+},
+_case1 => {
+
+},
+};
+let mut result = api_requestfs::empty_entries(h)?;
+let mut base = lookup.read(h).base;
+if (base).is_some() {
+result = api_requestfs::api_requestfs_RequestFS_remove_entries(h, self_, lookup.read(h).path, vfs::vfs_ResolutionHost_accessible_entries(h, (base).unwrap().read(h).host, lookup.read(h).path)?, false)?;
+} else {
+let mut local = api_requestfs::node_entries(h, api_requestfs::lookup_node(h, self_.read(h).paths, api_requestfs::api_requestfs_RequestFS_key(h, self_, lookup.read(h).path)?)?.read(h).node)?;
+result = local.read(h).entries;
+if ((((!self_.read(h).full) && (!local.read(h).explicit)) && (!api_requestfs::api_requestfs_RequestFS_blocks_fallback(h, self_, directory)?)) && (!api_requestfs::api_requestfs_RequestFS_blocks_fallback(h, self_, lookup.read(h).path)?)) {
+result = api_requestfs::api_requestfs_RequestFS_remove_entries(h, self_, lookup.read(h).path, vfs::vfs_ResolutionHost_accessible_entries(h, self_.read(h).base.read(h).host, lookup.read(h).path)?, false)?;
+result = api_requestfs::merge_entries(h, result, local.read(h).entries, self_.read(h).cases)?;
+};
+result = api_requestfs::api_requestfs_RequestFS_add_symlink_entries(h, self_, lookup.read(h).path, result)?;
+};
+Ok(api_requestfs::api_requestfs_RequestFS_remove_entries(h, self_, directory, result, true)?)
+}
+
+
+pub fn api_requestfs_RequestFS_real(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Bytes> {
+let mut lookup = api_requestfs::api_requestfs_RequestFS_lookup(h, self_, path)?;
+if (!lookup.read(h).ok) {
+return Ok(path);
+unreachable!()
+};
+let mut base = lookup.read(h).base;
+if (base).is_some() {
+return Ok(vfs::vfs_ResolutionHost_real_path(h, (base).unwrap().read(h).host, lookup.read(h).path)?);
+unreachable!()
+};
+Ok(if ((lookup.read(h).entry).is_some() || (!lookup.read(h).followed_symlink)) {
+lookup.read(h).path
+} else {
+path
+})
+}
+
+
+pub fn api_requestfs_RequestFS_file_info(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Option<Variant>> {
+let mut lookup = api_requestfs::api_requestfs_RequestFS_lookup(h, self_, path)?;
+if (!lookup.read(h).ok) {
+return Ok(None);
+unreachable!()
+};
+let mut base = lookup.read(h).base;
+if (base).is_some() {
+return Ok(api_requestfs::stat_base(h, (base).unwrap(), lookup.read(h).path)?);
+unreachable!()
+};
+let mut entry = lookup.read(h).entry;
+Ok(if (entry).is_none() {
+None
+} else {
+Some(api_requestfs::local_info(h, (entry).unwrap())?)
+})
+}
+
+
+pub fn api_requestfs_RequestFS_overlay_entries(h: &Heap, mut self_: Id<api_requestfs::RequestFS>) -> Res<Option<List<Variant>>> {
+let mut services = self_.read(h).base.read(h).services;
+if (services).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut input = api_requestfs::api_requestfs_HostServices_overlays(h, (services).unwrap())?;
+if (input).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut result: List<Variant> = new_list::<Variant>(h);
+for mut overlay in (input).unwrap().walk(h) {
+let mut path = api_requestfs::api_requestfs_Overlay_file_name(h, overlay)?;
+let mut lookup = api_requestfs::api_requestfs_RequestFS_lookup(h, self_, path)?;
+if ((lookup.read(h).base).is_some() && same_bytes(h, api_requestfs::api_requestfs_RequestFS_key(h, self_, lookup.read(h).path)?, api_requestfs::api_requestfs_RequestFS_key(h, self_, path)?)) {
+result.push(h, overlay);
+}
+}
+Ok(if (result.length(h) == 0i64) {
+None
+} else {
+Some(result)
+})
+}
+
+
+pub fn api_requestfs_RequestFS_with_base(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut base: Id<api_requestfs::FileSystem>) -> Res<Id<api_requestfs::RequestFS>> {
+
+Ok(alloc(h, api_requestfs::RequestFS { full: self_.read(h).full, base, current: self_.read(h).current, cases: self_.read(h).cases, paths: self_.read(h).paths }))
+}
+
+
+pub fn api_requestfs_RequestFS_perform_mutation(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut operation: Id<api_requestfs::Mutation>) -> Res<Option<Id<api_requestfs::FileSystemError>>> {
+if self_.read(h).full {
+return Ok(Some(alloc(h, api_requestfs::FileSystemError { kind: h.text("invalid"), message: h.text("invalid argument") })));
+unreachable!()
+};
+let mut resolved = api_requestfs::api_requestfs_RequestFS_resolve(h, self_, operation.read(h).path)?;
+if (!resolved.read(h).ok) {
+return Ok(Some(alloc(h, api_requestfs::FileSystemError { kind: h.text("invalid"), message: h.text("invalid argument") })));
+unreachable!()
+};
+let mut services = self_.read(h).base.read(h).services;
+if (services).is_none() {
+return Ok(Some(alloc(h, api_requestfs::FileSystemError { kind: h.text("host capability"), message: h.text("unported: native host filesystem mutation ").plus(h, operation.read(h).operation) })));
+unreachable!()
+};
+Ok(api_requestfs::api_requestfs_HostServices_mutate(h, (services).unwrap(), alloc(h, api_requestfs::Mutation { operation: operation.read(h).operation, path: resolved.read(h).path, data: operation.read(h).data, access_time: operation.read(h).access_time, modified_time: operation.read(h).modified_time }))?)
+}
+
+
+pub fn api_requestfs_RequestFS_write_file(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes, mut data: Bytes) -> Res<Option<Id<api_requestfs::FileSystemError>>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_perform_mutation(h, self_, alloc(h, api_requestfs::Mutation { operation: h.text("write"), path, data, access_time: None, modified_time: None }))?)
+}
+
+
+pub fn api_requestfs_RequestFS_append_file(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes, mut data: Bytes) -> Res<Option<Id<api_requestfs::FileSystemError>>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_perform_mutation(h, self_, alloc(h, api_requestfs::Mutation { operation: h.text("append"), path, data, access_time: None, modified_time: None }))?)
+}
+
+
+pub fn api_requestfs_RequestFS_remove(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Option<Id<api_requestfs::FileSystemError>>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_perform_mutation(h, self_, alloc(h, api_requestfs::Mutation { operation: h.text("remove"), path, data: h.bytes(b""), access_time: None, modified_time: None }))?)
+}
+
+
+pub fn api_requestfs_RequestFS_chtimes(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes, mut access_time: Id<api_requestfs::FileTime>, mut modified_time: Id<api_requestfs::FileTime>) -> Res<Option<Id<api_requestfs::FileSystemError>>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_perform_mutation(h, self_, alloc(h, api_requestfs::Mutation { operation: h.text("chtimes"), path, data: h.bytes(b""), access_time: Some(access_time), modified_time: Some(modified_time) }))?)
+}
+
+pub fn stat_base(h: &Heap, mut base: Id<api_requestfs::FileSystem>, mut path: Bytes) -> Res<Option<Variant>> {
+let mut services = base.read(h).services;
+if (services).is_some() {
+let mut info = api_requestfs::api_requestfs_HostServices_stat(h, (services).unwrap(), path)?;
+if (info).is_some() {
+return Ok(Some((info).unwrap()));
+unreachable!()
+}
+};
+if vfs::vfs_ResolutionHost_directory_exists(h, base.read(h).host, path)? {
+return Ok(Some(api_requestfs::local_info(h, pack(alloc(h, api_requestfs::DirectoryEntry { name: path, listing: None })))?));
+unreachable!()
+};
+if vfs::vfs_ResolutionHost_file_exists(h, base.read(h).host, path)? {
+return Ok(Some(api_requestfs::local_info(h, pack(alloc(h, api_requestfs::FileEntry { name: path, content: h.bytes(b"") })))?));
+unreachable!()
+};
+Ok(None)
+}
+
+pub fn filesystem_view(h: &Heap, mut fs: Id<api_requestfs::RequestFS>) -> Res<Id<api_requestfs::FileSystem>> {
+
+Ok(alloc(h, api_requestfs::FileSystem { host: pack(fs), request: Some(fs), services: Some(pack(fs)) }))
+}
+
+pub fn api_requestfs_RequestFS_vfs_ResolutionHost_current_directory(h: &Heap, mut self_: Id<api_requestfs::RequestFS>) -> Res<Bytes> {
+
+Ok(self_.read(h).current)
+}
+
+
+pub fn api_requestfs_RequestFS_vfs_ResolutionHost_case_sensitivity(h: &Heap, mut self_: Id<api_requestfs::RequestFS>) -> Res<Id<path::CaseSensitivity>> {
+
+Ok(self_.read(h).cases)
+}
+
+
+pub fn api_requestfs_RequestFS_vfs_ResolutionHost_read_file(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Option<Bytes>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_read(h, self_, api_requestfs::api_requestfs_RequestFS_absolute(h, self_, path)?)?)
+}
+
+
+pub fn api_requestfs_RequestFS_vfs_ResolutionHost_file_exists(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<bool> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_exists(h, self_, api_requestfs::api_requestfs_RequestFS_absolute(h, self_, path)?, false)?)
+}
+
+
+pub fn api_requestfs_RequestFS_vfs_ResolutionHost_directory_exists(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<bool> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_exists(h, self_, api_requestfs::api_requestfs_RequestFS_absolute(h, self_, path)?, true)?)
+}
+
+
+pub fn api_requestfs_RequestFS_vfs_ResolutionHost_accessible_entries(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Id<vfs::DirectoryEntries>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_entries(h, self_, api_requestfs::api_requestfs_RequestFS_absolute(h, self_, path)?)?)
+}
+
+
+pub fn api_requestfs_RequestFS_vfs_ResolutionHost_real_path(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Bytes> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_real(h, self_, api_requestfs::api_requestfs_RequestFS_absolute(h, self_, path)?)?)
+}
+
+pub fn api_requestfs_RequestFS_api_requestfs_HostServices_stat(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Option<Variant>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_file_info(h, self_, path)?)
+}
+
+
+pub fn api_requestfs_RequestFS_api_requestfs_HostServices_has_file_handles(h: &Heap, mut self_: Id<api_requestfs::RequestFS>) -> Res<bool> {
+
+Ok(true)
+}
+
+
+pub fn api_requestfs_RequestFS_api_requestfs_HostServices_file_handle(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut path: Bytes) -> Res<Option<Variant>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_get_file(h, self_, path)?)
+}
+
+
+pub fn api_requestfs_RequestFS_api_requestfs_HostServices_overlays(h: &Heap, mut self_: Id<api_requestfs::RequestFS>) -> Res<Option<List<Variant>>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_overlay_entries(h, self_)?)
+}
+
+
+pub fn api_requestfs_RequestFS_api_requestfs_HostServices_mutate(h: &Heap, mut self_: Id<api_requestfs::RequestFS>, mut operation: Id<api_requestfs::Mutation>) -> Res<Option<Id<api_requestfs::FileSystemError>>> {
+
+Ok(api_requestfs::api_requestfs_RequestFS_perform_mutation(h, self_, operation)?)
+}

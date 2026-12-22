@@ -1,0 +1,570 @@
+// Ported from ns_diagnostic_locales/matcher.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct MatcherTables {
+pub likely_script: Bytes,
+pub likely_lang: Bytes,
+pub likely_lang_list: Bytes,
+pub likely_region: Bytes,
+pub likely_region_list: Bytes,
+pub likely_group: Bytes,
+pub inclusion: Bytes,
+pub containment: Bytes,
+pub inclusion_bits: Bytes,
+pub groups: Bytes,
+pub match_region: Bytes,
+pub paradigms: Bytes,
+pub language_names: Map<Text, i64>,
+pub script_names: Map<Text, i64>,
+pub region_names: Map<Text, i64>,
+pub macro_aliases: Map<Text, i64>,
+pub headers: Map<Text, Bytes>,
+}
+// Tables store unsigned 40-bit words in little-endian order.
+pub fn packed_word(h: &Heap, mut data: Bytes, mut offset: i64) -> Res<i64> {
+
+Ok(((((data.byte(h, offset) | (data.byte(h, (offset + 1i64))).wrapping_shl(8i64 as u32)) | (data.byte(h, (offset + 2i64))).wrapping_shl(16i64 as u32)) | (data.byte(h, (offset + 3i64))).wrapping_shl(24i64 as u32)) | (data.byte(h, (offset + 4i64))).wrapping_shl(32i64 as u32)))
+}
+
+pub fn word(h: &Heap, mut data: Bytes, mut row: i64, mut width: i64, mut column: i64) -> Res<i64> {
+let mut offset = (((row * width) + column) * 5i64);
+Ok(diagnostic_locales::packed_word(h, data, offset)?)
+}
+
+#[derive(Clone, Copy)]
+pub struct Tag {
+pub language: i64,
+pub script: i64,
+pub region: i64,
+pub extra: bool,
+pub private_only: bool,
+}
+pub fn tag_copy(h: &Heap, mut tag: Id<diagnostic_locales::Tag>) -> Res<Id<diagnostic_locales::Tag>> {
+
+Ok(alloc(h, diagnostic_locales::Tag { language: tag.read(h).language, script: tag.read(h).script, region: tag.read(h).region, extra: tag.read(h).extra, private_only: tag.read(h).private_only }))
+}
+
+pub fn language_id(h: &Heap, mut name: Text, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<i64> {
+let mut id = tables.read(h).language_names.lookup(h, name);
+if (id).is_some() {
+return Ok((id).unwrap());
+unreachable!()
+};
+if (name.byte_length(h) == 3i64) {
+let mut bytes = name.to_utf8(h);
+return Ok(((((1330i64 + ((bytes.byte(h, 0i64) - 97i64) * 676i64)) + ((bytes.byte(h, 1i64) - 97i64) * 26i64)) + bytes.byte(h, 2i64)) - 97i64));
+unreachable!()
+};
+return Ok(0i64);
+unreachable!()
+}
+
+// A missing token and an unrecognized name both leave the token index unchanged.
+pub fn named_subtag(h: &Heap, mut parts: List<Text>, mut index: i64, mut names: Map<Text, i64>) -> Res<Option<i64>> {
+let mut name = parts.at(h, index);
+if (name).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok(names.lookup(h, (name).unwrap()))
+}
+
+pub fn tag_from_locale(h: &Heap, mut locale: Id<locale::Locale>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<Id<diagnostic_locales::Tag>> {
+let mut parts = locale.read(h).name.split(h, h.text("-"));
+let mut tag = alloc(h, diagnostic_locales::Tag { language: 0i64, script: 0i64, region: 0i64, extra: false, private_only: false });
+if (locale.read(h).name == h.text("")) {
+return Ok(tag);
+unreachable!()
+};
+if (parts.item(h, 0i64) == h.text("x")) {
+put!(h, tag, private_only, true);
+put!(h, tag, extra, true);
+return Ok(tag);
+unreachable!()
+};
+put!(h, tag, language, diagnostic_locales::language_id(h, parts.item(h, 0i64), tables)?);
+let mut index = 1i64;
+let mut script = diagnostic_locales::named_subtag(h, parts, index, tables.read(h).script_names)?;
+if (script).is_some() {
+put!(h, tag, script, (script).unwrap());
+index = (index + 1i64);
+};
+let mut region = diagnostic_locales::named_subtag(h, parts, index, tables.read(h).region_names)?;
+if (region).is_some() {
+put!(h, tag, region, (region).unwrap());
+index = (index + 1i64);
+};
+// VariantOrPrivateUseTags excludes extensions. A pure private-use tag has
+// no language and never enters approximate matching.
+put!(h, tag, extra, ((index < parts.length(h)) && (parts.item(h, index).byte_length(h) != 1i64)));
+Ok(tag)
+}
+
+pub fn region_contains(h: &Heap, mut parent: i64, mut child: i64, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<bool> {
+if (parent == child) {
+return Ok(true);
+unreachable!()
+};
+let mut group = diagnostic_locales::word(h, tables.read(h).inclusion, parent, 1i64, 0i64)?;
+if (group >= 33i64) {
+return Ok(false);
+unreachable!()
+};
+let mut child_group = diagnostic_locales::word(h, tables.read(h).inclusion, child, 1i64, 0i64)?;
+let mut mask = diagnostic_locales::word(h, tables.read(h).containment, group, 1i64, 0i64)?;
+let mut bits = diagnostic_locales::word(h, tables.read(h).inclusion_bits, child_group, 1i64, 0i64)?;
+if (child_group >= 33i64) {
+return Ok(((bits & mask) != 0i64));
+unreachable!()
+};
+Ok(((bits & mask) == bits))
+}
+
+pub fn set_region(h: &Heap, mut tag: Id<diagnostic_locales::Tag>, mut region: i64, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<()> {
+
+Ok(if ((tag.read(h).region == 0i64) || diagnostic_locales::region_contains(h, tag.read(h).region, region, tables)?) {
+put!(h, tag, region, region);
+})
+}
+
+pub fn specialize_region(h: &Heap, mut tag: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<()> {
+let mut index = diagnostic_locales::word(h, tables.read(h).inclusion, tag.read(h).region, 1i64, 0i64)?;
+Ok(if (((index < 33i64) && (diagnostic_locales::word(h, tables.read(h).likely_group, index, 3i64, 0i64)? == tag.read(h).language)) && (diagnostic_locales::word(h, tables.read(h).likely_group, index, 3i64, 1i64)? == tag.read(h).script)) {
+put!(h, tag, region, diagnostic_locales::word(h, tables.read(h).likely_group, index, 3i64, 2i64)?);
+})
+}
+
+// A script and region together can identify a language even when neither subtag
+// would select it alone. A miss leaves both available for ordinary inference.
+pub fn maximize_script_region(h: &Heap, mut tag: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<bool> {
+if (tag.read(h).language != 0i64) {
+diagnostic_locales::specialize_region(h, tag, tables)?;
+return Ok(true);
+unreachable!()
+};
+let mut rows = tables.read(h).likely_region;
+let mut start = tag.read(h).region;
+let mut end = (start + 1i64);
+if ((diagnostic_locales::word(h, rows, start, 3i64, 2i64)? & 1i64) != 0i64) {
+end = (diagnostic_locales::word(h, rows, start, 3i64, 0i64)? + diagnostic_locales::word(h, rows, start, 3i64, 1i64)?);
+start = diagnostic_locales::word(h, rows, start, 3i64, 0i64)?;
+rows = tables.read(h).likely_region_list;
+};
+{
+let mut i = start;
+while (i < end) {
+{
+if (diagnostic_locales::word(h, rows, i, 3i64, 1i64)? == tag.read(h).script) {
+put!(h, tag, language, diagnostic_locales::word(h, rows, i, 3i64, 0i64)?);
+return Ok(true);
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(false)
+}
+
+pub fn match_language_region(h: &Heap, mut tag: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>, mut start: i64, mut end: i64) -> Res<bool> {
+let mut count = 0i64;
+// Zero is unspecified. Once two scripts disagree, null records the conflict.
+let mut common_script: Option<i64> = Some(0i64);
+let mut matched_region = 0i64;
+let mut rows = tables.read(h).likely_lang_list;
+{
+let mut i = start;
+while (i < end) {
+{
+let mut region = diagnostic_locales::word(h, rows, i, 3i64, 1i64)?;
+let mut script = diagnostic_locales::word(h, rows, i, 3i64, 0i64)?;
+if (((diagnostic_locales::word(h, rows, i, 3i64, 2i64)? & 2i64) != 0i64) || (!diagnostic_locales::region_contains(h, tag.read(h).region, region, tables)?)) {
+{ i = (i + 1i64); continue; };
+unreachable!()
+};
+matched_region = region;
+common_script = if ((common_script == Some(0i64)) || (common_script == Some(script))) {
+Some(script)
+} else {
+None
+};
+count = (count + 1i64);
+};
+i = (i + 1i64);
+}
+}
+// Several regions can still agree on the script used by the default fill.
+put!(h, tag, script, match common_script { Some(_value1) => _value1, None => tag.read(h).script });
+if (count != 1i64) {
+return Ok(false);
+unreachable!()
+};
+put!(h, tag, region, matched_region);
+Ok(true)
+}
+
+pub fn maximize_language_list(h: &Heap, mut tag: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<bool> {
+// A list header stores its start in the region column and its length in the script column.
+let mut start = diagnostic_locales::word(h, tables.read(h).likely_lang, tag.read(h).language, 3i64, 1i64)?;
+let mut end = (start + diagnostic_locales::word(h, tables.read(h).likely_lang, tag.read(h).language, 3i64, 0i64)?);
+if (tag.read(h).script == 0i64) {
+return Ok(((tag.read(h).region != 0i64) && diagnostic_locales::match_language_region(h, tag, tables, start, end)?));
+unreachable!()
+};
+let mut rows = tables.read(h).likely_lang_list;
+{
+let mut i = start;
+while (i < end) {
+{
+if ((diagnostic_locales::word(h, rows, i, 3i64, 0i64)? == tag.read(h).script) && ((diagnostic_locales::word(h, rows, i, 3i64, 2i64)? & 2i64) != 0i64)) {
+diagnostic_locales::set_region(h, tag, diagnostic_locales::word(h, rows, i, 3i64, 1i64)?, tables)?;
+return Ok(true);
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(false)
+}
+
+pub fn fill_missing_script(h: &Heap, mut tag: Id<diagnostic_locales::Tag>, mut rows: Bytes, mut index: i64, mut column: i64) -> Res<()> {
+
+Ok(if (tag.read(h).script == 0i64) {
+put!(h, tag, script, diagnostic_locales::word(h, rows, index, 3i64, column)?);
+})
+}
+
+pub fn fill_from_region_group(h: &Heap, mut tag: Id<diagnostic_locales::Tag>, mut group: i64, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<()> {
+let mut region = diagnostic_locales::word(h, tables.read(h).likely_group, group, 3i64, 2i64)?;
+if (region == 0i64) {
+return Ok(());
+unreachable!()
+};
+put!(h, tag, language, diagnostic_locales::word(h, tables.read(h).likely_group, group, 3i64, 0i64)?);
+diagnostic_locales::fill_missing_script(h, tag, tables.read(h).likely_group, group, 1i64)?;
+put!(h, tag, region, region);
+Ok(())
+}
+
+pub fn maximize_region(h: &Heap, mut tag: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<bool> {
+let mut group = diagnostic_locales::word(h, tables.read(h).inclusion, tag.read(h).region, 1i64, 0i64)?;
+if (group < 33i64) {
+// The language default still applies after a group supplies its likely subtags.
+diagnostic_locales::fill_from_region_group(h, tag, group, tables)?;
+return Ok(false);
+unreachable!()
+};
+let mut rows = tables.read(h).likely_region;
+let mut i = tag.read(h).region;
+if ((diagnostic_locales::word(h, rows, i, 3i64, 2i64)? & 1i64) != 0i64) {
+i = diagnostic_locales::word(h, rows, i, 3i64, 0i64)?;
+rows = tables.read(h).likely_region_list;
+};
+let mut script = diagnostic_locales::word(h, rows, i, 3i64, 1i64)?;
+if ((script == 0i64) || (diagnostic_locales::word(h, rows, i, 3i64, 2i64)? == 2i64)) {
+return Ok(false);
+unreachable!()
+};
+put!(h, tag, language, diagnostic_locales::word(h, rows, i, 3i64, 0i64)?);
+if (tag.read(h).script == 0i64) {
+put!(h, tag, script, script);
+};
+Ok(true)
+}
+
+pub fn maximize_without_language(h: &Heap, mut tag: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<bool> {
+if (tag.read(h).script != 0i64) {
+let mut region = diagnostic_locales::word(h, tables.read(h).likely_script, tag.read(h).script, 2i64, 1i64)?;
+if (region != 0i64) {
+diagnostic_locales::set_region(h, tag, region, tables)?;
+put!(h, tag, language, diagnostic_locales::word(h, tables.read(h).likely_script, tag.read(h).script, 2i64, 0i64)?);
+return Ok(true);
+unreachable!()
+}
+};
+Ok(((tag.read(h).region != 0i64) && diagnostic_locales::maximize_region(h, tag, tables)?))
+}
+
+pub fn fill_language_default(h: &Heap, mut tag: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<()> {
+let mut rows = tables.read(h).likely_lang;
+let mut index = tag.read(h).language;
+if ((diagnostic_locales::word(h, rows, index, 3i64, 2i64)? & 1i64) != 0i64) {
+index = diagnostic_locales::word(h, rows, index, 3i64, 1i64)?;
+rows = tables.read(h).likely_lang_list;
+};
+let mut region = diagnostic_locales::word(h, rows, index, 3i64, 1i64)?;
+if (region != 0i64) {
+diagnostic_locales::fill_missing_script(h, tag, rows, index, 0i64)?;
+diagnostic_locales::set_region(h, tag, region, tables)?;
+};
+diagnostic_locales::specialize_region(h, tag, tables)?;
+Ok(if (tag.read(h).language == 0i64) {
+put!(h, tag, language, 313i64);
+})
+}
+
+pub fn maximize(h: &Heap, mut original: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<Id<diagnostic_locales::Tag>> {
+let mut tag = diagnostic_locales::tag_copy(h, original)?;
+if tag.read(h).private_only {
+return Ok(tag);
+unreachable!()
+};
+if (((tag.read(h).script != 0i64) && (tag.read(h).region != 0i64)) && diagnostic_locales::maximize_script_region(h, tag, tables)?) {
+return Ok(tag);
+unreachable!()
+};
+let mut complete = match tag.read(h).language {
+_case1 if (_case1 == 0i64) => diagnostic_locales::maximize_without_language(h, tag, tables)?,
+_case1 => (((tag.read(h).language < 1330i64) && ((diagnostic_locales::word(h, tables.read(h).likely_lang, tag.read(h).language, 3i64, 2i64)? & 1i64) != 0i64)) && diagnostic_locales::maximize_language_list(h, tag, tables)?),
+};
+if ((!complete) && (tag.read(h).language < 1330i64)) {
+diagnostic_locales::fill_language_default(h, tag, tables)?;
+};
+Ok(tag)
+}
+
+#[derive(Clone, Copy)]
+pub struct RegionDistance {
+pub distance: i64,
+pub same_group: bool,
+}
+// The high bit selects a rule for two non-members. Otherwise both regions must be members.
+pub fn regions_match_group(h: &Heap, mut group: i64, mut a_group: i64, mut b_group: i64) -> Res<bool> {
+let mut bit = (1i64).wrapping_shl((group & 127i64) as u32);
+if ((group & 128i64) != 0i64) {
+return Ok((((a_group | b_group) & bit) == 0i64));
+unreachable!()
+};
+Ok((((a_group & b_group) & bit) != 0i64))
+}
+
+pub fn region_distance(h: &Heap, mut a: i64, mut b: i64, mut script: i64, mut language: i64, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<Id<diagnostic_locales::RegionDistance>> {
+let mut a_group = (diagnostic_locales::word(h, tables.read(h).groups, a, 1i64, 0i64)?).wrapping_shl(1i64 as u32);
+let mut b_group = (diagnostic_locales::word(h, tables.read(h).groups, b, 1i64, 0i64)?).wrapping_shl(1i64 as u32);
+let mut rows = tables.read(h).match_region;
+let mut last = (rows.length(h) - 20i64);
+{
+let mut offset = 0i64;
+while (offset <= last) {
+{
+if (diagnostic_locales::packed_word(h, rows, offset)? != language) {
+{ offset = (offset + 20i64); continue; };
+unreachable!()
+};
+let mut matched_script = diagnostic_locales::packed_word(h, rows, (offset + 5i64))?;
+if ((matched_script != 0i64) && (matched_script != script)) {
+{ offset = (offset + 20i64); continue; };
+unreachable!()
+};
+let mut group = diagnostic_locales::packed_word(h, rows, (offset + 10i64))?;
+if diagnostic_locales::regions_match_group(h, group, a_group, b_group)? {
+let mut distance = diagnostic_locales::packed_word(h, rows, (offset + 15i64))?;
+return Ok(alloc(h, diagnostic_locales::RegionDistance { distance, same_group: (distance == 4i64) }));
+unreachable!()
+}
+};
+offset = (offset + 20i64);
+}
+}
+Ok(alloc(h, diagnostic_locales::RegionDistance { distance: 4i64, same_group: true }))
+}
+
+pub fn paradigm(h: &Heap, mut language: i64, mut region: i64, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<bool> {
+let mut rows = tables.read(h).paradigms;
+let mut last = (rows.length(h) - 15i64);
+{
+let mut offset = 0i64;
+while (offset <= last) {
+{
+if ((diagnostic_locales::packed_word(h, rows, offset)? == language) && ((diagnostic_locales::packed_word(h, rows, (offset + 5i64))? == region) || (diagnostic_locales::packed_word(h, rows, (offset + 10i64))? == region))) {
+return Ok(true);
+unreachable!()
+}
+};
+offset = (offset + 15i64);
+}
+}
+Ok(false)
+}
+
+#[derive(Clone, Copy)]
+pub struct BestMatch {
+pub catalog: i64,
+pub confidence: i64,
+pub pinned_region: i64,
+pub same_region_group: bool,
+pub original_language: bool,
+pub original_region: bool,
+pub paradigm_region: bool,
+pub distance: i64,
+pub original_script: bool,
+}
+// Header columns are original language/script/region, catalog, confidence,
+// maximized script/region, alternate script, and the nextMax row.
+pub fn match_confidence(h: &Heap, mut confidence: i64, mut best: Id<diagnostic_locales::BestMatch>, mut have: Bytes, mut index: i64, mut tag: Id<diagnostic_locales::Tag>, mut maximum: Id<diagnostic_locales::Tag>, mut script: i64, mut region: i64) -> Res<Option<i64>> {
+if (((diagnostic_locales::word(h, have, index, 9i64, 1i64)? == tag.read(h).script) && (diagnostic_locales::word(h, have, index, 9i64, 2i64)? == tag.read(h).region)) && (!tag.read(h).extra)) {
+return Ok(Some(confidence));
+unreachable!()
+};
+if (script != maximum.read(h).script) {
+if ((best.read(h).confidence > 1i64) || (diagnostic_locales::word(h, have, index, 9i64, 7i64)? != maximum.read(h).script)) {
+return Ok(None);
+unreachable!()
+};
+return Ok(Some(1i64));
+unreachable!()
+};
+if (region != maximum.read(h).region) {
+return Ok(Some((confidence).min(2i64)));
+unreachable!()
+};
+Ok(Some(confidence))
+}
+
+// A tie leaves the next criterion to decide. Once ranked, a candidate keeps its preference.
+pub fn break_tie_29(h: &Heap, mut preferred: Option<bool>, mut candidate: i64, mut incumbent: i64) -> Res<Option<bool>> {
+if ((preferred).is_some() || (candidate == incumbent)) {
+return Ok(preferred);
+unreachable!()
+};
+Ok(Some((candidate > incumbent)))
+}
+
+
+pub fn break_tie_30(h: &Heap, mut preferred: Option<bool>, mut candidate: bool, mut incumbent: bool) -> Res<Option<bool>> {
+if ((preferred).is_some() || (candidate == incumbent)) {
+return Ok(preferred);
+unreachable!()
+};
+Ok(Some((candidate > incumbent)))
+}
+
+pub fn original_subtag(h: &Heap, mut have: Bytes, mut index: i64, mut column: i64, mut wanted: i64) -> Res<bool> {
+return Ok(((diagnostic_locales::word(h, have, index, 9i64, column)? == wanted) && (wanted != 0i64)));
+unreachable!()
+}
+
+pub fn rank_candidate(h: &Heap, mut best: Id<diagnostic_locales::BestMatch>, mut have: Bytes, mut index: i64, mut tag: Id<diagnostic_locales::Tag>, mut maximum: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>, mut confidence: i64, mut region: i64) -> Res<()> {
+let mut better = diagnostic_locales::break_tie_29(h, None, confidence, best.read(h).confidence)?;
+let mut original_language = diagnostic_locales::original_subtag(h, have, index, 0i64, tag.read(h).language)?;
+better = diagnostic_locales::break_tie_30(h, better, original_language, best.read(h).original_language)?;
+if (better == Some(false)) {
+return Ok(());
+unreachable!()
+};
+let mut original_region = diagnostic_locales::original_subtag(h, have, index, 2i64, tag.read(h).region)?;
+better = diagnostic_locales::break_tie_30(h, better, original_region, best.read(h).original_region)?;
+if (better == Some(false)) {
+return Ok(());
+unreachable!()
+};
+let mut distance = diagnostic_locales::region_distance(h, region, maximum.read(h).region, maximum.read(h).script, tag.read(h).language, tables)?;
+// Smaller distances win, so the incumbent's distance goes first.
+better = diagnostic_locales::break_tie_29(h, better, best.read(h).distance, distance.read(h).distance)?;
+if (better == Some(false)) {
+return Ok(());
+unreachable!()
+};
+let mut paradigm_region = diagnostic_locales::paradigm(h, tag.read(h).language, region, tables)?;
+better = diagnostic_locales::break_tie_30(h, better, paradigm_region, best.read(h).paradigm_region)?;
+if (better == Some(false)) {
+return Ok(());
+unreachable!()
+};
+let mut original_script = diagnostic_locales::original_subtag(h, have, index, 1i64, tag.read(h).script)?;
+if (diagnostic_locales::break_tie_30(h, better, original_script, best.read(h).original_script)? != Some(true)) {
+return Ok(());
+unreachable!()
+};
+put!(h, best, catalog, diagnostic_locales::word(h, have, index, 9i64, 3i64)?);
+put!(h, best, confidence, confidence);
+put!(h, best, pinned_region, maximum.read(h).region);
+put!(h, best, same_region_group, distance.read(h).same_group);
+put!(h, best, original_language, original_language);
+put!(h, best, original_region, original_region);
+put!(h, best, paradigm_region, paradigm_region);
+put!(h, best, distance, distance.read(h).distance);
+put!(h, best, original_script, original_script);
+Ok(())
+}
+
+pub fn update_best(h: &Heap, mut best: Id<diagnostic_locales::BestMatch>, mut have: Bytes, mut index: i64, mut tag: Id<diagnostic_locales::Tag>, mut maximum: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<()> {
+let mut base = diagnostic_locales::word(h, have, index, 9i64, 4i64)?;
+if (base < best.read(h).confidence) {
+return Ok(());
+unreachable!()
+};
+let mut script = diagnostic_locales::word(h, have, index, 9i64, 5i64)?;
+let mut region = diagnostic_locales::word(h, have, index, 9i64, 6i64)?;
+if (best.read(h).same_region_group && (!diagnostic_locales::region_distance(h, best.read(h).pinned_region, region, script, tag.read(h).language, tables)?.read(h).same_group)) {
+return Ok(());
+unreachable!()
+};
+let mut confidence = diagnostic_locales::match_confidence(h, base, best, have, index, tag, maximum, script, region)?;
+if ((confidence).is_none() || ((confidence).unwrap() < best.read(h).confidence)) {
+return Ok(());
+unreachable!()
+};
+diagnostic_locales::rank_candidate(h, best, have, index, tag, maximum, tables, (confidence).unwrap(), region)?;
+Ok(())
+}
+
+pub fn select_catalog(h: &Heap, mut locale: Id<locale::Locale>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<i64> {
+let mut tag = diagnostic_locales::tag_from_locale(h, locale, tables)?;
+let mut language_key = crate::display(h, tag.read(h).language);
+let mut header = tables.read(h).headers.lookup(h, language_key);
+if (((tag.read(h).language == 0i64) && (tag.read(h).script == 0i64)) && (tag.read(h).region == 0i64)) {
+return Ok(0i64);
+unreachable!()
+};
+let mut maximum = tag;
+if (tag.read(h).language == 0i64) {
+maximum = diagnostic_locales::maximize(h, tag, tables)?;
+header = tables.read(h).headers.lookup(h, crate::display(h, maximum.read(h).language));
+} else { if (header).is_some() {
+// Match canonicalizes macro languages after parsing, without suppressing the script.
+maximum = diagnostic_locales::tag_copy(h, tag)?;
+put!(h, maximum, language, match tables.read(h).macro_aliases.lookup(h, language_key) { Some(_value1) => _value1, None => tag.read(h).language });
+maximum = diagnostic_locales::maximize(h, maximum, tables)?;
+} };
+if (header).is_none() {
+return Ok(0i64);
+unreachable!()
+};
+Ok(diagnostic_locales::match_header(h, (header).unwrap(), tag, maximum, tables)?)
+}
+
+pub fn match_header(h: &Heap, mut have: Bytes, mut tag: Id<diagnostic_locales::Tag>, mut maximum: Id<diagnostic_locales::Tag>, mut tables: Id<diagnostic_locales::MatcherTables>) -> Res<i64> {
+let mut best = alloc(h, diagnostic_locales::BestMatch { catalog: 0i64, confidence: 0i64, pinned_region: 0i64, same_region_group: false, original_language: false, original_region: false, paradigm_region: false, distance: 0i64, original_script: false });
+let mut next = 0i64;
+let mut count = (have.length(h) / 45i64);
+{
+let mut i = 0i64;
+while (i < count) {
+{
+diagnostic_locales::update_best(h, best, have, i, tag, maximum, tables)?;
+if (best.read(h).confidence == 3i64) {
+next = diagnostic_locales::word(h, have, i, 9i64, 8i64)?;
+break;
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+// After an exact match, only its nextMax chain can replace the winner.
+while (next != 0i64) {
+{
+diagnostic_locales::update_best(h, best, have, next, tag, maximum, tables)?;
+next = diagnostic_locales::word(h, have, next, 9i64, 8i64)?;
+};
+
+}
+if (best.read(h).confidence < 1i64) {
+return Ok(0i64);
+unreachable!()
+};
+Ok(best.read(h).catalog)
+}

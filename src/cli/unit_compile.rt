@@ -1,0 +1,394 @@
+// Ported from ns_cli/compile.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct CompileRequest {
+pub args: List<Text>,
+pub current: Text,
+pub library: Text,
+}
+#[derive(Clone, Copy)]
+pub struct OutputFile {
+pub name: Text,
+pub text: Text,
+}
+#[derive(Clone, Copy)]
+pub struct CliDiagnostic {
+pub file: Text,
+pub line: i64,
+pub column: i64,
+pub code: i64,
+pub message: Text,
+pub details: Id<cli::CompilerDiagnostic>,
+}
+#[derive(Clone, Copy)]
+pub struct CompileResult {
+pub input_files: Option<List<Text>>,
+pub outputs: List<Id<cli::OutputFile>>,
+pub diagnostics: List<Id<cli::CliDiagnostic>>,
+pub error: Option<Text>,
+pub exit_code: i64,
+}
+pub fn append_diagnostics(h: &Heap, mut result: Id<cli::CompileResult>, mut diagnostics: Option<List<Id<diagnostics::Diagnostic>>>, mut catalog: Id<diagnostics::MessageCatalog>) -> Res<()> {
+for mut diagnostic in match diagnostics { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) }.walk(h) {
+let mut file = diagnostic.read(h).file;
+let mut name = h.text("");
+let mut line = 0i64;
+let mut column = 0i64;
+if (file).is_some() {
+name = crate::display(h, (file).unwrap().read(h).file_name);
+if (diagnostic.read(h).location.read(h).start >= 0i64) {
+let mut position = text::line_and_utf16_character(h, (file).unwrap().read(h).text, text::compute_ecma_line_starts(h, (file).unwrap().read(h).text)?, diagnostic.read(h).location.read(h).start)?;
+line = (position.read(h).line + 1i64);
+column = (position.read(h).character + 1i64);
+}
+};
+result.read(h).diagnostics.push(h, alloc(h, cli::CliDiagnostic { file: name, line, column, code: diagnostic.read(h).code, message: crate::display(h, diagnostics::flatten_diagnostic_message(h, diagnostic, h.bytes(b"\n"), pack(alloc(h, diagnostics::CatalogWriterLocalizer { catalog })))?), details: cli::compiler_diagnostic(h, diagnostic, catalog)? }));
+}
+Ok(())
+}
+
+pub fn compile_project(h: &Heap, mut request: Id<cli::CompileRequest>, mut result: Id<cli::CompileResult>) -> Res<()> {
+let mut tables = text::case_tables(h)?;
+let mut current = request.read(h).current.to_utf8(h);
+let mut cases = alloc(h, path::CaseSensitivity { sensitive: true, tables });
+let mut disk = alloc(h, cli::DiskHost { current, cases, mapping: None });
+cli::compile_project_on_host(h, request, result, pack(disk))?;
+Ok(())
+}
+
+pub fn compile_project_from_snapshot(h: &Heap, mut request: Id<cli::CompileRequest>, mut result: Id<cli::CompileResult>, mut snapshot: Id<api_requestfs::Request>) -> Res<()> {
+let mut current = request.read(h).current.to_utf8(h);
+let mut disk = api_requestfs::from_snapshot(h, snapshot, current, text::case_tables(h)?)?;
+cli::compile_project_on_host(h, request, result, pack(disk))?;
+Ok(())
+}
+
+pub fn compile_project_on_host(h: &Heap, mut request: Id<cli::CompileRequest>, mut result: Id<cli::CompileResult>, mut disk: Variant) -> Res<()> {
+let mut tables = vfs::vfs_ResolutionHost_case_sensitivity(h, disk)?.read(h).tables;
+let mut current = vfs::vfs_ResolutionHost_current_directory(h, disk)?;
+let mut characters = scanner::character_tables(h)?;
+let mut catalog = diagnostics::message_catalog(h)?;
+let mut options_catalog = options::option_catalog(h, tables)?;
+let mut locales = locale::create_tables(h)?;
+let mut args: List<Bytes> = new_list::<Bytes>(h);
+for mut arg in request.read(h).args.walk(h) {
+args.push(h, arg.to_utf8(h));
+}
+let mut command = options::parse_command_line(h, args, pack(alloc(h, vfs::ResolutionFileHost { host: disk })), current, options_catalog, tables, locales)?;
+cli::append_diagnostics(h, result, command.read(h).errors, catalog)?;
+if (result.read(h).diagnostics.length(h) != 0i64) {
+put!(h, result, exit_code, 1i64);
+return Ok(());
+unreachable!()
+};
+let mut command_options = command.read(h).parsed_config.read(h).compiler_options;
+if ((command_options.read(h).project.length(h) == 0i64) || (command.read(h).parsed_config.read(h).file_names.length(h) != 0i64)) {
+put!(h, result, error, Some(h.text("usage: scripts/ts-baml -p tsconfig.json [--noCheck] [--noEmit]")));
+return Ok(());
+unreachable!()
+};
+let mut project = path::to_rooted_path(h, command_options.read(h).project, current)?;
+if vfs::vfs_ResolutionHost_directory_exists(h, disk, project)? {
+project = path::combine_paths(h, project, crate::list(h, vec![h.bytes(b"tsconfig.json")]))?;
+};
+let mut context = alloc(h, options::ConfigParseContext { host: disk, characters, cases: tables, catalog: options_catalog, locales, cache: Some(pack(alloc(h, options::MemoryExtendedConfigCache { entries: new_map::<Text, Id<options::ExtendedConfigCacheEntry>>(h) }))), effect_mode: None });
+let mut loaded_config = options::get_parsed_command_line_of_config_file(h, project, Some(command_options), command.read(h).raw, context)?;
+cli::append_diagnostics(h, result, Some(loaded_config.read(h).errors), catalog)?;
+let mut config = loaded_config.read(h).config;
+if (config).is_none() {
+put!(h, result, exit_code, 1i64);
+return Ok(());
+unreachable!()
+};
+cli::append_diagnostics(h, result, options::options_ParsedCommandLine_config_file_parsing_diagnostics(h, (config).unwrap())?, catalog)?;
+if (result.read(h).diagnostics.length(h) != 0i64) {
+put!(h, result, exit_code, 1i64);
+return Ok(());
+unreachable!()
+};
+cli::emit_prepared_request(h, (config).unwrap(), current, request.read(h).library.to_utf8(h), context, result, false, false, None, None, None)?;
+Ok(())
+}
+
+// Internal observer for opt-in test harnesses. Ordinary request schemas and
+// the null-observer production path do not change.
+pub fn cli_PreparedRequestObserver_complete(h: &Heap, self_: Variant, state: Id<compiler::ProgramFileState>, host: Variant, characters: Id<scanner::CharacterTables>, incremental: Option<Id<incremental::Program>>, result: Id<cli::CompileResult>) -> Res<()> {
+match self_.tag {
+_ => unreachable!("invalid receiver for cli.PreparedRequestObserver.complete"),
+}
+}
+// Both argv projects and fixture requests use this loader/emit path.
+pub fn emit_prepared_request(h: &Heap, mut config: Id<options::ParsedCommandLine>, mut current: Bytes, mut library: Bytes, mut context: Id<options::ConfigParseContext>, mut result: Id<cli::CompileResult>, mut harness_diagnostics: bool, mut capture_suggestions: bool, mut mapper_project: Option<Variant>, mut acquisition_host: Option<Variant>, mut observer: Option<Variant>) -> Res<()> {
+let mut tables = context.read(h).cases;
+let mut characters = context.read(h).characters;
+let mut catalog = diagnostics::message_catalog(h)?;
+let mut options_catalog = context.read(h).catalog;
+let mut cases = vfs::vfs_ResolutionHost_case_sensitivity(h, context.read(h).host)?;
+let mut options = config.read(h).parsed_config.read(h).compiler_options;
+if ((options.read(h).no_emit != 2i64) && (match config.read(h).parsed_config.read(h).project_references { Some(_value1) => _value1, None => new_list::<Id<options::ProjectReference>>(h) }.length(h) != 0i64)) {
+put!(h, result, error, Some(h.text("project references are not implemented by this CLI")));
+return Ok(());
+unreachable!()
+};
+let mut host = match acquisition_host { Some(_value2) => _value2, None => pack(compiler::cached_compiler_host(h, context, library, None, mapper_project)?) };
+let mut loaded = compiler::process_all_program_files(h, compiler::command_program_config(h, config)?, host, None, characters, catalog, None)?;
+if (loaded.read(h).resolution_error).is_some() {
+put!(h, result, error, loaded.read(h).resolution_error);
+return Ok(());
+unreachable!()
+};
+let mut includes = compiler::include_processor(h, config, loaded.read(h).files, cases, catalog, options_catalog)?;
+let mut state = compiler::program_file_state(h, includes, Some(host), Some(loaded.read(h).resolution_data), loaded.read(h).resolution_error, Some(compiler::compiler_effect_mode(h, true, false, false)?))?;
+// Native NewProgram validates options before any harness or CLI emission.
+compiler::verify_compiler_options(h, state, characters)?;
+compiler::compiler_ProgramFileState_collect_content_mapper_option_diagnostics(h, state, compiler::compiler_CompilerHost_content_mapper_project(h, host)?)?;
+let mut incremental: Option<Id<incremental::Program>> = None;
+if if harness_diagnostics {
+(options.read(h).incremental == 2i64)
+} else {
+options::incremental(h, options)?
+} {
+// Native harness readers normalize the stored test version before reuse.
+let mut previous = compiler::read_incremental_program(h, state, host, Some(loaded.read(h).resolution_data), characters, h.bytes(b"7.1.0-dev"), harness_diagnostics)?;
+let mut created = compiler::new_incremental_program(h, state, host, Some(loaded.read(h).resolution_data), characters, previous, h.bytes(b"7.1.0-dev"), false, None)?;
+match created {
+_case3 if is::<Id<compiler::ProgramSnapshotUnavailable>>(_case3) => {
+put!(h, result, error, Some(h.text("incremental Program requires ").plus(h, unpack::<Id<compiler::ProgramSnapshotUnavailable>>(created).read(h).service)));
+return Ok(());
+unreachable!()
+},
+_case3 if is::<Id<incremental::Program>>(_case3) => {
+incremental = Some(unpack::<Id<incremental::Program>>(created));
+},
+_ => unreachable!("non-exhaustive match"),
+}
+};
+if (observer).is_some() {
+cli::cli_PreparedRequestObserver_complete(h, (observer).unwrap(), state, host, characters, incremental, result)?;
+return Ok(());
+unreachable!()
+};
+cli::collect_request_result(h, state, current, characters, incremental, result, catalog, harness_diagnostics, capture_suggestions)?;
+Ok(())
+}
+
+pub fn request_emit_options(h: &Heap) -> Res<Id<incremental::ProgramEmitOptions>> {
+
+Ok(alloc(h, incremental::ProgramEmitOptions { targets: None, emit_only: 0i64, force_emit: false, writer: pack(alloc(h, incremental::RecordingProgramWriter { outputs: new_list::<Id<incremental::ProgramOutput>>(h) })) }))
+}
+
+pub fn collect_request_result(h: &Heap, mut state: Id<compiler::ProgramFileState>, mut current: Bytes, mut characters: Id<scanner::CharacterTables>, mut incremental: Option<Id<incremental::Program>>, mut result: Id<cli::CompileResult>, mut catalog: Id<diagnostics::MessageCatalog>, mut harness_diagnostics: bool, mut capture_suggestions: bool) -> Res<()> {
+let mut options = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, state)?;
+// Native harness postProgram emits before its diagnostic queries. Besides
+// build-info caches, emit resolver requests can own the first diagnostic.
+let mut harness_emitted: Option<Id<incremental::ProgramEmitResult>> = None;
+if ((incremental).is_some() && harness_diagnostics) {
+harness_emitted = Some(incremental::emit_program(h, (incremental).unwrap(), cli::request_emit_options(h)?, None)?);
+};
+let mut harness_sources: Option<Id<compiler::SourceEmitResult>> = None;
+// noEmitOnError performs diagnostic preflight before allowing emission.
+if ((((incremental).is_none() && harness_diagnostics) && (options.read(h).no_emit != 2i64)) && (options.read(h).no_emit_on_error != 2i64)) {
+harness_sources = Some(cli::emit_request_sources(h, state, current, characters)?);
+};
+let mut diagnostics = if harness_diagnostics {
+cli::compiler_request_diagnostics(h, state, characters, capture_suggestions, incremental)?
+} else {
+cli::compilation_diagnostics(h, state, characters, incremental, None)?
+};
+cli::append_diagnostics(h, result, Some(diagnostics), catalog)?;
+if (options.read(h).list_files == 2i64) {
+let mut files: List<Text> = new_list::<Text>(h);
+for mut file in state.read(h).includes.read(h).files.read(h).files.walk(h) {
+files.push(h, crate::display(h, file.read(h).file_name));
+}
+put!(h, result, input_files, Some(files));
+};
+if ((options.read(h).list_files_only == 2i64) && (!harness_diagnostics)) {
+put!(h, result, error, Some(h.text("--listFilesOnly reporting is not implemented by this CLI")));
+return Ok(());
+unreachable!()
+};
+if (incremental).is_some() {
+let mut emitted = match harness_emitted { Some(_value1) => _value1, None => incremental::emit_program(h, (incremental).unwrap(), cli::request_emit_options(h)?, None)? };
+cli::collect_incremental_result(h, result, emitted, diagnostics, options, catalog)?;
+return Ok(());
+unreachable!()
+};
+cli::collect_source_result(h, result, state, current, characters, harness_sources, diagnostics, catalog)?;
+Ok(())
+}
+
+pub fn collect_incremental_result(h: &Heap, mut result: Id<cli::CompileResult>, mut emitted: Id<incremental::ProgramEmitResult>, mut diagnostics: List<Id<diagnostics::Diagnostic>>, mut options: Id<options::CompilerOptions>, mut catalog: Id<diagnostics::MessageCatalog>) -> Res<()> {
+if (emitted.read(h).unsupported).is_some() {
+put!(h, result, error, Some(h.text("unsupported emit: ").plus(h, match emitted.read(h).unsupported { Some(_value1) => _value1, None => h.text("") })));
+return Ok(());
+unreachable!()
+};
+put!(h, result, diagnostics, new_list::<Id<cli::CliDiagnostic>>(h));
+cli::append_diagnostics(h, result, diagnostics::sort_and_deduplicate(h, Some(diagnostics.concat(h, emitted.read(h).diagnostics)))?, catalog)?;
+for mut output in emitted.read(h).outputs.walk(h) {
+result.read(h).outputs.push(h, alloc(h, cli::OutputFile { name: crate::display(h, output.read(h).file_name), text: output.read(h).text.to_hex(h) }));
+}
+put!(h, result, exit_code, cli::compilation_exit_code(h, options, diagnostics.concat(h, emitted.read(h).diagnostics), emitted.read(h).emit_skipped)?);
+Ok(())
+}
+
+pub fn collect_source_result(h: &Heap, mut result: Id<cli::CompileResult>, mut state: Id<compiler::ProgramFileState>, mut current: Bytes, mut characters: Id<scanner::CharacterTables>, mut harness_sources: Option<Id<compiler::SourceEmitResult>>, mut diagnostics: List<Id<diagnostics::Diagnostic>>, mut catalog: Id<diagnostics::MessageCatalog>) -> Res<()> {
+let mut options = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, state)?;
+if ((options.read(h).no_emit == 2i64) || ((options.read(h).no_emit_on_error == 2i64) && (compiler::effect_diagnostics_for_exit_code(h, options, diagnostics)?.length(h) != 0i64))) {
+put!(h, result, exit_code, cli::compilation_exit_code(h, options, diagnostics, (options.read(h).no_emit != 2i64))?);
+return Ok(());
+unreachable!()
+};
+let mut emitted = match harness_sources { Some(_value1) => _value1, None => cli::emit_request_sources(h, state, current, characters)? };
+if (emitted.read(h).unsupported).is_some() {
+put!(h, result, error, Some(h.text("unsupported emit: ").plus(h, match emitted.read(h).unsupported { Some(_value2) => _value2, None => h.text("") })));
+return Ok(());
+unreachable!()
+};
+put!(h, result, diagnostics, new_list::<Id<cli::CliDiagnostic>>(h));
+cli::append_diagnostics(h, result, diagnostics::sort_and_deduplicate(h, Some(diagnostics.concat(h, emitted.read(h).diagnostics)))?, catalog)?;
+for mut output in emitted.read(h).outputs.walk(h) {
+result.read(h).outputs.push(h, alloc(h, cli::OutputFile { name: crate::display(h, output.read(h).file_name), text: output.read(h).text.to_hex(h) }));
+}
+put!(h, result, exit_code, cli::compilation_exit_code(h, options, diagnostics.concat(h, emitted.read(h).diagnostics), emitted.read(h).emit_skipped)?);
+Ok(())
+}
+
+pub fn compilation_exit_code(h: &Heap, mut options: Id<options::CompilerOptions>, mut diagnostics: List<Id<diagnostics::Diagnostic>>, mut emit_skipped: bool) -> Res<i64> {
+if (compiler::effect_diagnostics_for_exit_code(h, options, diagnostics)?.length(h) == 0i64) {
+return Ok(0i64);
+unreachable!()
+};
+if emit_skipped {
+return Ok(1i64);
+unreachable!()
+};
+Ok(2i64)
+}
+
+pub fn emit_request_sources(h: &Heap, mut state: Id<compiler::ProgramFileState>, mut current: Bytes, mut characters: Id<scanner::CharacterTables>) -> Res<Id<compiler::SourceEmitResult>> {
+let mut files = state.read(h).includes.read(h).files;
+let mut config = state.read(h).includes.read(h).config;
+let mut options = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, state)?;
+let mut cases = state.read(h).includes.read(h).cases;
+let mut emit_checker = compiler::program_type_checker(h, state, characters)?;
+let mut emit_context = alloc(h, compiler::SourceEmitContext { program: Some(compiler::checker_program(h, state)?), references: Some(checker::checker_reference_resolver(h, emit_checker)?), import_elision: Some(checker::checker_import_elision_resolver(h, emit_checker)?), constant_values: Some(checker::checker_const_enum_inline_resolver(h, emit_checker)?), current_directory: current, cases, common_directory: current, content_mapper_extensions: options::options_ParsedCommandLine_outputpaths_Host_content_mapper_extensions(h, config)?, external_library_paths: new_list::<Bytes>(h), project_references: new_map::<Text, Id<options::SourceOutputAndProjectReference>>(h), blocked_paths: new_list::<Bytes>(h), targets: None, emit_only: 0i64, force_emit: false, characters, enum_values: None, generated_name_allocator: None, generated_name_globals: Some(emit_checker.read(h).globals) });
+for mut file in files.read(h).files.walk(h) {
+if (files.read(h).found_searching_node_modules.lookup(h, file.read(h).path_key.to_hex(h)) == Some(true)) {
+emit_context.read(h).external_library_paths.push(h, file.read(h).path_key);
+}
+}
+let mut eligibility = alloc(h, compiler::SourceEmitHost { compiler_options: options, files: files.read(h).files, context: emit_context });
+let mut names: List<Bytes> = new_list::<Bytes>(h);
+for mut file in files.read(h).files.walk(h) {
+if compiler::source_file_may_be_emitted(h, file, pack(eligibility), false, false)? {
+names.push(h, file.read(h).file_name);
+}
+}
+put!(h, emit_context, common_directory, outputpaths::common_source_directory(h, options, names, current, cases)?);
+Ok(compiler::emit_source_files(h, files.read(h).files, options, emit_context, Some(state), None, true, None, None)?)
+}
+
+// Native GetDiagnosticsOfAnyProgram: syntax errors suppress later phases;
+// program/global errors suppress semantic checks, and late globals are collected.
+pub fn compilation_diagnostics(h: &Heap, mut state: Id<compiler::ProgramFileState>, mut characters: Id<scanner::CharacterTables>, mut incremental: Option<Id<incremental::Program>>, mut measure: Option<Id<runtime_profiling::CompilationMeasure>>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut diagnostics = match compiler::compiler_ProgramFileState_get_config_file_parsing_diagnostics(h, state)? { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) };
+let mut config_count = diagnostics.length(h);
+let mut syntactic = match compiler::compiler_ProgramFileState_get_syntactic_diagnostics(h, state, None)? { Some(_value2) => _value2, None => new_list::<Id<diagnostics::Diagnostic>>(h) };
+diagnostics = diagnostics.concat(h, syntactic);
+if (syntactic.length(h) != 0i64) {
+diagnostics = diagnostics.concat(h, match state.read(h).includes.read(h).files.read(h).content_mapper_diagnostics { Some(_value3) => _value3, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+return Ok(match diagnostics::sort_and_deduplicate(h, Some(diagnostics))? { Some(_value4) => _value4, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+unreachable!()
+};
+compiler::verify_compiler_options(h, state, characters)?;
+diagnostics = diagnostics.concat(h, match compiler::compiler_ProgramFileState_program_diagnostics(h, state)? { Some(_value5) => _value5, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+let mut bind_phase = if (measure).is_none() { None } else { Some({
+runtime_profiling::compilation_phase(h, (measure).unwrap(), 1i64, None)?
+}) };
+compiler::compiler_ProgramFileState_get_bind_diagnostics(h, state, None, characters)?;
+if (bind_phase).is_some() {
+runtime_profiling::runtime_profiling_CompilationPhase_end(h, (bind_phase).unwrap())?;
+};
+let mut options = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, state)?;
+if (options.read(h).list_files_only == 2i64) {
+return Ok(match diagnostics::sort_and_deduplicate(h, Some(diagnostics))? { Some(_value6) => _value6, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+unreachable!()
+};
+diagnostics = diagnostics.concat(h, match compiler::program_global_diagnostics(h, state, characters)? { Some(_value7) => _value7, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+if (diagnostics.length(h) == config_count) {
+diagnostics = cli::checked_program_diagnostics(h, state, characters, incremental, measure, diagnostics)?;
+};
+if ((((options.read(h).no_emit == 2i64) || (options.read(h).no_emit_on_error == 2i64)) && options::emit_declarations(h, options)?) && (diagnostics.length(h) == config_count)) {
+diagnostics = diagnostics.concat(h, cli::compilation_declaration_diagnostics(h, state, characters, incremental)?);
+};
+Ok(match diagnostics::sort_and_deduplicate(h, Some(diagnostics))? { Some(_value8) => _value8, None => new_list::<Id<diagnostics::Diagnostic>>(h) })
+}
+
+pub fn checked_program_diagnostics(h: &Heap, mut state: Id<compiler::ProgramFileState>, mut characters: Id<scanner::CharacterTables>, mut incremental: Option<Id<incremental::Program>>, mut measure: Option<Id<runtime_profiling::CompilationMeasure>>, mut diagnostics: List<Id<diagnostics::Diagnostic>>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut check_phase = if (measure).is_none() { None } else { Some({
+runtime_profiling::compilation_phase(h, (measure).unwrap(), 2i64, None)?
+}) };
+diagnostics = cli::compilation_semantic_diagnostics(h, state, characters, incremental, diagnostics)?;
+if (check_phase).is_some() {
+runtime_profiling::runtime_profiling_CompilationPhase_end(h, (check_phase).unwrap())?;
+if (incremental).is_some() {
+runtime_profiling::compilation_nested_charge(h, (check_phase).unwrap().read(h).measure, runtime_profiling::take_nested_emit_time(h, (incremental).unwrap().read(h).nested_emit)?)?;
+}
+};
+if (incremental).is_none() {
+diagnostics = diagnostics.concat(h, match compiler::program_global_diagnostics(h, state, characters)? { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+};
+Ok(diagnostics)
+}
+
+pub fn compilation_semantic_diagnostics(h: &Heap, mut state: Id<compiler::ProgramFileState>, mut characters: Id<scanner::CharacterTables>, mut incremental: Option<Id<incremental::Program>>, mut diagnostics: List<Id<diagnostics::Diagnostic>>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+for mut file in state.read(h).includes.read(h).files.read(h).files.walk(h) {
+diagnostics = diagnostics.concat(h, if (incremental).is_none() {
+match compiler::program_semantic_diagnostics(h, state, file, characters, None, None)? { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) }
+} else {
+match compiler::incremental_semantic_diagnostics(h, (incremental).unwrap(), Some(file), None)? { Some(_value2) => _value2, None => new_list::<Id<diagnostics::Diagnostic>>(h) }
+});
+}
+Ok(diagnostics)
+}
+
+pub fn compilation_declaration_diagnostics(h: &Heap, mut state: Id<compiler::ProgramFileState>, mut characters: Id<scanner::CharacterTables>, mut incremental: Option<Id<incremental::Program>>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+if (incremental).is_none() {
+return Ok(transformers::declaration_get_diagnostics(h, state, None, characters, None)?);
+unreachable!()
+};
+Ok(incremental::emit_program_files(h, (incremental).unwrap(), cli::request_emit_options(h)?, true, None)?.read(h).diagnostics)
+}
+
+// A single compiler entry point. Native code handles argv and writes these bytes.
+pub fn compile(h: &Heap, mut request_path: Text) -> Res<Id<cli::CompileResult>> {
+let mut request = decode::<Id<cli::CompileRequest>>(h, fs_read(h, request_path)?)?;
+let mut result = alloc(h, cli::CompileResult { outputs: new_list::<Id<cli::OutputFile>>(h), diagnostics: new_list::<Id<cli::CliDiagnostic>>(h), error: None, exit_code: 2i64, input_files: None });
+let mut completed = {
+let _scope2 = (|| -> Res<Jump<Id<cli::CompileResult>, bool>> {
+Ok(Jump::Next({
+cli::compile_project(h, request, result)?;
+true
+}))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(failure) => match failure {
+_case1 if _case1.reason == Reason::UserPanic => {
+put!(h, result, outputs, new_list::<Id<cli::OutputFile>>(h));
+put!(h, result, error, Some(failure.message));
+put!(h, result, exit_code, 2i64);
+false
+},
+_ => return Err(failure),
+},
+}
+};
+Ok(result)
+}

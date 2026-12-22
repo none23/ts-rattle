@@ -1,0 +1,70 @@
+// Ported from ns_checker/deferred_void.baml
+use crate::*;
+
+// Microsoft TypeScript, Apache-2.0; see third_party/.
+// Source revision: fed0bf24149fb1ed36039212648bafdafc1ea10e
+#[derive(Clone, Copy)]
+pub struct SourceFileCheckRecord {
+pub file: Id<ast::SourceFile>,
+pub type_checked: bool,
+pub unused_checked: bool,
+pub effect_checked: bool,
+pub identifier_check_nodes: List<Id<ast::Node>>,
+pub deferred_nodes: List<Id<ast::Node>>,
+pub relation_errors: List<Id<checker::CheckerEffectRelationError>>,
+}
+pub fn source_file_check_record(h: &Heap, mut checker: Id<checker::Checker>, mut file: Id<ast::SourceFile>) -> Res<Id<checker::SourceFileCheckRecord>> {
+let mut node = match file.read(h).node { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("SourceFile node is missing"))) };
+for mut record in checker.read(h).source_file_checks.walk(h) {
+if ast::same_node(h, record.read(h).file.read(h).node, Some(node))? {
+return Ok(record);
+unreachable!()
+}
+}
+let mut record = alloc(h, checker::SourceFileCheckRecord { file, type_checked: false, unused_checked: false, effect_checked: false, identifier_check_nodes: new_list::<Id<ast::Node>>(h), deferred_nodes: new_list::<Id<ast::Node>>(h), relation_errors: new_list::<Id<checker::CheckerEffectRelationError>>(h) });
+checker.read(h).source_file_checks.push(h, record);
+Ok(record)
+}
+
+pub fn check_void_expression(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>) -> Res<Id<checker::Type>> {
+checker::register_deferred_check_node(h, checker, node)?;
+Ok(checker.read(h).types.read(h).undefined_widening_type)
+}
+
+pub fn check_deferred_void_node(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>) -> Res<()> {
+checker::checker_check_deferred_node(h, checker, node)?;
+Ok(())
+}
+
+pub fn drain_deferred_void(h: &Heap, mut checker: Id<checker::Checker>, mut record: Id<checker::SourceFileCheckRecord>) -> Res<()> {
+// Keep processed entries until completion so nested registration deduplicates
+// against the entire live queue, and append new work behind older pending nodes.
+let mut cursor = 0i64;
+while (cursor < record.read(h).deferred_nodes.length(h)) {
+{
+if checker::checker_is_canceled(h, checker)? {
+break;
+unreachable!()
+};
+checker::checker_check_deferred_node(h, checker, record.read(h).deferred_nodes.item(h, cursor))?;
+cursor = (cursor + 1i64);
+};
+
+}
+put!(h, record, deferred_nodes, new_list::<Id<ast::Node>>(h));
+Ok(())
+}
+
+// checkNodeDeferred shares native's live ordered, deduplicated source-file set.
+pub fn register_deferred_check_node(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>) -> Res<()> {
+let mut record = checker::source_file_check_record(h, checker, checker::node_source_file(h, node)?)?;
+Ok(if (!record.read(h).type_checked) {
+for mut pending in record.read(h).deferred_nodes.walk(h) {
+if ast::same_node(h, Some(pending), Some(node))? {
+return Ok(());
+unreachable!()
+}
+}
+record.read(h).deferred_nodes.push(h, node);
+})
+}

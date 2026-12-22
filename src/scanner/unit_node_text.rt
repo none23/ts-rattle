@@ -1,0 +1,203 @@
+// Ported from ns_scanner/node_text.baml
+use crate::*;
+
+// Source spelling, including text reconstructed from reparsed JSDoc declarations.
+pub fn jsdoc_type_expression_or_child(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+if (node.read(h).kind == ast::Kind::JSDocTypeExpression) {
+return Ok(true);
+unreachable!()
+};
+if ((node.read(h).flags & (ast::node_bit(h, ast::NodeFlag::JSDoc)? | ast::node_bit(h, ast::NodeFlag::Reparsed)?)) == 0i64) {
+return Ok(false);
+unreachable!()
+};
+let mut current: Option<Id<ast::Node>> = Some(node);
+while (current).is_some() {
+{
+if ast::is_type_node(h, (current).unwrap())? {
+return Ok(true);
+unreachable!()
+};
+current = (current).unwrap().read(h).parent;
+};
+
+}
+Ok(false)
+}
+
+pub fn strip_leading_jsdoc_comment(h: &Heap, mut line: Bytes) -> Res<Bytes> {
+let mut pos = 0i64;
+{
+let mut pass = 0i64;
+while (pass < 2i64) {
+{
+while (pos < line.length(h)) {
+{
+let mut rune = text::decode_rune(h, line, pos, line.length(h))?;
+if ((!scanner::whitespace(h, rune.read(h).code_point)?) && (!scanner::line_break(h, rune.read(h).code_point)?)) {
+break;
+unreachable!()
+};
+pos = (pos + rune.read(h).width);
+};
+
+}
+if ((pass == 0i64) && (scanner::source_byte(h, line, pos)? == 42i64)) {
+pos = (pos + 1i64);
+}
+};
+pass = (pass + 1i64);
+}
+}
+Ok(line.slice(h, pos, line.length(h)))
+}
+
+pub fn normalize_jsdoc_type_source_text(h: &Heap, mut text: Bytes) -> Res<Bytes> {
+let mut starts = text::compute_ecma_line_starts(h, text)?;
+if (starts.length(h) == 1i64) {
+return Ok(scanner::strip_leading_jsdoc_comment(h, text)?);
+unreachable!()
+};
+let mut result = h.bytes(b"");
+{
+let mut i = 0i64;
+while (i < starts.length(h)) {
+{
+if (i > 0i64) {
+result = result.concat(h, h.bytes(b"\n"));
+};
+let mut end = if ((i + 1i64) < starts.length(h)) {
+starts.item(h, (i + 1i64))
+} else {
+text.length(h)
+};
+while (end > starts.item(h, i)) {
+{
+let mut rune = text::decode_last_rune(h, text, end)?;
+if (!scanner::line_break(h, rune.read(h).code_point)?) {
+break;
+unreachable!()
+};
+end = (end - rune.read(h).width);
+};
+
+}
+result = result.concat(h, scanner::strip_leading_jsdoc_comment(h, text.slice(h, starts.item(h, i), end))?);
+};
+i = (i + 1i64);
+}
+}
+Ok(result)
+}
+
+pub fn text_of_node_from_source(h: &Heap, mut source: Bytes, mut node: Id<ast::Node>, mut include_trivia: bool) -> Res<Bytes> {
+if ast::node_is_missing(h, Some(node))? {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+let mut pos = node.read(h).start;
+if (!include_trivia) {
+pos = scanner::skip_trivia(h, source, pos, None, (-1i64))?;
+};
+// Byte-array slices clamp in BAML; source ranges in the reference are checked.
+if (node.read(h).end > source.length(h)) {
+return Err(Fault::new(Reason::UserPanic, h.text("runtime error: slice bounds out of range [:").plus(h, crate::display(h, node.read(h).end)).plus(h, h.text("] with length ")).plus(h, crate::display(h, source.length(h)))));
+unreachable!()
+};
+if (node.read(h).end < 0i64) {
+return Err(Fault::new(Reason::UserPanic, h.text("runtime error: slice bounds out of range [:").plus(h, crate::display(h, node.read(h).end)).plus(h, h.text("]"))));
+unreachable!()
+};
+if (pos < 0i64) {
+return Err(Fault::new(Reason::UserPanic, h.text("runtime error: slice bounds out of range [").plus(h, crate::display(h, pos)).plus(h, h.text(":]"))));
+unreachable!()
+};
+if (pos > node.read(h).end) {
+return Err(Fault::new(Reason::UserPanic, h.text("runtime error: slice bounds out of range [").plus(h, crate::display(h, pos)).plus(h, h.text(":")).plus(h, crate::display(h, node.read(h).end)).plus(h, h.text("]"))));
+unreachable!()
+};
+let mut text = scanner::token_bytes(h, source, pos, node.read(h).end)?;
+if scanner::jsdoc_type_expression_or_child(h, node)? {
+text = scanner::normalize_jsdoc_type_source_text(h, text)?;
+};
+if ((node.read(h).flags & ast::node_bit(h, ast::NodeFlag::ReparserTransformedLiteral)?) == 0i64) {
+return Ok(text);
+unreachable!()
+};
+if (node.read(h).kind == ast::Kind::Identifier) {
+return Ok(ast::ast_Node_text(h, node)?);
+unreachable!()
+};
+let mut data = node.read(h).data;
+if ((node.read(h).kind == ast::Kind::StringLiteral) && is::<Id<ast::Literal>>(data)) {
+let mut quote = if ((unpack::<Id<ast::Literal>>(data).read(h).token_flags & scanner::bit(h, scanner::Flag::SingleQuote)?) != 0i64) {
+h.bytes(b"'")
+} else {
+h.bytes(b"\"")
+};
+return Ok(quote.concat(h, text).concat(h, quote));
+unreachable!()
+};
+return Err(Fault::new(Reason::UserPanic, h.text("Unexpected reparser-transformed node kind")))
+}
+
+pub fn text_of_node(h: &Heap, mut node: Id<ast::Node>) -> Res<Bytes> {
+let mut source = ast::source_file_of_node(h, node)?;
+if (source).is_some() {
+let mut data = (source).unwrap().read(h).data;
+match data {
+_case1 if is::<Id<ast::SourceFile>>(_case1) => {
+return Ok(scanner::text_of_node_from_source(h, unpack::<Id<ast::SourceFile>>(data).read(h).text, node, false)?);
+unreachable!()
+},
+_case1 => {
+
+},
+};
+};
+return Err(Fault::new(Reason::UserPanic, h.text("runtime error: invalid memory address or nil pointer dereference")))
+}
+
+pub fn text_of_jsdoc_comment(h: &Heap, mut comment: Option<Id<ast::NodeList>>) -> Res<Bytes> {
+let mut text = h.bytes(b"");
+if (comment).is_none() {
+return Ok(text);
+unreachable!()
+};
+for mut node in (comment).unwrap().read(h).nodes.walk(h) {
+match node.read(h).kind {
+_case1 if (_case1 == ast::Kind::JSDocText) => {
+text = text.concat(h, ast::ast_Node_text(h, node)?);
+},
+_case1 if (_case1 == ast::Kind::JSDocLink) || (_case1 == ast::Kind::JSDocLinkCode) || (_case1 == ast::Kind::JSDocLinkPlain) => {
+text = text.concat(h, scanner::text_of_node(h, node)?);
+},
+_case1 => {
+
+},
+};
+}
+let mut end = text.length(h);
+while (end > 0i64) {
+{
+let mut rune = text::decode_last_rune(h, text, end)?;
+let mut ch = rune.read(h).code_point;
+// Go unicode.IsSpace excludes U+200B and U+FEFF, unlike scanner trivia.
+if (!(((scanner::whitespace(h, ch)? && (ch != 0x200Bi64)) && (ch != 0xFEFFi64)) || scanner::line_break(h, ch)?)) {
+break;
+unreachable!()
+};
+end = (end - rune.read(h).width);
+};
+
+}
+Ok(text.slice(h, 0i64, end))
+}
+
+pub fn declaration_name_to_string(h: &Heap, mut name: Option<Id<ast::Node>>) -> Res<Bytes> {
+if ((name).is_none() || ((name).unwrap().read(h).start == (name).unwrap().read(h).end)) {
+return Ok(h.bytes(b"(Missing)"));
+unreachable!()
+};
+Ok(scanner::text_of_node(h, (name).unwrap())?)
+}

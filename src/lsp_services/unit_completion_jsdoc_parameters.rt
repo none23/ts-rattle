@@ -1,0 +1,266 @@
+// Ported from ns_lsp_services/completion_jsdoc_parameters.baml
+use crate::*;
+
+// Pinned completions.go6275–6585. The actual public parameter completion uses
+// plain text even when the client advertises snippets, matching Native's false.
+#[derive(Clone, Copy)]
+pub struct CompletionDocAnnotation {
+pub context: Id<lsp_services::CompletionContext>,
+pub counter: Id<lsp_services::CompletionDocCounter>,
+pub emit_context: Option<Id<printer::PrinterEmitContext>>,
+}
+#[derive(Clone, Copy)]
+pub struct CompletionDocPattern {
+pub path: Bytes,
+pub pattern: Id<ast::Node>,
+pub initializer: Option<Id<ast::Node>>,
+pub rest: Option<Id<ast::Node>>,
+pub stage: i64,
+pub index: i64,
+pub root: Bytes,
+pub tags: List<Bytes>,
+pub saved_counter: i64,
+}
+pub fn completion_doc_trim(h: &Heap, mut text: Bytes) -> Res<Bytes> {
+let mut start = 0i64;
+let mut end = 0i64;
+let mut pos = 0i64;
+while (pos < text.length(h)) {
+{
+let mut rune = text::decode_rune(h, text, pos, text.length(h))?;
+if (rune.read(h).width == 0i64) {
+break;
+unreachable!()
+};
+if (!text::unicode_space(h, rune.read(h).code_point)?) {
+if (end == 0i64) {
+start = pos;
+};
+end = (pos + rune.read(h).width);
+};
+pos = (pos + rune.read(h).width);
+};
+
+}
+Ok(text.slice(h, start, end))
+}
+
+pub fn completion_doc_initializer_name(h: &Heap, mut name: Bytes, mut initializer: Id<ast::Node>) -> Res<Bytes> {
+let mut text = lsp_services::completion_doc_trim(h, scanner::text_of_node(h, initializer)?)?;
+if ((path::index_sequence(h, text, h.bytes(b"\n"), 0i64)? >= 0i64) || (text.length(h) > 80i64)) {
+return Ok(h.bytes(b"[").concat(h, name).concat(h, h.bytes(b"]")));
+unreachable!()
+};
+Ok(h.bytes(b"[").concat(h, name).concat(h, h.bytes(b"=")).concat(h, text).concat(h, h.bytes(b"]")))
+}
+
+pub fn completion_doc_inferred_type(h: &Heap, mut worker: Id<lsp_services::CompletionDocAnnotation>, mut initializer: Option<Id<ast::Node>>) -> Res<Bytes> {
+if (initializer).is_none() {
+return Ok(h.bytes(b"*"));
+unreachable!()
+};
+let mut context = worker.read(h).context;
+let mut inferred = checker::checker_get_type_at_location(h, context.read(h).checker, match (initializer).unwrap().read(h).parent { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Initializer has no parent"))) })?;
+if ((inferred.read(h).flags & (checker::type_bit(h, checker::TypeFlag::Any)? | checker::type_bit(h, checker::TypeFlag::Void)?)) != 0i64) {
+return Ok(h.bytes(b"*"));
+unreachable!()
+};
+let mut scope = (initializer).unwrap().read(h).parent;
+while ((scope).is_some() && (!ast::is_function_like(h, Some((scope).unwrap()))?)) {
+{
+scope = (scope).unwrap().read(h).parent;
+};
+
+}
+let mut flags = 0i64;
+if lsp_services::import_quote(h, checker::node_source_file(h, (initializer).unwrap())?, lsp_services::import_preferences(h, lsp_preferences::normalized_preferences(h, context.read(h).preferences)?)?)? {
+flags = 268435456i64;
+};
+// Checker.TypeToTypeNode uses getNodeBuilderEx, a fresh builder.
+let mut builder = lsp_services::hover_classified_builder(h, context.read(h).checker)?;
+let mut node = checker::checker_nodebuilder_type_to_type_node(h, builder, Some(inferred), scope, flags, 0i64, None)?;
+if (node).is_none() {
+return Ok(h.bytes(b"*"));
+unreachable!()
+};
+let mut options = printer::default_printer_options(h)?;
+put!(h, options, remove_comments, true);
+let mut emit = worker.read(h).emit_context;
+if (emit).is_none() {
+emit = Some(printer::printer_emit_context(h)?);
+put!(h, worker, emit_context, emit);
+};
+// Native's separate printer context sets only this root's flag.
+// Fresh builders can reuse numeric factory IDs.
+let mut print_flags: Map<Text, i64> = new_map::<Text, i64>(h);
+print_flags.insert(h, crate::display(h, (node).unwrap().read(h).id), 1i64);
+Ok(printer::print_node(h, (node).unwrap(), Some(checker::node_source_file(h, (initializer).unwrap())?), options, emit, Some(print_flags), None, None, None, None, None, None, None, None)?)
+}
+
+pub fn completion_doc_parameter_type(h: &Heap, mut worker: Id<lsp_services::CompletionDocAnnotation>, mut initializer: Option<Id<ast::Node>>, mut rest: Option<Id<ast::Node>>, mut object: bool, mut snippet: bool) -> Res<Bytes> {
+if object {
+if (rest).is_some() {
+return Err(Fault::new(Reason::UserPanic, h.text("Cannot annotate a rest parameter with type 'object'.")));
+unreachable!()
+};
+return Ok(h.bytes(b"object"));
+unreachable!()
+};
+let mut type_ = lsp_services::completion_doc_inferred_type(h, worker, initializer)?;
+if (snippet && same_bytes(h, type_, h.bytes(b"*"))) {
+type_ = lsp_services::completion_doc_placeholder(h, worker.read(h).counter, true)?;
+};
+if (rest).is_some() {
+return Ok(h.bytes(b"...").concat(h, type_));
+unreachable!()
+};
+Ok(type_)
+}
+
+pub fn completion_doc_annotation(h: &Heap, mut worker: Id<lsp_services::CompletionDocAnnotation>, mut name: Bytes, mut initializer: Option<Id<ast::Node>>, mut rest: Option<Id<ast::Node>>, mut object: bool, mut snippet: bool) -> Res<Bytes> {
+let mut parameter_name = name;
+if (initializer).is_some() {
+parameter_name = lsp_services::completion_doc_initializer_name(h, name, (initializer).unwrap())?;
+};
+if snippet {
+parameter_name = lsp_services::completion_escape_snippet(h, parameter_name)?;
+};
+let mut prefix = h.bytes(b"@param ");
+if ast::is_in_js_file(h, match worker.read(h).context.read(h).file.read(h).node { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("JSDoc source has no node"))) })? {
+let mut type_ = lsp_services::completion_doc_parameter_type(h, worker, initializer, rest, object, snippet)?;
+prefix = prefix.concat(h, h.bytes(b"{")).concat(h, type_).concat(h, h.bytes(b"} "));
+};
+let mut description = h.bytes(b"");
+if snippet {
+description = lsp_services::completion_doc_placeholder(h, worker.read(h).counter, false)?;
+};
+Ok(prefix.concat(h, parameter_name).concat(h, h.bytes(b" ")).concat(h, description))
+}
+
+pub fn completion_doc_property_name(h: &Heap, mut name: Id<ast::Node>) -> Res<Bytes> {
+if ast::kind_in(h, name.read(h).kind, crate::list(h, vec![ast::Kind::Identifier, ast::Kind::PrivateIdentifier, ast::Kind::StringLiteral, ast::Kind::NumericLiteral, ast::Kind::BigIntLiteral, ast::Kind::NoSubstitutionTemplateLiteral]))? {
+return Ok(ast::ast_Node_text(h, name)?);
+unreachable!()
+};
+if (name.read(h).kind == ast::Kind::ComputedPropertyName) {
+let mut expression = ast::node_expression(h, name)?;
+if ((expression).is_some() && ast::kind_in(h, (expression).unwrap().read(h).kind, crate::list(h, vec![ast::Kind::StringLiteral, ast::Kind::NumericLiteral, ast::Kind::BigIntLiteral, ast::Kind::NoSubstitutionTemplateLiteral]))?) {
+return Ok(ast::ast_Node_text(h, (expression).unwrap())?);
+unreachable!()
+}
+};
+if (name.read(h).kind == ast::Kind::JsxNamespacedName) {
+let mut data = name.read(h).data;
+match data {
+_case1 if is::<Id<ast::QualifiedName>>(_case1) => {
+return Ok(ast::ast_Node_text(h, unpack::<Id<ast::QualifiedName>>(data).read(h).left)?.concat(h, h.bytes(b":")).concat(h, ast::ast_Node_text(h, unpack::<Id<ast::QualifiedName>>(data).read(h).right)?));
+unreachable!()
+},
+_case1 => {
+
+},
+};
+};
+Ok(h.text("").to_utf8(h))
+}
+
+pub fn completion_doc_pattern(h: &Heap, mut path: Bytes, mut pattern: Id<ast::Node>, mut initializer: Option<Id<ast::Node>>, mut rest: Option<Id<ast::Node>>) -> Res<Id<lsp_services::CompletionDocPattern>> {
+
+Ok(alloc(h, lsp_services::CompletionDocPattern { path, pattern, initializer, rest, stage: 0i64, index: 0i64, root: h.bytes(b""), tags: new_list::<Bytes>(h), saved_counter: 0i64 }))
+}
+
+pub fn completion_doc_start_pattern(h: &Heap, mut worker: Id<lsp_services::CompletionDocAnnotation>, mut frame: Id<lsp_services::CompletionDocPattern>, mut snippet: bool) -> Res<bool> {
+if ((frame.read(h).pattern.read(h).kind != ast::Kind::ObjectBindingPattern) || (frame.read(h).rest).is_some()) {
+return Ok(false);
+unreachable!()
+};
+put!(h, frame, saved_counter, worker.read(h).counter.read(h).value);
+put!(h, frame, root, lsp_services::completion_doc_annotation(h, worker, frame.read(h).path, frame.read(h).initializer, frame.read(h).rest, true, snippet)?);
+put!(h, frame, stage, 1i64);
+Ok(true)
+}
+
+pub fn completion_doc_pattern_child(h: &Heap, mut worker: Id<lsp_services::CompletionDocAnnotation>, mut frame: Id<lsp_services::CompletionDocPattern>, mut elements: List<Id<ast::Node>>, mut snippet: bool) -> Res<Option<Id<lsp_services::CompletionDocPattern>>> {
+let mut data = elements.item(h, frame.read(h).index).read(h).data;
+let mut element = match data {
+_case1 if is::<Id<ast::BindingElement>>(_case1) => unpack::<Id<ast::BindingElement>>(data),
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Object binding element requires BindingElement payload"))),
+};
+let mut name = element.read(h).name;
+let mut property = element.read(h).property_name;
+let mut property_text = h.bytes(b"");
+if (property).is_some() {
+property_text = lsp_services::completion_doc_property_name(h, (property).unwrap())?;
+} else { if ((name).is_some() && ((name).unwrap().read(h).kind == ast::Kind::Identifier)) {
+property_text = ast::ast_Node_text(h, (name).unwrap())?;
+} };
+if ((property_text.length(h) == 0i64) || (name).is_none()) {
+put!(h, frame, tags, new_list::<Bytes>(h));
+put!(h, frame, index, elements.length(h));
+return Ok(None);
+unreachable!()
+};
+let mut child_path = frame.read(h).path.concat(h, h.bytes(b".")).concat(h, property_text);
+if ((name).unwrap().read(h).kind != ast::Kind::Identifier) {
+put!(h, frame, stage, 2i64);
+return Ok(Some(lsp_services::completion_doc_pattern(h, child_path, (name).unwrap(), element.read(h).initializer, element.read(h).rest)?));
+unreachable!()
+};
+frame.read(h).tags.push(h, lsp_services::completion_doc_annotation(h, worker, child_path, element.read(h).initializer, element.read(h).rest, false, snippet)?);
+put!(h, frame, index, (frame.read(h).index + 1i64));
+Ok(None)
+}
+
+pub fn completion_doc_finish_pattern(h: &Heap, mut worker: Id<lsp_services::CompletionDocAnnotation>, mut frame: Id<lsp_services::CompletionDocPattern>, mut snippet: bool) -> Res<List<Bytes>> {
+if (frame.read(h).tags.length(h) != 0i64) {
+return Ok(crate::list(h, vec![frame.read(h).root]).concat(h, frame.read(h).tags));
+unreachable!()
+};
+// The fallback tag must reuse the placeholders reserved by the abandoned object.
+put!(h, worker.read(h).counter, value, frame.read(h).saved_counter);
+Ok(crate::list(h, vec![lsp_services::completion_doc_annotation(h, worker, frame.read(h).path, frame.read(h).initializer, frame.read(h).rest, false, snippet)?]))
+}
+
+pub fn completion_doc_destructure(h: &Heap, mut worker: Id<lsp_services::CompletionDocAnnotation>, mut path: Bytes, mut pattern: Id<ast::Node>, mut initializer: Option<Id<ast::Node>>, mut rest: Option<Id<ast::Node>>, mut snippet: bool) -> Res<List<Bytes>> {
+put!(h, worker.read(h).counter, value, 1i64);
+let mut js = ast::is_in_js_file(h, match worker.read(h).context.read(h).file.read(h).node { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing JSDoc source node"))) })?;
+if (!js) {
+return Ok(crate::list(h, vec![lsp_services::completion_doc_annotation(h, worker, path, initializer, rest, false, snippet)?]));
+unreachable!()
+};
+let mut stack = crate::list(h, vec![lsp_services::completion_doc_pattern(h, path, pattern, initializer, rest)?]);
+let mut result: List<Bytes> = new_list::<Bytes>(h);
+while (stack.length(h) != 0i64) {
+{
+let mut frame = stack.item(h, (stack.length(h) - 1i64));
+if ((frame.read(h).stage == 0i64) && (!lsp_services::completion_doc_start_pattern(h, worker, frame, snippet)?)) {
+result = crate::list(h, vec![lsp_services::completion_doc_annotation(h, worker, frame.read(h).path, frame.read(h).initializer, frame.read(h).rest, false, snippet)?]);
+stack.pop(h);
+continue;
+unreachable!()
+};
+if (frame.read(h).stage == 2i64) {
+put!(h, frame, tags, frame.read(h).tags.concat(h, result));
+put!(h, frame, index, (frame.read(h).index + 1i64));
+put!(h, frame, stage, 1i64);
+};
+let mut data = frame.read(h).pattern.read(h).data;
+let mut elements = match data {
+_case2 if is::<Id<ast::BindingPattern>>(_case2) => unpack::<Id<ast::BindingPattern>>(data).read(h).elements.read(h).nodes,
+_case2 => return Err(Fault::new(Reason::UserPanic, h.text("Object binding pattern requires BindingPattern payload"))),
+};
+if (frame.read(h).index == elements.length(h)) {
+result = lsp_services::completion_doc_finish_pattern(h, worker, frame, snippet)?;
+stack.pop(h);
+continue;
+unreachable!()
+};
+let mut child = lsp_services::completion_doc_pattern_child(h, worker, frame, elements, snippet)?;
+if (child).is_some() {
+stack.push(h, (child).unwrap());
+}
+};
+
+}
+Ok(result)
+}

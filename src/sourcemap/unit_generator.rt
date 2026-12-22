@@ -1,0 +1,331 @@
+// Ported from ns_sourcemap/generator.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct RawSourceMap {
+pub version: i64,
+pub file: Bytes,
+pub source_root: Bytes,
+pub sources: List<Bytes>,
+pub names: List<Bytes>,
+pub mappings: Bytes,
+pub sources_content: Option<List<Option<Bytes>>>,
+}
+#[derive(Clone, Copy)]
+pub struct Generator {
+pub file: Bytes,
+pub source_root: Bytes,
+pub sources_directory: Bytes,
+pub case_rules: Id<path::CaseSensitivity>,
+pub raw_sources: Option<List<Bytes>>,
+pub sources: List<Bytes>,
+pub source_indices: Map<Text, i64>,
+pub sources_content: Option<List<Option<Bytes>>>,
+pub names: List<Bytes>,
+pub name_indices: Map<Text, i64>,
+pub mappings: List<i64>,
+pub last: Id<sourcemap::Mapping>,
+pub pending: Id<sourcemap::Mapping>,
+pub has_last: bool,
+pub has_pending: bool,
+pub has_pending_source: bool,
+pub has_pending_name: bool,
+}
+
+pub fn sourcemap_Generator_source_files(h: &Heap, mut self_: Id<sourcemap::Generator>) -> Res<Option<List<Bytes>>> {
+
+Ok(self_.read(h).raw_sources)
+}
+
+
+pub fn sourcemap_Generator_add_source(h: &Heap, mut self_: Id<sourcemap::Generator>, mut file_name: Bytes) -> Res<i64> {
+let mut source = path::relative_to_directory_or_url(h, self_.read(h).sources_directory, file_name, true, self_.read(h).case_rules)?;
+let mut key = source.to_hex(h);
+if self_.read(h).source_indices.has(h, key) {
+return Ok(self_.read(h).source_indices.lookup(h, key).unwrap());
+unreachable!()
+};
+let mut index = self_.read(h).sources.length(h);
+self_.read(h).sources.push(h, source);
+let mut raw = self_.read(h).raw_sources;
+if (raw).is_none() {
+raw = Some(new_list::<Bytes>(h));
+put!(h, self_, raw_sources, raw);
+};
+(raw).unwrap().push(h, file_name);
+self_.read(h).source_indices.insert(h, key, index);
+Ok(index)
+}
+
+
+pub fn sourcemap_Generator_set_source_content(h: &Heap, mut self_: Id<sourcemap::Generator>, mut source_index: i128, mut content: Bytes) -> Res<Option<Text>> {
+if ((source_index < 0i128) || (source_index >= (0i128).wrapping_add((self_.read(h).sources.length(h) as i128)))) {
+return Ok(Some(h.text("sourceIndex is out of range")));
+unreachable!()
+};
+let mut index = {
+let _scope2 = (|| -> Res<Jump<Option<Text>, i64>> {
+Ok(Jump::Next(to_int(h, source_index)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => {
+return Err(Fault::new(Reason::UserPanic, h.text("bounded source index is out of range")))
+},
+_ => return Err(error),
+},
+}
+};
+let mut contents = self_.read(h).sources_content;
+if (contents).is_none() {
+contents = Some(new_list::<Option<Bytes>>(h));
+put!(h, self_, sources_content, contents);
+};
+while ((contents).unwrap().length(h) <= index) {
+{
+(contents).unwrap().push(h, None);
+};
+
+}
+(contents).unwrap().replace(h, index, Some(content));
+Ok(None)
+}
+
+
+pub fn sourcemap_Generator_add_name(h: &Heap, mut self_: Id<sourcemap::Generator>, mut name: Bytes) -> Res<i64> {
+let mut key = name.to_hex(h);
+if self_.read(h).name_indices.has(h, key) {
+return Ok(self_.read(h).name_indices.lookup(h, key).unwrap());
+unreachable!()
+};
+let mut index = self_.read(h).names.length(h);
+self_.read(h).names.push(h, name);
+self_.read(h).name_indices.insert(h, key, index);
+Ok(index)
+}
+
+
+pub fn sourcemap_Generator_is_new_generated_position(h: &Heap, mut self_: Id<sourcemap::Generator>, mut line: i128, mut character: i128) -> Res<bool> {
+
+Ok((((!self_.read(h).has_pending) || (self_.read(h).pending.read(h).generated_line != line)) || (self_.read(h).pending.read(h).generated_character != character)))
+}
+
+
+pub fn sourcemap_Generator_append_vlq(h: &Heap, mut self_: Id<sourcemap::Generator>, mut value: i128) -> Res<()> {
+let mut encoded = if (value < 0i128) {
+sourcemap::signed64(h, (((-value)).wrapping_shl(1i64 as u32)).wrapping_add((1i64 as i128)))?
+} else {
+sourcemap::signed64(h, (value).wrapping_shl(1i64 as u32))?
+};
+while true {
+{
+let mut digit = (encoded & 31i128);
+encoded = (encoded).wrapping_shr(5i64 as u32);
+if (encoded > 0i128) {
+digit = (digit | 32i128);
+};
+let mut byte = {
+let _scope2 = (|| -> Res<Jump<(), i64>> {
+Ok(Jump::Next(to_int(h, digit)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => break,
+Ok(Jump::Continue) => continue,
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => {
+return Err(Fault::new(Reason::UserPanic, h.text("masked VLQ digit is out of range")))
+},
+_ => return Err(error),
+},
+}
+};
+self_.read(h).mappings.push(h, sourcemap::base64_encode(h, byte)?);
+if (encoded <= 0i128) {
+break;
+unreachable!()
+}
+};
+
+}
+Ok(())
+}
+
+
+pub fn sourcemap_Generator_commit_pending_mapping(h: &Heap, mut self_: Id<sourcemap::Generator>) -> Res<()> {
+if ((!self_.read(h).has_pending) || (self_.read(h).has_last && sourcemap::sourcemap_Mapping_equals(h, self_.read(h).last, self_.read(h).pending)?)) {
+return Ok(());
+unreachable!()
+};
+if (self_.read(h).last.read(h).generated_line < self_.read(h).pending.read(h).generated_line) {
+while (self_.read(h).last.read(h).generated_line < self_.read(h).pending.read(h).generated_line) {
+{
+self_.read(h).mappings.push(h, 59i64);
+put!(h, self_.read(h).last, generated_line, (self_.read(h).last.read(h).generated_line).wrapping_add(1i128));
+};
+
+}
+put!(h, self_.read(h).last, generated_character, 0i128);
+} else {
+if (self_.read(h).last.read(h).generated_line != self_.read(h).pending.read(h).generated_line) {
+return Err(Fault::new(Reason::UserPanic, h.text("generatedLine cannot backtrack")));
+unreachable!()
+};
+if self_.read(h).has_last {
+self_.read(h).mappings.push(h, 44i64);
+}
+};
+sourcemap::sourcemap_Generator_append_vlq(h, self_, sourcemap::signed64(h, (self_.read(h).pending.read(h).generated_character).wrapping_sub(self_.read(h).last.read(h).generated_character))?)?;
+put!(h, self_.read(h).last, generated_character, self_.read(h).pending.read(h).generated_character);
+if self_.read(h).has_pending_source {
+sourcemap::sourcemap_Generator_append_vlq(h, self_, sourcemap::signed64(h, (self_.read(h).pending.read(h).source_index).wrapping_sub(self_.read(h).last.read(h).source_index))?)?;
+put!(h, self_.read(h).last, source_index, self_.read(h).pending.read(h).source_index);
+sourcemap::sourcemap_Generator_append_vlq(h, self_, sourcemap::signed64(h, (self_.read(h).pending.read(h).source_line).wrapping_sub(self_.read(h).last.read(h).source_line))?)?;
+put!(h, self_.read(h).last, source_line, self_.read(h).pending.read(h).source_line);
+sourcemap::sourcemap_Generator_append_vlq(h, self_, sourcemap::signed64(h, (self_.read(h).pending.read(h).source_character).wrapping_sub(self_.read(h).last.read(h).source_character))?)?;
+put!(h, self_.read(h).last, source_character, self_.read(h).pending.read(h).source_character);
+if self_.read(h).has_pending_name {
+sourcemap::sourcemap_Generator_append_vlq(h, self_, sourcemap::signed64(h, (self_.read(h).pending.read(h).name_index).wrapping_sub(self_.read(h).last.read(h).name_index))?)?;
+put!(h, self_.read(h).last, name_index, self_.read(h).pending.read(h).name_index);
+}
+};
+put!(h, self_, has_last, true);
+Ok(())
+}
+
+
+pub fn sourcemap_Generator_add_mapping(h: &Heap, mut self_: Id<sourcemap::Generator>, mut mapping: Id<sourcemap::Mapping>) -> Res<()> {
+let mut backtracking = ((sourcemap::sourcemap_Mapping_is_source_mapping(h, mapping)? && (self_.read(h).pending.read(h).source_index == mapping.read(h).source_index)) && ((self_.read(h).pending.read(h).source_line > mapping.read(h).source_line) || ((self_.read(h).pending.read(h).source_line == mapping.read(h).source_line) && (self_.read(h).pending.read(h).source_character > mapping.read(h).source_character))));
+if (sourcemap::sourcemap_Generator_is_new_generated_position(h, self_, mapping.read(h).generated_line, mapping.read(h).generated_character)? || backtracking) {
+sourcemap::sourcemap_Generator_commit_pending_mapping(h, self_)?;
+put!(h, self_.read(h).pending, generated_line, mapping.read(h).generated_line);
+put!(h, self_.read(h).pending, generated_character, mapping.read(h).generated_character);
+put!(h, self_, has_pending_source, false);
+put!(h, self_, has_pending_name, false);
+put!(h, self_, has_pending, true);
+};
+Ok(if sourcemap::sourcemap_Mapping_is_source_mapping(h, mapping)? {
+put!(h, self_.read(h).pending, source_index, mapping.read(h).source_index);
+put!(h, self_.read(h).pending, source_line, mapping.read(h).source_line);
+put!(h, self_.read(h).pending, source_character, mapping.read(h).source_character);
+put!(h, self_, has_pending_source, true);
+if (mapping.read(h).name_index != (-1i128)) {
+put!(h, self_.read(h).pending, name_index, mapping.read(h).name_index);
+put!(h, self_, has_pending_name, true);
+}
+})
+}
+
+
+pub fn sourcemap_Generator_validate_source(h: &Heap, mut self_: Id<sourcemap::Generator>, mut mapping: Id<sourcemap::Mapping>, mut has_name: bool) -> Res<Option<Text>> {
+if ((mapping.read(h).source_index < 0i128) || (mapping.read(h).source_index >= (0i128).wrapping_add((self_.read(h).sources.length(h) as i128)))) {
+return Ok(Some(h.text("sourceIndex is out of range")));
+unreachable!()
+};
+if (mapping.read(h).source_line < 0i128) {
+return Ok(Some(h.text("sourceLine cannot be negative")));
+unreachable!()
+};
+if (mapping.read(h).source_character < 0i128) {
+return Ok(Some(h.text("sourceCharacter cannot be negative")));
+unreachable!()
+};
+if (has_name && ((mapping.read(h).name_index < 0i128) || (mapping.read(h).name_index >= (0i128).wrapping_add((self_.read(h).names.length(h) as i128))))) {
+return Ok(Some(h.text("nameIndex is out of range")));
+unreachable!()
+};
+Ok(None)
+}
+
+
+pub fn sourcemap_Generator_checked_mapping(h: &Heap, mut self_: Id<sourcemap::Generator>, mut mapping: Id<sourcemap::Mapping>, mut has_source: bool, mut has_name: bool) -> Res<Option<Text>> {
+if (mapping.read(h).generated_line < self_.read(h).pending.read(h).generated_line) {
+return Ok(Some(h.text("generatedLine cannot backtrack")));
+unreachable!()
+};
+if (mapping.read(h).generated_character < 0i128) {
+return Ok(Some(h.text("generatedCharacter cannot be negative")));
+unreachable!()
+};
+if has_source {
+let mut error = sourcemap::sourcemap_Generator_validate_source(h, self_, mapping, has_name)?;
+if (error).is_some() {
+return Ok(Some((error).unwrap()));
+unreachable!()
+};
+if ((self_.read(h).has_pending && (!sourcemap::sourcemap_Generator_is_new_generated_position(h, self_, mapping.read(h).generated_line, mapping.read(h).generated_character)?)) && (!self_.read(h).has_pending_source)) {
+return Ok(None);
+unreachable!()
+}
+};
+sourcemap::sourcemap_Generator_add_mapping(h, self_, mapping)?;
+if (!has_source) {
+put!(h, self_, has_pending_source, false);
+put!(h, self_, has_pending_name, false);
+};
+Ok(None)
+}
+
+
+pub fn sourcemap_Generator_add_generated_mapping(h: &Heap, mut self_: Id<sourcemap::Generator>, mut line: i128, mut character: i128) -> Res<Option<Text>> {
+
+Ok(sourcemap::sourcemap_Generator_checked_mapping(h, self_, alloc(h, sourcemap::Mapping { generated_line: line, generated_character: character, source_index: (-1i128), source_line: (-1i128), source_character: (-1i128), name_index: (-1i128) }), false, false)?)
+}
+
+
+pub fn sourcemap_Generator_add_source_mapping(h: &Heap, mut self_: Id<sourcemap::Generator>, mut line: i128, mut character: i128, mut source_index: i128, mut source_line: i128, mut source_character: i128) -> Res<Option<Text>> {
+
+Ok(sourcemap::sourcemap_Generator_checked_mapping(h, self_, alloc(h, sourcemap::Mapping { generated_line: line, generated_character: character, source_index, source_line, source_character, name_index: (-1i128) }), true, false)?)
+}
+
+
+pub fn sourcemap_Generator_add_named_source_mapping(h: &Heap, mut self_: Id<sourcemap::Generator>, mut line: i128, mut character: i128, mut source_index: i128, mut source_line: i128, mut source_character: i128, mut name_index: i128) -> Res<Option<Text>> {
+
+Ok(sourcemap::sourcemap_Generator_checked_mapping(h, self_, alloc(h, sourcemap::Mapping { generated_line: line, generated_character: character, source_index, source_line, source_character, name_index }), true, true)?)
+}
+
+
+pub fn sourcemap_Generator_raw_source_map(h: &Heap, mut self_: Id<sourcemap::Generator>) -> Res<Id<sourcemap::RawSourceMap>> {
+sourcemap::sourcemap_Generator_commit_pending_mapping(h, self_)?;
+let mut sources: List<Bytes> = new_list::<Bytes>(h);
+for mut source in self_.read(h).sources.walk(h) {
+sources.push(h, source);
+}
+let mut names: List<Bytes> = new_list::<Bytes>(h);
+for mut name in self_.read(h).names.walk(h) {
+names.push(h, name);
+}
+let mut contents: Option<List<Option<Bytes>>> = None;
+let mut original = self_.read(h).sources_content;
+if (original).is_some() {
+let mut copied: List<Option<Bytes>> = new_list::<Option<Bytes>>(h);
+for mut content in (original).unwrap().walk(h) {
+copied.push(h, content);
+}
+contents = Some(copied);
+};
+let mut mappings = bytes::pack(h, self_.read(h).mappings)?;
+Ok(alloc(h, sourcemap::RawSourceMap { version: 3i64, file: self_.read(h).file, source_root: self_.read(h).source_root, sources, names, mappings, sources_content: contents }))
+}
+
+
+pub fn sourcemap_Generator_string(h: &Heap, mut self_: Id<sourcemap::Generator>) -> Res<Bytes> {
+
+Ok(sourcemap::serialize_source_map(h, sourcemap::sourcemap_Generator_raw_source_map(h, self_)?)?)
+}
+
+
+pub fn sourcemap_Generator_base64_data_url(h: &Heap, mut self_: Id<sourcemap::Generator>) -> Res<Bytes> {
+
+Ok(h.bytes(b"data:application/json;base64,").concat(h, sourcemap::encode_base64(h, sourcemap::sourcemap_Generator_string(h, self_)?)?))
+}
+
+pub fn new_generator(h: &Heap, mut file: Bytes, mut source_root: Bytes, mut sources_directory: Bytes, mut case_rules: Id<path::CaseSensitivity>) -> Res<Id<sourcemap::Generator>> {
+
+Ok(alloc(h, sourcemap::Generator { file, source_root, sources_directory, case_rules, raw_sources: None, sources: new_list::<Bytes>(h), source_indices: new_map::<Text, i64>(h), sources_content: None, names: new_list::<Bytes>(h), name_indices: new_map::<Text, i64>(h), mappings: new_list::<i64>(h), last: sourcemap::zero_mapping(h)?, pending: sourcemap::zero_mapping(h)?, has_last: false, has_pending: false, has_pending_source: false, has_pending_name: false }))
+}

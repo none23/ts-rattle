@@ -1,0 +1,205 @@
+// Ported from ns_transformers/es_async_state.baml
+use crate::*;
+
+// Microsoft TypeScript, Apache-2.0. async.go at fed0bf24149fb1ed36039212648bafdafc1ea10e.
+// State belongs to one transformer. The shared occurrence walker owns traversal.
+#[derive(Clone, Copy)]
+pub struct ESAsyncArguments {
+pub binding: Option<Id<ast::Node>>,
+pub used: bool,
+}
+#[derive(Clone, Copy)]
+pub struct ESAsyncState {
+pub options: Id<options::CompilerOptions>,
+pub flags: i64,
+pub parameter_names: Option<List<Text>>,
+pub arguments: Id<transformers::ESAsyncArguments>,
+pub super_access: Id<transformers::ForAwaitState>,
+pub awaiter: Id<printer::EmitHelper>,
+pub super_helper: Id<printer::EmitHelper>,
+pub advanced_super_helper: Id<printer::EmitHelper>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ESAsyncVisitor {
+Main,
+Fallback,
+Body,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ESAsyncAction {
+Identity,
+Remove,
+EachChild,
+Source,
+Await,
+Catch,
+}
+#[derive(Clone, Copy)]
+pub struct ESAsyncFrame {
+pub input: Id<ast::Node>,
+pub action: transformers::ESAsyncAction,
+pub replacement: Option<Id<ast::Node>>,
+pub context_added: i64,
+pub restore_lexical_this: bool,
+pub parameter_names: Option<List<Text>>,
+}
+pub fn es_async_state(h: &Heap, mut options: Id<options::CompilerOptions>) -> Res<Id<transformers::ESAsyncState>> {
+
+Ok(alloc(h, transformers::ESAsyncState { options, flags: 0i64, parameter_names: None, arguments: alloc(h, transformers::ESAsyncArguments { binding: None, used: false }), super_access: transformers::forawait_state(h, options)?, awaiter: transformers::es_async_awaiter_helper(h)?, super_helper: transformers::es_async_super_helper(h, false)?, advanced_super_helper: transformers::es_async_super_helper(h, true)? }))
+}
+
+pub fn es_async_owner(h: &Heap, mut context: Id<transformers::ESEmitContext>) -> Res<Id<transformers::ESAsyncState>> {
+
+Ok(match context.read(h).es_async { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing async transformer state"))) })
+}
+
+pub fn es_async_set_context(h: &Heap, mut state: Id<transformers::ESAsyncState>, mut flag: i64, mut value: bool) -> Res<()> {
+
+Ok(if value {
+put!(h, state, flags, (state.read(h).flags | flag));
+} else {
+put!(h, state, flags, (state.read(h).flags & (!flag)));
+})
+}
+
+pub fn es_async_in_context(h: &Heap, mut state: Id<transformers::ESAsyncState>, mut flags: i64) -> Res<bool> {
+
+Ok(((state.read(h).flags & flags) != 0i64))
+}
+
+pub fn es_async_has_name(h: &Heap, mut names: Option<List<Text>>, mut name: Text) -> Res<bool> {
+if (names).is_some() {
+for mut value in (names).unwrap().walk(h) {
+if (value == name) {
+return Ok(true);
+unreachable!()
+}
+}
+};
+Ok(false)
+}
+
+pub fn es_async_add_name(h: &Heap, mut names: List<Text>, mut name: Text) -> Res<()> {
+
+Ok(if (!transformers::es_async_has_name(h, Some(names), name)?) {
+names.push(h, name);
+})
+}
+
+pub fn es_async_binding_elements(h: &Heap, mut node: Id<ast::Node>) -> Res<List<Id<ast::Node>>> {
+let mut data = node.read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::BindingPattern>>(_case1) => unpack::<Id<ast::BindingPattern>>(data).read(h).elements.read(h).nodes,
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Binding pattern payload missing"))),
+})
+}
+
+pub fn es_async_record_name(h: &Heap, mut node: Id<ast::Node>, mut names: List<Text>) -> Res<()> {
+let mut pending = crate::list(h, vec![node]);
+while (pending.length(h) != 0i64) {
+{
+let mut declaration = match pending.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Declaration name occurrence missing"))) };
+let mut name = ast::node_name(h, declaration)?;
+if (name).is_none() {
+continue;
+unreachable!()
+};
+if ((name).unwrap().read(h).kind == ast::Kind::Identifier) {
+transformers::es_async_add_name(h, names, crate::display(h, ast::ast_Node_text(h, (name).unwrap())?))?;
+} else { if ast::is_binding_pattern(h, Some((name).unwrap()))? {
+let mut elements = transformers::es_async_binding_elements(h, (name).unwrap())?;
+{
+let mut i = (elements.length(h) - 1i64);
+while (i >= 0i64) {
+{
+if (elements.item(h, i).read(h).kind != ast::Kind::OmittedExpression) {
+pending.push(h, elements.item(h, i));
+}
+};
+i = (i - 1i64);
+}
+}
+} }
+};
+
+}
+Ok(())
+}
+
+pub fn es_async_collides(h: &Heap, mut state: Id<transformers::ESAsyncState>, mut node: Id<ast::Node>) -> Res<bool> {
+let mut names: List<Text> = new_list::<Text>(h);
+transformers::es_async_record_name(h, node, names)?;
+for mut name in names.walk(h) {
+if transformers::es_async_has_name(h, state.read(h).parameter_names, name)? {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+pub fn es_async_colliding_list(h: &Heap, mut state: Id<transformers::ESAsyncState>, mut node: Option<Id<ast::Node>>) -> Res<bool> {
+if (((node).is_none() || ((node).unwrap().read(h).kind != ast::Kind::VariableDeclarationList)) || (((node).unwrap().read(h).flags & ast::node_bit(h, ast::NodeFlag::BlockScoped)?) != 0i64)) {
+return Ok(false);
+unreachable!()
+};
+for mut declaration in transformers::es_async_declarations(h, (node).unwrap())?.walk(h) {
+if transformers::es_async_collides(h, state, declaration)? {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+pub fn es_async_declarations(h: &Heap, mut node: Id<ast::Node>) -> Res<List<Id<ast::Node>>> {
+let mut data = node.read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::VariableDeclarationList>>(_case1) => unpack::<Id<ast::VariableDeclarationList>>(data).read(h).declarations.read(h).nodes,
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Variable declaration list payload missing"))),
+})
+}
+
+pub fn es_async_possible_hoist(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+
+Ok(match node.read(h).kind {
+_case1 if (_case1 == ast::Kind::Block) || (_case1 == ast::Kind::VariableStatement) || (_case1 == ast::Kind::WithStatement) || (_case1 == ast::Kind::IfStatement) || (_case1 == ast::Kind::SwitchStatement) || (_case1 == ast::Kind::CaseBlock) || (_case1 == ast::Kind::CaseClause) || (_case1 == ast::Kind::DefaultClause) || (_case1 == ast::Kind::LabeledStatement) || (_case1 == ast::Kind::ForStatement) || (_case1 == ast::Kind::ForInStatement) || (_case1 == ast::Kind::ForOfStatement) || (_case1 == ast::Kind::DoStatement) || (_case1 == ast::Kind::WhileStatement) || (_case1 == ast::Kind::TryStatement) || (_case1 == ast::Kind::CatchClause) => true,
+_case1 => false,
+})
+}
+
+pub fn es_async_visit_node(h: &Heap, mut context: Id<transformers::ESEmitContext>, mut node: Option<Id<ast::Node>>, mut role: transformers::ESChildRole, mut visitor: transformers::ESAsyncVisitor) -> Res<Option<Id<ast::Node>>> {
+let mut slot = transformers::es_node_slot(h, node, role)?;
+put!(h, slot, es_async_visitor, visitor);
+Ok(transformers::es_transform_visit_slot(h, context, slot, transformers::ESTransformStage::AsyncFunctions)?.read(h).node)
+}
+
+pub fn es_async_visit_list(h: &Heap, mut context: Id<transformers::ESEmitContext>, mut nodes: Option<Id<ast::NodeList>>, mut role: transformers::ESChildRole, mut visitor: transformers::ESAsyncVisitor) -> Res<Option<Id<ast::NodeList>>> {
+let mut slot = transformers::es_list_slot(h, nodes, role)?;
+put!(h, slot, es_async_visitor, visitor);
+Ok(transformers::es_transform_visit_slot(h, context, slot, transformers::ESTransformStage::AsyncFunctions)?.read(h).list)
+}
+
+pub fn es_async_children(h: &Heap, mut frame: Id<transformers::ESChildFrame>, mut node: Id<ast::Node>, mut visitor: transformers::ESAsyncVisitor) -> Res<()> {
+put!(h, frame, children, transformers::es_visit_each_child_slots(h, node)?);
+for mut child in frame.read(h).children.walk(h) {
+put!(h, child, es_async_visitor, visitor);
+}
+Ok(())
+}
+
+pub fn es_async_source(h: &Heap, mut input: Id<ast::Node>, mut emit: Id<transformers::TypeScriptEraseContext>, mut options: Id<options::CompilerOptions>) -> Res<Id<ast::Node>> {
+if (input.read(h).kind != ast::Kind::SourceFile) {
+return Err(Fault::new(Reason::UserPanic, h.text("Async source entry requires SourceFile")));
+unreachable!()
+};
+transformers::typescript_parameter_prime_facts(h, input)?;
+let mut context = transformers::es_emit_context(h, emit)?;
+put!(h, context, es_async, Some(transformers::es_async_state(h, options)?));
+let mut result = transformers::es_transform_visit(h, context, input, transformers::ESTransformStage::AsyncFunctions)?;
+if ((context.read(h).variable_scopes.length(h) != 0i64) || (context.read(h).lexical_scopes.length(h) != 0i64)) {
+return Err(Fault::new(Reason::UserPanic, h.text("Async transformer left an unbalanced environment")));
+unreachable!()
+};
+Ok(result)
+}

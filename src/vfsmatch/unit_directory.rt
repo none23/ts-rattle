@@ -1,0 +1,244 @@
+// Ported from ns_vfsmatch/directory.baml
+use crate::*;
+
+pub fn include_base_path(h: &Heap, mut absolute: Bytes) -> Res<Bytes> {
+let mut offset = vfsmatch::wildcard_offset(h, absolute)?;
+if (offset < 0i64) {
+if (!path::has_extension(h, absolute)?) {
+return Ok(absolute);
+unreachable!()
+};
+return Ok(path::remove_trailing_separator(h, path::directory_path(h, absolute)?)?);
+unreachable!()
+};
+let mut separator = path::last_index_byte(h, absolute.slice(h, 0i64, offset), 47i64)?;
+let mut root_length = path::root_length(h, absolute)?;
+if (separator < root_length) {
+separator = root_length;
+};
+Ok(absolute.slice(h, 0i64, separator))
+}
+
+pub fn base_paths(h: &Heap, mut path: Bytes, mut includes: List<Bytes>, mut cases: Id<path::CaseSensitivity>) -> Res<List<Bytes>> {
+let mut result = crate::list(h, vec![path]);
+let mut candidates: List<Bytes> = new_list::<Bytes>(h);
+for mut include in includes.walk(h) {
+let mut absolute = if path::is_rooted_disk_path(h, include)? {
+path::normalize_path(h, include)?
+} else {
+path::normalize_path(h, path::combine_paths(h, path, crate::list(h, vec![include]))?)?
+};
+let mut candidate = path::to_rooted_path(h, vfsmatch::include_base_path(h, absolute)?, path)?;
+// Stable insertion preserves the native ordering of equal path spellings.
+let mut index = candidates.length(h);
+candidates.push(h, candidate);
+while ((index > 0i64) && (path::compare_rooted_paths(h, candidate, candidates.item(h, (index - 1i64)), cases)? < 0i64)) {
+{
+candidates.replace(h, index, candidates.item(h, (index - 1i64)));
+index = (index - 1i64);
+};
+
+}
+candidates.replace(h, index, candidate);
+}
+for mut candidate in candidates.walk(h) {
+let mut contained = false;
+for mut base in result.walk(h) {
+if (path::trim_contained_path(h, base, candidate, cases)?).is_some() {
+contained = true;
+break;
+unreachable!()
+}
+}
+if (!contained) {
+result.push(h, candidate);
+}
+}
+Ok(result)
+}
+
+#[derive(Clone, Copy)]
+pub struct GlobMatcher {
+pub includes: List<Id<vfsmatch::GlobPattern>>,
+pub excludes: List<Id<vfsmatch::GlobPattern>>,
+pub had_includes: bool,
+}
+
+pub fn vfsmatch_GlobMatcher_file_index(h: &Heap, mut self_: Id<vfsmatch::GlobMatcher>, mut path: Bytes) -> Res<i64> {
+for mut pattern in self_.read(h).excludes.walk(h) {
+if vfsmatch::vfsmatch_GlobPattern_matches(h, pattern, path, false)? {
+return Ok((-1i64));
+unreachable!()
+}
+}
+if (self_.read(h).includes.length(h) == 0i64) {
+return Ok(if self_.read(h).had_includes {
+(-1i64)
+} else {
+0i64
+});
+unreachable!()
+};
+{
+let mut i = 0i64;
+while (i < self_.read(h).includes.length(h)) {
+{
+if vfsmatch::vfsmatch_GlobPattern_matches(h, self_.read(h).includes.item(h, i), path, false)? {
+return Ok(i);
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok((-1i64))
+}
+
+
+pub fn vfsmatch_GlobMatcher_directory_matches(h: &Heap, mut self_: Id<vfsmatch::GlobMatcher>, mut path: Bytes) -> Res<bool> {
+for mut pattern in self_.read(h).excludes.walk(h) {
+if vfsmatch::vfsmatch_GlobPattern_matches(h, pattern, path, false)? {
+return Ok(false);
+unreachable!()
+}
+}
+if (self_.read(h).includes.length(h) == 0i64) {
+return Ok((!self_.read(h).had_includes));
+unreachable!()
+};
+for mut pattern in self_.read(h).includes.walk(h) {
+if vfsmatch::vfsmatch_GlobPattern_matches(h, pattern, path, true)? {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+pub fn glob_matcher(h: &Heap, mut includes: List<Bytes>, mut excludes: List<Bytes>, mut base: Bytes, mut cases: Id<path::CaseSensitivity>, mut usage: vfsmatch::Usage) -> Res<Id<vfsmatch::GlobMatcher>> {
+let mut result = alloc(h, vfsmatch::GlobMatcher { includes: new_list::<Id<vfsmatch::GlobPattern>>(h), excludes: new_list::<Id<vfsmatch::GlobPattern>>(h), had_includes: (includes.length(h) > 0i64) });
+for mut spec_ in includes.walk(h) {
+let mut pattern = vfsmatch::compile_pattern(h, spec_, base, usage, cases)?;
+if (pattern).is_some() {
+result.read(h).includes.push(h, (pattern).unwrap());
+}
+}
+for mut spec_ in excludes.walk(h) {
+let mut pattern = vfsmatch::compile_pattern(h, spec_, base, vfsmatch::Usage::Exclude, cases)?;
+if (pattern).is_some() {
+result.read(h).excludes.push(h, (pattern).unwrap());
+}
+}
+Ok(result)
+}
+
+#[derive(Clone, Copy)]
+pub struct FileBucket {
+pub files: Option<List<Bytes>>,
+}
+#[derive(Clone, Copy)]
+pub struct GlobVisitor {
+pub host: Variant,
+pub file_matcher: Id<vfsmatch::GlobMatcher>,
+pub directory_matcher: Id<vfsmatch::GlobMatcher>,
+pub extensions: List<Bytes>,
+pub cases: Id<path::CaseSensitivity>,
+pub visited: Map<Text, bool>,
+pub results: List<Id<vfsmatch::FileBucket>>,
+}
+
+pub fn vfsmatch_GlobVisitor_collect_files(h: &Heap, mut self_: Id<vfsmatch::GlobVisitor>, mut absolute: Bytes, mut prefix: Bytes, mut names: List<Bytes>) -> Res<()> {
+for mut file in names.walk(h) {
+if ((self_.read(h).extensions.length(h) > 0i64) && (!path::file_extension_is_one_of(h, file, self_.read(h).extensions)?)) {
+continue;
+unreachable!()
+};
+let mut index = vfsmatch::vfsmatch_GlobMatcher_file_index(h, self_.read(h).file_matcher, prefix.concat(h, file))?;
+if (index < 0i64) {
+continue;
+unreachable!()
+};
+let mut files = self_.read(h).results.item(h, index).read(h).files;
+if (files).is_none() {
+files = Some(new_list::<Bytes>(h));
+put!(h, self_.read(h).results.item(h, index), files, files);
+};
+(files).unwrap().push(h, path::resolve_rooted_path(h, absolute, file)?);
+}
+Ok(())
+}
+
+
+pub fn vfsmatch_GlobVisitor_visit(h: &Heap, mut self_: Id<vfsmatch::GlobVisitor>, mut absolute: Bytes, mut depth: i128, mut resolved_real_path: Bytes) -> Res<()> {
+let mut real_path = resolved_real_path;
+if (real_path.length(h) == 0i64) {
+real_path = vfs::vfs_DirectoryHost_real_path(h, self_.read(h).host, absolute)?;
+};
+let mut canonical = path::path_key(h, real_path, self_.read(h).cases)?.to_hex(h);
+if (self_.read(h).visited.lookup(h, canonical) == Some(true)) {
+return Ok(());
+unreachable!()
+};
+self_.read(h).visited.insert(h, canonical, true);
+let mut entries = vfs::vfs_DirectoryHost_accessible_entries(h, self_.read(h).host, absolute)?;
+let mut prefix = path::ensure_trailing_separator(h, absolute)?;
+vfsmatch::vfsmatch_GlobVisitor_collect_files(h, self_, absolute, prefix, entries.read(h).files)?;
+if (depth != 9223372036854775807i128) {
+depth = (depth).wrapping_sub(1i128);
+if (depth == 0i128) {
+return Ok(());
+unreachable!()
+}
+};
+for mut directory in entries.read(h).directories.walk(h) {
+if (!vfsmatch::vfsmatch_GlobMatcher_directory_matches(h, self_.read(h).directory_matcher, prefix.concat(h, directory))?) {
+continue;
+unreachable!()
+};
+let mut child = path::resolve_rooted_path(h, absolute, directory)?;
+let mut child_real_path = h.bytes(b"");
+let mut symlinks = entries.read(h).symlinks;
+if ((symlinks).is_some() && ((symlinks).unwrap().lookup(h, directory.to_hex(h))).is_none()) {
+child_real_path = path::resolve_rooted_path(h, real_path, directory)?;
+};
+vfsmatch::vfsmatch_GlobVisitor_visit(h, self_, child, depth, child_real_path)?;
+}
+Ok(())
+}
+
+pub fn read_directory(h: &Heap, mut host: Variant, mut path: Bytes, mut extensions: List<Bytes>, mut excludes: List<Bytes>, mut includes: List<Bytes>, mut depth: i128) -> Res<Option<List<Bytes>>> {
+let mut cases = vfs::vfs_DirectoryHost_case_sensitivity(h, host)?;
+let mut files = vfsmatch::glob_matcher(h, includes, excludes, path, cases, vfsmatch::Usage::Files)?;
+let mut directories = vfsmatch::glob_matcher(h, includes, excludes, path, cases, vfsmatch::Usage::Directories)?;
+let mut buckets: List<Id<vfsmatch::FileBucket>> = new_list::<Id<vfsmatch::FileBucket>>(h);
+let mut count = files.read(h).includes.length(h);
+if (count < 1i64) {
+count = 1i64;
+};
+{
+let mut i = 0i64;
+while (i < count) {
+{
+buckets.push(h, alloc(h, vfsmatch::FileBucket { files: None }));
+};
+i = (i + 1i64);
+}
+}
+let mut visitor = alloc(h, vfsmatch::GlobVisitor { host, file_matcher: files, directory_matcher: directories, extensions, cases, visited: new_map::<Text, bool>(h), results: buckets });
+for mut base in vfsmatch::base_paths(h, path, includes, cases)?.walk(h) {
+vfsmatch::vfsmatch_GlobVisitor_visit(h, visitor, base, depth, h.bytes(b""))?;
+}
+let mut result: Option<List<Bytes>> = None;
+for mut bucket in buckets.walk(h) {
+let mut values = bucket.read(h).files;
+if (values).is_some() {
+if (result).is_none() {
+result = Some(new_list::<Bytes>(h));
+};
+for mut file in (values).unwrap().walk(h) {
+(result).unwrap().push(h, file);
+}
+}
+}
+Ok(result)
+}

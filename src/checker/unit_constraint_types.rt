@@ -1,0 +1,146 @@
+// Ported from ns_checker/constraint_types.baml
+use crate::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintStage {
+Start,
+Simplify,
+Indexed,
+IndexConstraint,
+ObjectConstraint,
+}
+#[derive(Clone, Copy)]
+pub struct ConstraintFrame {
+pub type_: Id<checker::Type>,
+pub stage: checker::ConstraintStage,
+pub child: Option<Id<checker::Type>>,
+}
+// Immediate constraints retain the original indexed object or key when only the
+// other side has a useful constraint. Base constraints normalize both sides.
+#[derive(Clone, Copy)]
+pub struct TypeConstraints {
+pub base: Id<checker::BaseConstraintTypes>,
+}
+
+pub fn checker_TypeConstraints_get(h: &Heap, mut self_: Id<checker::TypeConstraints>, mut type_: Id<checker::Type>) -> Res<Option<Id<checker::Type>>> {
+
+Ok(checker::checker_TypeConstraints_resolve(h, self_, type_, checker::ConstraintStage::Start)?)
+}
+
+
+pub fn checker_TypeConstraints_from_indexed_access(h: &Heap, mut self_: Id<checker::TypeConstraints>, mut type_: Id<checker::Type>) -> Res<Option<Id<checker::Type>>> {
+
+Ok(checker::checker_TypeConstraints_resolve(h, self_, type_, checker::ConstraintStage::Indexed)?)
+}
+
+
+pub fn checker_TypeConstraints_simplified_or_constraint(h: &Heap, mut self_: Id<checker::TypeConstraints>, mut type_: Id<checker::Type>) -> Res<Option<Id<checker::Type>>> {
+
+Ok(checker::checker_TypeConstraints_resolve(h, self_, type_, checker::ConstraintStage::Simplify)?)
+}
+
+
+pub fn checker_TypeConstraints_resolve(h: &Heap, mut self_: Id<checker::TypeConstraints>, mut type_: Id<checker::Type>, mut stage: checker::ConstraintStage) -> Res<Option<Id<checker::Type>>> {
+let mut frames: List<Id<checker::ConstraintFrame>> = new_list::<Id<checker::ConstraintFrame>>(h);
+let mut result: Option<Id<checker::Type>> = match stage {
+_case1 if (_case1 == checker::ConstraintStage::Simplify) => checker::checker_TypeConstraints_simplify(h, self_, type_, frames)?,
+_case1 if (_case1 == checker::ConstraintStage::Start) => checker::checker_TypeConstraints_start(h, self_, type_, frames)?,
+_case1 => checker::checker_TypeConstraints_resolve_indexed(h, self_, alloc(h, checker::ConstraintFrame { type_, stage, child: None }), frames)?,
+};
+// Only indexed accesses need frames. Each resumed frame receives the
+// result of its key or object, including a completed null constraint.
+while (frames.length(h) != 0i64) {
+{
+let mut frame = match frames.pop(h) { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Constraint traversal ended without a result"))) };
+put!(h, frame, child, result);
+result = checker::checker_TypeConstraints_resolve_indexed(h, self_, frame, frames)?;
+};
+
+}
+Ok(result)
+}
+
+
+pub fn checker_TypeConstraints_simplify(h: &Heap, mut self_: Id<checker::TypeConstraints>, mut current: Id<checker::Type>, mut frames: List<Id<checker::ConstraintFrame>>) -> Res<Option<Id<checker::Type>>> {
+let mut simplified = checker::checker_BaseConstraintHost_simplified_type(h, self_.read(h).base.read(h).host, current)?;
+if (!checker::same_type(h, Some(simplified), Some(current))?) {
+return Ok(Some(simplified));
+unreachable!()
+};
+Ok(checker::checker_TypeConstraints_start(h, self_, current, frames)?)
+}
+
+
+pub fn checker_TypeConstraints_start(h: &Heap, mut self_: Id<checker::TypeConstraints>, mut current: Id<checker::Type>, mut frames: List<Id<checker::ConstraintFrame>>) -> Res<Option<Id<checker::Type>>> {
+if ((current.read(h).flags & ((checker::type_bit(h, checker::TypeFlag::TypeParameter)? | checker::type_bit(h, checker::TypeFlag::Conditional)?) | checker::type_bit(h, checker::TypeFlag::IndexedAccess)?)) == 0i64) {
+return Ok(checker::checker_BaseConstraintTypes_base_constraint(h, self_.read(h).base, current)?);
+unreachable!()
+};
+if (!checker::checker_BaseConstraintTypes_has_non_circular_constraint(h, self_.read(h).base, current)?) {
+return Ok(None);
+unreachable!()
+};
+if ((current.read(h).flags & checker::type_bit(h, checker::TypeFlag::TypeParameter)?) != 0i64) {
+return Ok(checker::checker_BaseConstraintHost_type_parameter_constraint(h, self_.read(h).base.read(h).host, current)?);
+unreachable!()
+};
+if ((current.read(h).flags & checker::type_bit(h, checker::TypeFlag::Conditional)?) != 0i64) {
+return Ok(checker::checker_BaseConstraintHost_conditional_constraint(h, self_.read(h).base.read(h).host, current)?);
+unreachable!()
+};
+frames.push(h, alloc(h, checker::ConstraintFrame { type_: current, stage: checker::ConstraintStage::Indexed, child: None }));
+Ok(None)
+}
+
+
+pub fn checker_TypeConstraints_resolve_indexed(h: &Heap, mut self_: Id<checker::TypeConstraints>, mut frame: Id<checker::ConstraintFrame>, mut frames: List<Id<checker::ConstraintFrame>>) -> Res<Option<Id<checker::Type>>> {
+let mut current = frame.read(h).type_;
+let _subject1 = current.read(h).data;
+if !(is::<Id<checker::IndexedAccessType>>(_subject1)) {
+return Err(Fault::new(Reason::UserPanic, h.text("Indexed constraint has an invalid payload")));
+unreachable!()
+}
+let mut data: Id<checker::IndexedAccessType> = unpack::<Id<checker::IndexedAccessType>>(_subject1);
+let mut object = match data.read(h).object_type { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing indexed object"))) };
+let mut index = match data.read(h).index_type { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing indexed key"))) };
+Ok(match frame.read(h).stage {
+_case4 if (_case4 == checker::ConstraintStage::Indexed) => {
+if checker::is_mapped_type_generic_indexed_access(h, current, self_.read(h).base.read(h).indexed.read(h).generics)? {
+return Ok(Some(checker::checker_BaseConstraintHost_substitute_indexed_mapped_type(h, self_.read(h).base.read(h).host, object, index)?));
+unreachable!()
+};
+put!(h, frame, stage, checker::ConstraintStage::IndexConstraint);
+frames.push(h, frame);
+checker::checker_TypeConstraints_simplify(h, self_, index, frames)?
+},
+_case4 if (_case4 == checker::ConstraintStage::IndexConstraint) => {
+let mut result = checker::checker_TypeConstraints_index_constraint(h, self_, frame.read(h).child, object, index, data.read(h).access_flags)?;
+if (result).is_some() {
+return Ok(Some((result).unwrap()));
+unreachable!()
+};
+put!(h, frame, stage, checker::ConstraintStage::ObjectConstraint);
+frames.push(h, frame);
+checker::checker_TypeConstraints_simplify(h, self_, object, frames)?
+},
+_case4 => checker::checker_TypeConstraints_object_constraint(h, self_, frame.read(h).child, object, index, data.read(h).access_flags)?,
+})
+}
+
+
+pub fn checker_TypeConstraints_index_constraint(h: &Heap, mut self_: Id<checker::TypeConstraints>, mut constraint: Option<Id<checker::Type>>, mut object: Id<checker::Type>, mut index: Id<checker::Type>, mut flags: i64) -> Res<Option<Id<checker::Type>>> {
+if ((constraint).is_none() || checker::same_type(h, Some((constraint).unwrap()), Some(index))?) {
+return Ok(None);
+unreachable!()
+};
+Ok(checker::checker_IndexedAccessTypes_get_or_undefined(h, self_.read(h).base.read(h).indexed, object, (constraint).unwrap(), flags, None, None)?)
+}
+
+
+pub fn checker_TypeConstraints_object_constraint(h: &Heap, mut self_: Id<checker::TypeConstraints>, mut constraint: Option<Id<checker::Type>>, mut object: Id<checker::Type>, mut index: Id<checker::Type>, mut flags: i64) -> Res<Option<Id<checker::Type>>> {
+if ((constraint).is_none() || checker::same_type(h, Some((constraint).unwrap()), Some(object))?) {
+return Ok(None);
+unreachable!()
+};
+Ok(checker::checker_IndexedAccessTypes_get_or_undefined(h, self_.read(h).base.read(h).indexed, (constraint).unwrap(), index, flags, None, None)?)
+}

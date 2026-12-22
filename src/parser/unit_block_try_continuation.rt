@@ -1,0 +1,212 @@
+// Ported from ns_parser/block_try_continuation.baml
+use crate::*;
+
+// fed0bf2 parser.go parseBlock/parseTryStatement/parseCatchClause and
+// parseListIndex(PCBlockStatements). Frames replace only these grammar calls;
+// all other statement/expression workers keep their existing behavior.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlockTryStep {
+Start,
+BlockItems,
+TryBody,
+TryCatch,
+TryFinally,
+TryFinish,
+CatchBody,
+}
+#[derive(Clone, Copy)]
+pub struct BlockTryFrame {
+pub goal: ast::Kind,
+pub step: parser::BlockTryStep,
+pub pos: i64,
+pub jsdoc: i64,
+pub open_pos: i64,
+pub opened: bool,
+pub multiline: bool,
+pub ignore_missing_open: bool,
+pub diagnostic: i64,
+pub list_start: i64,
+pub saved_contexts: i64,
+pub outer_reparse: List<Id<ast::Node>>,
+pub nodes: List<Id<ast::Node>>,
+pub try_body: Option<Id<ast::Node>>,
+pub catch_node: Option<Id<ast::Node>>,
+pub finally_body: Option<Id<ast::Node>>,
+pub variable: Option<Id<ast::Node>>,
+}
+pub fn block_try_frame(h: &Heap, mut goal: ast::Kind, mut ignore_missing_open: bool, mut diagnostic: i64) -> Res<Id<parser::BlockTryFrame>> {
+
+Ok(alloc(h, parser::BlockTryFrame { goal, step: parser::BlockTryStep::Start, pos: 0i64, jsdoc: 0i64, open_pos: 0i64, opened: false, multiline: false, ignore_missing_open, diagnostic, list_start: 0i64, saved_contexts: 0i64, outer_reparse: new_list::<Id<ast::Node>>(h), nodes: new_list::<Id<ast::Node>>(h), try_body: None, catch_node: None, finally_body: None, variable: None }))
+}
+
+pub fn block_try_append(h: &Heap, mut p: Id<parser::Parser>, mut frame: Id<parser::BlockTryFrame>, mut node: Id<ast::Node>) -> Res<()> {
+// PCBlockStatements admits JSDoc reparse siblings here, before the child.
+for mut reparse in p.read(h).reparse_list.walk(h) {
+frame.read(h).nodes.push(h, reparse);
+}
+put!(h, p, reparse_list, new_list::<Id<ast::Node>>(h));
+frame.read(h).nodes.push(h, node);
+Ok(())
+}
+
+pub fn parse_block_try(h: &Heap, mut p: Id<parser::Parser>, mut goal: ast::Kind, mut ignore_missing_open: bool, mut diagnostic: i64) -> Res<Id<ast::Node>> {
+let mut stack = crate::list(h, vec![parser::block_try_frame(h, goal, ignore_missing_open, diagnostic)?]);
+let mut completed: Option<Id<ast::Node>> = None;
+while (stack.length(h) > 0i64) {
+{
+let mut frame = stack.item(h, (stack.length(h) - 1i64));
+// Each step either returns the frame's node or suspends it for more work.
+completed = match frame.read(h).step {
+_case1 if (_case1 == parser::BlockTryStep::Start) => parser::start_block_try(h, p, frame, stack)?,
+_case1 if (_case1 == parser::BlockTryStep::BlockItems) => parser::continue_block_items(h, p, frame, stack, completed)?,
+_case1 if (_case1 == parser::BlockTryStep::TryBody) || (_case1 == parser::BlockTryStep::TryCatch) || (_case1 == parser::BlockTryStep::TryFinally) || (_case1 == parser::BlockTryStep::TryFinish) => parser::continue_try_statement(h, p, frame, stack, completed)?,
+_case1 if (_case1 == parser::BlockTryStep::CatchBody) => {
+let mut body: Id<ast::Node> = match completed { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing completed catch block"))) };
+Some(parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::CatchClause, pack(alloc(h, ast::CatchClause { variable: frame.read(h).variable, block: body })), None)?, frame.read(h).pos)?)
+},
+_ => unreachable!("non-exhaustive match"),
+};
+if (completed).is_some() {
+stack.pop(h);
+}
+};
+
+}
+Ok(match completed { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing block/try parse result"))) })
+}
+
+pub fn start_block_try(h: &Heap, mut p: Id<parser::Parser>, mut frame: Id<parser::BlockTryFrame>, mut stack: List<Id<parser::BlockTryFrame>>) -> Res<Option<Id<ast::Node>>> {
+put!(h, frame, pos, parser::parser_Parser_node_pos(h, p)?);
+match frame.read(h).goal {
+_case1 if (_case1 == ast::Kind::Block) => {
+return Ok(parser::start_block(h, p, frame)?);
+unreachable!()
+},
+_case1 if (_case1 == ast::Kind::TryStatement) => {
+put!(h, frame, jsdoc, p.read(h).scanner.read(h).state.read(h).flags);
+parser::expected(h, p, ast::Kind::TryKeyword)?;
+put!(h, frame, step, parser::BlockTryStep::TryBody);
+},
+_case1 if (_case1 == ast::Kind::CatchClause) => {
+parser::expected(h, p, ast::Kind::CatchKeyword)?;
+if parser::parser_Parser_optional(h, p, ast::Kind::OpenParenToken)? {
+put!(h, frame, variable, Some(parser::variable_declaration(h, p, false)?));
+parser::expected(h, p, ast::Kind::CloseParenToken)?;
+};
+put!(h, frame, step, parser::BlockTryStep::CatchBody);
+},
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Invalid block/try continuation goal"))),
+};
+stack.push(h, parser::block_try_frame(h, ast::Kind::Block, false, 0i64)?);
+Ok(None)
+}
+
+pub fn start_block(h: &Heap, mut p: Id<parser::Parser>, mut frame: Id<parser::BlockTryFrame>) -> Res<Option<Id<ast::Node>>> {
+put!(h, frame, jsdoc, p.read(h).scanner.read(h).state.read(h).flags);
+put!(h, frame, open_pos, p.read(h).scanner.read(h).state.read(h).start);
+put!(h, frame, opened, if ((frame.read(h).diagnostic != 0i64) && (p.read(h).token != ast::Kind::OpenBraceToken)) {
+parser::parser_Parser_current_error(h, p, frame.read(h).diagnostic, new_list::<Variant>(h))?;
+false
+} else {
+parser::expected(h, p, ast::Kind::OpenBraceToken)?
+});
+if ((!frame.read(h).opened) && (!frame.read(h).ignore_missing_open)) {
+let mut statements = alloc(h, ast::NodeList { start: parser::parser_Parser_node_pos(h, p)?, end: parser::parser_Parser_node_pos(h, p)?, nodes: new_list::<Id<ast::Node>>(h), missing: true });
+return Ok(Some(parser::with_jsdoc(h, p, parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::Block, pack(alloc(h, ast::StatementBlock { statements, multiline: false })), None)?, frame.read(h).pos)?, frame.read(h).jsdoc)?));
+unreachable!()
+};
+put!(h, frame, multiline, parser::parser_Parser_preceding_line_break(h, p)?);
+// The order is the node_list entry contract, including reparse state.
+put!(h, frame, list_start, parser::parser_Parser_node_pos(h, p)?);
+put!(h, frame, saved_contexts, p.read(h).parsing_contexts);
+put!(h, p, parsing_contexts, (p.read(h).parsing_contexts | parser::list_bit(h, parser::ListContext::BlockStatements)?));
+put!(h, frame, outer_reparse, p.read(h).reparse_list);
+put!(h, p, reparse_list, new_list::<Id<ast::Node>>(h));
+put!(h, frame, step, parser::BlockTryStep::BlockItems);
+Ok(None)
+}
+
+pub fn continue_block_items(h: &Heap, mut p: Id<parser::Parser>, mut frame: Id<parser::BlockTryFrame>, mut stack: List<Id<parser::BlockTryFrame>>, mut child: Option<Id<ast::Node>>) -> Res<Option<Id<ast::Node>>> {
+if (child).is_some() {
+parser::block_try_append(h, p, frame, (child).unwrap())?;
+};
+while (!parser::list_terminator(h, p, parser::ListContext::BlockStatements)?) {
+{
+if (!parser::list_element(h, p, parser::ListContext::BlockStatements, false)?) {
+parser::list_error(h, p, parser::ListContext::BlockStatements)?;
+if parser::in_list_context(h, p)? {
+break;
+unreachable!()
+};
+parser::parser_Parser_next(h, p, true)?;
+continue;
+unreachable!()
+};
+// Mirror statement(), including recovery for stray catch/finally.
+match p.read(h).token {
+_case1 if (_case1 == ast::Kind::OpenBraceToken) => {
+stack.push(h, parser::block_try_frame(h, ast::Kind::Block, false, 0i64)?);
+return Ok(None);
+unreachable!()
+},
+_case1 if (_case1 == ast::Kind::TryKeyword) || (_case1 == ast::Kind::CatchKeyword) || (_case1 == ast::Kind::FinallyKeyword) => {
+stack.push(h, parser::block_try_frame(h, ast::Kind::TryStatement, false, 0i64)?);
+return Ok(None);
+unreachable!()
+},
+_case1 => parser::block_try_append(h, p, frame, parser::statement(h, p)?)?,
+};
+};
+
+}
+// Restore before constructing the list, exactly as node_list does.
+put!(h, p, reparse_list, frame.read(h).outer_reparse);
+put!(h, p, parsing_contexts, frame.read(h).saved_contexts);
+let mut statements = alloc(h, ast::NodeList { start: frame.read(h).list_start, end: parser::parser_Parser_node_pos(h, p)?, nodes: frame.read(h).nodes, missing: false });
+parser::matching_bracket(h, p, ast::Kind::OpenBraceToken, ast::Kind::CloseBraceToken, frame.read(h).opened, frame.read(h).open_pos)?;
+let mut block = parser::with_jsdoc(h, p, parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::Block, pack(alloc(h, ast::StatementBlock { statements, multiline: frame.read(h).multiline })), None)?, frame.read(h).pos)?, frame.read(h).jsdoc)?;
+if (p.read(h).token == ast::Kind::EqualsToken) {
+parser::parser_Parser_current_error(h, p, 2809i64, new_list::<Variant>(h))?;
+parser::parser_Parser_next(h, p, true)?;
+};
+Ok(Some(block))
+}
+
+pub fn continue_try_statement(h: &Heap, mut p: Id<parser::Parser>, mut frame: Id<parser::BlockTryFrame>, mut stack: List<Id<parser::BlockTryFrame>>, mut child: Option<Id<ast::Node>>) -> Res<Option<Id<ast::Node>>> {
+match frame.read(h).step {
+_case1 if (_case1 == parser::BlockTryStep::TryBody) => {
+put!(h, frame, try_body, match child { Some(_value2) => Some(_value2), None => return Err(Fault::new(Reason::UserPanic, h.text("Missing completed try block"))) });
+put!(h, frame, step, parser::BlockTryStep::TryCatch);
+if (p.read(h).token == ast::Kind::CatchKeyword) {
+stack.push(h, parser::block_try_frame(h, ast::Kind::CatchClause, false, 0i64)?);
+return Ok(None);
+unreachable!()
+}
+},
+_case1 if (_case1 == parser::BlockTryStep::TryCatch) => {
+put!(h, frame, catch_node, child);
+},
+_case1 if (_case1 == parser::BlockTryStep::TryFinally) => {
+put!(h, frame, finally_body, match child { Some(_value3) => Some(_value3), None => return Err(Fault::new(Reason::UserPanic, h.text("Missing completed finally block"))) });
+put!(h, frame, step, parser::BlockTryStep::TryFinish);
+},
+_case1 => {
+
+},
+};
+// Without a catch, require a finally block even when its keyword is missing.
+if (frame.read(h).step == parser::BlockTryStep::TryCatch) {
+if ((frame.read(h).catch_node).is_none() || (p.read(h).token == ast::Kind::FinallyKeyword)) {
+if (!parser::parser_Parser_optional(h, p, ast::Kind::FinallyKeyword)?) {
+parser::parser_Parser_current_error(h, p, 1472i64, new_list::<Variant>(h))?;
+};
+put!(h, frame, step, parser::BlockTryStep::TryFinally);
+stack.push(h, parser::block_try_frame(h, ast::Kind::Block, false, 0i64)?);
+return Ok(None);
+unreachable!()
+};
+put!(h, frame, step, parser::BlockTryStep::TryFinish);
+};
+let mut body: Id<ast::Node> = match frame.read(h).try_body { Some(_value4) => _value4, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing try body"))) };
+Ok(Some(parser::with_jsdoc(h, p, parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::TryStatement, pack(alloc(h, ast::TryStatement { try_block: body, catch_clause: frame.read(h).catch_node, finally_block: frame.read(h).finally_body })), None)?, frame.read(h).pos)?, frame.read(h).jsdoc)?))
+}

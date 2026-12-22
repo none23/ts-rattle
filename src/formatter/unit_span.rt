@@ -1,0 +1,844 @@
+// Ported from ns_formatter/span.baml
+use crate::*;
+
+// The API's FormatNodeGivenIndentation supplies the Native constant no-errors callback.
+#[derive(Clone, Copy)]
+pub struct TextEdit {
+pub range: Id<text::TextRange>,
+pub new_text: Bytes,
+}
+#[derive(Clone, Copy)]
+pub struct Indentation {
+pub amount: i128,
+pub delta: i128,
+}
+#[derive(Clone, Copy)]
+pub struct SpanWorker {
+pub runtime: Id<formatter::Runtime>,
+pub source: Id<ast::SourceFile>,
+pub original: Id<text::TextRange>,
+pub enclosing: Id<ast::Node>,
+pub initial: i128,
+pub delta: i128,
+pub scanner: Id<formatter::FormattingScanner>,
+pub context: Id<formatter::FormattingContext>,
+pub factory: Id<ast::Factory>,
+pub edits: List<Id<formatter::TextEdit>>,
+pub previous: Id<formatter::TokenRange>,
+pub previous_trivia_end: i64,
+pub previous_parent: Option<Id<ast::Node>>,
+pub previous_line: i64,
+pub child_context: Id<ast::Node>,
+pub last_indented_line: i64,
+pub last_indentation: i128,
+pub errors: Option<Id<formatter::RequestErrors>>,
+}
+
+pub fn formatter_SpanWorker_record_replace(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut start: i64, mut length: i64, mut text: Bytes) -> Res<()> {
+
+Ok(if ((length != 0i64) || (text.length(h) != 0i64)) {
+self_.read(h).edits.push(h, alloc(h, formatter::TextEdit { range: text::text_range(h, start, (start + length))?, new_text: text }));
+})
+}
+
+
+pub fn formatter_SpanWorker_record_delete(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut start: i64, mut length: i64) -> Res<()> {
+formatter::formatter_SpanWorker_record_replace(h, self_, start, length, h.bytes(b""))?;
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_record_insert(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut start: i64, mut text: Bytes) -> Res<()> {
+formatter::formatter_SpanWorker_record_replace(h, self_, start, 0i64, text)?;
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_current_indentation(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut position: i64) -> Res<i128> {
+
+Ok(formatter::first_non_whitespace(h, self_.read(h).runtime, formatter::line_start(h, self_.read(h).runtime, self_.read(h).source, position)?, position, self_.read(h).source)?.read(h).column)
+}
+
+
+pub fn formatter_SpanWorker_dynamic(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut node: Id<ast::Node>, mut start_line: i64, mut indentation: i128, mut delta: i128) -> Res<Id<formatter::DynamicIndenter>> {
+
+Ok(alloc(h, formatter::DynamicIndenter { node, start_line, amount: indentation, delta, runtime: self_.read(h).runtime, source: self_.read(h).source }))
+}
+
+
+pub fn formatter_SpanWorker_range_has_error(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut span: Id<text::TextRange>) -> Res<bool> {
+let mut errors = self_.read(h).errors;
+Ok(((errors).is_some() && formatter::formatter_RequestErrors_contains(h, (errors).unwrap(), span)?))
+}
+
+
+pub fn formatter_SpanWorker_undecorated_line(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut node: Id<ast::Node>, mut start: i64) -> Res<i64> {
+if (!formatter::has_decorators(h, node)?) {
+return Ok(start);
+unreachable!()
+};
+Ok(formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, formatter::non_decorator_start(h, self_.read(h).runtime, node, self_.read(h).source)?)?)
+}
+
+
+pub fn formatter_SpanWorker_execute(h: &Heap, mut self_: Id<formatter::SpanWorker>) -> Res<List<Id<formatter::TextEdit>>> {
+formatter::formatter_FormattingScanner_advance(h, self_.read(h).scanner)?;
+if formatter::formatter_FormattingScanner_on_token(h, self_.read(h).scanner)? {
+let mut start = formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, formatter::node_start(h, self_.read(h).runtime, self_.read(h).enclosing, self_.read(h).source)?)?;
+let mut undecorated = formatter::formatter_SpanWorker_undecorated_line(h, self_, self_.read(h).enclosing, start)?;
+formatter::formatter_SpanWorker_process_node(h, self_, self_.read(h).enclosing, self_.read(h).enclosing, start, undecorated, self_.read(h).initial, self_.read(h).delta)?;
+};
+let mut remaining = self_.read(h).scanner.read(h).leading;
+if (remaining.length(h) > 0i64) {
+let mut indentation = self_.read(h).initial;
+if formatter::node_will_indent_child(h, self_.read(h).runtime, self_.read(h).enclosing, None, Some(self_.read(h).source), false)? {
+indentation = formatter::native_integer(h, (indentation).wrapping_add(self_.read(h).runtime.read(h).options.read(h).indent_size))?;
+};
+formatter::formatter_SpanWorker_indent_trivia(h, self_, remaining, indentation, true, true)?;
+if (self_.read(h).runtime.read(h).options.read(h).trim_trailing_whitespace == 2i64) {
+formatter::formatter_SpanWorker_trim_remaining(h, self_, remaining)?;
+}
+};
+if ((!formatter::empty_range(h, self_.read(h).previous)?) && (formatter::formatter_FormattingScanner_full_start(h, self_.read(h).scanner)? >= self_.read(h).original.read(h).end)) {
+formatter::formatter_SpanWorker_process_final_pair(h, self_)?;
+};
+Ok(self_.read(h).edits)
+}
+
+
+pub fn formatter_SpanWorker_process_final_pair(h: &Heap, mut self_: Id<formatter::SpanWorker>) -> Res<()> {
+let mut token = formatter::token_range(h, 0i64, 0i64, ast::Kind::Unknown)?;
+if formatter::formatter_FormattingScanner_on_eof(h, self_.read(h).scanner)? {
+token = formatter::formatter_FormattingScanner_eof_range(h, self_.read(h).scanner)?;
+} else { if formatter::formatter_FormattingScanner_on_token(h, self_.read(h).scanner)? {
+token = formatter::formatter_FormattingScanner_read(h, self_.read(h).scanner, self_.read(h).enclosing)?.read(h).token;
+} };
+if (token.read(h).range.read(h).start != self_.read(h).previous_trivia_end) {
+return Ok(());
+unreachable!()
+};
+let mut preceding = ast_navigation::find_preceding_token(h, self_.read(h).source, token.read(h).range.read(h).end, self_.read(h).runtime.read(h).navigation)?;
+let mut parent = if (preceding).is_none() { None } else {
+(preceding).unwrap().read(h).parent
+};
+if (parent).is_none() {
+parent = self_.read(h).previous_parent;
+};
+formatter::formatter_SpanWorker_process_pair(h, self_, token, formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, token.read(h).range.read(h).start)?, parent, self_.read(h).previous, self_.read(h).previous_line, self_.read(h).previous_parent, parent, None)?;
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_process_node(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut node: Id<ast::Node>, mut context: Id<ast::Node>, mut start_line: i64, mut undecorated_line: i64, mut indentation: i128, mut delta: i128) -> Res<()> {
+if (!text::text_TextRange_overlaps(h, self_.read(h).original, formatter::with_token_start(h, self_.read(h).runtime, node, self_.read(h).source)?)?) {
+return Ok(());
+unreachable!()
+};
+let mut dynamic = formatter::formatter_SpanWorker_dynamic(h, self_, node, start_line, indentation, delta)?;
+put!(h, self_, child_context, context);
+let mut visitor = alloc(h, formatter::SpanVisitor { worker: self_, node, indenter: dynamic, start_line, undecorated_line });
+ast::visit_each_child(h, self_.read(h).factory, node, pack(visitor), None)?;
+while (formatter::formatter_FormattingScanner_on_token(h, self_.read(h).scanner)? && (formatter::formatter_FormattingScanner_full_start(h, self_.read(h).scanner)? < self_.read(h).original.read(h).end)) {
+{
+let mut token = formatter::formatter_FormattingScanner_read(h, self_.read(h).scanner, node)?;
+if (token.read(h).token.read(h).range.read(h).end > (node.read(h).end).min(self_.read(h).original.read(h).end)) {
+break;
+unreachable!()
+};
+formatter::formatter_SpanWorker_consume(h, self_, token, node, dynamic, node, false)?;
+};
+
+}
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_process_child(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut parent: Id<ast::Node>, mut indenter: Id<formatter::DynamicIndenter>, mut parent_line: i64, mut undecorated_parent_line: i64, mut child: Id<ast::Node>, mut inherited: i128, mut list_index: Option<i64>) -> Res<i128> {
+if ((child.read(h).start < 0i64) || (child.read(h).end < 0i64)) {
+return Err(Fault::new(Reason::UserPanic, h.text("Debug failure. False expression.")));
+unreachable!()
+};
+if (ast::node_is_missing(h, Some(child))? || ((child.read(h).flags & ast::node_bit(h, ast::NodeFlag::Reparsed)?) != 0i64)) {
+return Ok(inherited);
+unreachable!()
+};
+let mut child_start = formatter::node_start(h, self_.read(h).runtime, child, self_.read(h).source)?;
+let mut child_line = formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, child_start)?;
+let mut child_undecorated = formatter::formatter_SpanWorker_undecorated_line(h, self_, child, child_line)?;
+let mut is_error_member = (((child.read(h).flags & ast::node_bit(h, ast::NodeFlag::ThisNodeHasError)?) != 0i64) && formatter::is_member_list_element(h, parent, child)?);
+let mut child_amount = (-1i128);
+if (((!is_error_member) && (list_index).is_some()) && text::text_TextRange_contained_by(h, text::text_range(h, parent.read(h).start, parent.read(h).end)?, self_.read(h).original)?) {
+child_amount = formatter::formatter_SpanWorker_try_list_indentation(h, self_, child_start, child.read(h).end, parent_line, self_.read(h).original, inherited)?;
+};
+if (child_amount != (-1i128)) {
+inherited = child_amount;
+};
+if (!formatter::formatter_SpanWorker_begin_child(h, self_, parent, indenter, child, child_start)?) {
+return Ok(inherited);
+unreachable!()
+};
+if (child.read(h).kind == ast::Kind::Decorator) {
+undecorated_parent_line = child_line;
+};
+let mut computed = if is_error_member {
+alloc(h, formatter::Indentation { amount: formatter::formatter_SpanWorker_current_indentation(h, self_, child_start)?, delta: 0i128 })
+} else {
+formatter::formatter_SpanWorker_compute_indentation(h, self_, child, child_line, child_amount, parent, indenter, undecorated_parent_line)?
+};
+formatter::formatter_SpanWorker_process_node(h, self_, child, self_.read(h).child_context, child_line, child_undecorated, computed.read(h).amount, computed.read(h).delta)?;
+put!(h, self_, child_context, parent);
+if (((list_index == Some(0i64)) && (parent.read(h).kind == ast::Kind::ArrayLiteralExpression)) && (inherited == (-1i128))) {
+return Ok(computed.read(h).amount);
+unreachable!()
+};
+Ok(inherited)
+}
+
+
+pub fn formatter_SpanWorker_begin_child(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut parent: Id<ast::Node>, mut indenter: Id<formatter::DynamicIndenter>, mut child: Id<ast::Node>, mut child_start: i64) -> Res<bool> {
+let mut range = text::text_range(h, child.read(h).start, child.read(h).end)?;
+if (!text::text_TextRange_overlaps(h, self_.read(h).original, range)?) {
+if (child.read(h).end < self_.read(h).original.read(h).start) {
+formatter::formatter_FormattingScanner_skip(h, self_.read(h).scanner, child.read(h).end)?;
+};
+return Ok(false);
+unreachable!()
+};
+if ((text::text_TextRange_length(h, range)? == 0i64) || (!formatter::formatter_SpanWorker_scan_to_child(h, self_, parent, indenter, child, child_start)?)) {
+return Ok(false);
+unreachable!()
+};
+if (ast::kind_value(h, child.read(h).kind)? > ast::kind_value(h, ast::Kind::SourceKeyword)?) {
+return Ok(true);
+unreachable!()
+};
+let mut token = formatter::formatter_FormattingScanner_read(h, self_.read(h).scanner, child)?;
+if (child.read(h).kind == ast::Kind::JsxText) {
+return Ok(true);
+unreachable!()
+};
+if (token.read(h).token.read(h).range.read(h).end != child.read(h).end) {
+return Err(Fault::new(Reason::UserPanic, h.text("Token end is child end")));
+unreachable!()
+};
+formatter::formatter_SpanWorker_consume(h, self_, token, parent, indenter, child, false)?;
+Ok(false)
+}
+
+
+pub fn formatter_SpanWorker_scan_to_child(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut parent: Id<ast::Node>, mut indenter: Id<formatter::DynamicIndenter>, mut child: Id<ast::Node>, mut child_start: i64) -> Res<bool> {
+while (formatter::formatter_FormattingScanner_on_token(h, self_.read(h).scanner)? && (formatter::formatter_FormattingScanner_full_start(h, self_.read(h).scanner)? < self_.read(h).original.read(h).end)) {
+{
+let mut token = formatter::formatter_FormattingScanner_read(h, self_.read(h).scanner, parent)?;
+if (token.read(h).token.read(h).range.read(h).end > self_.read(h).original.read(h).end) {
+return Ok(false);
+unreachable!()
+};
+if (token.read(h).token.read(h).range.read(h).end > child_start) {
+if (token.read(h).token.read(h).range.read(h).start > child_start) {
+formatter::formatter_FormattingScanner_skip(h, self_.read(h).scanner, child.read(h).start)?;
+};
+break;
+unreachable!()
+};
+formatter::formatter_SpanWorker_consume(h, self_, token, parent, indenter, parent, false)?;
+};
+
+}
+Ok((formatter::formatter_FormattingScanner_on_token(h, self_.read(h).scanner)? && (formatter::formatter_FormattingScanner_full_start(h, self_.read(h).scanner)? < self_.read(h).original.read(h).end)))
+}
+
+
+pub fn formatter_SpanWorker_process_children(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut parent: Id<ast::Node>, mut parent_indenter: Id<formatter::DynamicIndenter>, mut parent_line: i64, mut list: Id<ast::NodeList>) -> Res<()> {
+if ((list.read(h).start < 0i64) || (list.read(h).end < 0i64)) {
+return Err(Fault::new(Reason::UserPanic, h.text("Debug failure. False expression.")));
+unreachable!()
+};
+let mut open = formatter::get_open_token_for_list(h, parent, list)?;
+if (!text::text_TextRange_overlaps(h, self_.read(h).original, formatter::list_range(h, list)?)?) {
+formatter::formatter_SpanWorker_skip_preceding_list(h, self_, list)?;
+return Ok(());
+unreachable!()
+};
+let mut dynamic = parent_indenter;
+let mut line = parent_line;
+while (((open != ast::Kind::Unknown) && formatter::formatter_FormattingScanner_on_token(h, self_.read(h).scanner)?) && (formatter::formatter_FormattingScanner_full_start(h, self_.read(h).scanner)? < self_.read(h).original.read(h).end)) {
+{
+let mut token = formatter::formatter_FormattingScanner_read(h, self_.read(h).scanner, parent)?;
+if (token.read(h).token.read(h).range.read(h).end > list.read(h).start) {
+break;
+unreachable!()
+};
+let mut opening = (token.read(h).token.read(h).kind == open);
+if opening {
+line = formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, token.read(h).token.read(h).range.read(h).start)?;
+};
+formatter::formatter_SpanWorker_consume(h, self_, token, parent, parent_indenter, parent, false)?;
+if (!opening) {
+continue;
+unreachable!()
+};
+let mut indentation = if (self_.read(h).last_indentation != (-1i128)) {
+self_.read(h).last_indentation
+} else {
+formatter::formatter_SpanWorker_current_indentation(h, self_, token.read(h).token.read(h).range.read(h).start)?
+};
+dynamic = formatter::formatter_SpanWorker_dynamic(h, self_, parent, parent_line, indentation, self_.read(h).runtime.read(h).options.read(h).indent_size)?;
+};
+
+}
+let mut inherited = (-1i128);
+{
+let mut index = 0i64;
+while (index < list.read(h).nodes.length(h)) {
+{
+inherited = formatter::formatter_SpanWorker_process_child(h, self_, parent, dynamic, line, line, list.read(h).nodes.item(h, index), inherited, Some(index))?;
+};
+index = (index + 1i64);
+}
+}
+formatter::formatter_SpanWorker_consume_list_end(h, self_, parent, dynamic, formatter::close_token_for_open(h, open)?)?;
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_skip_preceding_list(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut list: Id<ast::NodeList>) -> Res<()> {
+if (list.read(h).end >= self_.read(h).original.read(h).start) {
+return Ok(());
+unreachable!()
+};
+Ok(if ((list.read(h).nodes.length(h) == 0i64) || ((list.read(h).nodes.item(h, 0i64).read(h).flags & ast::node_bit(h, ast::NodeFlag::Reparsed)?) == 0i64)) {
+formatter::formatter_FormattingScanner_skip(h, self_.read(h).scanner, list.read(h).end)?;
+})
+}
+
+
+pub fn formatter_SpanWorker_consume_list_end(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut parent: Id<ast::Node>, mut dynamic: Id<formatter::DynamicIndenter>, mut close: ast::Kind) -> Res<()> {
+if (((close == ast::Kind::Unknown) || (!formatter::formatter_FormattingScanner_on_token(h, self_.read(h).scanner)?)) || (formatter::formatter_FormattingScanner_full_start(h, self_.read(h).scanner)? >= self_.read(h).original.read(h).end)) {
+return Ok(());
+unreachable!()
+};
+let mut token = formatter::formatter_FormattingScanner_read(h, self_.read(h).scanner, parent)?;
+if (token.read(h).token.read(h).kind == ast::Kind::CommaToken) {
+formatter::formatter_SpanWorker_consume(h, self_, token, parent, dynamic, parent, false)?;
+if (!formatter::formatter_FormattingScanner_on_token(h, self_.read(h).scanner)?) {
+return Ok(());
+unreachable!()
+};
+token = formatter::formatter_FormattingScanner_read(h, self_.read(h).scanner, parent)?;
+};
+Ok(if ((token.read(h).token.read(h).kind == close) && text::text_TextRange_contained_by(h, token.read(h).token.read(h).range, text::text_range(h, parent.read(h).start, parent.read(h).end)?)?) {
+formatter::formatter_SpanWorker_consume(h, self_, token, parent, dynamic, parent, true)?;
+})
+}
+
+
+pub fn formatter_SpanWorker_compute_indentation(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut node: Id<ast::Node>, mut start_line: i64, mut inherited: i128, mut parent: Id<ast::Node>, mut dynamic: Id<formatter::DynamicIndenter>, mut parent_line: i64) -> Res<Id<formatter::Indentation>> {
+let mut delta = if formatter::should_indent_child(h, self_.read(h).runtime, node, None, None)? {
+self_.read(h).runtime.read(h).options.read(h).indent_size
+} else {
+0i128
+};
+if (parent_line == start_line) {
+let mut amount = if (start_line == self_.read(h).last_indented_line) {
+self_.read(h).last_indentation
+} else {
+dynamic.read(h).amount
+};
+return Ok(alloc(h, formatter::Indentation { amount, delta: formatter::minimum(h, self_.read(h).runtime.read(h).options.read(h).indent_size, formatter::native_integer(h, (formatter::formatter_DynamicIndenter_get_delta(h, dynamic, node)?).wrapping_add(delta))?)? }));
+unreachable!()
+};
+if (inherited != (-1i128)) {
+return Ok(alloc(h, formatter::Indentation { amount: inherited, delta }));
+unreachable!()
+};
+if ((node.read(h).kind == ast::Kind::OpenParenToken) && (start_line == self_.read(h).last_indented_line)) {
+return Ok(alloc(h, formatter::Indentation { amount: self_.read(h).last_indentation, delta: formatter::formatter_DynamicIndenter_get_delta(h, dynamic, node)? }));
+unreachable!()
+};
+if ((formatter::child_same_else_line(h, self_.read(h).runtime, parent, node, start_line, self_.read(h).source)? || formatter::child_unindented_conditional(h, self_.read(h).runtime, parent, node, start_line, self_.read(h).source)?) || formatter::argument_same_previous_line(h, self_.read(h).runtime, parent, node, start_line, self_.read(h).source)?) {
+return Ok(alloc(h, formatter::Indentation { amount: dynamic.read(h).amount, delta }));
+unreachable!()
+};
+let mut amount = if (dynamic.read(h).amount == (-1i128)) {
+(-1i128)
+} else {
+formatter::native_integer(h, (dynamic.read(h).amount).wrapping_add(formatter::formatter_DynamicIndenter_get_delta(h, dynamic, node)?))?
+};
+Ok(alloc(h, formatter::Indentation { amount, delta }))
+}
+
+
+pub fn formatter_SpanWorker_try_list_indentation(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut start: i64, mut end: i64, mut parent_line: i64, mut range: Id<text::TextRange>, mut inherited: i128) -> Res<i128> {
+let mut item = text::text_range(h, start, end)?;
+if (text::text_TextRange_overlaps(h, range, item)? || text::text_TextRange_contained_by(h, item, range)?) {
+if (inherited != (-1i128)) {
+return Ok(inherited);
+unreachable!()
+}
+} else {
+let mut line = formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, start)?;
+let mut column = formatter::formatter_SpanWorker_current_indentation(h, self_, start)?;
+if ((line != parent_line) || ((0i128).wrapping_add((start as i128)) == column)) {
+return Ok(formatter::maximum(h, self_.read(h).runtime.read(h).options.read(h).base_indent_size, column)?);
+unreachable!()
+}
+};
+return Ok((-1i128));
+unreachable!()
+}
+
+
+pub fn formatter_SpanWorker_process_pair(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut current: Id<formatter::TokenRange>, mut current_line: i64, mut current_parent: Option<Id<ast::Node>>, mut previous: Id<formatter::TokenRange>, mut previous_line: i64, mut previous_parent: Option<Id<ast::Node>>, mut context_node: Option<Id<ast::Node>>, mut dynamic: Option<Id<formatter::DynamicIndenter>>) -> Res<i64> {
+formatter::formatter_FormattingContext_update(h, self_.read(h).context, previous, previous_parent, current, current_parent, context_node)?;
+let mut applicable = formatter::applicable_rules(h, self_.read(h).runtime.read(h).rules, self_.read(h).context)?;
+let mut trim = (self_.read(h).runtime.read(h).options.read(h).trim_trailing_whitespace != 1i64);
+let mut action = 0i64;
+if (applicable.length(h) == 0i64) {
+trim = (trim && (current.read(h).kind != ast::Kind::EndOfFile));
+};
+{
+let mut index = (applicable.length(h) - 1i64);
+while (index >= 0i64) {
+{
+let mut rule = applicable.item(h, index);
+action = formatter::formatter_SpanWorker_apply_rule(h, self_, rule, previous, previous_line, current, current_line)?;
+if ((dynamic).is_some() && (action != 0i64)) {
+let mut parent = match current_parent { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing token parent"))) };
+if (formatter::node_start(h, self_.read(h).runtime, parent, self_.read(h).source)? == current.read(h).range.read(h).start) {
+formatter::formatter_DynamicIndenter_recompute(h, (dynamic).unwrap(), (action == 1i64), match context_node { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing formatting context"))) })?;
+}
+};
+trim = ((trim && ((rule.read(h).action & 16i64) == 0i64)) && (rule.read(h).flags != 1i64));
+};
+index = (index - 1i64);
+}
+}
+if ((current_line != previous_line) && trim) {
+formatter::formatter_SpanWorker_trim_lines(h, self_, previous_line, current_line, previous)?;
+};
+Ok(action)
+}
+
+
+pub fn formatter_SpanWorker_apply_rule(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut rule: Id<formatter::Rule>, mut previous: Id<formatter::TokenRange>, mut previous_line: i64, mut current: Id<formatter::TokenRange>, mut current_line: i64) -> Res<i64> {
+match rule.read(h).action {
+_case1 if (_case1 == 4i64) || (_case1 == 8i64) => {
+return Ok(formatter::formatter_SpanWorker_apply_spacing(h, self_, rule, previous.read(h).range.read(h).end, current.read(h).range.read(h).start, previous_line, current_line)?);
+unreachable!()
+},
+_case1 if (_case1 == 16i64) => {
+if (previous.read(h).range.read(h).end == current.read(h).range.read(h).start) {
+return Ok(0i64);
+unreachable!()
+};
+formatter::formatter_SpanWorker_record_delete(h, self_, previous.read(h).range.read(h).end, (current.read(h).range.read(h).start - previous.read(h).range.read(h).end))?;
+return Ok(if (current_line != previous_line) {
+2i64
+} else {
+0i64
+});
+unreachable!()
+},
+_case1 if (_case1 == 32i64) => {
+formatter::formatter_SpanWorker_record_delete(h, self_, previous.read(h).range.read(h).start, text::text_TextRange_length(h, previous.read(h).range)?)?;
+},
+_case1 if (_case1 == 64i64) => {
+formatter::formatter_SpanWorker_record_insert(h, self_, previous.read(h).range.read(h).end, h.bytes(b";"))?;
+},
+_case1 => {
+
+},
+};
+Ok(0i64)
+}
+
+
+pub fn formatter_SpanWorker_apply_spacing(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut rule: Id<formatter::Rule>, mut start: i64, mut end: i64, mut previous_line: i64, mut current_line: i64) -> Res<i64> {
+let mut later = (current_line != previous_line);
+if ((rule.read(h).flags != 1i64) && later) {
+return Ok(0i64);
+unreachable!()
+};
+if (rule.read(h).action == 8i64) {
+if ((current_line - previous_line) == 1i64) {
+return Ok(0i64);
+unreachable!()
+};
+formatter::formatter_SpanWorker_record_replace(h, self_, start, (end - start), self_.read(h).runtime.read(h).new_line)?;
+return Ok(if later {
+0i64
+} else {
+1i64
+});
+unreachable!()
+};
+if ((((end - start) == 1i64) && (start < self_.read(h).source.read(h).text.length(h))) && (self_.read(h).source.read(h).text.byte(h, start) == 32i64)) {
+return Ok(0i64);
+unreachable!()
+};
+formatter::formatter_SpanWorker_record_replace(h, self_, start, (end - start), h.bytes(b" "))?;
+Ok(if later {
+2i64
+} else {
+0i64
+})
+}
+
+
+pub fn formatter_SpanWorker_process_range(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut range: Id<formatter::TokenRange>, mut start_line: i64, mut parent: Id<ast::Node>, mut context: Id<ast::Node>, mut dynamic: Option<Id<formatter::DynamicIndenter>>) -> Res<i64> {
+let mut action = 0i64;
+if (!formatter::formatter_SpanWorker_range_has_error(h, self_, range.read(h).range)?) {
+if formatter::empty_range(h, self_.read(h).previous)? {
+formatter::formatter_SpanWorker_trim_lines(h, self_, formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, self_.read(h).original.read(h).start)?, start_line, formatter::token_range(h, 0i64, 0i64, ast::Kind::Unknown)?)?;
+} else {
+action = formatter::formatter_SpanWorker_process_pair(h, self_, range, start_line, Some(parent), self_.read(h).previous, self_.read(h).previous_line, self_.read(h).previous_parent, Some(context), dynamic)?;
+}
+};
+put!(h, self_, previous, range);
+put!(h, self_, previous_trivia_end, range.read(h).range.read(h).end);
+put!(h, self_, previous_parent, Some(parent));
+put!(h, self_, previous_line, start_line);
+Ok(action)
+}
+
+
+pub fn formatter_SpanWorker_process_trivia(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut trivia: List<Id<formatter::TokenRange>>, mut parent: Id<ast::Node>, mut context: Id<ast::Node>, mut dynamic: Option<Id<formatter::DynamicIndenter>>) -> Res<()> {
+for mut item in trivia.walk(h) {
+if (formatter::is_comment(h, item.read(h).kind)? && text::text_TextRange_contained_by(h, item.read(h).range, self_.read(h).original)?) {
+formatter::formatter_SpanWorker_process_range(h, self_, item, formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, item.read(h).range.read(h).start)?, parent, context, dynamic)?;
+}
+}
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_trim_remaining(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut trivia: List<Id<formatter::TokenRange>>) -> Res<()> {
+let mut start = if formatter::empty_range(h, self_.read(h).previous)? {
+self_.read(h).original.read(h).start
+} else {
+self_.read(h).previous.read(h).range.read(h).end
+};
+for mut item in trivia.walk(h) {
+if formatter::is_comment(h, item.read(h).kind)? {
+if (start < item.read(h).range.read(h).start) {
+formatter::formatter_SpanWorker_trim_positions(h, self_, start, (item.read(h).range.read(h).start - 1i64), self_.read(h).previous)?;
+};
+start = (item.read(h).range.read(h).end + 1i64);
+}
+}
+Ok(if (start < self_.read(h).original.read(h).end) {
+formatter::formatter_SpanWorker_trim_positions(h, self_, start, self_.read(h).original.read(h).end, self_.read(h).previous)?;
+})
+}
+
+
+pub fn formatter_SpanWorker_trim_positions(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut start: i64, mut end: i64, mut previous: Id<formatter::TokenRange>) -> Res<()> {
+formatter::formatter_SpanWorker_trim_lines(h, self_, formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, start)?, (formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, end)? + 1i64), previous)?;
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_trim_lines(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut first: i64, mut last: i64, mut range: Id<formatter::TokenRange>) -> Res<()> {
+let mut starts = formatter::line_starts(h, self_.read(h).runtime, self_.read(h).source)?;
+{
+let mut line = first;
+while (line < last) {
+{
+let mut start = starts.item(h, line);
+let mut end = text::end_line_position(h, self_.read(h).source.read(h).text, starts, line)?;
+if ((((!formatter::empty_range(h, range)?) && (formatter::is_comment(h, range.read(h).kind)? || formatter::string_regex_template(h, range.read(h).kind)?)) && (range.read(h).range.read(h).start <= end)) && (range.read(h).range.read(h).end > end)) {
+{ line = (line + 1i64); continue; };
+unreachable!()
+};
+let mut whitespace = formatter::formatter_SpanWorker_trailing_whitespace_start(h, self_, start, end)?;
+if (whitespace != (-1i64)) {
+formatter::formatter_SpanWorker_record_delete(h, self_, whitespace, ((end + 1i64) - whitespace))?;
+}
+};
+line = (line + 1i64);
+}
+}
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_trailing_whitespace_start(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut start: i64, mut end: i64) -> Res<i64> {
+let mut position = end;
+while (position >= start) {
+{
+let mut rune = text::decode_rune(h, self_.read(h).source.read(h).text, position, self_.read(h).source.read(h).text.length(h))?;
+if (rune.read(h).width == 0i64) {
+position = (position - 1i64);
+continue;
+unreachable!()
+};
+if (!scanner::whitespace(h, rune.read(h).code_point)?) {
+break;
+unreachable!()
+};
+position = (position - 1i64);
+};
+
+}
+Ok(if (position != end) {
+(position + 1i64)
+} else {
+(-1i64)
+})
+}
+
+
+pub fn formatter_SpanWorker_insert_indentation(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut position: i64, mut amount: i128, mut line_added: bool) -> Res<()> {
+let mut text = formatter::indentation_string(h, amount, self_.read(h).runtime.read(h).options)?;
+Ok(if line_added {
+formatter::formatter_SpanWorker_record_replace(h, self_, position, 0i64, text)?;
+} else {
+let mut line = formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, position)?;
+let mut start = formatter::line_starts(h, self_.read(h).runtime, self_.read(h).source)?.item(h, line);
+let mut character = (position - start);
+let mut end = (start + text.length(h));
+let mut different = ((end > self_.read(h).source.read(h).text.length(h)) || !same_bytes(h, text, self_.read(h).source.read(h).text.slice(h, start, end)));
+if ((amount != formatter::formatter_SpanWorker_character_column(h, self_, start, character)?) || different) {
+formatter::formatter_SpanWorker_record_replace(h, self_, start, character, text)?;
+}
+})
+}
+
+
+pub fn formatter_SpanWorker_character_column(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut start: i64, mut character: i64) -> Res<i128> {
+let mut column = 0i128;
+let mut tab = self_.read(h).runtime.read(h).options.read(h).tab_size;
+{
+let mut index = 0i64;
+while (index < character) {
+{
+if (self_.read(h).source.read(h).text.byte(h, (start + index)) == 9i64) {
+if (tab > 0i128) {
+column = formatter::native_integer(h, (column).wrapping_add(formatter::native_integer(h, (tab).wrapping_sub((column % tab)))?))?;
+}
+} else {
+column = formatter::native_integer(h, (column).wrapping_add(1i128))?;
+}
+};
+index = (index + 1i64);
+}
+}
+Ok(column)
+}
+
+
+pub fn formatter_SpanWorker_indent_trivia(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut trivia: List<Id<formatter::TokenRange>>, mut amount: i128, mut indent_next: bool, mut process_single: bool) -> Res<bool> {
+for mut item in trivia.walk(h) {
+if (item.read(h).kind == ast::Kind::NewLineTrivia) {
+indent_next = true;
+continue;
+unreachable!()
+};
+if (!formatter::is_comment(h, item.read(h).kind)?) {
+continue;
+unreachable!()
+};
+let mut indent_comment = indent_next;
+indent_next = false;
+if (!text::text_TextRange_contained_by(h, item.read(h).range, self_.read(h).original)?) {
+continue;
+unreachable!()
+};
+if (item.read(h).kind == ast::Kind::MultiLineCommentTrivia) {
+formatter::formatter_SpanWorker_indent_multiline_comment(h, self_, item.read(h).range, amount, (!indent_comment), true)?;
+} else { if indent_comment {
+if process_single {
+formatter::formatter_SpanWorker_process_range(h, self_, item, formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, item.read(h).range.read(h).start)?, self_.read(h).enclosing, self_.read(h).enclosing, None)?;
+};
+formatter::formatter_SpanWorker_insert_indentation(h, self_, item.read(h).range.read(h).start, amount, false)?;
+} }
+}
+Ok(indent_next)
+}
+
+
+pub fn formatter_SpanWorker_indent_multiline_comment(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut range: Id<text::TextRange>, mut amount: i128, mut first_indented: bool, mut final_line: bool) -> Res<()> {
+let mut start_line = formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, range.read(h).start)?;
+let mut end_line = formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, range.read(h).end)?;
+if (start_line == end_line) {
+if (!first_indented) {
+formatter::formatter_SpanWorker_insert_indentation(h, self_, range.read(h).start, amount, false)?;
+};
+return Ok(());
+unreachable!()
+};
+let mut parts: List<Id<text::TextRange>> = new_list::<Id<text::TextRange>>(h);
+let mut position = range.read(h).start;
+let mut starts = formatter::line_starts(h, self_.read(h).runtime, self_.read(h).source)?;
+{
+let mut line = start_line;
+while (line < end_line) {
+{
+parts.push(h, text::text_range(h, position, text::end_line_position(h, self_.read(h).source.read(h).text, starts, line)?)?);
+position = starts.item(h, (line + 1i64));
+};
+line = (line + 1i64);
+}
+}
+if final_line {
+parts.push(h, text::text_range(h, position, range.read(h).end)?);
+};
+if (parts.length(h) == 0i64) {
+return Ok(());
+unreachable!()
+};
+let mut first = formatter::first_non_whitespace(h, self_.read(h).runtime, starts.item(h, start_line), parts.item(h, 0i64).read(h).start, self_.read(h).source)?;
+let mut index = 0i64;
+if first_indented {
+index = 1i64;
+start_line = (start_line + 1i64);
+};
+let mut delta = formatter::native_integer(h, (amount).wrapping_sub(first.read(h).column))?;
+while (index < parts.length(h)) {
+{
+let mut current = if (index == 0i64) {
+first
+} else {
+formatter::first_non_whitespace(h, self_.read(h).runtime, parts.item(h, index).read(h).start, parts.item(h, index).read(h).end, self_.read(h).source)?
+};
+let mut indentation = formatter::native_integer(h, (current.read(h).column).wrapping_add(delta))?;
+if (indentation > 0i128) {
+formatter::formatter_SpanWorker_record_replace(h, self_, starts.item(h, start_line), current.read(h).character, formatter::indentation_string(h, indentation, self_.read(h).runtime.read(h).options)?)?;
+} else {
+formatter::formatter_SpanWorker_record_delete(h, self_, starts.item(h, start_line), current.read(h).character)?;
+};
+start_line = (start_line + 1i64);
+index = (index + 1i64);
+};
+
+}
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_consume(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut info: Id<formatter::TokenInfo>, mut parent: Id<ast::Node>, mut dynamic: Id<formatter::DynamicIndenter>, mut container: Id<ast::Node>, mut list_end: bool) -> Res<()> {
+let mut last_newline = self_.read(h).scanner.read(h).was_new_line;
+let mut indent = false;
+if (info.read(h).leading.length(h) > 0i64) {
+formatter::formatter_SpanWorker_process_trivia(h, self_, info.read(h).leading, parent, self_.read(h).child_context, Some(dynamic))?;
+};
+let mut action = 0i64;
+let mut in_range = text::text_TextRange_contained_by(h, info.read(h).token.read(h).range, self_.read(h).original)?;
+let mut token_line = formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, info.read(h).token.read(h).range.read(h).start)?;
+if in_range {
+let mut range_has_error = formatter::formatter_SpanWorker_range_has_error(h, self_, info.read(h).token.read(h).range)?;
+let mut previous = self_.read(h).previous;
+action = formatter::formatter_SpanWorker_process_range(h, self_, info.read(h).token, token_line, parent, self_.read(h).child_context, Some(dynamic))?;
+if (!range_has_error) {
+if (action == 0i64) {
+indent = (last_newline && (formatter::empty_range(h, previous)? || (token_line != formatter::line_of(h, self_.read(h).runtime, self_.read(h).source, previous.read(h).range.read(h).end)?)));
+} else {
+indent = (action == 1i64);
+}
+}
+};
+if (info.read(h).trailing.length(h) > 0i64) {
+formatter::formatter_SpanWorker_process_trailing_trivia(h, self_, info.read(h).trailing, parent, dynamic)?;
+};
+if indent {
+formatter::formatter_SpanWorker_indent_token(h, self_, info, token_line, dynamic, container, list_end, (action == 1i64))?;
+};
+formatter::formatter_FormattingScanner_advance(h, self_.read(h).scanner)?;
+put!(h, self_, child_context, parent);
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_process_trailing_trivia(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut trailing: List<Id<formatter::TokenRange>>, mut parent: Id<ast::Node>, mut dynamic: Id<formatter::DynamicIndenter>) -> Res<()> {
+put!(h, self_, previous_trivia_end, trailing.item(h, (trailing.length(h) - 1i64)).read(h).range.read(h).end);
+for mut item in trailing.walk(h) {
+if (formatter::is_comment(h, item.read(h).kind)? && (!text::text_TextRange_contained_by(h, item.read(h).range, self_.read(h).original)?)) {
+put!(h, self_, previous_trivia_end, item.read(h).range.read(h).start);
+break;
+unreachable!()
+}
+}
+formatter::formatter_SpanWorker_process_trivia(h, self_, trailing, parent, self_.read(h).child_context, Some(dynamic))?;
+Ok(())
+}
+
+
+pub fn formatter_SpanWorker_indent_token(h: &Heap, mut self_: Id<formatter::SpanWorker>, mut info: Id<formatter::TokenInfo>, mut line: i64, mut dynamic: Id<formatter::DynamicIndenter>, mut container: Id<ast::Node>, mut list_end: bool, mut line_added: bool) -> Res<()> {
+let mut amount = if (!formatter::formatter_SpanWorker_range_has_error(h, self_, info.read(h).token.read(h).range)?) {
+formatter::formatter_DynamicIndenter_token_indentation(h, dynamic, line, info.read(h).token.read(h).kind, container, list_end)?
+} else {
+(-1i128)
+};
+if (info.read(h).leading.length(h) > 0i64) {
+let mut comment_amount = formatter::formatter_DynamicIndenter_comment_indentation(h, dynamic, info.read(h).token.read(h).kind, amount, container)?;
+if (!formatter::formatter_SpanWorker_indent_trivia(h, self_, info.read(h).leading, comment_amount, true, false)?) {
+return Ok(());
+unreachable!()
+}
+};
+if (amount == (-1i128)) {
+return Ok(());
+unreachable!()
+};
+formatter::formatter_SpanWorker_insert_indentation(h, self_, info.read(h).token.read(h).range.read(h).start, amount, line_added)?;
+put!(h, self_, last_indented_line, line);
+put!(h, self_, last_indentation, amount);
+Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct SpanVisitor {
+pub worker: Id<formatter::SpanWorker>,
+pub node: Id<ast::Node>,
+pub indenter: Id<formatter::DynamicIndenter>,
+pub start_line: i64,
+pub undecorated_line: i64,
+}
+pub fn formatter_SpanVisitor_ast_ChildVisitor_visit_node(h: &Heap, mut self_: Id<formatter::SpanVisitor>, mut child: Id<ast::Node>) -> Res<Option<Id<ast::Node>>> {
+formatter::formatter_SpanWorker_process_child(h, self_.read(h).worker, self_.read(h).node, self_.read(h).indenter, self_.read(h).start_line, self_.read(h).undecorated_line, child, (-1i128), None)?;
+Ok(Some(child))
+}
+
+
+pub fn formatter_SpanVisitor_ast_ChildVisitor_visit_nodes(h: &Heap, mut self_: Id<formatter::SpanVisitor>, mut list: Option<Id<ast::NodeList>>) -> Res<Option<Id<ast::NodeList>>> {
+if (list).is_some() {
+// Native default VisitModifiers uses VisitSlice, not its VisitNodes hook.
+if (ast::ast_Node_modifiers(h, self_.read(h).node)? == Some((list).unwrap())) {
+for mut modifier in (list).unwrap().read(h).nodes.walk(h) {
+formatter::formatter_SpanVisitor_ast_ChildVisitor_visit_node(h, self_, modifier)?;
+}
+} else {
+formatter::formatter_SpanWorker_process_children(h, self_.read(h).worker, self_.read(h).node, self_.read(h).indenter, self_.read(h).start_line, (list).unwrap())?;
+}
+};
+Ok(list)
+}
+
+pub fn empty_range(h: &Heap, mut range: Id<formatter::TokenRange>) -> Res<bool> {
+
+Ok((((range.read(h).kind == ast::Kind::Unknown) && (range.read(h).range.read(h).start == 0i64)) && (range.read(h).range.read(h).end == 0i64)))
+}
+
+pub fn non_decorator_start(h: &Heap, mut runtime: Id<formatter::Runtime>, mut node: Id<ast::Node>, mut file: Id<ast::SourceFile>) -> Res<i64> {
+let mut last: Option<Id<ast::Node>> = None;
+let mut modifiers = ast::ast_Node_modifiers(h, node)?;
+if (modifiers).is_some() {
+for mut modifier in (modifiers).unwrap().read(h).nodes.walk(h) {
+if (modifier.read(h).kind == ast::Kind::Decorator) {
+last = Some(modifier);
+}
+}
+};
+if (last).is_none() {
+return Ok(formatter::node_start(h, runtime, node, file)?);
+unreachable!()
+};
+Ok(scanner::skip_trivia(h, file.read(h).text, (last).unwrap().read(h).end, None, (-1i64))?)
+}
+
+pub fn format_node_given_indentation(h: &Heap, mut runtime: Id<formatter::Runtime>, mut node: Id<ast::Node>, mut file: Id<ast::SourceFile>, mut variant: i64, mut initial: i128, mut delta: i128) -> Res<List<Id<formatter::TextEdit>>> {
+let mut original = text::text_range(h, node.read(h).start, node.read(h).end)?;
+let mut worker = alloc(h, formatter::SpanWorker { runtime, source: file, original, enclosing: node, initial, delta, scanner: formatter::formatting_scanner(h, file.read(h).text, variant, original.read(h).start, original.read(h).end, runtime.read(h).characters)?, context: formatter::formatting_context(h, runtime, file, 1i64)?, factory: ast::factory(h)?, edits: new_list::<Id<formatter::TextEdit>>(h), previous: formatter::token_range(h, 0i64, 0i64, ast::Kind::Unknown)?, previous_trivia_end: 0i64, previous_parent: None, previous_line: 0i64, child_context: node, last_indented_line: (-1i64), last_indentation: (-1i128), errors: None });
+Ok(formatter::formatter_SpanWorker_execute(h, worker)?)
+}

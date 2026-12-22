@@ -1,0 +1,372 @@
+// Ported from ns_effect_rules/redundant_generator.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct RedundantGeneratorMapErrorMatch {
+pub source_file: Id<ast::SourceFile>,
+pub location: Id<text::TextRange>,
+pub generator_call_node: Id<ast::Node>,
+pub generator_function: Id<ast::Node>,
+pub map_error_nodes: List<Id<ast::Node>>,
+pub mapper_node: Id<ast::Node>,
+pub yield_expressions: List<Id<ast::Node>>,
+}
+#[derive(Clone, Copy)]
+pub struct RedundantGeneratorOrDieMatch {
+pub source_file: Id<ast::SourceFile>,
+pub location: Id<text::TextRange>,
+pub generator_call_node: Id<ast::Node>,
+pub generator_function: Id<ast::Node>,
+pub or_die_nodes: List<Id<ast::Node>>,
+pub yield_expressions: List<Id<ast::Node>>,
+}
+#[derive(Clone, Copy)]
+pub struct RedundantTransformCandidate {
+pub yield_expression: Id<ast::Node>,
+pub callee: Id<ast::Node>,
+pub mapper: Option<Id<ast::Node>>,
+pub mapper_text: Bytes,
+}
+#[derive(Clone, Copy)]
+pub struct RedundantGeneratorCandidates {
+pub fn_node: Id<ast::Node>,
+pub call: Id<ast::Node>,
+pub candidates: Map<Text, Id<effect_rules::RedundantTransformCandidate>>,
+}
+#[derive(Clone, Copy)]
+pub struct RedundantGeneratorMatch {
+pub fn_node: Id<ast::Node>,
+pub call: Id<ast::Node>,
+pub callees: List<Id<ast::Node>>,
+pub yields: List<Id<ast::Node>>,
+pub mapper: Option<Id<ast::Node>>,
+}
+pub fn unwrap_transparent_expression(h: &Heap, mut input: Id<ast::Node>) -> Res<Id<ast::Node>> {
+let mut node = input;
+while (((((node.read(h).kind == ast::Kind::ParenthesizedExpression) || (node.read(h).kind == ast::Kind::SatisfiesExpression)) || (node.read(h).kind == ast::Kind::AsExpression)) || (node.read(h).kind == ast::Kind::NonNullExpression)) || (node.read(h).kind == ast::Kind::TypeAssertionExpression)) {
+{
+let mut expression = ast::node_expression(h, node)?;
+if (expression).is_none() {
+break;
+unreachable!()
+};
+node = (expression).unwrap();
+};
+
+}
+Ok(node)
+}
+
+pub fn generator_function_keyword_range(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut fn_node: Id<ast::Node>) -> Res<Id<text::TextRange>> {
+let mut data = fn_node.read(h).data;
+let mut asterisk = match data {
+_case1 if is::<Id<ast::FunctionLike>>(_case1) => unpack::<Id<ast::FunctionLike>>(data).read(h).asterisk,
+_case1 => None,
+};
+if (asterisk).is_none() {
+return Ok(effect_rules::rule_error_range(h, tp, sf, fn_node)?);
+unreachable!()
+};
+let mut start = scanner::token_pos_of_node(h, fn_node, sf, tp.read(h).checker.read(h).characters, false)?;
+if ((start < 0i64) || ((asterisk).unwrap().read(h).end < start)) {
+return Ok(effect_rules::rule_error_range(h, tp, sf, fn_node)?);
+unreachable!()
+};
+Ok(text::text_range(h, start, (asterisk).unwrap().read(h).end)?)
+}
+
+pub fn node_source_text(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut node: Id<ast::Node>) -> Res<Bytes> {
+let mut start = scanner::token_pos_of_node(h, node, sf, tp.read(h).checker.read(h).characters, false)?;
+Ok(if (((start < 0i64) || (node.read(h).end < start)) || (node.read(h).end > sf.read(h).text.length(h))) {
+h.text("").to_utf8(h)
+} else {
+sf.read(h).text.slice(h, start, node.read(h).end)
+})
+}
+
+pub fn hoist_sensitive_value_reference(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+if (((node.read(h).kind != ast::Kind::Identifier) || checker::checker_location_import_property_name(h, node)?) || checker::checker_valid_type_only_alias_use(h, node)?) {
+return Ok(false);
+unreachable!()
+};
+let mut parent = node.read(h).parent;
+if (parent).is_none() {
+return Ok(true);
+unreachable!()
+};
+if ((parent).unwrap().read(h).kind == ast::Kind::PropertyAccessExpression) {
+return Ok((!ast::same_node(h, ast::node_name(h, (parent).unwrap())?, Some(node))?));
+unreachable!()
+};
+let mut data = (parent).unwrap().read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::QualifiedName>>(_case1) => (!ast::same_node(h, Some(unpack::<Id<ast::QualifiedName>>(data).read(h).right), Some(node))?),
+_case1 if is::<Id<ast::PropertyAssignment>>(_case1) => ((!ast::same_node(h, Some(unpack::<Id<ast::PropertyAssignment>>(data).read(h).name), Some(node))?) || ast::same_node(h, Some(unpack::<Id<ast::PropertyAssignment>>(data).read(h).initializer), Some(node))?),
+_case1 => true,
+})
+}
+
+pub fn hoist_sensitive_reference_symbol(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut node: Id<ast::Node>) -> Res<Option<Id<ast::Symbol>>> {
+let mut parent = node.read(h).parent;
+if ((parent).is_some() && ((parent).unwrap().read(h).kind == ast::Kind::ShorthandPropertyAssignment)) {
+let mut name = ast::node_name(h, (parent).unwrap())?;
+if (name).is_some() {
+let mut symbol = checker::checker_resolve_entity_name(h, tp.read(h).checker, (name).unwrap(), (ast::symbol_bit(h, ast::SymbolFlag::Value)? | ast::symbol_bit(h, ast::SymbolFlag::Alias)?), true, false, None)?;
+if (symbol).is_some() {
+return Ok(Some((symbol).unwrap()));
+unreachable!()
+}
+}
+};
+Ok(effect_typeparser::get_symbol_at_location(h, tp, Some(node))?)
+}
+
+pub fn all_symbol_declarations_inside_node(h: &Heap, mut symbol: Id<ast::Symbol>, mut node: Id<ast::Node>) -> Res<bool> {
+let mut declarations = match symbol.read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) };
+if (declarations.length(h) == 0i64) {
+return Ok(false);
+unreachable!()
+};
+for mut declaration in declarations.walk(h) {
+if (!ast::is_descendant_of(h, declaration, Some(node))?) {
+return Ok(false);
+unreachable!()
+}
+}
+Ok(true)
+}
+
+pub fn all_symbol_declarations_outside_node(h: &Heap, mut symbol: Id<ast::Symbol>, mut node: Id<ast::Node>) -> Res<bool> {
+for mut declaration in match symbol.read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) }.walk(h) {
+if ast::is_descendant_of(h, declaration, Some(node))? {
+return Ok(false);
+unreachable!()
+}
+}
+Ok(true)
+}
+
+pub fn mapper_can_be_hoisted(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut generator_fn: Id<ast::Node>, mut location: Id<ast::Node>, mut mapper: Id<ast::Node>) -> Res<bool> {
+let mut pending = crate::list(h, vec![mapper]);
+while (pending.length(h) > 0i64) {
+{
+let mut node = match pending.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Hoist scan stack disappeared"))) };
+if effect_rules::hoist_sensitive_value_reference(h, node)? {
+let mut symbol = effect_rules::hoist_sensitive_reference_symbol(h, tp, node)?;
+if ((symbol).is_some() && (!effect_rules::all_symbol_declarations_inside_node(h, (symbol).unwrap(), mapper)?)) {
+if ((!effect_rules::all_symbol_declarations_outside_node(h, (symbol).unwrap(), generator_fn)?) || (!checker::checker_identifier_past_last_assignment(h, tp.read(h).checker, (symbol).unwrap(), Some(location))?)) {
+return Ok(false);
+unreachable!()
+}
+}
+};
+let mut children = ast::ast_Node_children(h, node)?;
+{
+let mut i = (children.length(h) - 1i64);
+while (i >= 0i64) {
+{
+pending.push(h, children.item(h, i));
+};
+i = (i - 1i64);
+}
+}
+};
+
+}
+Ok(true)
+}
+
+pub fn redundant_generator_yield(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut node: Id<ast::Node>, mut last: Id<effect_typeparser::PipingFlowTransformation>, mut map_error: bool) -> Res<Option<Id<ast::Node>>> {
+let mut api = if map_error {
+h.bytes(b"mapError")
+} else {
+h.bytes(b"orDie")
+};
+if ((!effect_typeparser::is_node_reference_to_effect_module_api(h, tp, Some(last.read(h).callee), api)?) || (map_error && (last.read(h).args.length(h) == 0i64))) {
+return Ok(None);
+unreachable!()
+};
+let mut yielded = effect_rules::ancestor_kind(h, Some(node), ast::Kind::YieldExpression)?;
+if (yielded).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut data = (yielded).unwrap().read(h).data;
+let mut valid = match data {
+_case1 if is::<Id<ast::YieldExpression>>(_case1) => ((unpack::<Id<ast::YieldExpression>>(data).read(h).asterisk).is_some() && ast::same_node(h, unpack::<Id<ast::YieldExpression>>(data).read(h).expression, Some(node))?),
+_case1 => false,
+};
+if ((!valid) || ((effect_typeparser::get_effect_context_flags(h, tp, Some((yielded).unwrap()))? & 2i64) == 0i64)) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some((yielded).unwrap()))
+}
+
+pub fn redundant_transform_candidate(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut yielded: Id<ast::Node>, mut last: Id<effect_typeparser::PipingFlowTransformation>, mut map_error: bool) -> Res<Option<Id<effect_rules::RedundantTransformCandidate>>> {
+let mut mapper: Option<Id<ast::Node>> = None;
+let mut mapper_text = h.bytes(b"");
+if map_error {
+mapper = Some(effect_rules::unwrap_transparent_expression(h, last.read(h).args.item(h, 0i64))?);
+mapper_text = effect_rules::node_source_text(h, tp, sf, (mapper).unwrap())?;
+if (mapper_text.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+}
+};
+Ok(Some(alloc(h, effect_rules::RedundantTransformCandidate { yield_expression: yielded, callee: last.read(h).callee, mapper, mapper_text })))
+}
+
+pub fn redundant_generator_candidates(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut map_error: bool) -> Res<List<Id<effect_rules::RedundantGeneratorCandidates>>> {
+let mut groups: List<Id<effect_rules::RedundantGeneratorCandidates>> = new_list::<Id<effect_rules::RedundantGeneratorCandidates>>(h);
+let mut indices: Map<Text, i64> = new_map::<Text, i64>(h);
+for mut flow in effect_typeparser::piping_flows(h, tp, sf.read(h).node, true)?.walk(h) {
+if (flow.read(h).transformations.length(h) == 0i64) {
+continue;
+unreachable!()
+};
+let mut last = flow.read(h).transformations.item(h, (flow.read(h).transformations.length(h) - 1i64));
+let mut yielded = effect_rules::redundant_generator_yield(h, tp, flow.read(h).node, last, map_error)?;
+if (yielded).is_none() {
+continue;
+unreachable!()
+};
+let mut fn_node = effect_typeparser::get_effect_yield_generator_function(h, tp, Some((yielded).unwrap()))?;
+if (fn_node).is_none() {
+continue;
+unreachable!()
+};
+let mut call = effect_rules::ancestor_kind(h, Some((fn_node).unwrap()), ast::Kind::CallExpression)?;
+if (call).is_none() {
+continue;
+unreachable!()
+};
+let mut candidate = effect_rules::redundant_transform_candidate(h, tp, sf, (yielded).unwrap(), last, map_error)?;
+if (candidate).is_none() {
+continue;
+unreachable!()
+};
+let mut key = effect_typeparser::node_key(h, tp, (fn_node).unwrap())?;
+let mut index = indices.lookup(h, key);
+if (index).is_none() {
+index = Some(groups.length(h));
+indices.insert(h, key, (index).unwrap());
+groups.push(h, alloc(h, effect_rules::RedundantGeneratorCandidates { fn_node: (fn_node).unwrap(), call: (call).unwrap(), candidates: new_map::<Text, Id<effect_rules::RedundantTransformCandidate>>(h) }));
+};
+let mut group = groups.item(h, (index).unwrap());
+put!(h, group, call, (call).unwrap());
+group.read(h).candidates.insert(h, effect_typeparser::node_key(h, tp, (yielded).unwrap())?, (candidate).unwrap());
+}
+Ok(groups)
+}
+
+pub fn is_group_yield(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut fn_node: Id<ast::Node>, mut yielded: Id<ast::Node>) -> Res<bool> {
+if ((effect_typeparser::get_effect_context_flags(h, tp, Some(yielded))? & 2i64) == 0i64) {
+return Ok(false);
+unreachable!()
+};
+if (!ast::same_node(h, effect_typeparser::get_effect_yield_generator_function(h, tp, Some(yielded))?, Some(fn_node))?) {
+return Ok(false);
+unreachable!()
+};
+let mut data = yielded.read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::YieldExpression>>(_case1) => ((unpack::<Id<ast::YieldExpression>>(data).read(h).asterisk).is_some() && (unpack::<Id<ast::YieldExpression>>(data).read(h).expression).is_some()),
+_case1 => false,
+})
+}
+
+pub fn matches_hoistable_mapper(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut group: Id<effect_rules::RedundantGeneratorCandidates>, mut candidate: Id<effect_rules::RedundantTransformCandidate>, mut representative: Option<Id<effect_rules::RedundantTransformCandidate>>) -> Res<bool> {
+let mut mapper = candidate.read(h).mapper;
+if ((mapper).is_none() || (!effect_rules::mapper_can_be_hoisted(h, tp, group.read(h).fn_node, group.read(h).call, (mapper).unwrap())?)) {
+return Ok(false);
+unreachable!()
+};
+Ok(((representative).is_none() || same_bytes(h, candidate.read(h).mapper_text, (representative).unwrap().read(h).mapper_text)))
+}
+
+pub fn analyze_redundant_generator_group(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut group: Id<effect_rules::RedundantGeneratorCandidates>, mut map_error: bool) -> Res<Option<Id<effect_rules::RedundantGeneratorMatch>>> {
+if (group.read(h).candidates.length(h) < 2i64) {
+return Ok(None);
+unreachable!()
+};
+let mut body = ast::node_body(h, group.read(h).fn_node)?;
+if (body).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut yields: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+let mut callees: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+let mut representative: Option<Id<effect_rules::RedundantTransformCandidate>> = None;
+for mut yielded in checker::checker_return_body_yield_expressions(h, Some((body).unwrap()))?.walk(h) {
+if (!effect_rules::is_group_yield(h, tp, group.read(h).fn_node, yielded)?) {
+continue;
+unreachable!()
+};
+let mut candidate = group.read(h).candidates.lookup(h, effect_typeparser::node_key(h, tp, yielded)?);
+if (candidate).is_none() {
+return Ok(None);
+unreachable!()
+};
+if map_error {
+if (!effect_rules::matches_hoistable_mapper(h, tp, group, (candidate).unwrap(), representative)?) {
+return Ok(None);
+unreachable!()
+};
+representative = match representative { Some(_value1) => Some(_value1), None => Some((candidate).unwrap()) };
+};
+yields.push(h, yielded);
+callees.push(h, (candidate).unwrap().read(h).callee);
+}
+if (((yields.length(h) < 2i64) || (yields.length(h) != group.read(h).candidates.length(h))) || (map_error && (representative).is_none())) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(alloc(h, effect_rules::RedundantGeneratorMatch { fn_node: group.read(h).fn_node, call: group.read(h).call, callees, yields, mapper: (representative).and_then(|it| it.read(h).mapper) })))
+}
+
+pub fn analyze_redundant_generator_map_error(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>) -> Res<List<Id<effect_rules::RedundantGeneratorMapErrorMatch>>> {
+let mut results: List<Id<effect_rules::RedundantGeneratorMapErrorMatch>> = new_list::<Id<effect_rules::RedundantGeneratorMapErrorMatch>>(h);
+for mut group in effect_rules::redundant_generator_candidates(h, tp, sf, true)?.walk(h) {
+let mut found = effect_rules::analyze_redundant_generator_group(h, tp, group, true)?;
+if (found).is_some() {
+results.push(h, alloc(h, effect_rules::RedundantGeneratorMapErrorMatch { source_file: sf, location: effect_rules::generator_function_keyword_range(h, tp, sf, (found).unwrap().read(h).fn_node)?, generator_call_node: (found).unwrap().read(h).call, generator_function: (found).unwrap().read(h).fn_node, map_error_nodes: (found).unwrap().read(h).callees, mapper_node: match (found).unwrap().read(h).mapper { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Map error representative missing"))) }, yield_expressions: (found).unwrap().read(h).yields }));
+}
+}
+Ok(results)
+}
+
+pub fn analyze_redundant_generator_or_die(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>) -> Res<List<Id<effect_rules::RedundantGeneratorOrDieMatch>>> {
+let mut results: List<Id<effect_rules::RedundantGeneratorOrDieMatch>> = new_list::<Id<effect_rules::RedundantGeneratorOrDieMatch>>(h);
+for mut group in effect_rules::redundant_generator_candidates(h, tp, sf, false)?.walk(h) {
+let mut found = effect_rules::analyze_redundant_generator_group(h, tp, group, false)?;
+if (found).is_some() {
+results.push(h, alloc(h, effect_rules::RedundantGeneratorOrDieMatch { source_file: sf, location: effect_rules::generator_function_keyword_range(h, tp, sf, (found).unwrap().read(h).fn_node)?, generator_call_node: (found).unwrap().read(h).call, generator_function: (found).unwrap().read(h).fn_node, or_die_nodes: (found).unwrap().read(h).callees, yield_expressions: (found).unwrap().read(h).yields }));
+}
+}
+Ok(results)
+}
+
+pub fn run_redundant_map_error(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut found in effect_rules::analyze_redundant_generator_map_error(h, ctx.read(h).tp, ctx.read(h).source_file)?.walk(h) {
+let mut related: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut node in found.read(h).map_error_nodes.walk(h) {
+related.push(h, effect_rules::report_node(h, ctx, node, 377089i64, new_list::<Bytes>(h))?);
+}
+results.push(h, effect_rules::new_diagnostic(h, ctx, found.read(h).source_file, found.read(h).location, 377088i64, related, new_list::<Bytes>(h))?);
+}
+Ok(results)
+}
+
+pub fn run_redundant_or_die(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut found in effect_rules::analyze_redundant_generator_or_die(h, ctx.read(h).tp, ctx.read(h).source_file)?.walk(h) {
+let mut related: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut node in found.read(h).or_die_nodes.walk(h) {
+related.push(h, effect_rules::report_node(h, ctx, node, 377097i64, new_list::<Bytes>(h))?);
+}
+results.push(h, effect_rules::new_diagnostic(h, ctx, found.read(h).source_file, found.read(h).location, 377096i64, related, new_list::<Bytes>(h))?);
+}
+Ok(results)
+}

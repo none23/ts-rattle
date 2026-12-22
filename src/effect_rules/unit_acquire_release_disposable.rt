@@ -1,0 +1,196 @@
+// Ported from ns_effect_rules/acquire_release_disposable.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct AcquireReleaseDisposableMatch {
+pub source_file: Id<ast::SourceFile>,
+pub location: Id<text::TextRange>,
+pub call_node: Id<ast::Node>,
+pub effect_module: Option<Id<ast::Node>>,
+pub acquire: Id<ast::Node>,
+pub has_type_arguments: bool,
+}
+pub fn optional_call(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+let mut data = node.read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::CallExpression>>(_case1) => (unpack::<Id<ast::CallExpression>>(data).read(h).question_dot).is_some(),
+_case1 if is::<Id<ast::AccessExpression>>(_case1) => (unpack::<Id<ast::AccessExpression>>(data).read(h).question_dot).is_some(),
+_case1 => false,
+})
+}
+
+pub fn plain_identifier_parameter(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+if (node.read(h).kind != ast::Kind::Parameter) {
+return Ok(false);
+unreachable!()
+};
+let mut data = node.read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::Parameter>>(_case1) => ((((unpack::<Id<ast::Parameter>>(data).read(h).name.read(h).kind == ast::Kind::Identifier) && (unpack::<Id<ast::Parameter>>(data).read(h).rest).is_none()) && (unpack::<Id<ast::Parameter>>(data).read(h).question).is_none()) && (unpack::<Id<ast::Parameter>>(data).read(h).initializer).is_none()),
+_case1 => false,
+})
+}
+
+pub fn disposal_protocol_call(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut input: Id<ast::Node>, mut resource: Id<ast::Symbol>, mut global: Id<ast::Symbol>) -> Res<Option<Bytes>> {
+let mut node = ast::skip_parentheses(h, input)?;
+if ((((node.read(h).kind != ast::Kind::CallExpression) || effect_rules::optional_call(h, node)?) || effect_rules::call_has_type_arguments(h, node)?) || (ast::node_arguments(h, node)?.length(h) != 0i64)) {
+return Ok(None);
+unreachable!()
+};
+let mut element = ast::node_expression(h, node)?;
+if (((element).is_none() || ((element).unwrap().read(h).kind != ast::Kind::ElementAccessExpression)) || effect_rules::optional_call(h, (element).unwrap())?) {
+return Ok(None);
+unreachable!()
+};
+let mut expression = ast::node_expression(h, (element).unwrap())?;
+let mut key_node = ast::node_element_argument(h, (element).unwrap())?;
+if ((expression).is_none() || (key_node).is_none()) {
+return Ok(None);
+unreachable!()
+};
+let mut actual = effect_typeparser::get_symbol_at_location(h, tp, Some(ast::skip_parentheses(h, (expression).unwrap())?))?;
+if ((actual).is_none() || (!checker::checker_same_reference(h, tp.read(h).checker, (actual).unwrap(), resource)?)) {
+return Ok(None);
+unreachable!()
+};
+Ok(effect_rules::disposal_protocol_key(h, tp, (key_node).unwrap(), global)?)
+}
+
+pub fn disposal_protocol_key(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut key_node: Id<ast::Node>, mut global: Id<ast::Symbol>) -> Res<Option<Bytes>> {
+let mut key = ast::skip_parentheses(h, key_node)?;
+if ((key.read(h).kind != ast::Kind::PropertyAccessExpression) || effect_rules::optional_call(h, key)?) {
+return Ok(None);
+unreachable!()
+};
+let mut access = ast::node_expression(h, key)?;
+let mut name = ast::node_name(h, key)?;
+if ((access).is_none() || (name).is_none()) {
+return Ok(None);
+unreachable!()
+};
+let mut symbol = effect_typeparser::resolve_to_global_symbol(h, tp, effect_typeparser::get_symbol_at_location(h, tp, Some((access).unwrap()))?)?;
+if (!ast::same_symbol(h, symbol, Some(global))?) {
+return Ok(None);
+unreachable!()
+};
+let mut protocol = ast::ast_Node_text(h, (name).unwrap())?;
+Ok(if (same_bytes(h, protocol, h.bytes(b"dispose")) || same_bytes(h, protocol, h.bytes(b"asyncDispose"))) {
+Some(protocol)
+} else {
+None
+})
+}
+
+pub fn is_disposal_release(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut node: Id<ast::Node>, mut global: Id<ast::Symbol>) -> Res<bool> {
+let mut release = effect_typeparser::parse_lazy_expression(h, Some(node), 0i64)?;
+if (((((release).is_none() || ((release).unwrap().read(h).params.length(h) == 0i64)) || ((release).unwrap().read(h).params.length(h) > 2i64)) || (!effect_rules::plain_identifier_parameter(h, (release).unwrap().read(h).params.item(h, 0i64))?)) || (((release).unwrap().read(h).params.length(h) == 2i64) && (!effect_rules::plain_identifier_parameter(h, (release).unwrap().read(h).params.item(h, 1i64))?))) {
+return Ok(false);
+unreachable!()
+};
+let mut resource = effect_typeparser::get_symbol_at_location(h, tp, ast::node_name(h, (release).unwrap().read(h).params.item(h, 0i64))?)?;
+if (resource).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut wrapper = ast::skip_parentheses(h, (release).unwrap().read(h).expression)?;
+if ((wrapper.read(h).kind != ast::Kind::CallExpression) || effect_rules::optional_call(h, wrapper)?) {
+return Ok(false);
+unreachable!()
+};
+let mut args = ast::node_arguments(h, wrapper)?;
+let mut callee = ast::node_expression(h, wrapper)?;
+if (((callee).is_none() || (args.length(h) != 1i64)) || effect_rules::contains_spread_argument(h, args)?) {
+return Ok(false);
+unreachable!()
+};
+let mut synchronous = effect_typeparser::is_node_reference_to_effect_module_api(h, tp, Some((callee).unwrap()), h.bytes(b"sync"))?;
+if ((!synchronous) && (!effect_typeparser::is_node_reference_to_effect_module_api(h, tp, Some((callee).unwrap()), h.bytes(b"promise"))?)) {
+return Ok(false);
+unreachable!()
+};
+let mut thunk = effect_typeparser::parse_lazy_expression(h, Some(args.item(h, 0i64)), if synchronous {
+2i64
+} else {
+6i64
+})?;
+if (thunk).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut protocol = effect_rules::disposal_protocol_call(h, tp, (thunk).unwrap().read(h).expression, (resource).unwrap(), global)?;
+Ok(same_bytes(h, protocol, Some(if synchronous {
+h.text("dispose").to_utf8(h)
+} else {
+h.text("asyncDispose").to_utf8(h)
+})))
+}
+
+pub fn is_definite_disposable(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut type_: Id<checker::Type>, mut disposable: Id<checker::Type>) -> Res<bool> {
+let mut excluded = (checker::type_bit(h, checker::TypeFlag::AnyOrUnknown)? | checker::type_bit(h, checker::TypeFlag::Never)?);
+for mut member in effect_typeparser::unroll_union_members(h, tp, Some(type_))?.walk(h) {
+if ((member.read(h).flags & excluded) != 0i64) {
+return Ok(false);
+unreachable!()
+}
+}
+Ok(checker::is_type_assignable_to(h, tp.read(h).checker, type_, disposable)?)
+}
+
+pub fn match_disposable_acquire_release(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut node: Id<ast::Node>, mut disposable: Id<checker::Type>, mut global: Id<ast::Symbol>) -> Res<Option<Id<effect_rules::AcquireReleaseDisposableMatch>>> {
+if ((node.read(h).kind != ast::Kind::CallExpression) || effect_rules::optional_call(h, node)?) {
+return Ok(None);
+unreachable!()
+};
+let mut args = ast::node_arguments(h, node)?;
+let mut callee = ast::node_expression(h, node)?;
+if ((((callee).is_none() || (args.length(h) != 2i64)) || effect_rules::contains_spread_argument(h, args)?) || (!effect_typeparser::is_node_reference_to_effect_module_api(h, tp, Some((callee).unwrap()), h.bytes(b"acquireRelease"))?)) {
+return Ok(None);
+unreachable!()
+};
+let mut effect = effect_typeparser::strict_effect_type(h, tp, effect_typeparser::get_type_at_location(h, tp, Some(node))?)?;
+if (((effect).is_none() || (!effect_rules::is_definite_disposable(h, tp, (effect).unwrap().read(h).a, disposable)?)) || (!effect_rules::is_disposal_release(h, tp, args.item(h, 1i64), global)?)) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(alloc(h, effect_rules::AcquireReleaseDisposableMatch { source_file: sf, location: effect_rules::rule_error_range(h, tp, sf, (callee).unwrap())?, call_node: node, effect_module: if (((callee).unwrap().read(h).kind == ast::Kind::PropertyAccessExpression) && (!effect_rules::optional_call(h, (callee).unwrap())?)) {
+ast::node_expression(h, (callee).unwrap())?
+} else {
+None
+}, acquire: args.item(h, 0i64), has_type_arguments: effect_rules::call_has_type_arguments(h, node)? })))
+}
+
+pub fn analyze_acquire_release_disposable(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>) -> Res<List<Id<effect_rules::AcquireReleaseDisposableMatch>>> {
+let mut results: List<Id<effect_rules::AcquireReleaseDisposableMatch>> = new_list::<Id<effect_rules::AcquireReleaseDisposableMatch>>(h);
+if (effect_typeparser::supported_effect_version(h, tp)? != effect_typeparser::EffectMajorVersion::V4) {
+return Ok(results);
+unreachable!()
+};
+let mut types: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
+for mut name in crate::list(h, vec![h.bytes(b"Disposable"), h.bytes(b"AsyncDisposable")]).walk(h) {
+let mut symbol = checker::checker_Checker_resolve_name(h, tp.read(h).checker, None, name, ast::symbol_bit(h, ast::SymbolFlag::Type)?, None, false, false)?;
+if (symbol).is_some() {
+types.push(h, checker::checker_get_declared_type_of_symbol(h, tp.read(h).checker, (symbol).unwrap())?);
+}
+}
+let mut global = checker::checker_Checker_resolve_name(h, tp.read(h).checker, None, h.bytes(b"Symbol"), ast::symbol_bit(h, ast::SymbolFlag::Value)?, None, false, false)?;
+if ((types.length(h) == 0i64) || (global).is_none()) {
+return Ok(results);
+unreachable!()
+};
+let mut disposable = checker::checker_UnionTypeConstructor_get_union_type(h, tp.read(h).checker.read(h).unions, Some(types), checker::UnionReduction::None, None, None)?;
+for mut node in effect_typeparser::node_order(h, tp, sf)?.read(h).nodes.walk(h) {
+let mut found = effect_rules::match_disposable_acquire_release(h, tp, sf, node, disposable, (global).unwrap())?;
+if (found).is_some() {
+results.push(h, (found).unwrap());
+}
+}
+Ok(results)
+}
+
+pub fn run_acquire_release_disposable(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut found in effect_rules::analyze_acquire_release_disposable(h, ctx.read(h).tp, ctx.read(h).source_file)?.walk(h) {
+results.push(h, effect_rules::new_diagnostic(h, ctx, found.read(h).source_file, found.read(h).location, 377119i64, new_list::<Id<diagnostics::Diagnostic>>(h), new_list::<Bytes>(h))?);
+}
+Ok(results)
+}

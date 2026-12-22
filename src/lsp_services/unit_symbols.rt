@@ -1,0 +1,480 @@
+// Ported from ns_lsp_services/symbols.baml
+use crate::*;
+
+// Native document symbols. Heap tasks preserve recursive visit/group ordering.
+#[derive(Clone, Copy)]
+pub struct DisplaySymbol {
+pub name: Bytes,
+pub kind: i64,
+pub range: Id<project_documents::Range>,
+pub selection: Id<project_documents::Range>,
+pub children: List<Id<lsp_services::DisplaySymbol>>,
+}
+#[derive(Clone, Copy)]
+pub struct SymbolGroup {
+pub symbols: List<Id<lsp_services::DisplaySymbol>>,
+pub targets: Map<Text, bool>,
+}
+#[derive(Clone, Copy)]
+pub struct SymbolVisit {
+pub node: Id<ast::Node>,
+pub name: Option<Id<ast::Node>>,
+pub group: Id<lsp_services::SymbolGroup>,
+pub child: Option<Id<lsp_services::SymbolGroup>>,
+pub finish: bool,
+}
+pub fn display_canceled(h: &Heap, mut token: Option<Variant>) -> Res<bool> {
+
+Ok(((token).is_some() && checker::checker_CheckerCancellation_is_canceled(h, (token).unwrap())?))
+}
+
+#[derive(Clone, Copy)]
+pub struct DisplayMappedRange {
+pub file: Id<ast::SourceFile>,
+pub span: Id<text::TextRange>,
+}
+pub fn display_ranges(h: &Heap, mut file: Id<ast::SourceFile>, mut range: Id<project_documents::Range>, mut feature: i64, mut encoding: i64) -> Res<List<Id<lsp_services::DisplayMappedRange>>> {
+let mut span = project_documents::project_documents_LSPLineMap_offsets(h, project_documents::original_line_map(h, file)?, range, encoding)?;
+let mut result: List<Id<lsp_services::DisplayMappedRange>> = new_list::<Id<lsp_services::DisplayMappedRange>>(h);
+for mut projection in ast::source_projections(h, file)?.walk(h) {
+for mut mapped in match spanmap::original_to_virtual_intersecting_spans(h, ast::source_span_map(h, projection)?, span, feature)? { Some(_value1) => _value1, None => new_list::<Id<spanmap::MappedSpan>>(h) }.walk(h) {
+result.push(h, alloc(h, lsp_services::DisplayMappedRange { file: projection, span: mapped.read(h).span }));
+}
+}
+Ok(result)
+}
+
+#[derive(Clone, Copy)]
+pub struct SymbolLabel {
+pub text: Bytes,
+pub span: Id<text::TextRange>,
+}
+pub fn symbols_label(h: &Heap, mut node: Id<ast::Node>, mut name: Option<Id<ast::Node>>, mut source: Bytes, mut start: i64) -> Res<Id<lsp_services::SymbolLabel>> {
+if ((node.read(h).kind == ast::Kind::ModuleDeclaration) && (!ast::is_ambient_module(h, Some(node))?)) {
+let mut text = lsp_services::symbols_module_name(h, node)?;
+let mut first = match name { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Module name missing"))) };
+let mut name_start = scanner::skip_trivia(h, source, first.read(h).start, None, (-1i64))?;
+let mut last = match ast::node_name(h, ast::innermost_module(h, node)?)? { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Interior module name missing"))) };
+return Ok(alloc(h, lsp_services::SymbolLabel { text, span: alloc(h, text::TextRange { start: name_start, end: last.read(h).end }) }));
+unreachable!()
+};
+if ((node.read(h).kind == ast::Kind::ExportAssignment) && lsp_services::symbols_export_equals(h, node)?) {
+let mut span = alloc(h, text::TextRange { start, end: node.read(h).end });
+if (!ast::node_is_missing(h, name)?) {
+let mut export_name = match name { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Export name missing"))) };
+put!(h, span, start, scanner::skip_trivia(h, source, export_name.read(h).start, None, (-1i64))?);
+put!(h, span, end, export_name.read(h).end);
+};
+return Ok(alloc(h, lsp_services::SymbolLabel { text: h.bytes(b"export="), span }));
+unreachable!()
+};
+if (name).is_none() {
+return Ok(alloc(h, lsp_services::SymbolLabel { text: lsp_services::symbols_unnamed(h, node)?, span: alloc(h, text::TextRange { start, end: start }) }));
+unreachable!()
+};
+Ok(alloc(h, lsp_services::SymbolLabel { text: lsp_services::symbols_text_of_name(h, (name).unwrap())?, span: alloc(h, text::TextRange { start: (scanner::skip_trivia(h, source, (name).unwrap().read(h).start, None, (-1i64))?).max(start), end: ((name).unwrap().read(h).end).max(start) }) }))
+}
+
+pub fn symbols_new(h: &Heap, mut node: Id<ast::Node>, mut explicit_name: Option<Id<ast::Node>>, mut children: List<Id<lsp_services::DisplaySymbol>>, mut source: Id<lsp_server::SourceCoordinates>) -> Res<Option<Id<lsp_services::DisplaySymbol>>> {
+if ((node.read(h).flags & ast::node_bit(h, ast::NodeFlag::Reparsed)?) != 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut file = checker::node_source_file(h, node)?;
+let mut start = scanner::skip_trivia(h, file.read(h).text, node.read(h).start, None, (-1i64))?;
+let mut label = lsp_services::symbols_label(h, node, match explicit_name { Some(_value1) => Some(_value1), None => ast::declaration_name(h, Some(node))? }, file.read(h).text, start)?;
+if (label.read(h).text.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut coordinates = lsp_server::lsp_server_SourceCoordinates_for_file(h, source, file)?;
+let mut selection = lsp_server::lsp_server_SourceCoordinates_range(h, coordinates, label.read(h).span, Some(262144i64))?;
+if (selection.read(h).fidelity > 1i64) {
+return Ok(None);
+unreachable!()
+};
+let mut range = lsp_server::lsp_server_SourceCoordinates_range(h, coordinates, alloc(h, text::TextRange { start, end: node.read(h).end }), Some(262144i64))?;
+Ok(Some(alloc(h, lsp_services::DisplaySymbol { name: lsp_services::symbols_truncate(h, label.read(h).text)?, kind: lsp_services::symbols_kind(h, node)?, range: if (range.read(h).fidelity == 3i64) {
+selection.read(h).range
+} else {
+range.read(h).range
+}, selection: selection.read(h).range, children })))
+}
+
+pub fn symbols_export_equals(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+let mut data = node.read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::ExportAssignment>>(_case1) => unpack::<Id<ast::ExportAssignment>>(data).read(h).is_export_equals,
+_case1 => false,
+})
+}
+
+pub fn symbols_add(h: &Heap, mut group: Id<lsp_services::SymbolGroup>, mut node: Id<ast::Node>, mut name: Option<Id<ast::Node>>, mut children: List<Id<lsp_services::DisplaySymbol>>, mut source: Id<lsp_server::SourceCoordinates>) -> Res<()> {
+let mut value = lsp_services::symbols_new(h, node, name, children, source)?;
+Ok(if (value).is_some() {
+group.read(h).symbols.push(h, (value).unwrap());
+})
+}
+
+pub fn symbols_push(h: &Heap, mut stack: List<Id<lsp_services::SymbolVisit>>, mut nodes: List<Id<ast::Node>>, mut group: Id<lsp_services::SymbolGroup>) -> Res<()> {
+{
+let mut i = (nodes.length(h) - 1i64);
+while (i >= 0i64) {
+{
+stack.push(h, alloc(h, lsp_services::SymbolVisit { node: nodes.item(h, i), name: None, group, child: None, finish: false }));
+};
+i = (i - 1i64);
+}
+}
+Ok(())
+}
+
+pub fn symbols_children(h: &Heap, mut stack: List<Id<lsp_services::SymbolVisit>>, mut node: Id<ast::Node>, mut name: Option<Id<ast::Node>>, mut parent: Id<lsp_services::SymbolGroup>, mut content: Option<Id<ast::Node>>, mut include_root: bool, mut share_targets: bool) -> Res<()> {
+let mut child = alloc(h, lsp_services::SymbolGroup { symbols: new_list::<Id<lsp_services::DisplaySymbol>>(h), targets: if share_targets {
+parent.read(h).targets
+} else {
+new_map::<Text, bool>(h)
+} });
+stack.push(h, alloc(h, lsp_services::SymbolVisit { node, name, group: parent, child: Some(child), finish: true }));
+Ok(if (content).is_some() {
+lsp_services::symbols_push(h, stack, if include_root {
+crate::list(h, vec![(content).unwrap()])
+} else {
+ast::ast_Node_children(h, (content).unwrap())?
+}, child)?;
+})
+}
+
+pub fn symbols_jsdoc(h: &Heap, mut owner: Id<api::Session>, mut task: Id<lsp_services::SymbolVisit>, mut source: Id<lsp_server::SourceCoordinates>) -> Res<()> {
+if ((task.read(h).node.read(h).flags & ast::node_bit(h, ast::NodeFlag::Reparsed)?) != 0i64) {
+return Ok(());
+unreachable!()
+};
+for mut doc in parser::resolve_jsdoc(h, source.read(h).file, task.read(h).node, owner.read(h).context.read(h).characters)?.walk(h) {
+for mut tag in parser::jsdoc_tags(h, doc)?.walk(h) {
+if ((tag.read(h).kind == ast::Kind::JSDocTypedefTag) || (tag.read(h).kind == ast::Kind::JSDocCallbackTag)) {
+lsp_services::symbols_add(h, task.read(h).group, tag, None, new_list::<Id<lsp_services::DisplaySymbol>>(h), source)?;
+}
+}
+}
+Ok(())
+}
+
+pub fn symbols_constructor(h: &Heap, mut stack: List<Id<lsp_services::SymbolVisit>>, mut node: Id<ast::Node>, mut group: Id<lsp_services::SymbolGroup>) -> Res<()> {
+// Push parameter properties first so the constructor finishes before its siblings.
+let mut parameters = ast::node_parameters(h, node)?;
+{
+let mut i = (parameters.length(h) - 1i64);
+while (i >= 0i64) {
+{
+let mut parameter = parameters.item(h, i);
+if ast::has_syntactic_modifier(h, parameter, ast::modifier_bit(h, ast::ModifierFlag::ParameterPropertyModifier)?)? {
+lsp_services::symbols_children(h, stack, parameter, None, group, None, false, false)?;
+}
+};
+i = (i - 1i64);
+}
+}
+lsp_services::symbols_children(h, stack, node, None, group, ast::node_body(h, node)?, false, false)?;
+Ok(())
+}
+
+pub fn symbols_binding(h: &Heap, mut stack: List<Id<lsp_services::SymbolVisit>>, mut node: Id<ast::Node>, mut group: Id<lsp_services::SymbolGroup>) -> Res<()> {
+let mut name = ast::node_name(h, node)?;
+if (name).is_none() {
+return Ok(());
+unreachable!()
+};
+Ok(if ast::is_binding_pattern(h, Some((name).unwrap()))? {
+lsp_services::symbols_push(h, stack, crate::list(h, vec![(name).unwrap()]), group)?;
+} else {
+lsp_services::symbols_children(h, stack, node, None, group, ast::node_initializer(h, node)?, false, false)?;
+})
+}
+
+pub fn symbols_import_bindings(h: &Heap, mut group: Id<lsp_services::SymbolGroup>, mut clause: Id<ast::ImportClause>, mut source: Id<lsp_server::SourceCoordinates>) -> Res<()> {
+let mut name = clause.read(h).name;
+if (name).is_some() {
+lsp_services::symbols_add(h, group, (name).unwrap(), Some((name).unwrap()), new_list::<Id<lsp_services::DisplaySymbol>>(h), source)?;
+};
+let mut binding = clause.read(h).bindings;
+if (binding).is_none() {
+return Ok(());
+unreachable!()
+};
+if ((binding).unwrap().read(h).kind == ast::Kind::NamespaceImport) {
+lsp_services::symbols_add(h, group, (binding).unwrap(), None, new_list::<Id<lsp_services::DisplaySymbol>>(h), source)?;
+return Ok(());
+unreachable!()
+};
+for mut element in lsp_services::symbols_elements(h, (binding).unwrap())?.walk(h) {
+lsp_services::symbols_add(h, group, element, None, new_list::<Id<lsp_services::DisplaySymbol>>(h), source)?;
+}
+Ok(())
+}
+
+pub fn symbols_register_target(h: &Heap, mut group: Id<lsp_services::SymbolGroup>, mut node: Id<ast::Node>) -> Res<()> {
+let mut name = lsp_services::symbols_declaration_name(h, node)?;
+Ok(if (name.length(h) > 0i64) {
+group.read(h).targets.insert(h, name.to_hex(h), true);
+})
+}
+
+// A prototype assignment also introduces the constructor as an expando target.
+pub fn symbols_expando_owner(h: &Heap, mut group: Id<lsp_services::SymbolGroup>, mut receiver: Option<Id<ast::Node>>) -> Res<Option<Id<ast::Node>>> {
+if (receiver).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut access = ast::access_name(h, (receiver).unwrap())?;
+if ((access).is_some() && same_bytes(h, ast::ast_Node_text(h, (access).unwrap())?, h.bytes(b"prototype"))) {
+let mut constructor = ast::node_expression(h, (receiver).unwrap())?;
+if ((constructor).is_none() || ((constructor).unwrap().read(h).kind != ast::Kind::Identifier)) {
+return Ok(None);
+unreachable!()
+};
+group.read(h).targets.insert(h, ast::ast_Node_text(h, (constructor).unwrap())?.to_hex(h), true);
+return Ok(Some((constructor).unwrap()));
+unreachable!()
+};
+if (((receiver).unwrap().read(h).kind == ast::Kind::Identifier) && group.read(h).targets.has(h, ast::ast_Node_text(h, (receiver).unwrap())?.to_hex(h))) {
+return Ok(Some((receiver).unwrap()));
+unreachable!()
+};
+Ok(None)
+}
+
+pub fn symbols_expando_member(h: &Heap, mut stack: List<Id<lsp_services::SymbolVisit>>, mut task: Id<lsp_services::SymbolVisit>, mut receiver: Option<Id<ast::Node>>, mut target: Id<ast::Node>, mut name: Option<Id<ast::Node>>, mut definition: Id<ast::Node>) -> Res<bool> {
+let mut owner = lsp_services::symbols_expando_owner(h, task.read(h).group, receiver)?;
+if (owner).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut child = alloc(h, lsp_services::SymbolGroup { symbols: new_list::<Id<lsp_services::DisplaySymbol>>(h), targets: new_map::<Text, bool>(h) });
+stack.push(h, alloc(h, lsp_services::SymbolVisit { node: task.read(h).node, name: Some((owner).unwrap()), group: task.read(h).group, child: Some(child), finish: true }));
+lsp_services::symbols_children(h, stack, target, name, child, Some(definition), true, true)?;
+Ok(true)
+}
+
+pub fn symbols_expando(h: &Heap, mut stack: List<Id<lsp_services::SymbolVisit>>, mut task: Id<lsp_services::SymbolVisit>) -> Res<bool> {
+let mut node = task.read(h).node;
+let mut assignment = ast::assignment_declaration_kind(h, node)?;
+if ((assignment != 4i64) && (assignment != 5i64)) {
+return Ok(false);
+unreachable!()
+};
+let mut data = node.read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::BinaryExpression>>(_case1) => {
+let mut access = unpack::<Id<ast::BinaryExpression>>(data).read(h).left.read(h).data;
+match access {
+_case2 if is::<Id<ast::AccessExpression>>(_case2) => lsp_services::symbols_expando_member(h, stack, task, Some(unpack::<Id<ast::AccessExpression>>(access).read(h).expression), unpack::<Id<ast::BinaryExpression>>(data).read(h).left, Some(unpack::<Id<ast::AccessExpression>>(access).read(h).name), unpack::<Id<ast::BinaryExpression>>(data).read(h).right)?,
+_case2 => false,
+}
+},
+_case1 if is::<Id<ast::CallExpression>>(_case1) => {
+let mut args = ast::node_arguments(h, node)?;
+lsp_services::symbols_expando_member(h, stack, task, Some(args.item(h, 0i64)), args.item(h, 1i64), Some(args.item(h, 1i64)), args.item(h, 2i64))?
+},
+_case1 => false,
+})
+}
+
+pub fn symbols_visit(h: &Heap, mut stack: List<Id<lsp_services::SymbolVisit>>, mut task: Id<lsp_services::SymbolVisit>, mut source: Id<lsp_server::SourceCoordinates>) -> Res<()> {
+let mut node = task.read(h).node;
+let mut group = task.read(h).group;
+let mut parent = node.read(h).parent;
+if (((parent).is_some() && ((parent).unwrap().read(h).kind == ast::Kind::SourceFile)) && ((node.read(h).kind == ast::Kind::ImportDeclaration) || (node.read(h).kind == ast::Kind::ImportEqualsDeclaration))) {
+return Ok(());
+unreachable!()
+};
+match node.read(h).kind {
+_case1 if (_case1 == ast::Kind::ClassDeclaration) || (_case1 == ast::Kind::ClassExpression) => {
+lsp_services::symbols_register_target(h, group, node)?;
+lsp_services::symbols_children(h, stack, node, None, group, Some(node), false, false)?;
+},
+_case1 if (_case1 == ast::Kind::InterfaceDeclaration) || (_case1 == ast::Kind::EnumDeclaration) => {
+lsp_services::symbols_children(h, stack, node, None, group, Some(node), false, false)?;
+},
+_case1 if (_case1 == ast::Kind::ModuleDeclaration) => {
+lsp_services::symbols_children(h, stack, node, None, group, Some(ast::innermost_module(h, node)?), false, false)?;
+},
+_case1 if (_case1 == ast::Kind::Constructor) => {
+lsp_services::symbols_constructor(h, stack, node, group)?;
+},
+_case1 if (_case1 == ast::Kind::FunctionDeclaration) || (_case1 == ast::Kind::FunctionExpression) || (_case1 == ast::Kind::ArrowFunction) || (_case1 == ast::Kind::MethodDeclaration) || (_case1 == ast::Kind::GetAccessor) || (_case1 == ast::Kind::SetAccessor) => {
+lsp_services::symbols_register_target(h, group, node)?;
+lsp_services::symbols_children(h, stack, node, None, group, ast::node_body(h, node)?, false, false)?;
+},
+_case1 if (_case1 == ast::Kind::VariableDeclaration) || (_case1 == ast::Kind::BindingElement) || (_case1 == ast::Kind::PropertyAssignment) || (_case1 == ast::Kind::PropertyDeclaration) => {
+lsp_services::symbols_binding(h, stack, node, group)?;
+},
+_case1 if (_case1 == ast::Kind::SpreadAssignment) => {
+lsp_services::symbols_add(h, group, node, ast::node_expression(h, node)?, new_list::<Id<lsp_services::DisplaySymbol>>(h), source)?;
+},
+_case1 if (_case1 == ast::Kind::MethodSignature) || (_case1 == ast::Kind::PropertySignature) || (_case1 == ast::Kind::CallSignature) || (_case1 == ast::Kind::ConstructSignature) || (_case1 == ast::Kind::IndexSignature) || (_case1 == ast::Kind::EnumMember) || (_case1 == ast::Kind::ShorthandPropertyAssignment) || (_case1 == ast::Kind::TypeAliasDeclaration) || (_case1 == ast::Kind::ImportEqualsDeclaration) || (_case1 == ast::Kind::ExportSpecifier) => {
+lsp_services::symbols_add(h, group, node, None, new_list::<Id<lsp_services::DisplaySymbol>>(h), source)?;
+},
+_case1 if (_case1 == ast::Kind::ImportClause) => {
+let mut data = node.read(h).data;
+match data {
+_case2 if is::<Id<ast::ImportClause>>(_case2) => {
+lsp_services::symbols_import_bindings(h, group, unpack::<Id<ast::ImportClause>>(data), source)?;
+},
+_case2 => {
+
+},
+};
+},
+_case1 if (_case1 == ast::Kind::BinaryExpression) || (_case1 == ast::Kind::CallExpression) => {
+if (!lsp_services::symbols_expando(h, stack, task)?) {
+lsp_services::symbols_push(h, stack, ast::ast_Node_children(h, node)?, group)?;
+}
+},
+_case1 if (_case1 == ast::Kind::ExportAssignment) => {
+if lsp_services::symbols_export_equals(h, node)? {
+lsp_services::symbols_children(h, stack, node, None, group, ast::node_expression(h, node)?, true, true)?;
+} else {
+lsp_services::symbols_push(h, stack, ast::ast_Node_children(h, node)?, group)?;
+}
+},
+_case1 => {
+lsp_services::symbols_push(h, stack, ast::ast_Node_children(h, node)?, group)?;
+},
+};
+Ok(())
+}
+
+pub fn symbols_document_children(h: &Heap, mut owner: Id<api::Session>, mut file: Id<ast::SourceFile>, mut encoding: i64, mut cancellation: Option<Variant>) -> Res<List<Id<lsp_services::DisplaySymbol>>> {
+let mut source = lsp_server::source_coordinates(h, file, encoding)?;
+let mut group = alloc(h, lsp_services::SymbolGroup { symbols: new_list::<Id<lsp_services::DisplaySymbol>>(h), targets: new_map::<Text, bool>(h) });
+let mut stack: List<Id<lsp_services::SymbolVisit>> = new_list::<Id<lsp_services::SymbolVisit>>(h);
+lsp_services::symbols_push(h, stack, ast::ast_Node_children(h, lsp_services::display_source_node(h, file)?)?, group)?;
+while (stack.length(h) > 0i64) {
+{
+let mut task = match stack.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Symbol traversal stack empty"))) };
+if task.read(h).finish {
+let mut child = match task.read(h).child { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Symbol child group missing"))) };
+lsp_services::symbols_add(h, task.read(h).group, task.read(h).node, task.read(h).name, child.read(h).symbols, source)?;
+continue;
+unreachable!()
+};
+if lsp_services::display_canceled(h, cancellation)? {
+continue;
+unreachable!()
+};
+lsp_services::symbols_jsdoc(h, owner, task, source)?;
+lsp_services::symbols_visit(h, stack, task, source)?;
+};
+
+}
+Ok(lsp_services::symbols_merge(h, group.read(h).symbols)?)
+}
+
+pub fn symbols_document_json(h: &Heap, mut symbol: Id<lsp_services::DisplaySymbol>) -> Res<Id<options::OptionObject>> {
+let mut value = api::record(h)?;
+options::options_OptionObject_set(h, value, h.bytes(b"name"), Some(pack(symbol.read(h).name)))?;
+options::options_OptionObject_set(h, value, h.bytes(b"kind"), api::number(h, symbol.read(h).kind)?)?;
+options::options_OptionObject_set(h, value, h.bytes(b"range"), Some(pack(lsp_server::range_json(h, symbol.read(h).range)?)))?;
+options::options_OptionObject_set(h, value, h.bytes(b"selectionRange"), Some(pack(lsp_server::range_json(h, symbol.read(h).selection)?)))?;
+Ok(value)
+}
+
+#[derive(Clone, Copy)]
+pub struct SymbolJsonTask {
+pub symbol: Id<lsp_services::DisplaySymbol>,
+pub output: List<Option<Variant>>,
+pub parent: Option<Bytes>,
+}
+pub fn symbols_append_unique(h: &Heap, mut result: List<Id<lsp_services::DisplaySymbol>>, mut seen: Map<Text, bool>, mut symbols: List<Id<lsp_services::DisplaySymbol>>) -> Res<()> {
+for mut symbol in symbols.walk(h) {
+let mut r = symbol.read(h).range;
+let mut key = symbol.read(h).name.to_hex(h).plus(h, h.text(":")).plus(h, crate::display(h, symbol.read(h).kind)).plus(h, h.text(":")).plus(h, crate::display(h, r.read(h).start.read(h).line)).plus(h, h.text(":")).plus(h, crate::display(h, r.read(h).start.read(h).character)).plus(h, h.text(":")).plus(h, crate::display(h, r.read(h).end.read(h).line)).plus(h, h.text(":")).plus(h, crate::display(h, r.read(h).end.read(h).character));
+if seen.has(h, key) {
+continue;
+unreachable!()
+};
+seen.insert(h, key, true);
+result.push(h, symbol);
+}
+Ok(())
+}
+
+pub fn document_symbols(h: &Heap, mut owner: Id<api::Session>, mut file: Id<ast::SourceFile>, mut uri: Bytes, mut hierarchical: bool, mut encoding: i64, mut cancellation: Option<Variant>, mut program: Option<Id<api::Program>>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Option<Variant>> {
+let mut symbols: List<Id<lsp_services::DisplaySymbol>> = new_list::<Id<lsp_services::DisplaySymbol>>(h);
+let mut seen: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut projection in ast::source_projections(h, file)?.walk(h) {
+lsp_services::symbols_append_unique(h, symbols, seen, lsp_services::symbols_document_children(h, owner, projection, encoding, cancellation)?)?;
+}
+if ((program).is_some() && (compiler::enabled_effect_options(h, (program).unwrap().read(h).state)?).is_some()) {
+let mut augmented = api::items(h, lsp_services::symbols_to_json(h, symbols, uri, true)?)?;
+for mut projection in ast::source_projections(h, file)?.walk(h) {
+augmented = effect_ls::integration_document_symbols(h, owner, (program).unwrap(), projection, augmented, encoding, checker_request)?;
+}
+if (!hierarchical) {
+augmented = effect_ls::flatten_document_symbols(h, augmented, uri)?;
+};
+return Ok(Some(pack(api::array(h, augmented)?)));
+unreachable!()
+};
+Ok(lsp_services::symbols_to_json(h, symbols, uri, hierarchical)?)
+}
+
+pub fn document_symbol_informations(h: &Heap, mut owner: Id<api::Session>, mut file: Id<ast::SourceFile>, mut uri: Bytes, mut encoding: i64, mut cancellation: Option<Variant>) -> Res<Option<Variant>> {
+
+Ok(lsp_services::symbols_to_json(h, lsp_services::symbols_document_children(h, owner, file, encoding, cancellation)?, uri, false)?)
+}
+
+pub fn symbols_flat_json(h: &Heap, mut symbol: Id<lsp_services::DisplaySymbol>, mut uri: Bytes, mut parent: Option<Bytes>) -> Res<Id<options::OptionObject>> {
+let mut flat = api::record(h)?;
+options::options_OptionObject_set(h, flat, h.bytes(b"name"), Some(pack(symbol.read(h).name)))?;
+options::options_OptionObject_set(h, flat, h.bytes(b"kind"), api::number(h, symbol.read(h).kind)?)?;
+options::options_OptionObject_set(h, flat, h.bytes(b"location"), Some(pack(lsp_services::location_json(h, uri, symbol.read(h).range)?)))?;
+if (parent).is_some() {
+options::options_OptionObject_set(h, flat, h.bytes(b"containerName"), Some(pack((parent).unwrap())))?;
+};
+Ok(flat)
+}
+
+pub fn symbols_push_json(h: &Heap, mut stack: List<Id<lsp_services::SymbolJsonTask>>, mut symbols: List<Id<lsp_services::DisplaySymbol>>, mut output: List<Option<Variant>>, mut parent: Option<Bytes>) -> Res<()> {
+{
+let mut i = (symbols.length(h) - 1i64);
+while (i >= 0i64) {
+{
+stack.push(h, alloc(h, lsp_services::SymbolJsonTask { symbol: symbols.item(h, i), output, parent }));
+};
+i = (i - 1i64);
+}
+}
+Ok(())
+}
+
+pub fn symbols_to_json(h: &Heap, mut symbols: List<Id<lsp_services::DisplaySymbol>>, mut uri: Bytes, mut hierarchical: bool) -> Res<Option<Variant>> {
+let mut result: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+let mut stack: List<Id<lsp_services::SymbolJsonTask>> = new_list::<Id<lsp_services::SymbolJsonTask>>(h);
+lsp_services::symbols_push_json(h, stack, symbols, result, None)?;
+while (stack.length(h) > 0i64) {
+{
+let mut task = match stack.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Symbol JSON stack empty"))) };
+let mut symbol = task.read(h).symbol;
+let mut output = task.read(h).output;
+if hierarchical {
+let mut children: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+let mut value = lsp_services::symbols_document_json(h, symbol)?;
+options::options_OptionObject_set(h, value, h.bytes(b"children"), Some(pack(api::array(h, children)?)))?;
+output.push(h, Some(pack(value)));
+output = children;
+} else {
+output.push(h, Some(pack(lsp_services::symbols_flat_json(h, symbol, uri, task.read(h).parent)?)));
+};
+lsp_services::symbols_push_json(h, stack, symbol.read(h).children, output, Some(symbol.read(h).name))?;
+};
+
+}
+Ok(Some(pack(api::array(h, result)?)))
+}
+
+pub fn display_source_node(h: &Heap, mut file: Id<ast::SourceFile>) -> Res<Id<ast::Node>> {
+
+Ok(match file.read(h).node { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Display source has no canonical AST node"))) })
+}

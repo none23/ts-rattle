@@ -1,0 +1,754 @@
+// Ported from ns_checker/checker_nodebuilder_properties.baml
+use crate::*;
+
+// Microsoft TypeScript, Apache-2.0; nodebuilderimpl.go2151-2787 at fed0bf241.
+pub fn checker_nodebuilder_comment_range(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut node: Id<ast::Node>, mut original: Option<Id<ast::Node>>) -> Res<()> {
+let mut file = checker::checker_nodebuilder_context(h, builder)?.read(h).enclosing_file;
+Ok(if (((original).is_some() && (file).is_some()) && ((file).unwrap() == checker::node_source_file(h, (original).unwrap())?)) {
+builder.read(h).emit_context.read(h).comment_ranges.insert(h, crate::display(h, node.read(h).id), text::text_range(h, (original).unwrap().read(h).start, (original).unwrap().read(h).end)?);
+})
+}
+
+pub fn checker_nodebuilder_first_identifier(h: &Heap, mut entity: Id<ast::Node>, mut property_access_only: bool) -> Res<Id<ast::Node>> {
+let mut first = entity;
+while (first.read(h).kind != ast::Kind::Identifier) {
+{
+let mut data = first.read(h).data;
+first = match data {
+_case1 if is::<Id<ast::QualifiedName>>(_case1) => unpack::<Id<ast::QualifiedName>>(data).read(h).left,
+_case1 if (is::<Id<ast::AccessExpression>>(_case1)) && ((!property_access_only) || (first.read(h).kind == ast::Kind::PropertyAccessExpression)) => unpack::<Id<ast::AccessExpression>>(data).read(h).expression,
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Unhandled case in GetFirstIdentifier"))),
+};
+};
+
+}
+Ok(first)
+}
+
+pub fn checker_nodebuilder_track_computed_name(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut expression: Id<ast::Node>, mut enclosing: Option<Id<ast::Node>>) -> Res<()> {
+let mut first = checker::checker_nodebuilder_first_identifier(h, expression, true)?;
+let mut checker = builder.read(h).checker;
+let mut meaning = (ast::symbol_bit(h, ast::SymbolFlag::Value)? | ast::symbol_bit(h, ast::SymbolFlag::ExportValue)?);
+let mut symbol = checker::checker_Checker_resolve_name(h, checker, enclosing, ast::ast_Node_text(h, first)?, meaning, None, true, false)?;
+if (symbol).is_none() {
+symbol = checker::checker_Checker_resolve_name(h, checker, Some(first), ast::ast_Node_text(h, first)?, meaning, None, true, false)?;
+};
+Ok(if (symbol).is_some() {
+checker::checker_CheckerNodeBuilderTrackerImpl_checker_CheckerNodeBuilderSymbolTracker_track_symbol(h, match checker::checker_nodebuilder_context(h, builder)?.read(h).tracker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing tracker"))) }, (symbol).unwrap(), enclosing, ast::symbol_bit(h, ast::SymbolFlag::Value)?)?;
+})
+}
+
+pub fn checker_nodebuilder_property_name_literal(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut text: Bytes, mut single: bool, mut string_named: bool, mut method: bool, mut symbol: Id<ast::Symbol>) -> Res<Id<ast::Node>> {
+if (method && same_bytes(h, text, h.bytes(b"new"))) {
+return Ok(checker::checker_nodebuilder_string(h, builder, text, single)?);
+unreachable!()
+};
+if scanner::identifier_text(h, text, builder.read(h).checker.read(h).characters, false)? {
+return Ok(checker::checker_nodebuilder_identifier(h, builder, text, Some(symbol))?);
+unreachable!()
+};
+if (((!string_named) && checker::is_numeric_literal_name(h, text)?) && (jsnum::from_string(h, text)? >= 0.0f64)) {
+return Ok(checker::checker_nodebuilder_numeric(h, builder, text, ast::Kind::NumericLiteral)?);
+unreachable!()
+};
+Ok(checker::checker_nodebuilder_string(h, builder, text, single)?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CheckerNodeBuilderNameQuoting {
+Unquoted,
+StringNamed,
+SingleQuoted,
+}
+pub fn checker_nodebuilder_declaration_name_quoting(h: &Heap, mut checker: Id<checker::Checker>, mut name: Option<Id<ast::Node>>) -> Res<checker::CheckerNodeBuilderNameQuoting> {
+if (name).is_none() {
+return Ok(checker::CheckerNodeBuilderNameQuoting::Unquoted);
+unreachable!()
+};
+if ((name).unwrap().read(h).kind == ast::Kind::StringLiteral) {
+let mut data = (name).unwrap().read(h).data;
+return Ok(match data {
+_case1 if (is::<Id<ast::Literal>>(_case1)) && ((unpack::<Id<ast::Literal>>(data).read(h).token_flags & scanner::bit(h, scanner::Flag::SingleQuote)?) != 0i64) => checker::CheckerNodeBuilderNameQuoting::SingleQuoted,
+_case1 => checker::CheckerNodeBuilderNameQuoting::StringNamed,
+});
+unreachable!()
+};
+if (((name).unwrap().read(h).kind != ast::Kind::ComputedPropertyName) && ((name).unwrap().read(h).kind != ast::Kind::ElementAccessExpression)) {
+return Ok(checker::CheckerNodeBuilderNameQuoting::Unquoted);
+unreachable!()
+};
+let mut expression = if ((name).unwrap().read(h).kind == ast::Kind::ComputedPropertyName) {
+ast::node_expression(h, (name).unwrap())?
+} else {
+ast::node_element_argument(h, (name).unwrap())?
+};
+let mut type_ = checker::check_expression_cached(h, checker, match expression { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Computed name has no expression"))) })?;
+Ok(if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::StringLike)?) != 0i64) {
+checker::CheckerNodeBuilderNameQuoting::StringNamed
+} else {
+checker::CheckerNodeBuilderNameQuoting::Unquoted
+})
+}
+
+pub fn checker_nodebuilder_name_quoting(h: &Heap, mut checker: Id<checker::Checker>, mut symbol: Id<ast::Symbol>) -> Res<checker::CheckerNodeBuilderNameQuoting> {
+let mut declarations = match symbol.read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) };
+if (declarations.length(h) == 0i64) {
+return Ok(checker::CheckerNodeBuilderNameQuoting::Unquoted);
+unreachable!()
+};
+let mut quoting: checker::CheckerNodeBuilderNameQuoting = checker::CheckerNodeBuilderNameQuoting::SingleQuoted;
+for mut declaration in declarations.walk(h) {
+// Every declaration must support the chosen quoting, and computed names must all be checked.
+let mut current = checker::checker_nodebuilder_declaration_name_quoting(h, checker, ast::declaration_name(h, Some(declaration))?)?;
+if ((quoting == checker::CheckerNodeBuilderNameQuoting::SingleQuoted) || (current == checker::CheckerNodeBuilderNameQuoting::Unquoted)) {
+quoting = current;
+}
+}
+Ok(quoting)
+}
+
+pub fn checker_nodebuilder_enum_property_name(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut context: Id<checker::CheckerNodeBuilderContext>, mut type_: Id<checker::Type>, mut enclosing: Option<Id<ast::Node>>) -> Res<Option<Id<ast::Node>>> {
+let mut member = match type_.read(h).symbol { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Enum name type has no symbol"))) };
+let mut parent = match member.read(h).parent { Some(_value2) => _value2, None => member };
+let mut meaning = ast::symbol_bit(h, ast::SymbolFlag::Value)?;
+if ((enclosing).is_none() || (!checker::checker_is_symbol_accessible_by_flags(h, builder.read(h).checker, Some(parent), Some((enclosing).unwrap()), meaning)?)) {
+return Ok(None);
+unreachable!()
+};
+let mut saved = context.read(h).enclosing_declaration;
+put!(h, context, enclosing_declaration, Some((enclosing).unwrap()));
+let mut result = checker::checker_nodebuilder_new_node(h, builder, ast::Kind::ComputedPropertyName, pack(alloc(h, ast::WrappedExpression { expression: checker::checker_nodebuilder_symbol_to_expression(h, builder, member, meaning)? })))?;
+put!(h, context, enclosing_declaration, saved);
+Ok(Some(result))
+}
+
+pub fn checker_nodebuilder_literal_property_name(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut symbol: Id<ast::Symbol>, mut type_: Id<checker::Type>, mut quoting: checker::CheckerNodeBuilderNameQuoting, mut method: bool) -> Res<Id<ast::Node>> {
+let mut single = (quoting == checker::CheckerNodeBuilderNameQuoting::SingleQuoted);
+let mut string_named = (quoting != checker::CheckerNodeBuilderNameQuoting::Unquoted);
+let mut payload = type_.read(h).data;
+let mut value = match payload {
+_case1 if is::<Id<checker::LiteralType>>(_case1) => unpack::<Id<checker::LiteralType>>(payload).read(h).value,
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Name type has no literal"))),
+};
+let mut name = match value {
+_case2 if matches!(_case2, Some(it) if is::<Bytes>(it)) => unpack::<Bytes>((value).unwrap()),
+_case2 if matches!(_case2, Some(it) if is::<f64>(it)) => scanner::number_text(h, unpack::<f64>((value).unwrap()))?.to_utf8(h),
+_case2 => h.bytes(b""),
+};
+if ((!scanner::identifier_text(h, name, builder.read(h).checker.read(h).characters, false)?) && (string_named || (!checker::is_numeric_literal_name(h, name)?))) {
+return Ok(checker::checker_nodebuilder_string(h, builder, name, single)?);
+unreachable!()
+};
+if ((checker::is_numeric_literal_name(h, name)? && (name.length(h) != 0i64)) && (name.byte(h, 0i64) == 45i64)) {
+let mut literal = checker::checker_nodebuilder_numeric(h, builder, name.slice(h, 1i64, name.length(h)), ast::Kind::NumericLiteral)?;
+return Ok(checker::checker_nodebuilder_new_node(h, builder, ast::Kind::ComputedPropertyName, pack(alloc(h, ast::WrappedExpression { expression: checker::checker_nodebuilder_new_node(h, builder, ast::Kind::PrefixUnaryExpression, pack(alloc(h, ast::UnaryExpression { operator: ast::Kind::MinusToken, operand: literal })))? })))?);
+unreachable!()
+};
+return Ok(checker::checker_nodebuilder_property_name_literal(h, builder, name, single, string_named, method, symbol)?);
+unreachable!()
+}
+
+pub fn checker_nodebuilder_typed_property_name(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut symbol: Id<ast::Symbol>, mut type_: Id<checker::Type>, mut enclosing: Option<Id<ast::Node>>, mut quoting: checker::CheckerNodeBuilderNameQuoting, mut method: bool) -> Res<Option<Id<ast::Node>>> {
+let mut context = checker::checker_nodebuilder_context(h, builder)?;
+let mut target = match enclosing { Some(_value1) => Some(_value1), None => (context.read(h).enclosing_file).and_then(|it| it.read(h).node) };
+if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::EnumLiteral)?) != 0i64) {
+let mut name = checker::checker_nodebuilder_enum_property_name(h, builder, context, type_, target)?;
+if (name).is_some() {
+return Ok(Some((name).unwrap()));
+unreachable!()
+}
+};
+if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::StringOrNumberLiteral)?) != 0i64) {
+return Ok(Some(checker::checker_nodebuilder_literal_property_name(h, builder, symbol, type_, quoting, method)?));
+unreachable!()
+};
+if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::UniqueESSymbol)?) != 0i64) {
+return Ok(Some(checker::checker_nodebuilder_new_node(h, builder, ast::Kind::ComputedPropertyName, pack(alloc(h, ast::WrappedExpression { expression: checker::checker_nodebuilder_symbol_to_expression_worker(h, builder, match type_.read(h).symbol { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Unique name has no symbol"))) }, ast::symbol_bit(h, ast::SymbolFlag::Value)?)? })))?));
+unreachable!()
+};
+Ok(None)
+}
+
+pub fn checker_nodebuilder_private_property_name(h: &Heap, mut name: Bytes) -> Res<Bytes> {
+if (!path::starts_with(h, name, h.bytes(b"\xFE#"))?) {
+return Ok(name);
+unreachable!()
+};
+let mut index = 2i64;
+while ((index < name.length(h)) && scanner::digit(h, name.byte(h, index))?) {
+{
+index = (index + 1i64);
+};
+
+}
+Ok(h.bytes(b"__#private").concat(h, name.slice(h, index, name.length(h))))
+}
+
+pub fn checker_nodebuilder_property_name(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut symbol: Id<ast::Symbol>, mut enclosing: Option<Id<ast::Node>>) -> Res<Id<ast::Node>> {
+let mut value = symbol.read(h).value_declaration;
+let mut value_name = if (value).is_none() { None } else {
+ast::node_name(h, (value).unwrap())?
+};
+if ((value_name).is_some() && ((value_name).unwrap().read(h).kind == ast::Kind::PrivateIdentifier)) {
+return Ok(checker::checker_nodebuilder_deep_clone_node(h, builder, (value_name).unwrap())?);
+unreachable!()
+};
+let mut quoting = checker::checker_nodebuilder_name_quoting(h, builder.read(h).checker, symbol)?;
+let mut method = ((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Method)?) != 0i64);
+let mut type_ = checker::checker_nodebuilder_name_type(h, builder, symbol)?;
+if (type_).is_some() {
+let mut name = checker::checker_nodebuilder_typed_property_name(h, builder, symbol, (type_).unwrap(), enclosing, quoting, method)?;
+if (name).is_some() {
+return Ok((name).unwrap());
+unreachable!()
+}
+};
+Ok(checker::checker_nodebuilder_property_name_literal(h, builder, checker::checker_nodebuilder_private_property_name(h, symbol.read(h).name)?, (quoting == checker::CheckerNodeBuilderNameQuoting::SingleQuoted), (quoting != checker::CheckerNodeBuilderNameQuoting::Unquoted), method, symbol)?)
+}
+
+pub fn checker_nodebuilder_has_inferred_type(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+
+Ok(match node.read(h).kind {
+_case1 if (_case1 == ast::Kind::Parameter) || (_case1 == ast::Kind::PropertySignature) || (_case1 == ast::Kind::PropertyDeclaration) || (_case1 == ast::Kind::BindingElement) || (_case1 == ast::Kind::PropertyAccessExpression) || (_case1 == ast::Kind::ElementAccessExpression) || (_case1 == ast::Kind::BinaryExpression) || (_case1 == ast::Kind::CallExpression) || (_case1 == ast::Kind::VariableDeclaration) || (_case1 == ast::Kind::ExportAssignment) || (_case1 == ast::Kind::PropertyAssignment) || (_case1 == ast::Kind::ShorthandPropertyAssignment) || (_case1 == ast::Kind::JSDocParameterTag) || (_case1 == ast::Kind::JSDocPropertyTag) => true,
+_case1 => false,
+})
+}
+
+pub fn checker_nodebuilder_requires_undefined(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut declaration: Id<ast::Node>, mut symbol: Option<Id<ast::Symbol>>) -> Res<bool> {
+
+Ok(checker::checker_declaration_isolated_requires_undefined_worker(h, builder.read(h).checker, declaration, symbol, checker::checker_nodebuilder_context(h, builder)?.read(h).enclosing_declaration)?)
+}
+
+pub fn checker_nodebuilder_declaration_type(h: &Heap, mut checker: Id<checker::Checker>, mut context: Id<checker::CheckerNodeBuilderContext>, mut declaration: Option<Id<ast::Node>>, mut symbol: Option<Id<ast::Symbol>>) -> Res<Option<Id<checker::Type>>> {
+if (symbol).is_none() {
+if ((declaration).is_some() && checker::checker_variable_like_node(h, (declaration).unwrap())?) {
+return Ok(checker::checker_get_type_for_variable_like_declaration(h, checker, (declaration).unwrap(), false, 0i64)?);
+unreachable!()
+};
+return Ok(Some(checker.read(h).types.read(h).error_type));
+unreachable!()
+};
+let mut cached = context.read(h).enclosing_symbol_types.lookup(h, checker::checker_Checker_key(h, checker, (symbol).unwrap())?);
+if (cached).is_some() {
+return Ok(Some((cached).unwrap()));
+unreachable!()
+};
+if (((((symbol).unwrap().read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Accessor)?) != 0i64) && (declaration).is_some()) && ((declaration).unwrap().read(h).kind == ast::Kind::SetAccessor)) {
+return Ok(Some(checker::checker_TypeInstantiationEngine_instantiate_with_alias(h, checker::checker_type_services(h, checker)?.read(h).instantiation, checker::checker_property_access_write_type(h, checker, (symbol).unwrap())?, context.read(h).mapper, None)?));
+unreachable!()
+};
+if (((symbol).unwrap().read(h).flags & (ast::symbol_bit(h, ast::SymbolFlag::TypeLiteral)? | ast::symbol_bit(h, ast::SymbolFlag::Signature)?)) != 0i64) {
+return Ok(Some(checker.read(h).types.read(h).error_type));
+unreachable!()
+};
+Ok(Some(checker::checker_TypeInstantiationEngine_instantiate_with_alias(h, checker::checker_type_services(h, checker)?.read(h).instantiation, checker::widened_literal_type(h, checker, checker::get_type_of_symbol(h, checker, (symbol).unwrap())?)?, context.read(h).mapper, None)?))
+}
+
+pub fn checker_nodebuilder_allow_unique_symbol(h: &Heap, mut context: Id<checker::CheckerNodeBuilderContext>, mut type_: Id<checker::Type>, mut symbol: Option<Id<ast::Symbol>>) -> Res<()> {
+if (((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::UniqueESSymbol)?) == 0i64) || (!ast::same_symbol(h, type_.read(h).symbol, symbol)?)) {
+return Ok(());
+unreachable!()
+};
+let mut same_file = (context.read(h).enclosing_declaration).is_none();
+for mut node in match (symbol).and_then(|it| it.read(h).declarations) { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) }.walk(h) {
+if (context.read(h).enclosing_file == Some(checker::node_source_file(h, node)?)) {
+same_file = true;
+break;
+unreachable!()
+}
+}
+Ok(if same_file {
+put!(h, context, flags, (context.read(h).flags | 1048576i64));
+})
+}
+
+pub fn checker_nodebuilder_can_recover_declaration(h: &Heap, mut declaration: Id<ast::Node>, mut type_: Id<checker::Type>) -> Res<bool> {
+if ((declaration.read(h).kind == ast::Kind::GetAccessor) || (declaration.read(h).kind == ast::Kind::SetAccessor)) {
+return Ok(true);
+unreachable!()
+};
+Ok((((checker::checker_nodebuilder_has_inferred_type(h, declaration)? && (declaration.read(h).start >= 0i64)) && (declaration.read(h).end >= 0i64)) && ((type_.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::RequiresWidening)?) == 0i64)))
+}
+
+pub fn checker_nodebuilder_recovered_type_node(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut context: Id<checker::CheckerNodeBuilderContext>, mut reuse: Id<checker::CheckerNodeBuilderDeclarationReuse>, mut type_: Id<checker::Type>) -> Res<Option<Id<ast::Node>>> {
+let mut node = reuse.read(h).node;
+if (node).is_some() {
+return Ok(Some((node).unwrap()));
+unreachable!()
+};
+if (!reuse.read(h).reported_fallback) {
+return Ok(checker::checker_nodebuilder_type_node(h, builder, Some(type_))?);
+unreachable!()
+};
+let mut previous = context.read(h).suppress_report_inference_fallback;
+put!(h, context, suppress_report_inference_fallback, true);
+let mut result = checker::checker_nodebuilder_type_node(h, builder, Some(type_))?;
+put!(h, context, suppress_report_inference_fallback, previous);
+Ok(result)
+}
+
+pub fn checker_nodebuilder_serialize_declaration_type(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut preferred: Option<Id<ast::Node>>, mut input: Option<Id<checker::Type>>, mut input_symbol: Option<Id<ast::Symbol>>, mut try_reuse: bool) -> Res<Id<ast::Node>> {
+let mut checker = builder.read(h).checker;
+let mut context = checker::checker_nodebuilder_context(h, builder)?;
+let mut declaration = preferred;
+let mut symbol = input_symbol;
+if ((declaration).is_none() && (symbol).is_some()) {
+declaration = match (symbol).unwrap().read(h).value_declaration { Some(_value1) => Some(_value1), None => checker::get_first_declaration(h, (symbol).unwrap())? };
+};
+if (((symbol).is_none() && (declaration).is_some()) && ((declaration).unwrap().read(h).symbol).is_some()) {
+symbol = Some(checker::checker_symbol_of_declaration(h, checker, (declaration).unwrap())?);
+};
+let mut resolved = match input { Some(_value2) => Some(_value2), None => checker::checker_nodebuilder_declaration_type(h, checker, context, declaration, symbol)? };
+let mut type_ = match resolved { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Declaration type missing"))) };
+let mut undefined = (((declaration).is_some() && ((((declaration).unwrap().read(h).kind == ast::Kind::Parameter) || ((declaration).unwrap().read(h).kind == ast::Kind::PropertySignature)) || ((declaration).unwrap().read(h).kind == ast::Kind::PropertyDeclaration))) && checker::checker_nodebuilder_requires_undefined(h, builder, (declaration).unwrap(), symbol)?);
+if ((undefined && (declaration).is_some()) && ((declaration).unwrap().read(h).kind == ast::Kind::Parameter)) {
+type_ = checker::checker_TypeOptionality_get_optional_type(h, checker::checker_Checker_optionality(h, checker)?, type_, false)?;
+};
+let mut saved = checker::checker_nodebuilder_save_flags(h, builder)?;
+checker::checker_nodebuilder_allow_unique_symbol(h, context, type_, symbol)?;
+let mut result: Option<Id<ast::Node>> = None;
+if (((((!((context.read(h).max_expansion_depth > 0i64) && (context.read(h).depth < context.read(h).max_expansion_depth))) && try_reuse) && (context.read(h).enclosing_declaration).is_some()) && (declaration).is_some()) && checker::checker_nodebuilder_can_recover_declaration(h, (declaration).unwrap(), type_)?) {
+let mut reuse = checker::checker_nodebuilder_declaration_recovery(h, builder, (declaration).unwrap(), type_, symbol, undefined)?;
+result = checker::checker_nodebuilder_recovered_type_node(h, builder, context, reuse, type_)?;
+} else {
+result = checker::checker_nodebuilder_type_node(h, builder, Some(type_))?;
+};
+checker::checker_nodebuilder_restore_flags(h, builder, saved)?;
+Ok(match result { Some(_value4) => _value4, None => checker::checker_nodebuilder_keyword(h, builder, ast::Kind::AnyKeyword)? })
+}
+
+#[derive(Clone, Copy)]
+pub struct CheckerNodeBuilderDefinedProperty {
+}
+pub fn checker_CheckerNodeBuilderDefinedProperty_checker_TypeTest_test_type(h: &Heap, mut self_: Id<checker::CheckerNodeBuilderDefinedProperty>, mut type_: Id<checker::Type>) -> Res<bool> {
+
+Ok(((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Undefined)?) == 0i64))
+}
+
+pub fn checker_nodebuilder_nested_mapped_symbol(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut stack: List<Id<ast::Symbol>>, mut mapped: Id<checker::Type>) -> Res<bool> {
+// Native checks at most four trailing entries once depth reaches three.
+{
+let mut i = 0i64;
+while ((i < stack.length(h)) && (i < 4i64)) {
+{
+let mut links = checker::checker_try_reverse_mapped_symbol_links(h, builder.read(h).checker, stack.item(h, ((stack.length(h) - 1i64) - i)))?;
+let mut nested = (links).and_then(|it| it.read(h).mapped_type);
+if ((nested).is_some() && ast::same_symbol(h, (nested).unwrap().read(h).symbol, mapped.read(h).symbol)?) {
+return Ok(true);
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(false)
+}
+
+pub fn checker_nodebuilder_property_placeholder(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut symbol: Id<ast::Symbol>) -> Res<bool> {
+let mut context = checker::checker_nodebuilder_context(h, builder)?;
+if (((context.read(h).flags & 131072i64) == 0i64) || ((symbol.read(h).check_flags & ast::check_bit(h, ast::CheckFlag::ReverseMapped)?) == 0i64)) {
+return Ok(false);
+unreachable!()
+};
+if context.read(h).reverse_mapped_stack.identity_index(h, symbol).is_some() {
+return Ok(true);
+unreachable!()
+};
+let mut stack = context.read(h).reverse_mapped_stack;
+if (stack.length(h) != 0i64) {
+let mut links = checker::checker_try_reverse_mapped_symbol_links(h, builder.read(h).checker, stack.item(h, (stack.length(h) - 1i64)))?;
+let mut property_type = (links).and_then(|it| it.read(h).property_type);
+if ((property_type).is_some() && (((property_type).unwrap().read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::Anonymous)?) == 0i64)) {
+return Ok(true);
+unreachable!()
+}
+};
+if (stack.length(h) < 3i64) {
+return Ok(false);
+unreachable!()
+};
+let mut property_links = checker::checker_try_reverse_mapped_symbol_links(h, builder.read(h).checker, symbol)?;
+let mut mapped = (property_links).and_then(|it| it.read(h).mapped_type);
+if ((mapped).is_none() || ((mapped).unwrap().read(h).symbol).is_none()) {
+return Ok(false);
+unreachable!()
+};
+Ok(checker::checker_nodebuilder_nested_mapped_symbol(h, builder, stack, (mapped).unwrap())?)
+}
+
+pub fn checker_nodebuilder_track_property_name(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut context: Id<checker::CheckerNodeBuilderContext>, mut symbol: Id<ast::Symbol>, mut enclosing: Option<Id<ast::Node>>) -> Res<()> {
+let mut checker = builder.read(h).checker;
+let mut declarations = match symbol.read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) };
+if (declarations.length(h) == 0i64) {
+checker::checker_CheckerNodeBuilderTrackerImpl_checker_CheckerNodeBuilderSymbolTracker_report_non_serializable_property(h, match context.read(h).tracker { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing tracker"))) }, checker::checker_symbol_to_string_ex(h, checker, symbol, None, 0i64, 0i64)?)?;
+return Ok(());
+unreachable!()
+};
+let mut declaration = declarations.item(h, 0i64);
+if (!checker::checker_has_late_bindable_name(h, checker, declaration)?) {
+return Ok(());
+unreachable!()
+};
+let mut name = ast::declaration_name(h, Some(declaration))?;
+if (declaration.read(h).kind == ast::Kind::BinaryExpression) {
+let mut argument = if (name).is_none() { None } else {
+ast::node_element_argument(h, (name).unwrap())?
+};
+if (((((name).is_some() && ((name).unwrap().read(h).kind == ast::Kind::ElementAccessExpression)) && (argument).is_some()) && ((argument).unwrap().read(h).kind == ast::Kind::PropertyAccessExpression)) && ast::is_entity_name_expression(h, (argument).unwrap())?) {
+checker::checker_nodebuilder_track_computed_name(h, builder, (argument).unwrap(), enclosing)?;
+};
+return Ok(());
+unreachable!()
+};
+let mut expression = match ast::node_expression(h, match name { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Late-bound declaration has no name"))) })? { Some(_value4) => _value4, None => return Err(Fault::new(Reason::UserPanic, h.text("Late-bound declaration name has no expression"))) };
+checker::checker_nodebuilder_track_computed_name(h, builder, expression, enclosing)?;
+Ok(())
+}
+
+pub fn checker_nodebuilder_find_property_declaration(h: &Heap, mut declarations: List<Id<ast::Node>>, mut kind: ast::Kind) -> Res<Option<Id<ast::Node>>> {
+for mut declaration in declarations.walk(h) {
+if (declaration.read(h).kind == kind) {
+return Ok(Some(declaration));
+unreachable!()
+}
+}
+Ok(None)
+}
+
+pub fn checker_nodebuilder_declared_accessors(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut symbol: Id<ast::Symbol>, mut declarations: List<Id<ast::Node>>, mut name: Id<ast::Node>, mut elements: List<Id<ast::Node>>) -> Res<()> {
+let mut checker = builder.read(h).checker;
+let mut links = checker::checker_CheckerSignatureSymbolHost_checker_SignatureSymbolHost_links(h, alloc(h, checker::CheckerSignatureSymbolHost { checker }), symbol)?;
+let mut mapper = links.read(h).mapper;
+for mut kind in crate::list(h, vec![ast::Kind::GetAccessor, ast::Kind::SetAccessor]).walk(h) {
+let mut declaration = checker::checker_nodebuilder_find_property_declaration(h, declarations, kind)?;
+if (declaration).is_none() {
+continue;
+unreachable!()
+};
+let mut signature = checker::checker_signature_from_declaration(h, checker, (declaration).unwrap())?;
+if (mapper).is_some() {
+signature = checker::checker_SignatureInstantiator_instantiate(h, checker::checker_signature_instantiator(h, checker)?, signature, (mapper).unwrap())?;
+};
+let mut node = checker::checker_nodebuilder_signature_declaration(h, builder, signature, kind, Some(alloc(h, checker::CheckerNodeBuilderSignatureOptions { modifiers: new_list::<Id<ast::Node>>(h), name: Some(name), question: None })))?;
+checker::checker_nodebuilder_comment_range(h, builder, node, Some((declaration).unwrap()))?;
+elements.push(h, node);
+}
+Ok(())
+}
+
+pub fn checker_nodebuilder_auto_accessors(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut property: Id<ast::Node>, mut name: Id<ast::Node>, mut type_: Id<checker::Type>, mut write: Id<checker::Type>, mut elements: List<Id<ast::Node>>) -> Res<()> {
+let mut checker = builder.read(h).checker;
+let mut getter = checker::checker_TypeFactory_new_signature(h, checker.read(h).factory, 0i64, None, None, None, None, Some(type_), None, 0i64)?;
+let mut get_node = checker::checker_nodebuilder_signature_declaration(h, builder, getter, ast::Kind::GetAccessor, Some(alloc(h, checker::CheckerNodeBuilderSignatureOptions { modifiers: new_list::<Id<ast::Node>>(h), name: Some(name), question: None })))?;
+checker::checker_nodebuilder_comment_range(h, builder, get_node, Some(property))?;
+elements.push(h, get_node);
+let mut parameter = checker::checker_SymbolFactory_new_symbol(h, checker.read(h).symbols, ast::symbol_bit(h, ast::SymbolFlag::FunctionScopedVariable)?, h.bytes(b"arg"), 0i64)?;
+put!(h, checker::checker_Checker_symbol_entry(h, checker, parameter)?, value_type, Some(write));
+let mut setter = checker::checker_TypeFactory_new_signature(h, checker.read(h).factory, 0i64, None, None, None, Some(crate::list(h, vec![parameter])), Some(checker.read(h).types.read(h).void_type), None, 0i64)?;
+elements.push(h, checker::checker_nodebuilder_signature_declaration(h, builder, setter, ast::Kind::SetAccessor, Some(alloc(h, checker::CheckerNodeBuilderSignatureOptions { modifiers: new_list::<Id<ast::Node>>(h), name: Some(name), question: None })))?);
+Ok(())
+}
+
+pub fn checker_nodebuilder_emit_accessors(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut symbol: Id<ast::Symbol>, mut declarations: List<Id<ast::Node>>, mut type_: Id<checker::Type>, mut name: Id<ast::Node>, mut elements: List<Id<ast::Node>>) -> Res<bool> {
+let mut checker = builder.read(h).checker;
+let mut write = checker::checker_property_access_write_type(h, checker, symbol)?;
+let mut property = checker::checker_nodebuilder_find_property_declaration(h, declarations, ast::Kind::PropertyDeclaration)?;
+if (checker::is_error_type(h, type_, checker.read(h).types.read(h).error_type)? || checker::is_error_type(h, write, checker.read(h).types.read(h).error_type)?) {
+return Ok(false);
+unreachable!()
+};
+let mut class_parent = ((symbol.read(h).parent).is_some() && ((match symbol.read(h).parent { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Parent missing"))) }.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Class)?) != 0i64));
+if ((!checker::same_type(h, Some(type_), Some(write))?) || (class_parent && (property).is_none())) {
+checker::checker_nodebuilder_declared_accessors(h, builder, symbol, declarations, name, elements)?;
+return Ok(true);
+unreachable!()
+};
+if ((class_parent && (property).is_some()) && ast::has_syntactic_modifier(h, (property).unwrap(), ast::modifier_bit(h, ast::ModifierFlag::Accessor)?)?) {
+checker::checker_nodebuilder_auto_accessors(h, builder, (property).unwrap(), name, type_, write, elements)?;
+return Ok(true);
+unreachable!()
+};
+Ok(false)
+}
+
+pub fn checker_nodebuilder_emit_methods(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut symbol: Id<ast::Symbol>, mut type_: Id<checker::Type>, mut name: Id<ast::Node>, mut optional: Option<Id<ast::Node>>, mut elements: List<Id<ast::Node>>) -> Res<bool> {
+let mut checker = builder.read(h).checker;
+if ((match checker::checker_get_properties_of_object_type(h, checker, type_)? { Some(_value1) => _value1, None => new_list::<Id<ast::Symbol>>(h) }.length(h) != 0i64) || checker::checker_identifier_readonly_symbol(h, checker, symbol)?) {
+return Ok(false);
+unreachable!()
+};
+let mut defined = checker::checker_UnionTypeCache_filter_type(h, checker.read(h).unions.read(h).cache, type_, pack(alloc(h, checker::CheckerNodeBuilderDefinedProperty {  })))?;
+let mut signatures = match checker::checker_get_signatures_of_type(h, checker, defined, checker::SignatureKind::Call)? { Some(_value2) => _value2, None => new_list::<Id<checker::Signature>>(h) };
+for mut signature in signatures.walk(h) {
+let mut node = checker::checker_nodebuilder_signature_declaration(h, builder, signature, ast::Kind::MethodSignature, Some(alloc(h, checker::CheckerNodeBuilderSignatureOptions { modifiers: new_list::<Id<ast::Node>>(h), name: Some(name), question: optional })))?;
+checker::checker_nodebuilder_comment_range(h, builder, node, match signature.read(h).declaration { Some(_value3) => Some(_value3), None => symbol.read(h).value_declaration })?;
+elements.push(h, node);
+}
+Ok(((signatures.length(h) != 0i64) || (optional).is_none()))
+}
+
+pub fn checker_nodebuilder_property_signature(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut context: Id<checker::CheckerNodeBuilderContext>, mut symbol: Id<ast::Symbol>, mut type_: Id<checker::Type>, mut name: Id<ast::Node>, mut optional: Option<Id<ast::Node>>, mut placeholder: bool) -> Res<Id<ast::Node>> {
+let mut checker = builder.read(h).checker;
+let mut annotation: Option<Id<ast::Node>> = None;
+if placeholder {
+annotation = Some(checker::checker_nodebuilder_elision(h, builder)?);
+} else {
+let mut reverse = ((symbol.read(h).check_flags & ast::check_bit(h, ast::CheckFlag::ReverseMapped)?) != 0i64);
+if reverse {
+context.read(h).reverse_mapped_stack.push(h, symbol);
+};
+annotation = Some(checker::checker_nodebuilder_serialize_declaration_type(h, builder, None, Some(type_), Some(symbol), true)?);
+if reverse {
+context.read(h).reverse_mapped_stack.pop(h);
+}
+};
+let mut modifiers: Option<Id<ast::NodeList>> = None;
+if checker::checker_identifier_readonly_symbol(h, checker, symbol)? {
+modifiers = Some(checker::checker_nodebuilder_list(h, crate::list(h, vec![checker::checker_nodebuilder_new_node(h, builder, ast::Kind::ReadonlyKeyword, pack(alloc(h, ast::Token {  })))?]))?);
+put!(h, context, approximate_length, (context.read(h).approximate_length + 9i64));
+};
+let mut node = checker::checker_nodebuilder_new_node(h, builder, ast::Kind::PropertySignature, pack(alloc(h, ast::PropertySignature { modifiers, name, question: optional, type_: annotation, initializer: None })))?;
+checker::checker_nodebuilder_comment_range(h, builder, node, symbol.read(h).value_declaration)?;
+Ok(node)
+}
+
+pub fn checker_nodebuilder_add_property(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut symbol: Id<ast::Symbol>, mut elements: List<Id<ast::Node>>) -> Res<()> {
+let mut checker = builder.read(h).checker;
+let mut context = checker::checker_nodebuilder_context(h, builder)?;
+let mut placeholder = checker::checker_nodebuilder_property_placeholder(h, builder, symbol)?;
+let mut type_ = if placeholder {
+checker.read(h).types.read(h).any_type
+} else {
+checker::checker_class_non_missing_type(h, checker, symbol)?
+};
+let mut saved_enclosing = context.read(h).enclosing_declaration;
+put!(h, context, enclosing_declaration, None);
+if checker::checker_union_property_late_bound_name(h, symbol.read(h).name)? {
+checker::checker_nodebuilder_track_property_name(h, builder, context, symbol, saved_enclosing)?;
+};
+let mut declarations = match symbol.read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) };
+put!(h, context, enclosing_declaration, symbol.read(h).value_declaration);
+if (context.read(h).enclosing_declaration).is_none() {
+put!(h, context, enclosing_declaration, if (declarations.length(h) == 0i64) {
+saved_enclosing
+} else {
+Some(declarations.item(h, 0i64))
+});
+};
+let mut name = checker::checker_nodebuilder_property_name(h, builder, symbol, saved_enclosing)?;
+put!(h, context, enclosing_declaration, saved_enclosing);
+put!(h, context, approximate_length, (context.read(h).approximate_length + (ast::symbol_name(h, symbol)?.length(h) + 1i64)));
+if (((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Accessor)?) != 0i64) && checker::checker_nodebuilder_emit_accessors(h, builder, symbol, declarations, type_, name, elements)?) {
+return Ok(());
+unreachable!()
+};
+let mut optional: Option<Id<ast::Node>> = None;
+if ((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Optional)?) != 0i64) {
+optional = Some(checker::checker_nodebuilder_new_node(h, builder, ast::Kind::QuestionToken, pack(alloc(h, ast::Token {  })))?);
+};
+if (((symbol.read(h).flags & (ast::symbol_bit(h, ast::SymbolFlag::Function)? | ast::symbol_bit(h, ast::SymbolFlag::Method)?)) != 0i64) && checker::checker_nodebuilder_emit_methods(h, builder, symbol, type_, name, optional, elements)?) {
+return Ok(());
+unreachable!()
+};
+elements.push(h, checker::checker_nodebuilder_property_signature(h, builder, context, symbol, type_, name, optional, placeholder)?);
+Ok(())
+}
+
+pub fn checker_nodebuilder_index_signature(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut info: Id<checker::IndexInfo>, mut preset: Option<Id<ast::Node>>) -> Res<Id<ast::Node>> {
+let mut checker = builder.read(h).checker;
+let mut context = checker::checker_nodebuilder_context(h, builder)?;
+let mut name: Bytes = h.bytes(b"x");
+let mut declaration = info.read(h).declaration;
+if (declaration).is_some() {
+let mut parameters = ast::node_parameters(h, (declaration).unwrap())?;
+name = scanner::declaration_name_to_string(h, ast::node_name(h, parameters.item(h, 0i64))?)?;
+};
+let mut key = checker::checker_nodebuilder_type_node(h, builder, info.read(h).key_type)?;
+let mut parameter = checker::checker_nodebuilder_new_node(h, builder, ast::Kind::Parameter, pack(alloc(h, ast::Parameter { modifiers: None, rest: None, name: checker::checker_nodebuilder_identifier(h, builder, name, None)?, question: None, type_: key, initializer: None })))?;
+let mut annotation = preset;
+if (annotation).is_none() {
+annotation = if (info.read(h).value_type).is_none() {
+Some(checker::checker_nodebuilder_keyword(h, builder, ast::Kind::AnyKeyword)?)
+} else {
+checker::checker_nodebuilder_type_node(h, builder, info.read(h).value_type)?
+};
+};
+if ((info.read(h).value_type).is_none() && ((context.read(h).flags & 2097152i64) == 0i64)) {
+put!(h, context, encountered_error, true);
+};
+put!(h, context, approximate_length, (context.read(h).approximate_length + (name.length(h) + 4i64)));
+let mut modifiers: Option<Id<ast::NodeList>> = None;
+if info.read(h).readonly {
+put!(h, context, approximate_length, (context.read(h).approximate_length + 9i64));
+modifiers = Some(checker::checker_nodebuilder_list(h, crate::list(h, vec![checker::checker_nodebuilder_new_node(h, builder, ast::Kind::ReadonlyKeyword, pack(alloc(h, ast::Token {  })))?]))?);
+};
+Ok(checker::checker_nodebuilder_new_node(h, builder, ast::Kind::IndexSignature, pack(alloc(h, ast::FunctionType { modifiers, type_parameters: None, parameters: Some(checker::checker_nodebuilder_list(h, crate::list(h, vec![parameter]))?), return_type: annotation, full_signature: None })))?)
+}
+
+pub fn checker_nodebuilder_elided_property(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut text: Bytes) -> Res<Id<ast::Node>> {
+let mut name = checker::checker_nodebuilder_identifier(h, builder, text, None)?;
+Ok(checker::checker_nodebuilder_new_node(h, builder, ast::Kind::PropertySignature, pack(alloc(h, ast::PropertySignature { modifiers: None, name, question: None, type_: None, initializer: None })))?)
+}
+
+pub fn checker_nodebuilder_truncated_type_elements(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut context: Id<checker::CheckerNodeBuilderContext>) -> Res<Id<ast::NodeList>> {
+if ((context.read(h).flags & 1i64) != 0i64) {
+let mut node = checker::checker_nodebuilder_new_node(h, builder, ast::Kind::NotEmittedTypeElement, pack(alloc(h, ast::Token {  })))?;
+return Ok(checker::checker_nodebuilder_list(h, crate::list(h, vec![checker::checker_nodebuilder_add_synthetic_trailing_comment(h, builder, node, ast::Kind::MultiLineCommentTrivia, h.bytes(b"elided"), false)?]))?);
+unreachable!()
+};
+Ok(checker::checker_nodebuilder_list(h, crate::list(h, vec![checker::checker_nodebuilder_elided_property(h, builder, h.bytes(b"..."))?]))?)
+}
+
+pub fn checker_nodebuilder_include_base_property(h: &Heap, mut context: Id<checker::CheckerNodeBuilderContext>, mut property: Id<ast::Symbol>) -> Res<bool> {
+if ((property.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Prototype)?) != 0i64) {
+return Ok(false);
+unreachable!()
+};
+if ((checker::checker_identifier_declaration_modifiers(h, property, false)? & (ast::modifier_bit(h, ast::ModifierFlag::Private)? | ast::modifier_bit(h, ast::ModifierFlag::Protected)?)) != 0i64) {
+checker::checker_CheckerNodeBuilderTrackerImpl_checker_CheckerNodeBuilderSymbolTracker_report_private_in_base_of_class_expression(h, match context.read(h).tracker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing tracker"))) }, property.read(h).name)?;
+};
+if path::starts_with(h, property.read(h).name, h.bytes(b"\xFE#"))? {
+checker::checker_CheckerNodeBuilderTrackerImpl_checker_CheckerNodeBuilderSymbolTracker_report_private_in_base_of_class_expression(h, match context.read(h).tracker { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing tracker"))) }, ast::symbol_name(h, property)?)?;
+};
+Ok(true)
+}
+
+pub fn checker_nodebuilder_elide_properties(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut context: Id<checker::CheckerNodeBuilderContext>, mut elements: List<Id<ast::Node>>, mut remaining: i64) -> Res<()> {
+let mut text = h.bytes(b"... ").concat(h, crate::display(h, remaining).to_utf8(h));
+Ok(if ((context.read(h).flags & 1i64) != 0i64) {
+let mut last = (elements.length(h) - 1i64);
+elements.replace(h, last, checker::checker_nodebuilder_add_synthetic_trailing_comment(h, builder, elements.item(h, last), ast::Kind::MultiLineCommentTrivia, text.concat(h, h.bytes(b" more elided ...")), false)?);
+} else {
+elements.push(h, checker::checker_nodebuilder_elided_property(h, builder, text.concat(h, h.bytes(b" more ...")))?);
+})
+}
+
+pub fn checker_nodebuilder_signature_and_index_elements(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut context: Id<checker::CheckerNodeBuilderContext>, mut type_: Id<checker::Type>, mut resolved: Id<checker::StructuredType>) -> Res<List<Id<ast::Node>>> {
+let mut elements: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+for mut signature in match checker::checker_StructuredType_call_signatures(h, resolved)? { Some(_value1) => _value1, None => new_list::<Id<checker::Signature>>(h) }.walk(h) {
+elements.push(h, checker::checker_nodebuilder_signature_declaration(h, builder, signature, ast::Kind::CallSignature, None)?);
+}
+for mut signature in match checker::checker_StructuredType_construct_signatures(h, resolved)? { Some(_value2) => _value2, None => new_list::<Id<checker::Signature>>(h) }.walk(h) {
+if ((signature.read(h).flags & checker::signature_bit(h, checker::SignatureFlag::Abstract)?) == 0i64) {
+elements.push(h, checker::checker_nodebuilder_signature_declaration(h, builder, signature, ast::Kind::ConstructSignature, None)?);
+}
+}
+for mut info in match resolved.read(h).index_infos { Some(_value3) => _value3, None => new_list::<Id<checker::IndexInfo>>(h) }.walk(h) {
+let mut annotation: Option<Id<ast::Node>> = None;
+if (((type_.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::ReverseMapped)?) != 0i64) && ((context.read(h).flags & 131072i64) != 0i64)) {
+annotation = Some(checker::checker_nodebuilder_elision(h, builder)?);
+};
+elements = elements.concat(h, checker::checker_nodebuilder_computed_index_elements(h, builder, info, annotation)?);
+}
+Ok(elements)
+}
+
+pub fn checker_nodebuilder_resolved_type_nodes(h: &Heap, mut builder: Id<checker::CheckerNodeBuilder>, mut type_: Id<checker::Type>, mut resolved: Id<checker::StructuredType>) -> Res<Option<Id<ast::NodeList>>> {
+let mut context = checker::checker_nodebuilder_context(h, builder)?;
+if checker::checker_nodebuilder_check_truncation(h, builder)? {
+return Ok(Some(checker::checker_nodebuilder_truncated_type_elements(h, builder, context)?));
+unreachable!()
+};
+let mut elements = checker::checker_nodebuilder_signature_and_index_elements(h, builder, context, type_, resolved)?;
+let mut properties = match resolved.read(h).properties { Some(_value1) => _value1, None => new_list::<Id<ast::Symbol>>(h) };
+if (properties.length(h) == 0i64) {
+return Ok(Some(checker::checker_nodebuilder_list(h, elements)?));
+unreachable!()
+};
+let mut index = 0i64;
+for mut property in properties.walk(h) {
+if ((context.read(h).max_expansion_depth != (-1i64)) && ((property.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Prototype)?) != 0i64)) {
+continue;
+unreachable!()
+};
+index = (index + 1i64);
+if (((context.read(h).flags & 2048i64) != 0i64) && (!checker::checker_nodebuilder_include_base_property(h, context, property)?)) {
+continue;
+unreachable!()
+};
+if (checker::checker_nodebuilder_check_truncation(h, builder)? && ((index + 2i64) < (properties.length(h) - 1i64))) {
+checker::checker_nodebuilder_elide_properties(h, builder, context, elements, (properties.length(h) - index))?;
+checker::checker_nodebuilder_add_property(h, builder, properties.item(h, (properties.length(h) - 1i64)), elements)?;
+break;
+unreachable!()
+};
+checker::checker_nodebuilder_add_property(h, builder, property, elements)?;
+}
+Ok(if (elements.length(h) == 0i64) {
+None
+} else {
+Some(checker::checker_nodebuilder_list(h, elements)?)
+})
+}
+
+// emitsupport.go136-198: destination-scope visibility used by computed names.
+pub fn checker_nodebuilder_entity_name_meaning(h: &Heap, mut entity: Id<ast::Node>) -> Res<i64> {
+let mut parent = match entity.read(h).parent { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Entity name has no parent"))) };
+let mut parent_data = parent.read(h).data;
+let mut predicate_name = match parent_data {
+_case2 if is::<Id<ast::TypePredicate>>(_case2) => ast::same_node(h, Some(unpack::<Id<ast::TypePredicate>>(parent_data).read(h).name), Some(entity))?,
+_case2 => false,
+};
+let mut value = match parent.read(h).kind {
+_case3 if (_case3 == ast::Kind::TypeQuery) || (_case3 == ast::Kind::ComputedPropertyName) || (_case3 == ast::Kind::BinaryExpression) => true,
+_case3 if (_case3 == ast::Kind::ExpressionWithTypeArguments) => (!ast::is_part_of_type_node(h, parent)?),
+_case3 if (_case3 == ast::Kind::TypePredicate) => predicate_name,
+_case3 => false,
+};
+if value {
+return Ok((ast::symbol_bit(h, ast::SymbolFlag::Value)? | ast::symbol_bit(h, ast::SymbolFlag::ExportValue)?));
+unreachable!()
+};
+let mut left = match parent_data {
+_case4 if is::<Id<ast::QualifiedName>>(_case4) => ast::same_node(h, Some(unpack::<Id<ast::QualifiedName>>(parent_data).read(h).left), Some(entity))?,
+_case4 if is::<Id<ast::AccessExpression>>(_case4) => ast::same_node(h, Some(unpack::<Id<ast::AccessExpression>>(parent_data).read(h).expression), Some(entity))?,
+_case4 => false,
+};
+let mut namespace = match entity.read(h).kind {
+_case5 if (_case5 == ast::Kind::QualifiedName) || (_case5 == ast::Kind::PropertyAccessExpression) => true,
+_case5 => match parent.read(h).kind {
+_case6 if (_case6 == ast::Kind::ImportEqualsDeclaration) => true,
+_case6 if (_case6 == ast::Kind::QualifiedName) || (_case6 == ast::Kind::PropertyAccessExpression) || (_case6 == ast::Kind::ElementAccessExpression) => left,
+_case6 => false,
+},
+};
+if namespace {
+return Ok(ast::symbol_bit(h, ast::SymbolFlag::Namespace)?);
+unreachable!()
+};
+Ok(ast::symbol_bit(h, ast::SymbolFlag::Type)?)
+}
+
+pub fn checker_nodebuilder_entity_error(h: &Heap, mut accessibility: checker::CheckerSymbolAccessibility, mut first: Id<ast::Node>) -> Res<Id<checker::CheckerSymbolAccessibilityResult>> {
+let mut result = checker::checker_accessibility_result(h, accessibility)?;
+put!(h, result, error_symbol_name, ast::ast_Node_text(h, first)?);
+put!(h, result, error_node, Some(first));
+Ok(result)
+}
+
+pub fn checker_nodebuilder_entity_name_visible(h: &Heap, mut checker: Id<checker::Checker>, mut entity: Id<ast::Node>, mut enclosing: Option<Id<ast::Node>>, mut compute: bool) -> Res<Id<checker::CheckerSymbolAccessibilityResult>> {
+if ast::ast_Node_is_synthesized(h, entity)? {
+return Ok(checker::checker_accessibility_result(h, checker::CheckerSymbolAccessibility::NotAccessible)?);
+unreachable!()
+};
+let mut meaning = checker::checker_nodebuilder_entity_name_meaning(h, entity)?;
+let mut first = checker::checker_nodebuilder_first_identifier(h, entity, false)?;
+let mut symbol = checker::checker_Checker_resolve_name(h, checker, enclosing, ast::ast_Node_text(h, first)?, meaning, None, false, false)?;
+if (symbol).is_some() {
+if ((((symbol).unwrap().read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::TypeParameter)?) != 0i64) && ((meaning & ast::symbol_bit(h, ast::SymbolFlag::Type)?) != 0i64)) {
+return Ok(checker::checker_accessibility_result(h, checker::CheckerSymbolAccessibility::Accessible)?);
+unreachable!()
+};
+return Ok(match checker::checker_has_visible_declarations(h, checker, (symbol).unwrap(), compute)? { Some(_value1) => _value1, None => checker::checker_nodebuilder_entity_error(h, checker::CheckerSymbolAccessibility::NotAccessible, first)? });
+unreachable!()
+};
+if same_bytes(h, ast::ast_Node_text(h, first)?, h.bytes(b"this")) {
+let mut container = checker::checker_this_container(h, first, false, false)?;
+let mut local = checker::checker_symbol_of_declaration(h, checker, container)?;
+if (checker::checker_is_symbol_accessible(h, checker, Some(local), enclosing, meaning, false)?.read(h).accessibility == checker::CheckerSymbolAccessibility::Accessible) {
+return Ok(checker::checker_accessibility_result(h, checker::CheckerSymbolAccessibility::Accessible)?);
+unreachable!()
+}
+};
+Ok(checker::checker_nodebuilder_entity_error(h, checker::CheckerSymbolAccessibility::NotResolved, first)?)
+}

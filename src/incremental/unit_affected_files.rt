@@ -1,0 +1,331 @@
+// Ported from ns_incremental/affected_files.baml
+use crate::*;
+
+// Native affectedfileshandler.go. Declaration work uses the ordinary emitter;
+// source versions are used as signatures only in the Native-designated cases.
+#[derive(Clone, Copy)]
+pub struct SignatureUpdate {
+pub signature: Bytes,
+pub kind: i64,
+}
+#[derive(Clone, Copy)]
+pub struct AffectedFilesHandler {
+pub program: Id<incremental::Program>,
+pub all_files_affected: bool,
+pub updated_signatures: Map<Text, Id<incremental::SignatureUpdate>>,
+pub diagnostics_to_remove: Map<Text, bool>,
+pub libraries_cleaned: bool,
+pub seen_file_and_references: Map<Text, bool>,
+pub changes: List<Id<incremental::PendingEmitChange>>,
+}
+
+pub fn incremental_AffectedFilesHandler_update_signature(h: &Heap, mut self_: Id<incremental::AffectedFilesHandler>, mut file: Id<ast::SourceFile>, mut use_version: bool) -> Res<bool> {
+let mut key = file.read(h).path_key.to_hex(h);
+if self_.read(h).updated_signatures.has(h, key) {
+return Ok(false);
+unreachable!()
+};
+let mut update = alloc(h, incremental::SignatureUpdate { signature: h.bytes(b""), kind: 0i64 });
+self_.read(h).updated_signatures.insert(h, key, update);
+let mut info = match self_.read(h).program.read(h).snapshot.read(h).file_infos.lookup(h, key) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Affected source has no file info"))) };
+let mut signature = h.bytes(b"");
+if (((!file.read(h).is_declaration_file) && (file.read(h).script_kind != 6i64)) && (!use_version)) {
+let mut timing = runtime_profiling::begin_nested_emit(h, self_.read(h).program.read(h).nested_emit)?;
+let mut result = {
+{
+let _scope2 = (|| -> Res<Jump<bool, Id<incremental::ProgramEmitResult>>> {
+Ok(Jump::Next(compiler::compiler_incremental_base_emit(h, self_.read(h).program, Some(crate::list(h, vec![file])), 3i64, false, None, None)?))
+})();
+{
+runtime_profiling::runtime_profiling_NestedEmitBlock_end(h, timing)?;
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+};
+if (result.read(h).unsupported).is_some() {
+return Err(Fault::new(Reason::UserPanic, match result.read(h).unsupported { Some(_value3) => _value3, None => h.text("Declaration signature emit failed") }));
+unreachable!()
+};
+for mut output in result.read(h).outputs.walk(h) {
+if (!path::is_declaration_file_name(h, output.read(h).file_name)?) {
+return Err(Fault::new(Reason::UserPanic, h.text("Declaration signature expected a declaration file")));
+unreachable!()
+};
+signature = incremental::signature_with_diagnostics(h, self_.read(h).program, file, output)?;
+}
+};
+if (signature.length(h) == 0i64) {
+signature = info.read(h).version;
+put!(h, update, kind, 2i64);
+};
+put!(h, update, signature, signature);
+Ok(!same_bytes(h, signature, info.read(h).signature))
+}
+
+
+pub fn incremental_AffectedFilesHandler_signature_changed(h: &Heap, mut self_: Id<incremental::AffectedFilesHandler>, mut path: Bytes) -> Res<bool> {
+let mut key = path.to_hex(h);
+let mut info = match self_.read(h).program.read(h).snapshot.read(h).file_infos.lookup(h, key) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Signature source has no file info"))) };
+Ok(!same_bytes(h, match self_.read(h).updated_signatures.lookup(h, key) { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Signature has not been updated"))) }.read(h).signature, info.read(h).signature))
+}
+
+
+pub fn incremental_AffectedFilesHandler_clean_libraries(h: &Heap, mut self_: Id<incremental::AffectedFilesHandler>) -> Res<()> {
+if self_.read(h).libraries_cleaned {
+return Ok(());
+unreachable!()
+};
+put!(h, self_, libraries_cleaned, true);
+for mut file in incremental::incremental_Program_source_files(h, self_.read(h).program)?.walk(h) {
+if (incremental::incremental_Program_default_library(h, self_.read(h).program, file.read(h).path_key)? && (!compiler::compiler_ProgramFileState_skip_type_checking(h, incremental::incremental_Program_current(h, self_.read(h).program)?, file, true)?)) {
+self_.read(h).diagnostics_to_remove.insert(h, file.read(h).path_key.to_hex(h), true);
+}
+}
+Ok(())
+}
+
+
+pub fn incremental_AffectedFilesHandler_files_affected_by(h: &Heap, mut self_: Id<incremental::AffectedFilesHandler>, mut path: Bytes) -> Res<List<Id<ast::SourceFile>>> {
+let mut file = incremental::incremental_Program_source_file(h, self_.read(h).program, path)?;
+if (file).is_none() {
+return Ok(new_list::<Id<ast::SourceFile>>(h));
+unreachable!()
+};
+if (!incremental::incremental_AffectedFilesHandler_update_signature(h, self_, (file).unwrap(), false)?) {
+return Ok(crate::list(h, vec![(file).unwrap()]));
+unreachable!()
+};
+if match self_.read(h).program.read(h).snapshot.read(h).file_infos.lookup(h, path.to_hex(h)) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Affected file missing"))) }.read(h).affects_global_scope {
+put!(h, self_, all_files_affected, true);
+return Ok(incremental::incremental_Program_all_files_except_library(h, self_.read(h).program, Some((file).unwrap()))?);
+unreachable!()
+};
+if (self_.read(h).program.read(h).snapshot.read(h).options.read(h).isolated_modules == 2i64) {
+return Ok(crate::list(h, vec![(file).unwrap()]));
+unreachable!()
+};
+let mut seen: Map<Text, Option<Id<ast::SourceFile>>> = new_map::<Text, Option<Id<ast::SourceFile>>>(h);
+seen.insert(h, path.to_hex(h), Some((file).unwrap()));
+let mut pending = match incremental::incremental_SnapshotReferenceMap_get_referenced_by(h, self_.read(h).program.read(h).snapshot.read(h).referenced_map, path)? { Some(_value2) => _value2, None => new_map::<Text, bool>(h) }.keys(h);
+while (pending.length(h) != 0i64) {
+{
+let mut key = match pending.pop(h) { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing affected reference"))) };
+if seen.has(h, key) {
+continue;
+unreachable!()
+};
+let mut source = incremental::incremental_Program_source_file(h, self_.read(h).program, incremental::snapshot_path_bytes(h, key)?)?;
+seen.insert(h, key, source);
+if ((source).is_some() && incremental::incremental_AffectedFilesHandler_update_signature(h, self_, (source).unwrap(), false)?) {
+pending = pending.concat(h, match incremental::incremental_SnapshotReferenceMap_get_referenced_by(h, self_.read(h).program.read(h).snapshot.read(h).referenced_map, (source).unwrap().read(h).path_key)? { Some(_value4) => _value4, None => new_map::<Text, bool>(h) }.keys(h));
+}
+};
+
+}
+let mut result: List<Id<ast::SourceFile>> = new_list::<Id<ast::SourceFile>>(h);
+for mut key in seen.keys(h).walk(h) {
+let mut source = seen.lookup(h, key).unwrap();
+if (source).is_some() {
+result.push(h, (source).unwrap());
+}
+}
+Ok(result)
+}
+
+
+pub fn incremental_AffectedFilesHandler_may_change(h: &Heap, mut self_: Id<incremental::AffectedFilesHandler>, mut change: Id<incremental::PendingEmitChange>, mut path: Bytes, mut invalidate_js: bool) -> Res<()> {
+let mut key = path.to_hex(h);
+if self_.read(h).program.read(h).snapshot.read(h).changed_files.has(h, key) {
+return Ok(());
+unreachable!()
+};
+let mut file = incremental::incremental_Program_source_file(h, self_.read(h).program, path)?;
+if (file).is_none() {
+return Ok(());
+unreachable!()
+};
+self_.read(h).diagnostics_to_remove.insert(h, key, true);
+incremental::incremental_AffectedFilesHandler_update_signature(h, self_, (file).unwrap(), true)?;
+Ok(if invalidate_js {
+change.read(h).kinds.insert(h, key, incremental::file_emit_kind(h, self_.read(h).program.read(h).snapshot.read(h).options)?);
+} else { if options::emit_declarations(h, self_.read(h).program.read(h).snapshot.read(h).options)? {
+change.read(h).kinds.insert(h, key, if (self_.read(h).program.read(h).snapshot.read(h).options.read(h).declaration_map == 2i64) {
+56i64
+} else {
+24i64
+});
+} })
+}
+
+
+pub fn incremental_AffectedFilesHandler_global_change(h: &Heap, mut self_: Id<incremental::AffectedFilesHandler>, mut change: Id<incremental::PendingEmitChange>, mut path: Bytes, mut invalidate_js: bool) -> Res<bool> {
+let mut info = self_.read(h).program.read(h).snapshot.read(h).file_infos.lookup(h, path.to_hex(h));
+if ((info).is_none() || (!(info).unwrap().read(h).affects_global_scope)) {
+return Ok(false);
+unreachable!()
+};
+for mut file in incremental::incremental_Program_all_files_except_library(h, self_.read(h).program, None)?.walk(h) {
+incremental::incremental_AffectedFilesHandler_may_change(h, self_, change, file.read(h).path_key, invalidate_js)?;
+}
+incremental::incremental_AffectedFilesHandler_clean_libraries(h, self_)?;
+Ok(true)
+}
+
+
+pub fn incremental_AffectedFilesHandler_file_and_references(h: &Heap, mut self_: Id<incremental::AffectedFilesHandler>, mut change: Id<incremental::PendingEmitChange>, mut path: Bytes, mut invalidate_js: bool) -> Res<bool> {
+let mut pending = crate::list(h, vec![path.to_hex(h)]);
+while (pending.length(h) != 0i64) {
+{
+let mut key = match pending.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing dependency path"))) };
+let mut previous = self_.read(h).seen_file_and_references.lookup(h, key);
+if ((previous).is_some() && ((previous).unwrap() || (!invalidate_js))) {
+continue;
+unreachable!()
+};
+self_.read(h).seen_file_and_references.insert(h, key, invalidate_js);
+let mut file_path = incremental::snapshot_path_bytes(h, key)?;
+if incremental::incremental_AffectedFilesHandler_global_change(h, self_, change, file_path, invalidate_js)? {
+return Ok(true);
+unreachable!()
+};
+incremental::incremental_AffectedFilesHandler_may_change(h, self_, change, file_path, invalidate_js)?;
+pending = pending.concat(h, match incremental::incremental_SnapshotReferenceMap_get_referenced_by(h, self_.read(h).program.read(h).snapshot.read(h).referenced_map, file_path)? { Some(_value2) => _value2, None => new_map::<Text, bool>(h) }.keys(h));
+};
+
+}
+Ok(false)
+}
+
+
+pub fn incremental_AffectedFilesHandler_handle_isolated_references(h: &Heap, mut self_: Id<incremental::AffectedFilesHandler>, mut change: Id<incremental::PendingEmitChange>, mut file: Id<ast::SourceFile>, mut key: Text) -> Res<()> {
+let mut seen: Map<Text, bool> = new_map::<Text, bool>(h);
+seen.insert(h, key, true);
+let mut pending = match incremental::incremental_SnapshotReferenceMap_get_referenced_by(h, self_.read(h).program.read(h).snapshot.read(h).referenced_map, file.read(h).path_key)? { Some(_value1) => _value1, None => new_map::<Text, bool>(h) }.keys(h);
+while (pending.length(h) != 0i64) {
+{
+let mut path = match pending.pop(h) { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing isolated reference"))) };
+if seen.has(h, path) {
+continue;
+unreachable!()
+};
+seen.insert(h, path, true);
+let mut file_path = incremental::snapshot_path_bytes(h, path)?;
+if incremental::incremental_AffectedFilesHandler_global_change(h, self_, change, file_path, false)? {
+break;
+unreachable!()
+};
+incremental::incremental_AffectedFilesHandler_may_change(h, self_, change, file_path, false)?;
+if incremental::incremental_AffectedFilesHandler_signature_changed(h, self_, file_path)? {
+pending = pending.concat(h, match incremental::incremental_SnapshotReferenceMap_get_referenced_by(h, self_.read(h).program.read(h).snapshot.read(h).referenced_map, file_path)? { Some(_value3) => _value3, None => new_map::<Text, bool>(h) }.keys(h));
+}
+};
+
+}
+Ok(())
+}
+
+
+pub fn incremental_AffectedFilesHandler_handle_affected(h: &Heap, mut self_: Id<incremental::AffectedFilesHandler>, mut change: Id<incremental::PendingEmitChange>, mut file: Id<ast::SourceFile>) -> Res<()> {
+let mut key = file.read(h).path_key.to_hex(h);
+self_.read(h).diagnostics_to_remove.insert(h, key, true);
+if self_.read(h).all_files_affected {
+incremental::incremental_AffectedFilesHandler_clean_libraries(h, self_)?;
+incremental::incremental_AffectedFilesHandler_update_signature(h, self_, file, false)?;
+return Ok(());
+unreachable!()
+};
+if (self_.read(h).program.read(h).snapshot.read(h).options.read(h).assume_changes_only_affect_direct_dependencies == 2i64) {
+return Ok(());
+unreachable!()
+};
+if ((!self_.read(h).program.read(h).snapshot.read(h).changed_files.has(h, key)) || (!incremental::incremental_AffectedFilesHandler_signature_changed(h, self_, file.read(h).path_key)?)) {
+return Ok(());
+unreachable!()
+};
+if (self_.read(h).program.read(h).snapshot.read(h).options.read(h).isolated_modules == 2i64) {
+incremental::incremental_AffectedFilesHandler_handle_isolated_references(h, self_, change, file, key)?;
+};
+let mut invalidate_js = compiler::compiler_incremental_exports_const_enum(h, self_.read(h).program, file)?;
+for mut direct in match incremental::incremental_SnapshotReferenceMap_get_referenced_by(h, self_.read(h).program.read(h).snapshot.read(h).referenced_map, file.read(h).path_key)? { Some(_value1) => _value1, None => new_map::<Text, bool>(h) }.keys(h).walk(h) {
+let mut direct_path = incremental::snapshot_path_bytes(h, direct)?;
+if incremental::incremental_AffectedFilesHandler_global_change(h, self_, change, direct_path, invalidate_js)? {
+return Ok(());
+unreachable!()
+};
+for mut indirect in match incremental::incremental_SnapshotReferenceMap_get_referenced_by(h, self_.read(h).program.read(h).snapshot.read(h).referenced_map, direct_path)? { Some(_value2) => _value2, None => new_map::<Text, bool>(h) }.keys(h).walk(h) {
+if incremental::incremental_AffectedFilesHandler_file_and_references(h, self_, change, incremental::snapshot_path_bytes(h, indirect)?, invalidate_js)? {
+return Ok(());
+unreachable!()
+}
+}
+}
+Ok(())
+}
+
+
+pub fn incremental_AffectedFilesHandler_commit(h: &Heap, mut self_: Id<incremental::AffectedFilesHandler>) -> Res<()> {
+let mut program = self_.read(h).program;
+for mut key in self_.read(h).updated_signatures.keys(h).walk(h) {
+let mut info = program.read(h).snapshot.read(h).file_infos.lookup(h, key);
+if (info).is_some() {
+let mut update = self_.read(h).updated_signatures.lookup(h, key).unwrap();
+put!(h, (info).unwrap(), signature, update.read(h).signature);
+let mut testing = program.read(h).testing_data;
+if (testing).is_some() {
+(testing).unwrap().read(h).updated_signature_kinds.insert(h, key, update.read(h).kind);
+}
+}
+}
+for mut key in self_.read(h).diagnostics_to_remove.keys(h).walk(h) {
+program.read(h).snapshot.read(h).semantic_diagnostics.delete(h, key);
+}
+for mut change in self_.read(h).changes.walk(h) {
+for mut key in change.read(h).kinds.keys(h).walk(h) {
+incremental::incremental_Snapshot_add_pending_emit(h, program.read(h).snapshot, incremental::snapshot_path_bytes(h, key)?, change.read(h).kinds.lookup(h, key).unwrap())?;
+}
+}
+put!(h, program.read(h).snapshot, changed_files, new_map::<Text, bool>(h));
+put!(h, program.read(h).snapshot, build_info_emit_pending, true);
+Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct PendingEmitChange {
+pub kinds: Map<Text, i64>,
+}
+pub fn collect_all_affected_files(h: &Heap, mut program: Id<incremental::Program>) -> Res<()> {
+if (incremental::incremental_Program_cancelled(h, program)? || (program.read(h).snapshot.read(h).changed_files.length(h) == 0i64)) {
+return Ok(());
+unreachable!()
+};
+let mut handler = alloc(h, incremental::AffectedFilesHandler { program, all_files_affected: false, updated_signatures: new_map::<Text, Id<incremental::SignatureUpdate>>(h), diagnostics_to_remove: new_map::<Text, bool>(h), libraries_cleaned: false, seen_file_and_references: new_map::<Text, bool>(h), changes: new_list::<Id<incremental::PendingEmitChange>>(h) });
+let mut affected: Map<Text, Id<ast::SourceFile>> = new_map::<Text, Id<ast::SourceFile>>(h);
+for mut key in program.read(h).snapshot.read(h).changed_files.keys(h).walk(h) {
+for mut file in incremental::incremental_AffectedFilesHandler_files_affected_by(h, handler, incremental::snapshot_path_bytes(h, key)?)?.walk(h) {
+affected.insert(h, file.read(h).path_key.to_hex(h), file);
+}
+}
+if incremental::incremental_Program_cancelled(h, program)? {
+return Ok(());
+unreachable!()
+};
+for mut key in affected.keys(h).walk(h) {
+let mut file = affected.lookup(h, key).unwrap();
+let mut change = alloc(h, incremental::PendingEmitChange { kinds: new_map::<Text, i64>(h) });
+change.read(h).kinds.insert(h, key, incremental::file_emit_kind(h, program.read(h).snapshot.read(h).options)?);
+handler.read(h).changes.push(h, change);
+incremental::incremental_AffectedFilesHandler_handle_affected(h, handler, change, file)?;
+}
+if incremental::incremental_Program_cancelled(h, program)? {
+return Ok(());
+unreachable!()
+};
+incremental::incremental_AffectedFilesHandler_commit(h, handler)?;
+Ok(())
+}

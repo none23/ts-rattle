@@ -1,0 +1,134 @@
+// Ported from ns_runtime_profiling/measurements.baml
+use crate::*;
+
+// execute/incremental/program.go: outermost nested declaration emit is charged
+// once, including recursive signature work, and Take consumes the accumulator.
+#[derive(Clone, Copy)]
+pub struct NestedEmitTiming {
+pub system: Variant,
+pub depth: i64,
+pub started: i128,
+pub elapsed: i128,
+}
+#[derive(Clone, Copy)]
+pub struct NestedEmitBlock {
+pub timing: Option<Id<runtime_profiling::NestedEmitTiming>>,
+}
+
+pub fn runtime_profiling_NestedEmitBlock_end(h: &Heap, mut self_: Id<runtime_profiling::NestedEmitBlock>) -> Res<()> {
+let mut timing = self_.read(h).timing;
+if (timing).is_none() {
+return Ok(());
+unreachable!()
+};
+put!(h, (timing).unwrap(), depth, ((timing).unwrap().read(h).depth - 1i64));
+Ok(if ((timing).unwrap().read(h).depth == 0i64) {
+put!(h, (timing).unwrap(), elapsed, ((timing).unwrap().read(h).elapsed).wrapping_add((build::build_BuildSystem_since_start(h, (timing).unwrap().read(h).system)?).wrapping_sub((timing).unwrap().read(h).started)));
+})
+}
+
+pub fn nested_emit_timing(h: &Heap, mut system: Variant) -> Res<Id<runtime_profiling::NestedEmitTiming>> {
+
+Ok(alloc(h, runtime_profiling::NestedEmitTiming { system, depth: 0i64, started: 0i128, elapsed: 0i128 }))
+}
+
+pub fn enable_nested_emit(h: &Heap, mut program: Id<incremental::Program>, mut system: Variant) -> Res<()> {
+
+Ok(if (program.read(h).nested_emit).is_none() {
+put!(h, program, nested_emit, Some(runtime_profiling::nested_emit_timing(h, system)?));
+})
+}
+
+pub fn begin_nested_emit(h: &Heap, mut timing: Option<Id<runtime_profiling::NestedEmitTiming>>) -> Res<Id<runtime_profiling::NestedEmitBlock>> {
+if (timing).is_some() {
+if ((timing).unwrap().read(h).depth == 0i64) {
+put!(h, (timing).unwrap(), started, build::build_BuildSystem_since_start(h, (timing).unwrap().read(h).system)?);
+};
+put!(h, (timing).unwrap(), depth, ((timing).unwrap().read(h).depth + 1i64));
+};
+Ok(alloc(h, runtime_profiling::NestedEmitBlock { timing }))
+}
+
+pub fn take_nested_emit_time(h: &Heap, mut timing: Option<Id<runtime_profiling::NestedEmitTiming>>) -> Res<i128> {
+if (timing).is_none() {
+return Ok(0i128);
+unreachable!()
+};
+let mut elapsed = (timing).unwrap().read(h).elapsed;
+put!(h, (timing).unwrap(), elapsed, 0i128);
+Ok(elapsed)
+}
+
+#[derive(Clone, Copy)]
+pub struct CompilationMeasure {
+pub system: Variant,
+pub times: Id<build::BuildCompileTimes>,
+pub tracing: Option<Id<runtime_profiling::Tracing>>,
+}
+#[derive(Clone, Copy)]
+pub struct CompilationPhase {
+pub measure: Id<runtime_profiling::CompilationMeasure>,
+pub phase: i64,
+pub started: i128,
+pub trace: Id<runtime_profiling::TraceBlock>,
+}
+
+pub fn runtime_profiling_CompilationPhase_end(h: &Heap, mut self_: Id<runtime_profiling::CompilationPhase>) -> Res<()> {
+let mut elapsed = (build::build_BuildSystem_since_start(h, self_.read(h).measure.read(h).system)?).wrapping_sub(self_.read(h).started);
+let mut times = self_.read(h).measure.read(h).times;
+if (self_.read(h).phase == 0i64) {
+put!(h, times, parse, elapsed);
+} else { if (self_.read(h).phase == 1i64) {
+put!(h, times, bind, elapsed);
+} else { if (self_.read(h).phase == 2i64) {
+put!(h, times, check, elapsed);
+} else { if (self_.read(h).phase == 3i64) {
+put!(h, times, emit, (times.read(h).emit).wrapping_add(elapsed));
+} else {
+return Err(Fault::new(Reason::UserPanic, h.text("Unknown measured compiler phase")));
+unreachable!()
+} } } };
+runtime_profiling::runtime_profiling_TraceBlock_end(h, self_.read(h).trace)?;
+Ok(())
+}
+
+pub fn compilation_measure(h: &Heap, mut system: Variant, mut tracing: Option<Id<runtime_profiling::Tracing>>) -> Res<Id<runtime_profiling::CompilationMeasure>> {
+
+Ok(alloc(h, runtime_profiling::CompilationMeasure { system, times: build::new_compile_times(h)?, tracing }))
+}
+
+pub fn compilation_phase(h: &Heap, mut measure: Id<runtime_profiling::CompilationMeasure>, mut phase: i64, mut args: Option<Id<options::OptionObject>>) -> Res<Id<runtime_profiling::CompilationPhase>> {
+let mut category: Bytes = h.bytes(b"program");
+let mut name: Bytes = h.bytes(b"createProgram");
+if (phase == 1i64) {
+category = h.bytes(b"bind");
+name = h.bytes(b"bindSourceFiles");
+} else { if (phase == 2i64) {
+category = h.bytes(b"check");
+name = h.bytes(b"checkSourceFiles");
+} else { if (phase == 3i64) {
+category = h.bytes(b"emit");
+name = h.bytes(b"emit");
+} } };
+Ok(alloc(h, runtime_profiling::CompilationPhase { measure, phase, started: build::build_BuildSystem_since_start(h, measure.read(h).system)?, trace: runtime_profiling::trace_push(h, if (phase == 3i64) {
+None
+} else {
+measure.read(h).tracing
+}, category, name, args, true)? }))
+}
+
+pub fn compilation_nested_charge(h: &Heap, mut measure: Id<runtime_profiling::CompilationMeasure>, mut nested: i128) -> Res<()> {
+put!(h, measure.read(h).times, check, if (nested > measure.read(h).times.read(h).check) {
+0i128
+} else {
+(measure.read(h).times.read(h).check).wrapping_sub(nested)
+});
+put!(h, measure.read(h).times, emit, (measure.read(h).times.read(h).emit).wrapping_add(nested));
+Ok(())
+}
+
+pub fn compilation_statistics(h: &Heap, mut measure: Id<runtime_profiling::CompilationMeasure>, mut program: Id<incremental::Program>) -> Res<Bytes> {
+// Total excludes the two GC collections and statistics printing, as Native.
+put!(h, measure.read(h).times, total, build::build_BuildSystem_since_start(h, measure.read(h).system)?);
+Ok(build::render_statistics(h, build::statistics_from_program(h, program, measure.read(h).times, build::build_BuildSystem_memory_statistics(h, measure.read(h).system)?)?)?)
+}

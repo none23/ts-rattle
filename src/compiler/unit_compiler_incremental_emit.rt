@@ -1,0 +1,142 @@
+// Ported from ns_compiler/compiler_incremental_emit.baml
+use crate::*;
+
+// Real Program emission, shared with the ordinary CLI. No source-text emitter
+// or substitute declaration serializer is introduced by the incremental owner.
+pub fn compiler_incremental_base_emit(h: &Heap, mut program: Id<incremental::Program>, mut targets: Option<List<Id<ast::SourceFile>>>, mut emit_only: i64, mut force_emit: bool, mut writer: Option<Variant>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Id<incremental::ProgramEmitResult>> {
+let mut state = incremental::incremental_Program_current(h, program)?;
+let mut context = alloc(h, compiler::SourceEmitContext { current_directory: compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_base_directory(h, state)?, cases: state.read(h).includes.read(h).cases, common_directory: compiler::compiler_ProgramFileState_compute_common_source_directory(h, state)?, content_mapper_extensions: options::options_ParsedCommandLine_outputpaths_Host_content_mapper_extensions(h, state.read(h).includes.read(h).config)?, external_library_paths: new_list::<Bytes>(h), project_references: new_map::<Text, Id<options::SourceOutputAndProjectReference>>(h), blocked_paths: new_list::<Bytes>(h), targets, emit_only, force_emit, characters: program.read(h).characters, enum_values: None, generated_name_allocator: None, generated_name_globals: None, program: Some(compiler::checker_program(h, state)?), references: None, import_elision: None, constant_values: None });
+for mut file in incremental::incremental_Program_source_files(h, program)?.walk(h) {
+let mut project = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_project_reference_from_source(h, state, file.read(h).path_key)?;
+if (project).is_some() {
+context.read(h).project_references.insert(h, file.read(h).path_key.to_hex(h), (project).unwrap());
+};
+if (state.read(h).includes.read(h).files.read(h).found_searching_node_modules.lookup(h, file.read(h).path_key.to_hex(h)) == Some(true)) {
+context.read(h).external_library_paths.push(h, file.read(h).path_key);
+}
+}
+for mut key in state.read(h).emit_blocked.keys(h).walk(h) {
+context.read(h).blocked_paths.push(h, incremental::snapshot_path_bytes(h, key)?);
+}
+let mut emitted = compiler::emit_source_files(h, incremental::incremental_Program_source_files(h, program)?, compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, state)?, context, Some(state), None, true, writer, checker_request)?;
+let mut outputs: List<Id<incremental::ProgramOutput>> = new_list::<Id<incremental::ProgramOutput>>(h);
+for mut output in emitted.read(h).outputs.walk(h) {
+outputs.push(h, compiler::program_output(h, output)?);
+}
+Ok(alloc(h, incremental::ProgramEmitResult { outputs, emitted_files: emitted.read(h).emitted_files, source_maps: emitted.read(h).source_maps, emit_skipped: emitted.read(h).emit_skipped, diagnostics: emitted.read(h).diagnostics, unsupported: emitted.read(h).unsupported }))
+}
+
+pub fn compiler_incremental_local_const_enum(h: &Heap, mut symbol: Id<ast::Symbol>, mut file: Id<ast::SourceFile>) -> Res<bool> {
+if (!checker::is_const_enum_symbol(h, symbol)?) {
+return Ok(false);
+unreachable!()
+};
+for mut declaration in match symbol.read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) }.walk(h) {
+let mut owner = checker::containing_source_file(h, Some(declaration))?;
+if ((owner).is_some() && ast::same_node(h, Some((owner).unwrap()), file.read(h).node)?) {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+pub fn compiler_incremental_exports_const_enum(h: &Heap, mut program: Id<incremental::Program>, mut file: Id<ast::SourceFile>) -> Res<bool> {
+let mut node = match file.read(h).node { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Source file has no node"))) };
+let mut symbol = node.read(h).symbol;
+if (symbol).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut exports = (symbol).unwrap().read(h).exports;
+if (exports).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut checker_slot = compiler::program_checker_slot(h)?;
+Ok({
+let _scope2 = (|| -> Res<Jump<bool, bool>> {
+let mut checker = compiler::program_acquire_checker(h, incremental::incremental_Program_current(h, program)?, program.read(h).characters, project_checker_pool::request(h, project_checker_pool::Lifetime::Temporary, h.text(""), None)?, checker_slot, Some(file))?;
+for mut key in (exports).unwrap().read(h).entries.keys(h).walk(h) {
+let mut exported = (exports).unwrap().read(h).entries.lookup(h, key).unwrap();
+if checker::is_const_enum_symbol(h, exported)? {
+return Ok(Jump::Return(true));
+unreachable!()
+};
+let mut aliased = checker::checker_Checker_checker_CheckerAliasResolver_resolve_symbol(h, checker, Some(exported))?;
+if ((aliased).is_none() || (exported == (aliased).unwrap())) {
+continue;
+unreachable!()
+};
+if compiler::compiler_incremental_local_const_enum(h, (aliased).unwrap(), file)? {
+return Ok(Jump::Return(true));
+unreachable!()
+}
+}
+Ok(Jump::Next(false))
+})();
+{
+compiler::compiler_ProgramCheckerSlot_release(h, checker_slot)?;
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn compiler_incremental_declaration_diagnostics(h: &Heap, mut program: Id<incremental::Program>, mut targets: Option<List<Id<ast::SourceFile>>>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Id<incremental::ProgramEmitResult>> {
+let mut result = incremental::empty_program_emit_result(h)?;
+put!(h, result, emit_skipped, true);
+if (targets).is_none() {
+put!(h, result, diagnostics, transformers::declaration_get_diagnostics(h, incremental::incremental_Program_current(h, program)?, None, program.read(h).characters, checker_request)?);
+} else {
+for mut file in (targets).unwrap().walk(h) {
+put!(h, result, diagnostics, result.read(h).diagnostics.concat(h, transformers::declaration_get_diagnostics(h, incremental::incremental_Program_current(h, program)?, Some(file), program.read(h).characters, checker_request)?));
+}
+};
+Ok(result)
+}
+
+// GetDiagnosticsOfAnyProgram's phase ordering for HandleNoEmitOptions. The
+// incremental semantic cache already owns deferred globals, so no late sweep.
+pub fn compiler_incremental_emit_diagnostics(h: &Heap, mut program: Id<incremental::Program>, mut options: Id<incremental::ProgramEmitOptions>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut state = incremental::incremental_Program_current(h, program)?;
+let mut diagnostics = match compiler::compiler_ProgramFileState_get_config_file_parsing_diagnostics(h, state)? { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) };
+let mut config_count = diagnostics.length(h);
+let mut files = match options.read(h).targets { Some(_value2) => _value2, None => incremental::incremental_Program_source_files(h, program)? };
+let mut syntax: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut file in files.walk(h) {
+syntax = syntax.concat(h, match compiler::compiler_ProgramFileState_get_syntactic_diagnostics(h, state, Some(file))? { Some(_value3) => _value3, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+}
+if (syntax.length(h) != 0i64) {
+diagnostics = diagnostics.concat(h, match state.read(h).includes.read(h).files.read(h).content_mapper_diagnostics { Some(_value4) => _value4, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+};
+diagnostics = diagnostics.concat(h, syntax);
+if (diagnostics.length(h) != config_count) {
+return Ok(diagnostics);
+unreachable!()
+};
+compiler::verify_compiler_options(h, state, program.read(h).characters)?;
+diagnostics = diagnostics.concat(h, match compiler::compiler_ProgramFileState_program_diagnostics(h, state)? { Some(_value5) => _value5, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+for mut file in files.walk(h) {
+compiler::compiler_ProgramFileState_get_bind_diagnostics(h, state, Some(file), program.read(h).characters)?;
+}
+if (compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, state)?.read(h).list_files_only == 2i64) {
+return Ok(diagnostics);
+unreachable!()
+};
+diagnostics = diagnostics.concat(h, match compiler::program_global_diagnostics(h, state, program.read(h).characters)? { Some(_value6) => _value6, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+if (diagnostics.length(h) == config_count) {
+for mut file in files.walk(h) {
+diagnostics = diagnostics.concat(h, match compiler::incremental_semantic_diagnostics(h, program, Some(file), checker_request)? { Some(_value7) => _value7, None => new_list::<Id<diagnostics::Diagnostic>>(h) });
+}
+};
+if (options::emit_declarations(h, compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, state)?)? && (diagnostics.length(h) == config_count)) {
+diagnostics = diagnostics.concat(h, incremental::emit_program_files(h, program, options, true, checker_request)?.read(h).diagnostics);
+};
+Ok(diagnostics)
+}

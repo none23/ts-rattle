@@ -1,0 +1,191 @@
+// One compiler invocation owns the cells behind its mutable BAML objects.
+// A handle is an index. Growing a pool never moves a handle or invalidates a
+// reference, and we release the borrow before evaluating another expression.
+use crate::Pools;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::marker::PhantomData;
+use std::num::NonZeroU32;
+
+mod collections;
+mod strings;
+mod system;
+mod json;
+mod numbers;
+pub use self::collections::*;
+pub use self::strings::*;
+pub use self::system::*;
+pub use self::json::*;
+pub use self::numbers::*;
+
+// Service jobs can overlap while one of them is blocked on the host.
+#[derive(Clone)]
+pub struct Heap {
+    pub inner: Arc<Pools>,
+    pub parallel: bool,
+    pub cancel: Option<Arc<Mutex<bool>>>,
+}
+
+impl Heap {
+    pub fn new(parallel: bool) -> Self {
+        Self { inner: Arc::new(Pools::new()), parallel, cancel: None }
+    }
+}
+
+pub struct RefCell<T>(Mutex<T>);
+impl<T> RefCell<T> {
+    pub fn new(value: T) -> Self { Self(Mutex::new(value)) }
+    pub fn borrow(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
+    pub fn borrow_mut(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
+}
+
+pub struct Runtime {
+    strings: RefCell<Interner>,
+    files: RefCell<Vec<Arc<Mutex<Option<std::fs::File>>>>>,
+    permits: RefCell<Vec<Arc<Gate>>>,
+}
+
+impl Runtime {
+    pub fn new() -> Self {
+        Self { strings: RefCell::new(Interner::new()), files: RefCell::new(Vec::new()), permits: RefCell::new(Vec::new()) }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    InvalidArgument, ParseError, Io, Cancelled, Exit, Timeout, DecodeError,
+    SerializationError, UserPanic, Error,
+}
+
+#[derive(Clone, Copy)]
+pub struct Fault {
+    pub reason: Reason,
+    pub message: Text,
+}
+
+impl Fault {
+    pub fn new(reason: Reason, message: Text) -> Self { Self { reason, message } }
+    pub fn is_panic(self) -> bool { self.reason == Reason::UserPanic }
+}
+
+impl Heap {
+    pub fn error(&self, reason: Reason, message: &str) -> Fault {
+        Fault::new(reason, self.text(message))
+    }
+}
+
+pub type Res<T> = Result<T, Fault>;
+
+// A catch or cleanup scope can also transfer control to its enclosing loop.
+pub enum Jump<A, B> { Return(A), Next(B), Break, Continue }
+
+pub trait Stored: Sized {
+    const TAG: u32;
+    fn pool(h: &Heap) -> &RefCell<Vec<Self>>;
+}
+
+pub struct Id<T> {
+    slot: NonZeroU32,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T> Copy for Id<T> {}
+impl<T> Clone for Id<T> { fn clone(&self) -> Self { *self } }
+impl<T> PartialEq for Id<T> {
+    fn eq(&self, other: &Self) -> bool { self.slot == other.slot }
+}
+impl<T> Eq for Id<T> {}
+
+impl<T: Stored> Id<T> {
+    fn from_slot(slot: u32) -> Self {
+        Self { slot: NonZeroU32::new(slot).unwrap(), marker: PhantomData }
+    }
+    #[inline(always)]
+    pub fn index(self) -> usize { self.slot.get() as usize - 1 }
+    #[inline(always)]
+    pub fn storage(self, h: &Heap) -> &RefCell<Vec<T>> { T::pool(h) }
+}
+
+impl<T: Stored + Copy> Id<T> {
+    #[inline(always)]
+    pub fn read(self, h: &Heap) -> T { T::pool(h).borrow()[self.index()] }
+}
+
+pub fn alloc<T: Stored>(h: &Heap, value: T) -> Id<T> {
+    let mut data = T::pool(h).borrow_mut();
+    data.push(value);
+    Id::from_slot(data.len() as u32)
+}
+
+macro_rules! put {
+    ($h:expr, $id:expr, $key:ident, $value:expr) => {{
+        let target = $id;
+        let new_value = $value;
+        target.storage($h).borrow_mut()[target.index()].$key = new_value;
+    }};
+}
+
+// A tag is needed only across a union or an interface boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Variant { pub tag: u32, bits: i128 }
+
+impl Variant {
+    pub const NULL: Self = Self { tag: 0, bits: 0 };
+}
+
+pub trait Pack: Sized {
+    const KIND: u32;
+    fn bits(self) -> i128;
+    fn from_bits(bits: i128) -> Self;
+}
+
+impl<T: Stored> Pack for Id<T> {
+    const KIND: u32 = T::TAG;
+    fn bits(self) -> i128 { self.slot.get() as i128 }
+    fn from_bits(bits: i128) -> Self { Self::from_slot(bits as u32) }
+}
+
+impl Pack for i64 {
+    const KIND: u32 = 100001;
+    fn bits(self) -> i128 { self as i128 }
+    fn from_bits(bits: i128) -> Self { bits as i64 }
+}
+
+impl Pack for bool {
+    const KIND: u32 = 100002;
+    fn bits(self) -> i128 { self as i128 }
+    fn from_bits(bits: i128) -> Self { bits != 0 }
+}
+
+impl Pack for f64 {
+    const KIND: u32 = 100003;
+    fn bits(self) -> i128 { self.to_bits() as i128 }
+    fn from_bits(bits: i128) -> Self { f64::from_bits(bits as u64) }
+}
+
+impl Pack for i128 {
+    const KIND: u32 = 100004;
+    fn bits(self) -> i128 { self }
+    fn from_bits(bits: i128) -> Self { bits }
+}
+
+#[inline(always)]
+pub fn pack<T: Pack>(value: T) -> Variant {
+    Variant { tag: T::KIND, bits: value.bits() }
+}
+
+#[inline(always)]
+pub fn is<T: Pack>(value: Variant) -> bool { value.tag == T::KIND }
+
+#[inline(always)]
+pub fn unpack<T: Pack>(value: Variant) -> T {
+    assert!(is::<T>(value));
+    T::from_bits(value.bits)
+}
+
+pub fn same_value<T: Into<Option<Variant>>>(h: &Heap, a: T, b: T) -> bool {
+    match (a.into(), b.into()) {
+        (Some(x), Some(y)) if is::<Bytes>(x) && is::<Bytes>(y) =>
+            same_bytes(h, unpack::<Bytes>(x), unpack::<Bytes>(y)),
+        (x, y) => x == y,
+    }
+}

@@ -1,0 +1,115 @@
+// Ported from ns_lsp_protocol/envelope_client.baml
+use crate::*;
+
+// Native sendClientRequest registers its response channel before sending. The
+// read owner matches IDs without consuming unrelated requests or notifications.
+#[derive(Clone, Copy)]
+pub struct EnvelopePendingReply {
+pub key: Text,
+pub wake: i64,
+pub request_key: Option<Text>,
+pub message: Option<Id<lsp_protocol::EnvelopeMessage>>,
+}
+pub fn envelope_client_request(h: &Heap, mut server: Id<lsp_server::Server>, mut method: Bytes, mut params: Id<options::OptionObject>) -> Res<Option<Variant>> {
+let mut facts = server.read(h).transport;
+let mut mailbox = match facts {
+_case1 if is::<Id<lsp_protocol::EnvelopeFacts>>(_case1) => unpack::<Id<lsp_protocol::EnvelopeFacts>>(facts).read(h).mailbox,
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Client request requires the canonical LSP reader"))),
+};
+let mut wake = watch_host::checked(h, watch_host::watch_host_IOFacts_call(h, mailbox.read(h).transport, watch_host::request(h, h.text("channel_new"), h.bytes(b""), h.text(""), 0i64, 0i128)?)?)?.read(h).value;
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(h, mailbox.read(h).mutex)?;
+put!(h, server, sequence, (server.read(h).sequence + 1i64));
+let mut id = h.text("ts").plus(h, crate::display(h, server.read(h).sequence)).to_utf8(h);
+let mut key = api::json(h, Some(pack(id)))?;
+let mut pending = alloc(h, lsp_protocol::EnvelopePendingReply { key, wake, request_key: mailbox.read(h).current, message: None });
+mailbox.read(h).pending.insert(h, key, pending);
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(h, mailbox.read(h).mutex)?;
+{
+let _scope3 = (|| -> Res<Jump<Option<Variant>, ()>> {
+let mut request = lsp_server::envelope(h)?;
+options::options_OptionObject_set(h, request, h.bytes(b"id"), Some(pack(id)))?;
+options::options_OptionObject_set(h, request, h.bytes(b"method"), Some(pack(method)))?;
+options::options_OptionObject_set(h, request, h.bytes(b"params"), Some(pack(params)))?;
+lsp_server::send(h, server, request)?;
+while true {
+{
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(h, mailbox.read(h).mutex)?;
+let mut message = pending.read(h).message;
+let mut request_key = pending.read(h).request_key;
+let mut cancelled = (mailbox.read(h).ended || ((request_key).is_some() && match mailbox.read(h).requests.lookup(h, (request_key).unwrap()) { Some(_value2) => _value2, None => false }));
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(h, mailbox.read(h).mutex)?;
+if cancelled {
+return Err(Fault::new(Reason::InvalidArgument, h.text("context canceled")));
+unreachable!()
+};
+if (message).is_some() {
+return Ok(Jump::Return(lsp_protocol::envelope_client_result(h, method, (message).unwrap())?));
+unreachable!()
+};
+let mut ready = watch_host::watch_host_IOFacts_call(h, mailbox.read(h).transport, watch_host::request(h, h.text("wait"), h.bytes(b""), h.text(""), wake, 0i128)?)?;
+watch_host::watch_host_IOFacts_call(h, mailbox.read(h).transport, watch_host::request(h, h.text("channel_take"), h.bytes(b""), h.text(""), wake, 0i128)?)?;
+if ((ready.read(h).events.length(h) != 0i64) || (ready.read(h).error).is_some()) {
+lsp_protocol::envelope_publish(h, mailbox, alloc(h, lsp_protocol::EnvelopeEvent { message: None, received: 0i128, watch: Some(ready) }))?;
+};
+if ready.read(h).cancelled {
+return Err(Fault::new(Reason::InvalidArgument, h.text("context canceled")));
+unreachable!()
+}
+};
+
+}
+unreachable!()
+})();
+{
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(h, mailbox.read(h).mutex)?;
+mailbox.read(h).pending.delete(h, key);
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(h, mailbox.read(h).mutex)?;
+watch_host::watch_host_IOFacts_call(h, mailbox.read(h).transport, watch_host::request(h, h.text("channel_free"), h.bytes(b""), h.text(""), wake, 0i128)?)?;
+};
+match _scope3 {
+Ok(Jump::Next(_)) => unreachable!(),
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}
+
+pub fn envelope_client_result(h: &Heap, mut method: Bytes, mut message: Id<lsp_protocol::EnvelopeMessage>) -> Res<Option<Variant>> {
+let mut failure = options::options_OptionObject_value(h, message.read(h).incoming.read(h).value, h.bytes(b"error"))?;
+if (failure).is_some() {
+let mut error = api::object(h, Some((failure).unwrap()))?;
+let mut encoded_code = options::options_OptionObject_value(h, error, h.bytes(b"code"))?;
+let mut code = match encoded_code {
+_case1 if matches!(_case1, Some(it) if is::<i128>(it)) => unpack::<i128>((encoded_code).unwrap()),
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Admitted response error code is not an int32"))),
+};
+return Err(Fault::new(Reason::InvalidArgument, h.text("request failed: [").plus(h, crate::display(h, code)).plus(h, h.text("]: ")).plus(h, crate::display(h, api::text(h, options::options_OptionObject_value(h, error, h.bytes(b"message"))?)?))));
+unreachable!()
+};
+let mut raw = match message.read(h).raw_result { Some(_value2) => _value2, None => h.bytes(b"") };
+if (same_bytes(h, method, h.bytes(b"client/registerCapability")) || same_bytes(h, method, h.bytes(b"client/unregisterCapability"))) {
+if (raw.length(h) == 0i64) {
+return Err(Fault::new(Reason::InvalidArgument, h.text("jsontext: unexpected EOF")));
+unreachable!()
+};
+if !same_bytes(h, raw, h.bytes(b"null")) {
+let mut input = api::parameter_raw(h, raw)?;
+let mut node = match input.read(h).raw { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Response result has no JSON value"))) };
+api::parameter_semantic(h, lsp_protocol::envelope_reader(h, input)?, node, h.text("lsproto.Null"), h.bytes(b""), h.text("expected null, got ").plus(h, crate::display(h, raw)), false, false)?;
+};
+return Ok(None);
+unreachable!()
+};
+if same_bytes(h, method, h.bytes(b"workspace/configuration")) {
+let mut input = api::parameter_raw(h, raw)?;
+let mut node = match input.read(h).raw { Some(_value4) => _value4, None => return Err(Fault::new(Reason::UserPanic, h.text("Configuration response has no result"))) };
+if ((node.read(h).kind != 1i64) && (node.read(h).kind != 5i64)) {
+api::parameter_semantic(h, lsp_protocol::envelope_reader(h, input)?, node, h.text("[]interface {}"), h.bytes(b""), h.text(""), true, false)?;
+};
+return Ok(api::parameter_read_input(h, (-3i64), raw, h.text("[]interface {}"), h.text(""))?.read(h).value);
+unreachable!()
+};
+return Err(Fault::new(Reason::UserPanic, h.text("Client result schema is not declared for ").plus(h, crate::display(h, method))))
+}

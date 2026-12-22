@@ -1,0 +1,175 @@
+// Ported from ns_build/build_info_roots.baml
+use crate::*;
+
+// execute/incremental/buildInfo.go's root-reader and emit-pending services.
+// Kept here until incremental exposes these queries; records/options/hash are
+// still the canonical incremental owners, with no second wire representation.
+#[derive(Clone, Copy)]
+pub struct RootFileInfo {
+pub info: Option<Id<incremental::BuildInfoFileInfo>>,
+pub file: Bytes,
+}
+pub fn read_build_info(h: &Heap, mut config: Id<options::ParsedCommandLine>, mut host: Variant) -> Res<Option<Id<incremental::BuildInfo>>> {
+let mut file = options::options_ParsedCommandLine_build_info_file_name(h, config)?;
+if (file.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut text = vfs::vfs_ReadFileHost_read_file(h, host, file)?;
+if (text).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok(incremental::deserialize_build_info(h, (text).unwrap())?)
+}
+
+#[derive(Clone, Copy)]
+pub struct BuildInfoRoots {
+pub info: Id<incremental::BuildInfo>,
+pub directory: Bytes,
+pub cases: Id<path::CaseSensitivity>,
+pub initialized: bool,
+pub resolved_infos: Map<Text, Id<incremental::BuildInfoFileInfo>>,
+pub resolved_names: Map<Text, Bytes>,
+pub root_names: Map<Text, Bytes>,
+pub root_to_resolved: Map<Text, Text>,
+pub roots: List<Bytes>,
+}
+pub fn build_info_roots(h: &Heap, mut info: Id<incremental::BuildInfo>, mut directory: Bytes, mut cases: Id<path::CaseSensitivity>) -> Res<Id<build::BuildInfoRoots>> {
+
+Ok(alloc(h, build::BuildInfoRoots { info, directory, cases, initialized: false, resolved_infos: new_map::<Text, Id<incremental::BuildInfoFileInfo>>(h), resolved_names: new_map::<Text, Bytes>(h), root_names: new_map::<Text, Bytes>(h), root_to_resolved: new_map::<Text, Text>(h), roots: new_list::<Bytes>(h) }))
+}
+
+pub fn build_info_file_name(h: &Heap, mut info: Id<incremental::BuildInfo>, mut id: i128) -> Res<Bytes> {
+let mut names = match info.read(h).file_names { Some(_value1) => _value1, None => new_list::<Bytes>(h) };
+if ((id < 1i128) || (id > (0i128).wrapping_add((names.length(h) as i128)))) {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+Ok(names.item(h, incremental::snapshot_id_index(h, id, names.length(h))?))
+}
+
+pub fn build_info_file_info(h: &Heap, mut info: Id<incremental::BuildInfo>, mut id: i128) -> Res<Option<Id<incremental::BuildInfoFileInfo>>> {
+let mut records = match info.read(h).file_infos { Some(_value1) => _value1, None => new_list::<Option<Id<incremental::BuildInfoFileInfo>>>(h) };
+if ((id < 1i128) || (id > (0i128).wrapping_add((records.length(h) as i128)))) {
+return Ok(None);
+unreachable!()
+};
+Ok(records.item(h, incremental::snapshot_id_index(h, id, records.length(h))?))
+}
+
+pub fn roots_add(h: &Heap, mut reader: Id<build::BuildInfoRoots>, mut resolved_to_root: Map<Text, Text>, mut name: Bytes, mut info: Option<Id<incremental::BuildInfoFileInfo>>) -> Res<()> {
+if (name.length(h) == 0i64) {
+return Ok(());
+unreachable!()
+};
+let mut file = path::to_rooted_path(h, name, reader.read(h).directory)?;
+let mut path = path::path_key(h, file, reader.read(h).cases)?;
+let mut key = path.to_hex(h);
+reader.read(h).resolved_names.insert(h, key, file);
+let mut origin = match resolved_to_root.lookup(h, key) { Some(_value1) => _value1, None => key };
+if (!reader.read(h).root_to_resolved.has(h, origin)) {
+reader.read(h).roots.push(h, if (origin == key) {
+path
+} else {
+build::roots_case_key(h, reader, origin)?
+});
+};
+reader.read(h).root_to_resolved.insert(h, origin, key);
+if (origin == key) {
+reader.read(h).root_names.insert(h, key, file);
+};
+Ok(if (info).is_some() {
+reader.read(h).resolved_infos.insert(h, key, (info).unwrap());
+})
+}
+
+// root_names stores the canonical file for every resolved-root override.
+// Converting that file back to a key avoids introducing a hex decoder owner.
+pub fn roots_case_key(h: &Heap, mut reader: Id<build::BuildInfoRoots>, mut hex: Text) -> Res<Bytes> {
+
+Ok(path::path_key(h, match reader.read(h).root_names.lookup(h, hex) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("root file name not found"))) }, reader.read(h).cases)?)
+}
+
+pub fn roots_initialize(h: &Heap, mut reader: Id<build::BuildInfoRoots>) -> Res<()> {
+if reader.read(h).initialized {
+return Ok(());
+unreachable!()
+};
+put!(h, reader, initialized, true);
+let mut resolved_to_root: Map<Text, Text> = new_map::<Text, Text>(h);
+for mut record in match reader.read(h).info.read(h).resolved_root { Some(_value1) => _value1, None => new_list::<Option<Id<incremental::BuildInfoResolvedRoot>>>(h) }.walk(h) {
+let mut value = match record { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("runtime error: invalid memory address or nil pointer dereference"))) };
+let mut resolved = build::build_info_file_name(h, reader.read(h).info, value.read(h).resolved)?;
+let mut root_name = build::build_info_file_name(h, reader.read(h).info, value.read(h).root_id)?;
+if ((resolved.length(h) != 0i64) && (root_name.length(h) != 0i64)) {
+let mut file = path::to_rooted_path(h, root_name, reader.read(h).directory)?;
+let mut root_key = path::path_key(h, file, reader.read(h).cases)?.to_hex(h);
+resolved_to_root.insert(h, path::path_key(h, path::to_rooted_path(h, resolved, reader.read(h).directory)?, reader.read(h).cases)?.to_hex(h), root_key);
+reader.read(h).root_names.insert(h, root_key, file);
+}
+}
+for mut record in match reader.read(h).info.read(h).roots { Some(_value3) => _value3, None => new_list::<Option<Id<incremental::BuildInfoRoot>>>(h) }.walk(h) {
+let mut input_root = match record { Some(_value4) => _value4, None => return Err(Fault::new(Reason::UserPanic, h.text("runtime error: invalid memory address or nil pointer dereference"))) };
+if (input_root.read(h).non_incremental.length(h) != 0i64) {
+build::roots_add(h, reader, resolved_to_root, input_root.read(h).non_incremental, None)?;
+continue;
+unreachable!()
+};
+let mut end = if (input_root.read(h).end == 0i128) {
+input_root.read(h).start
+} else {
+input_root.read(h).end
+};
+{
+let mut id = input_root.read(h).start;
+while (id <= end) {
+{
+build::roots_add(h, reader, resolved_to_root, build::build_info_file_name(h, reader.read(h).info, id)?, build::build_info_file_info(h, reader.read(h).info, id)?)?;
+};
+id = (id).wrapping_add(1i128);
+}
+}
+}
+Ok(())
+}
+
+pub fn roots_file_info(h: &Heap, mut reader: Id<build::BuildInfoRoots>, mut path: Bytes) -> Res<Id<build::RootFileInfo>> {
+build::roots_initialize(h, reader)?;
+let mut key = path.to_hex(h);
+let mut direct = reader.read(h).resolved_infos.lookup(h, key);
+if (direct).is_some() {
+return Ok(alloc(h, build::RootFileInfo { info: Some((direct).unwrap()), file: match reader.read(h).resolved_names.lookup(h, key) { Some(_value1) => _value1, None => h.bytes(b"") } }));
+unreachable!()
+};
+let mut resolved = reader.read(h).root_to_resolved.lookup(h, key);
+if (resolved).is_some() {
+return Ok(alloc(h, build::RootFileInfo { info: reader.read(h).resolved_infos.lookup(h, (resolved).unwrap()), file: match reader.read(h).resolved_names.lookup(h, (resolved).unwrap()) { Some(_value2) => _value2, None => h.bytes(b"") } }));
+unreachable!()
+};
+Ok(alloc(h, build::RootFileInfo { info: None, file: h.bytes(b"") }))
+}
+
+pub fn roots_paths(h: &Heap, mut reader: Id<build::BuildInfoRoots>) -> Res<List<Bytes>> {
+build::roots_initialize(h, reader)?;
+Ok(reader.read(h).roots)
+}
+
+pub fn roots_file_name(h: &Heap, mut reader: Id<build::BuildInfoRoots>, mut path: Bytes) -> Res<Bytes> {
+build::roots_initialize(h, reader)?;
+Ok(match reader.read(h).root_names.lookup(h, path.to_hex(h)) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("root file name not found"))) })
+}
+
+pub fn build_info_emit_pending(h: &Heap, mut info: Id<incremental::BuildInfo>, mut resolved: Id<options::ParsedCommandLine>, mut directory: Bytes, mut catalog: Id<options::OptionCatalog>, mut tables: Id<text::CaseTables>) -> Res<bool> {
+let mut options = resolved.read(h).parsed_config.read(h).compiler_options;
+if ((options.read(h).no_emit != 2i64) || options::emit_declarations(h, options)?) {
+let mut old = incremental::build_info_compiler_options(h, info, directory, catalog, tables)?;
+let mut pending = incremental::pending_emit_kind(h, incremental::file_emit_kind(h, options)?, incremental::file_emit_kind(h, old)?)?;
+if (options.read(h).no_emit == 2i64) {
+pending = (pending & 8i64);
+};
+return Ok((pending != 0i64));
+unreachable!()
+};
+Ok(false)
+}

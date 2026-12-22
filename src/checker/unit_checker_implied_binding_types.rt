@@ -1,0 +1,162 @@
+// Ported from ns_checker/checker_implied_binding_types.baml
+use crate::*;
+
+// Microsoft TypeScript, Apache-2.0; see third_party/.
+// checker.go18307-18445 at fed0bf24149fb1ed36039212648bafdafc1ea10e.
+pub fn checker_get_type_from_binding_pattern(h: &Heap, mut checker: Id<checker::Checker>, mut pattern: Id<ast::Node>, mut include_pattern_in_type: bool, mut report_errors: bool) -> Res<Id<checker::Type>> {
+if include_pattern_in_type {
+checker.read(h).contextual_binding_patterns.push(h, pattern);
+};
+let mut result = if (pattern.read(h).kind == ast::Kind::ObjectBindingPattern) {
+checker::checker_get_type_from_object_binding_pattern(h, checker, pattern, include_pattern_in_type, report_errors)?
+} else {
+checker::checker_get_type_from_array_binding_pattern(h, checker, pattern, include_pattern_in_type, report_errors)?
+};
+if include_pattern_in_type {
+checker.read(h).contextual_binding_patterns.pop(h);
+};
+Ok(result)
+}
+
+pub fn checker_get_type_from_object_binding_pattern(h: &Heap, mut checker: Id<checker::Checker>, mut pattern: Id<ast::Node>, mut include_pattern_in_type: bool, mut report_errors: bool) -> Res<Id<checker::Type>> {
+let mut members = ast::symbol_table(h)?;
+let mut indices: Option<List<Id<checker::IndexInfo>>> = None;
+let mut flags = (checker::object_bit(h, checker::ObjectFlag::ObjectLiteral)? | checker::object_bit(h, checker::ObjectFlag::ContainsObjectOrArrayLiteral)?);
+for mut element in checker::checker_contextual_elements(h, pattern)?.walk(h) {
+let mut name = checker::checker_binding_element_property_name(h, element)?;
+if checker::checker_variable_has_rest(h, element)? {
+let mut types = checker.read(h).types;
+indices = Some(crate::list(h, vec![checker::new_index_info(h, Some(types.read(h).string_type), Some(types.read(h).any_type), false, None, None)?]));
+continue;
+unreachable!()
+};
+let mut name_type = checker::checker_contextual_literal_property_name(h, checker, name)?;
+if (!checker::is_type_usable_as_property_name(h, name_type)?) {
+flags = (flags | checker::object_bit(h, checker::ObjectFlag::ObjectLiteralPatternWithComputedProperties)?);
+continue;
+unreachable!()
+};
+let mut property_flags = ast::symbol_bit(h, ast::SymbolFlag::Property)?;
+if (ast::node_initializer(h, element)?).is_some() {
+property_flags = (property_flags | ast::symbol_bit(h, ast::SymbolFlag::Optional)?);
+};
+let mut symbol = checker::checker_SymbolFactory_new_symbol(h, checker.read(h).symbols, property_flags, checker::property_name_from_type(h, name_type)?, 0i64)?;
+put!(h, checker::checker_Checker_symbol_entry(h, checker, symbol)?, value_type, Some(checker::checker_get_type_from_binding_element(h, checker, element, include_pattern_in_type, report_errors)?));
+ast::ast_SymbolTable_set(h, members, symbol.read(h).name, symbol)?;
+}
+let mut result = checker::checker_new_anonymous_type(h, checker, None, Some(members), None, None, indices)?;
+put!(h, result, object_flags, (result.read(h).object_flags | flags));
+if include_pattern_in_type {
+checker.read(h).contextual_type_patterns.insert(h, crate::display(h, result.read(h).id), pattern);
+};
+Ok(result)
+}
+
+pub fn checker_get_type_from_array_binding_pattern(h: &Heap, mut checker: Id<checker::Checker>, mut pattern: Id<ast::Node>, mut include_pattern_in_type: bool, mut report_errors: bool) -> Res<Id<checker::Type>> {
+let mut elements = checker::checker_contextual_elements(h, pattern)?;
+let mut rest = checker::checker_array_binding_rest(h, elements)?;
+if ((elements.length(h) == 0i64) || ((elements.length(h) == 1i64) && (rest).is_some())) {
+if (checker.read(h).language_version >= 2i64) {
+return Ok(checker::checker_implied_binding_iterable_type(h, checker, checker.read(h).types.read(h).any_type)?);
+unreachable!()
+};
+return Ok(match checker.read(h).global { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Globals not initialized"))) }.read(h).any_array_type);
+unreachable!()
+};
+let mut minimum = checker::checker_array_binding_minimum(h, elements, rest)?;
+let mut types: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
+let mut infos: List<Id<checker::TupleElementInfo>> = new_list::<Id<checker::TupleElementInfo>>(h);
+{
+let mut i = 0i64;
+while (i < elements.length(h)) {
+{
+let mut element = elements.item(h, i);
+let mut type_ = if (ast::node_name(h, element)?).is_none() {
+checker.read(h).types.read(h).any_type
+} else {
+checker::checker_get_type_from_binding_element(h, checker, element, include_pattern_in_type, report_errors)?
+};
+let mut flag = match rest {
+_case2 if ((_case2).is_some()) && ast::same_node(h, Some(element), Some((rest).unwrap()))? => checker::ElementFlag::Rest,
+_case2 if (true) && (i >= minimum) => checker::ElementFlag::Optional,
+_case2 => checker::ElementFlag::Required,
+};
+types.push(h, type_);
+infos.push(h, alloc(h, checker::TupleElementInfo { flags: checker::element_bit(h, flag)?, labeled_declaration: None }));
+};
+i = (i + 1i64);
+}
+}
+let mut result = checker::checker_TupleTypeConstructor_create_tuple_type(h, checker::checker_type_services(h, checker)?.read(h).base.read(h).tuples, Some(types), Some(infos), false)?;
+if include_pattern_in_type {
+result = checker::checker_TypeReferenceConstructor_clone_type_reference(h, checker.read(h).references, result)?;
+checker.read(h).contextual_type_patterns.insert(h, crate::display(h, result.read(h).id), pattern);
+put!(h, result, object_flags, (result.read(h).object_flags | checker::object_bit(h, checker::ObjectFlag::ContainsObjectOrArrayLiteral)?));
+};
+Ok(result)
+}
+
+pub fn checker_array_binding_rest(h: &Heap, mut elements: List<Id<ast::Node>>) -> Res<Option<Id<ast::Node>>> {
+if (elements.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut last = elements.item(h, (elements.length(h) - 1i64));
+if ((last.read(h).kind == ast::Kind::BindingElement) && checker::checker_variable_has_rest(h, last)?) {
+return Ok(Some(last));
+unreachable!()
+};
+Ok(None)
+}
+
+pub fn checker_array_binding_minimum(h: &Heap, mut elements: List<Id<ast::Node>>, mut rest: Option<Id<ast::Node>>) -> Res<i64> {
+{
+let mut i = (elements.length(h) - 1i64);
+while (i >= 0i64) {
+{
+let mut element = elements.item(h, i);
+if (((!ast::same_node(h, Some(element), rest)?) && (ast::node_name(h, element)?).is_some()) && (!checker::checker_object_literal_has_default_value(h, element)?)) {
+return Ok((i + 1i64));
+unreachable!()
+}
+};
+i = (i - 1i64);
+}
+}
+Ok(0i64)
+}
+
+pub fn checker_get_type_from_binding_element(h: &Heap, mut checker: Id<checker::Checker>, mut element: Id<ast::Node>, mut include_pattern_in_type: bool, mut report_errors: bool) -> Res<Id<checker::Type>> {
+let mut name = match ast::node_name(h, element)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Binding element has no name"))) };
+if (ast::node_initializer(h, element)?).is_some() {
+let mut context = checker.read(h).types.read(h).unknown_type;
+if ast::is_binding_pattern(h, Some(name))? {
+context = checker::checker_get_type_from_binding_pattern(h, checker, name, true, false)?;
+};
+let mut type_ = checker::checker_check_declaration_initializer(h, checker, element, 0i64, Some(context))?;
+let mut widened = if (((ast::combined_node_flags(h, element)? & ast::node_bit(h, ast::NodeFlag::Constant)?) != 0i64) || checker::checker_variable_value_readonly(h, element)?) {
+type_
+} else {
+checker::widened_literal_type(h, checker, type_)?
+};
+return Ok(checker::checker_TypeOptionality_add_optionality(h, checker::checker_Checker_optionality(h, checker)?, widened, false, true)?);
+unreachable!()
+};
+if ast::is_binding_pattern(h, Some(name))? {
+return Ok(checker::checker_get_type_from_binding_pattern(h, checker, name, include_pattern_in_type, report_errors)?);
+unreachable!()
+};
+if (report_errors && (!checker::checker_variable_value_private_ambient(h, element)?)) {
+checker::checker_variable_value_report_implicit_any(h, checker, element, checker.read(h).types.read(h).any_type)?;
+};
+if include_pattern_in_type {
+return Ok(checker.read(h).types.read(h).non_inferrable_any_type);
+unreachable!()
+};
+Ok(checker.read(h).types.read(h).any_type)
+}
+
+pub fn checker_implied_binding_iterable_type(h: &Heap, mut checker: Id<checker::Checker>, mut element: Id<checker::Type>) -> Res<Id<checker::Type>> {
+let mut target = checker::checker_iteration_protocol_resolver_global(h, checker, checker.read(h).iteration_protocol.read(h).sync_resolver, 1i64, true)?;
+Ok(checker::checker_Checker_create_type_from_generic_global_type(h, checker, target, crate::list(h, vec![element, checker.read(h).types.read(h).void_type, checker.read(h).types.read(h).undefined_type]))?)
+}

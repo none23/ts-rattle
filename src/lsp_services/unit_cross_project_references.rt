@@ -1,0 +1,494 @@
+// Ported from ns_lsp_services/cross_project_references.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct CrossReferencePosition {
+pub uri: Bytes,
+pub position: Id<project_documents::Position>,
+}
+#[derive(Clone, Copy)]
+pub struct CrossReferenceItem {
+pub id: Text,
+pub program: Option<Id<api::Program>>,
+pub location: Id<lsp_services::CrossReferencePosition>,
+pub original: bool,
+}
+#[derive(Clone, Copy)]
+pub struct CrossReferenceResult {
+pub id: Text,
+pub value: Option<Variant>,
+pub original: bool,
+}
+pub fn cross_reference_visible(h: &Heap, mut checker: Id<checker::Checker>, mut declaration: Id<ast::Node>) -> Res<bool> {
+let mut current = declaration;
+while (!checker::checker_is_declaration_visible(h, checker, Some(current))?) {
+{
+let mut parent = current.read(h).parent;
+if (parent).is_none() {
+return Ok(false);
+unreachable!()
+};
+if ((!ast::same_node(h, ast::node_initializer(h, (parent).unwrap())?, Some(current))?) && (!lsp_services::cross_reference_inherits_visibility(h, current)?)) {
+return Ok(false);
+unreachable!()
+};
+current = (parent).unwrap();
+};
+
+}
+Ok(true)
+}
+
+pub fn cross_reference_inherits_visibility(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+if ast::kind_in(h, node.read(h).kind, crate::list(h, vec![ast::Kind::PropertyDeclaration, ast::Kind::GetAccessor, ast::Kind::SetAccessor, ast::Kind::MethodDeclaration]))? {
+let mut name = ast::node_name(h, node)?;
+return Ok((!(lsp_services::reference_has_modifier(h, node, ast::modifier_bit(h, ast::ModifierFlag::Private)?)? || ((name).is_some() && ((name).unwrap().read(h).kind == ast::Kind::PrivateIdentifier)))));
+unreachable!()
+};
+Ok(ast::kind_in(h, node.read(h).kind, crate::list(h, vec![ast::Kind::Constructor, ast::Kind::PropertyAssignment, ast::Kind::ShorthandPropertyAssignment, ast::Kind::ObjectLiteralExpression, ast::Kind::ClassExpression, ast::Kind::ArrowFunction, ast::Kind::FunctionExpression]))?)
+}
+
+pub fn cross_reference_declarations(h: &Heap, mut entry: Id<lsp_services::ReferencedSymbol>, mut missing_symbol: Text) -> Res<List<Id<ast::Node>>> {
+if (((entry.read(h).kind != 0i64) && (entry.read(h).kind != 3i64)) || (entry.read(h).symbol).is_none()) {
+return Ok(new_list::<Id<ast::Node>>(h));
+unreachable!()
+};
+Ok(match match entry.read(h).symbol { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, missing_symbol)) }.read(h).declarations { Some(_value2) => _value2, None => new_list::<Id<ast::Node>>(h) })
+}
+
+pub fn cross_reference_document_position(h: &Heap, mut context: Id<lsp_services::DefinitionContext>, mut mapped: Option<Id<sourcemap::DocumentPosition>>) -> Res<Option<Id<lsp_services::CrossReferencePosition>>> {
+if (mapped).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut text = vfs::vfs_ResolutionHost_read_file(h, context.read(h).host, (mapped).unwrap().read(h).file_name)?;
+if (text).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(alloc(h, lsp_services::CrossReferencePosition { uri: document_uri::file_name_to_uri(h, (mapped).unwrap().read(h).file_name)?, position: lsp_server::text_position(h, (text).unwrap(), to_int(h, (mapped).unwrap().read(h).pos)?, context.read(h).encoding)? })))
+}
+
+pub fn cross_reference_file_position(h: &Heap, mut context: Id<lsp_services::DefinitionContext>, mut file: Id<ast::SourceFile>, mut start: i64) -> Res<Option<Id<lsp_services::CrossReferencePosition>>> {
+let mut mapped = lsp_server::source_range(h, file, text::text_range(h, start, start)?, None, context.read(h).encoding)?;
+if (mapped.read(h).fidelity == 3i64) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(alloc(h, lsp_services::CrossReferencePosition { uri: document_uri::file_name_to_uri(h, file.read(h).file_name)?, position: mapped.read(h).range.read(h).start })))
+}
+
+pub fn cross_reference_original(h: &Heap, mut context: Id<lsp_services::DefinitionContext>, mut declaration: Id<ast::Node>) -> Res<Option<Id<lsp_services::CrossReferencePosition>>> {
+let mut file = checker::node_source_file(h, declaration)?;
+let mut node = match ast::declaration_name(h, Some(declaration))? { Some(_value1) => _value1, None => declaration };
+let mut span = lsp_services::definition_range(h, context, node, file, true)?;
+if parser::declaration_file_name(h, file.read(h).file_name)? {
+return Ok(lsp_services::cross_reference_document_position(h, context, lsp_services::definition_source_position(h, context, file.read(h).file_name, span.read(h).start)?)?);
+unreachable!()
+};
+let mut mapper = context.read(h).program.read(h).state.read(h).includes.read(h).files.read(h).project_reference_mapper;
+if ((mapper).is_none() || (!compiler::compiler_ProjectReferenceFileMapper_is_source_from_project_reference(h, (mapper).unwrap(), file.read(h).path_key)?)) {
+return Ok(None);
+unreachable!()
+};
+Ok(lsp_services::cross_reference_file_position(h, context, file, span.read(h).start)?)
+}
+
+pub fn cross_reference_originals(h: &Heap, mut context: Id<lsp_services::DefinitionContext>, mut entry: Id<lsp_services::ReferencedSymbol>) -> Res<List<Id<lsp_services::CrossReferencePosition>>> {
+let mut result: List<Id<lsp_services::CrossReferencePosition>> = new_list::<Id<lsp_services::CrossReferencePosition>>(h);
+for mut declaration in lsp_services::cross_reference_declarations(h, entry, h.text("Reference definition symbol disappeared"))?.walk(h) {
+let mut original = lsp_services::cross_reference_original(h, context, declaration)?;
+if (original).is_some() {
+result.push(h, (original).unwrap());
+}
+}
+Ok(result)
+}
+
+pub fn cross_reference_generated(h: &Heap, mut context: Id<lsp_services::DefinitionContext>, mut file: Id<ast::SourceFile>, mut position: i64) -> Res<Option<Id<lsp_services::CrossReferencePosition>>> {
+if file.read(h).is_declaration_file {
+return Ok(None);
+unreachable!()
+};
+let mut mapper = context.read(h).program.read(h).state.read(h).includes.read(h).files.read(h).project_reference_mapper;
+if ((mapper).is_some() && compiler::compiler_ProjectReferenceFileMapper_is_source_from_project_reference(h, (mapper).unwrap(), file.read(h).path_key)?) {
+return Ok(None);
+unreachable!()
+};
+let mut name = outputpaths::output_declaration_file_name_worker(h, file.read(h).file_name, compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, context.read(h).program.read(h).state)?, pack(context.read(h).program.read(h).state))?;
+let mut position_mapper = sourcemap::get_document_position_mapper(h, pack(alloc(h, lsp_services::DefinitionMapHost { context })), name)?;
+if (position_mapper).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok(lsp_services::cross_reference_document_position(h, context, sourcemap::sourcemap_DocumentPositionMapper_get_generated_position(h, (position_mapper).unwrap(), alloc(h, sourcemap::DocumentPosition { file_name: file.read(h).file_name, pos: (0i128).wrapping_add((position as i128)) }))?)?)
+}
+
+pub fn cross_reference_default_positions(h: &Heap, mut context: Id<lsp_services::DefinitionContext>, mut declaration: Id<ast::Node>) -> Res<List<Id<lsp_services::CrossReferencePosition>>> {
+if (!lsp_services::cross_reference_visible(h, lsp_services::definition_checker(h, context)?, declaration)?) {
+return Ok(new_list::<Id<lsp_services::CrossReferencePosition>>(h));
+unreachable!()
+};
+let mut file = checker::node_source_file(h, declaration)?;
+let mut node = match ast::declaration_name(h, Some(declaration))? { Some(_value1) => _value1, None => declaration };
+let mut start = lsp_services::definition_node_range(h, lsp_services::definition_checker(h, context)?, node, file, true)?.read(h).start;
+let mut location = lsp_services::cross_reference_file_position(h, context, file, start)?;
+if (location).is_none() {
+return Ok(new_list::<Id<lsp_services::CrossReferencePosition>>(h));
+unreachable!()
+};
+let mut result = crate::list(h, vec![(location).unwrap()]);
+let mut source = lsp_services::cross_reference_document_position(h, context, lsp_services::definition_source_position(h, context, file.read(h).file_name, start)?)?;
+if (source).is_some() {
+result.push(h, (source).unwrap());
+};
+let mut generated = lsp_services::cross_reference_generated(h, context, file, start)?;
+if (generated).is_some() {
+result.push(h, (generated).unwrap());
+};
+Ok(result)
+}
+
+pub fn cross_reference_default(h: &Heap, mut context: Id<lsp_services::DefinitionContext>, mut entries: List<Id<lsp_services::ReferencedSymbol>>) -> Res<List<Id<lsp_services::CrossReferencePosition>>> {
+for mut entry in entries.walk(h) {
+for mut declaration in lsp_services::cross_reference_declarations(h, entry, h.text("Reference symbol disappeared"))?.walk(h) {
+let mut positions = lsp_services::cross_reference_default_positions(h, context, declaration)?;
+if (positions.length(h) != 0i64) {
+return Ok(positions);
+unreachable!()
+}
+}
+}
+Ok(new_list::<Id<lsp_services::CrossReferencePosition>>(h))
+}
+
+#[derive(Clone, Copy)]
+pub struct CrossReferenceRequest {
+pub encoding: i64,
+pub preferences: Option<Id<options::OptionObject>>,
+pub include_declarations: bool,
+pub implementations: bool,
+pub visual_studio_refs: bool,
+pub cancellation: Option<Variant>,
+pub checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
+pub rename: Option<Id<lsp_services::RenameRequest>>,
+pub transform: Option<Variant>,
+}
+
+pub fn lsp_services_CrossReferenceRequest_response(h: &Heap, mut self_: Id<lsp_services::CrossReferenceRequest>, mut owner: Id<api::Session>, mut program: Id<api::Program>, mut data: Option<Id<lsp_services::ReferenceData>>) -> Res<Option<Variant>> {
+let mut transform = self_.read(h).transform;
+if (transform).is_some() {
+return Ok(lsp_services::lsp_services_ReferenceResponseTransform_response(h, (transform).unwrap(), owner, program, data, self_.read(h).encoding)?);
+unreachable!()
+};
+let mut rename = self_.read(h).rename;
+if (rename).is_some() {
+return Ok(lsp_services::rename_locations(h, owner, program, data, self_.read(h).encoding, (rename).unwrap(), self_.read(h).checker_request)?);
+unreachable!()
+};
+if self_.read(h).visual_studio_refs {
+return Ok(lsp_services::reference_vs_locations(h, owner, program, data, self_.read(h).encoding, self_.read(h).preferences, self_.read(h).checker_request)?);
+unreachable!()
+};
+Ok(lsp_services::reference_locations(h, owner, program, data, self_.read(h).encoding, self_.read(h).include_declarations, self_.read(h).implementations, self_.read(h).preferences, self_.read(h).checker_request)?)
+}
+
+
+pub fn lsp_services_CrossReferenceRequest_combine(h: &Heap, mut self_: Id<lsp_services::CrossReferenceRequest>, mut ordered: List<Id<lsp_services::CrossReferenceResult>>, mut project_count: i64) -> Res<Option<Variant>> {
+let mut transform = self_.read(h).transform;
+if ((project_count <= 1i64) && ((transform).is_some() || (self_.read(h).rename).is_some())) {
+return Ok(if (ordered.length(h) == 0i64) {
+None
+} else {
+ordered.item(h, 0i64).read(h).value
+});
+unreachable!()
+};
+if (transform).is_some() {
+return Ok(lsp_services::lsp_services_ReferenceResponseTransform_combine(h, (transform).unwrap(), ordered)?);
+unreachable!()
+};
+if (self_.read(h).rename).is_some() {
+return Ok(lsp_services::rename_combine(h, ordered)?);
+unreachable!()
+};
+if self_.read(h).visual_studio_refs {
+return Ok(lsp_services::cross_reference_vs_results(h, ordered)?);
+unreachable!()
+};
+Ok(lsp_services::cross_reference_locations(h, ordered)?)
+}
+
+#[derive(Clone, Copy)]
+pub struct CrossReferenceSearch {
+pub host: Id<lsp_services::CrossProjectManager>,
+pub default_project: Id<project_manager::Project>,
+pub queue: List<Id<lsp_services::CrossReferenceItem>>,
+pub seen: Map<Text, bool>,
+pub results: List<Id<lsp_services::CrossReferenceResult>>,
+pub default_definition: List<Id<lsp_services::CrossReferencePosition>>,
+}
+
+pub fn lsp_services_CrossReferenceSearch_queue_original(h: &Heap, mut self_: Id<lsp_services::CrossReferenceSearch>, mut location: Id<lsp_services::CrossReferencePosition>) -> Res<()> {
+let mut projects = {
+let _scope2 = (|| -> Res<Jump<(), Option<Id<project_manager::Snapshot>>>> {
+Ok(Jump::Next(Some(lsp_services::cross_project_file(h, self_.read(h).host, location.read(h).uri)?)))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => None,
+}
+};
+if (projects).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut key = project_manager::project_manager_Registry_key(h, (projects).unwrap().read(h).collection.read(h).registry, document_uri::file_name(h, location.read(h).uri)?)?;
+for mut project in project_manager::project_manager_Collection_containing(h, (projects).unwrap().read(h).collection, key)?.walk(h) {
+if (!self_.read(h).seen.has(h, project.read(h).id)) {
+self_.read(h).queue.push(h, alloc(h, lsp_services::CrossReferenceItem { id: project.read(h).id, program: None, location, original: true }));
+}
+}
+Ok(())
+}
+
+
+pub fn lsp_services_CrossReferenceSearch_queue_originals(h: &Heap, mut self_: Id<lsp_services::CrossReferenceSearch>, mut context: Id<lsp_services::DefinitionContext>, mut entries: List<Id<lsp_services::ReferencedSymbol>>) -> Res<()> {
+for mut entry in entries.walk(h) {
+for mut original in lsp_services::cross_reference_originals(h, context, entry)?.walk(h) {
+lsp_services::lsp_services_CrossReferenceSearch_queue_original(h, self_, original)?;
+}
+}
+Ok(())
+}
+
+
+pub fn lsp_services_CrossReferenceSearch_visit(h: &Heap, mut self_: Id<lsp_services::CrossReferenceSearch>, mut item: Id<lsp_services::CrossReferenceItem>, mut request: Id<lsp_services::CrossReferenceRequest>, mut initial_data: Option<Id<lsp_services::ReferenceData>>) -> Res<()> {
+if self_.read(h).seen.has(h, item.read(h).id) {
+return Ok(());
+unreachable!()
+};
+self_.read(h).seen.insert(h, item.read(h).id, true);
+let mut program = match item.read(h).program { Some(_value1) => Some(_value1), None => lsp_services::cross_project_program(h, self_.read(h).host, item.read(h).id, item.read(h).location.read(h).uri)? };
+if (program).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut file = api::program_file(h, (program).unwrap(), document_uri::file_name(h, item.read(h).location.read(h).uri)?)?;
+if (file).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut offset = lsp_server::original_offset(h, (file).unwrap(), item.read(h).location.read(h).position, request.read(h).encoding)?;
+let mut rename = request.read(h).rename;
+let mut data = if ((item.read(h).id == self_.read(h).default_project.read(h).id) && (initial_data).is_some()) { Some({
+(initial_data).unwrap()
+}) } else {
+lsp_services::reference_data(h, self_.read(h).host.read(h).editor.read(h).projects.read(h).owner, (program).unwrap(), (file).unwrap(), offset, request.read(h).implementations, request.read(h).cancellation, if (rename).is_none() {
+None
+} else {
+Some((rename).unwrap().read(h).options)
+}, request.read(h).checker_request)?
+};
+let mut slot = compiler::program_checker_slot(h)?;
+Ok({
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+let mut context = lsp_services::definition_context(h, self_.read(h).host.read(h).editor.read(h).projects.read(h).owner, (program).unwrap(), request.read(h).encoding, false, Some(slot), request.read(h).checker_request, None, None, None)?;
+if (data).is_some() {
+if ((item.read(h).id == self_.read(h).default_project.read(h).id) && (self_.read(h).default_definition.length(h) == 0i64)) {
+put!(h, self_, default_definition, lsp_services::cross_reference_default(h, context, (data).unwrap().read(h).entries)?);
+};
+// Release the checker before loading other projects. The defer also covers early exits.
+compiler::compiler_ProgramCheckerSlot_release(h, slot)?;
+lsp_services::lsp_services_CrossReferenceSearch_queue_originals(h, self_, context, (data).unwrap().read(h).entries)?;
+};
+self_.read(h).results.push(h, alloc(h, lsp_services::CrossReferenceResult { id: item.read(h).id, value: lsp_services::lsp_services_CrossReferenceRequest_response(h, request, self_.read(h).host.read(h).editor.read(h).projects.read(h).owner, (program).unwrap(), data)?, original: item.read(h).original }));
+Ok(Jump::Next(()))
+})();
+{
+compiler::compiler_ProgramCheckerSlot_release(h, slot)?;
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+
+pub fn lsp_services_CrossReferenceSearch_queue_trees(h: &Heap, mut self_: Id<lsp_services::CrossReferenceSearch>, mut snapshot: Id<project_manager::Snapshot>) -> Res<()> {
+if (self_.read(h).default_definition.length(h) == 0i64) {
+return Ok(());
+unreachable!()
+};
+let mut requested: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut result in self_.read(h).results.walk(h) {
+requested.insert(h, project_manager::project_manager_Registry_key(h, match self_.read(h).host.read(h).editor.read(h).projects.read(h).current { Some(_value1) => _value1, None => snapshot }.read(h).collection.read(h).registry, result.read(h).id.to_utf8(h))?, true);
+}
+let mut loaded = lsp_services::cross_project_trees(h, self_.read(h).host, requested)?;
+for mut project in project_manager::project_manager_Collection_language_service_projects(h, loaded.read(h).collection)?.walk(h) {
+if (self_.read(h).seen.has(h, project.read(h).id) || (project.read(h).program).is_none()) {
+continue;
+unreachable!()
+};
+for mut location in self_.read(h).default_definition.walk(h) {
+if project_manager::project_manager_Project_contains(h, project, project_manager::project_manager_Registry_key(h, loaded.read(h).collection.read(h).registry, document_uri::file_name(h, location.read(h).uri)?)?)? {
+self_.read(h).queue.push(h, alloc(h, lsp_services::CrossReferenceItem { id: project.read(h).id, program: None, location, original: false }));
+break;
+unreachable!()
+}
+}
+}
+Ok(())
+}
+
+pub fn cross_reference_order(h: &Heap, mut results: List<Id<lsp_services::CrossReferenceResult>>, mut default_id: Text, mut initial: List<Id<project_manager::Project>>) -> Res<List<Id<lsp_services::CrossReferenceResult>>> {
+let mut by_id: Map<Text, Id<lsp_services::CrossReferenceResult>> = new_map::<Text, Id<lsp_services::CrossReferenceResult>>(h);
+for mut result in results.walk(h) {
+by_id.insert(h, result.read(h).id, result);
+}
+let mut ordered: List<Id<lsp_services::CrossReferenceResult>> = new_list::<Id<lsp_services::CrossReferenceResult>>(h);
+let mut preferred = by_id.lookup(h, default_id);
+if (preferred).is_some() {
+ordered.push(h, (preferred).unwrap());
+};
+let mut initial_ids: Map<Text, bool> = new_map::<Text, bool>(h);
+initial_ids.insert(h, default_id, true);
+for mut project in initial.walk(h) {
+if (project.read(h).id == default_id) {
+continue;
+unreachable!()
+};
+initial_ids.insert(h, project.read(h).id, true);
+let mut result = by_id.lookup(h, project.read(h).id);
+if (result).is_some() {
+ordered.push(h, (result).unwrap());
+}
+}
+let mut originals: List<Id<lsp_services::CrossReferenceResult>> = new_list::<Id<lsp_services::CrossReferenceResult>>(h);
+for mut result in results.walk(h) {
+if initial_ids.has(h, result.read(h).id) {
+continue;
+unreachable!()
+};
+if result.read(h).original {
+originals.push(h, result);
+} else {
+ordered.push(h, result);
+}
+}
+Ok(ordered.concat(h, originals))
+}
+
+pub fn cross_reference_vs_results(h: &Heap, mut ordered: List<Id<lsp_services::CrossReferenceResult>>) -> Res<Option<Variant>> {
+let mut combined: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+let mut next = 0i128;
+for mut result in ordered.walk(h) {
+let mut ids: Map<Text, i128> = new_map::<Text, i128>(h);
+for mut raw in api::items(h, result.read(h).value)?.walk(h) {
+let mut item = api::object(h, raw)?;
+let mut old = api::integer(h, options::options_OptionObject_value(h, item, h.bytes(b"_vs_id"))?)?;
+ids.insert(h, crate::display(h, old), next);
+let mut definition = options::options_OptionObject_value(h, item, h.bytes(b"_vs_definitionId"))?;
+options::options_OptionObject_set(h, item, h.bytes(b"_vs_id"), Some(pack(next)))?;
+next = (next).wrapping_add(1i128);
+if (definition).is_some() {
+options::options_OptionObject_set(h, item, h.bytes(b"_vs_definitionId"), match ids.lookup(h, crate::display(h, api::integer(h, Some((definition).unwrap()))?)) { Some(_value1) => Some(pack(_value1)), None => Some(pack(0i128)) })?;
+};
+combined.push(h, Some(pack(item)));
+}
+}
+Ok(Some(pack(api::array(h, combined)?)))
+}
+
+pub fn cross_reference_location_key(h: &Heap, mut row: Id<options::OptionObject>) -> Res<Text> {
+let mut target = options::options_OptionObject_value(h, row, h.bytes(b"targetUri"))?;
+let mut range = if (target).is_none() {
+options::options_OptionObject_value(h, row, h.bytes(b"range"))?
+} else {
+options::options_OptionObject_value(h, row, h.bytes(b"targetSelectionRange"))?
+};
+Ok(api::text(h, match target { Some(_value1) => Some(_value1), None => options::options_OptionObject_value(h, row, h.bytes(b"uri"))? })?.to_hex(h).plus(h, h.text(":")).plus(h, api::json(h, range)?))
+}
+
+pub fn cross_reference_locations(h: &Heap, mut ordered: List<Id<lsp_services::CrossReferenceResult>>) -> Res<Option<Variant>> {
+let mut combined: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+let mut seen: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut result in ordered.walk(h) {
+for mut location in api::items(h, result.read(h).value)?.walk(h) {
+let mut key = lsp_services::cross_reference_location_key(h, api::object(h, location)?)?;
+if (!seen.has(h, key)) {
+seen.insert(h, key, true);
+combined.push(h, location);
+}
+}
+}
+Ok(Some(pack(api::array(h, combined)?)))
+}
+
+pub fn cross_reference_request(h: &Heap, mut encoding: i64, mut cancellation: Option<Variant>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>, mut preferences: Option<Id<options::OptionObject>>, mut implementations: bool, mut visual_studio_refs: bool, mut rename: Option<Id<lsp_services::RenameRequest>>, mut transform: Option<Variant>) -> Res<Id<lsp_services::CrossReferenceRequest>> {
+
+Ok(alloc(h, lsp_services::CrossReferenceRequest { encoding, cancellation, checker_request, preferences, include_declarations: ((preferences).is_some() && same_value(h, options::options_OptionObject_value(h, (preferences).unwrap(), h.bytes(b"includeDeclaration"))?, Some(pack(true)))), implementations, visual_studio_refs, rename, transform }))
+}
+
+pub fn cross_project_references(h: &Heap, mut editor: Id<project_manager::Editor>, mut snapshot: Id<project_manager::Snapshot>, mut uri: Bytes, mut position: Id<project_documents::Position>, mut request: Id<lsp_services::CrossReferenceRequest>, mut updates: Option<Variant>, mut initial_data: Option<Id<lsp_services::ReferenceData>>, mut project_uri: Option<Bytes>) -> Res<Option<Variant>> {
+let mut host = lsp_services::cross_project_manager(h, editor, snapshot, updates)?;
+Ok({
+let _scope2 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+let mut path = project_manager::project_manager_Registry_key(h, snapshot.read(h).collection.read(h).registry, document_uri::file_name(h, match project_uri { Some(_value1) => _value1, None => uri })?)?;
+let mut default_project = project_manager::project_manager_Collection_default_project(h, snapshot.read(h).collection, path)?;
+if ((default_project).is_none() || ((default_project).unwrap().read(h).program).is_none()) {
+return Err(Fault::new(Reason::InvalidArgument, h.text("no project found for URI ").plus(h, crate::display(h, uri))));
+unreachable!()
+};
+let mut initial = project_manager::project_manager_Collection_containing(h, snapshot.read(h).collection, path)?;
+let mut location = alloc(h, lsp_services::CrossReferencePosition { uri, position });
+let mut queue = crate::list(h, vec![alloc(h, lsp_services::CrossReferenceItem { id: (default_project).unwrap().read(h).id, program: (default_project).unwrap().read(h).program, location, original: false })]);
+for mut project in initial.walk(h) {
+if (project.read(h).id != (default_project).unwrap().read(h).id) {
+queue.push(h, alloc(h, lsp_services::CrossReferenceItem { id: project.read(h).id, program: None, location, original: false }));
+}
+}
+let mut search = alloc(h, lsp_services::CrossReferenceSearch { host, default_project: (default_project).unwrap(), queue, seen: new_map::<Text, bool>(h), results: new_list::<Id<lsp_services::CrossReferenceResult>>(h), default_definition: new_list::<Id<lsp_services::CrossReferencePosition>>(h) });
+let mut cancellation = request.read(h).cancellation;
+while (search.read(h).queue.length(h) != 0i64) {
+{
+// Visiting an item can append original-definition projects to the same queue.
+{
+let mut index = 0i64;
+while (index < search.read(h).queue.length(h)) {
+{
+if ((cancellation).is_some() && checker::checker_CheckerCancellation_is_canceled(h, (cancellation).unwrap())?) {
+return Ok(Jump::Return(None));
+unreachable!()
+};
+lsp_services::lsp_services_CrossReferenceSearch_visit(h, search, search.read(h).queue.item(h, index), request, initial_data)?;
+};
+index = (index + 1i64);
+}
+}
+put!(h, search, queue, new_list::<Id<lsp_services::CrossReferenceItem>>(h));
+lsp_services::lsp_services_CrossReferenceSearch_queue_trees(h, search, snapshot)?;
+};
+
+}
+Ok(Jump::Next(lsp_services::lsp_services_CrossReferenceRequest_combine(h, request, lsp_services::cross_reference_order(h, search.read(h).results, (default_project).unwrap().read(h).id, initial)?, search.read(h).seen.length(h))?))
+})();
+{
+lsp_services::cross_project_close(h, host)?;
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}

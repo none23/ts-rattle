@@ -1,0 +1,1359 @@
+"""Lower the pinned compiler's expressions to Rattle's Rust dialect."""
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+import json
+import re
+import sys
+from inventory import (
+    Catalog,
+    Signature,
+    PRIMITIVES,
+    bare,
+    element,
+    group,
+    optional,
+    split,
+    union,
+    ungroup,
+)
+from source import ROOT
+
+KEYWORDS = set("""
+as break const continue crate else enum extern false fn for if impl in let loop match mod move mut
+pub ref return self Self static struct super trait true type unsafe use where while async await dyn
+abstract become box do final macro override priv typeof unsized virtual yield try gen union
+ghost pin throws requires ensures spec forall default
+""".split())
+
+
+def rust(name):
+    return name + "_" if name in KEYWORDS or name == "_" else name
+
+
+def path(sym):
+    return "::".join(rust(x) for x in sym.split("."))
+
+
+def string_literal(word):
+    # Unicode escapes in BAML use the JSON spelling.
+    return re.sub(r"(?<!\\)\\u([a-fA-F0-9]{4})", r"\\u{\1}", word)
+
+
+def literal_type(s):
+    if s.startswith('b"'):
+        return "uint8array"
+    if s.startswith('"'):
+        return "string"
+    if s in ("true", "false"):
+        return "bool"
+    if s == "null":
+        return "null"
+    if s.endswith("n"):
+        return "bigint"
+    return "float" if "." in s or ("e" in s.lower() and not s.startswith("0x")) else "int"
+
+
+def literal(s):
+    ty = literal_type(s)
+    if ty == "uint8array":
+        return Expr(ty, f"h.bytes({string_literal(s)})")
+    if ty == "string":
+        return Expr(ty, f"h.text({string_literal(s)})")
+    if ty == "null":
+        return Expr(ty, "None")
+    if ty == "bigint":
+        return Expr(ty, s[:-1] + "i128")
+    if ty == "int":
+        return Expr(ty, s + "i64")
+    if ty == "float":
+        return Expr(ty, s + "f64")
+    return Expr(ty, s)
+
+
+def parts(ty):
+    return list(split(ty[ty.index("<") + 1 : -1], ","))
+
+
+def seq(ty):
+    return group(ty) + "[]"
+
+
+def future(ty):
+    return "baml.future.Future<" + ty + ">"
+
+
+def pretty(s):
+    return s if len(s) < 200 else s[:100] + "..." + s[-70:]
+
+
+@dataclass(frozen=True, slots=True)
+class Expr:
+    ty: str
+    code: str
+
+
+UNIT = Expr("void", "()")
+
+
+def fn_name(sig):
+    if not sig.owner:
+        return rust(sig.name)
+    owner = sig.owner.replace(".", "_")
+    if sig.interface and sig.interface != sig.owner:
+        owner += "_" + sig.interface.replace(".", "_")
+    return owner + "_" + sig.name
+
+
+def terminates(block):
+    if block[0] == "block":
+        return terminates(block[2]) if block[2] else bool(block[1]) and terminates(block[1][-1])
+    if block[0] in ("return", "throw", "break", "continue"):
+        return True
+    if block[0] == "eval":
+        return terminates(block[1])
+    if block[0] == "call":
+        return block[1] == ("id", "baml.sys.panic")
+    if block[0] == "if":
+        return bool(block[3]) and terminates(block[2]) and terminates(block[3])
+    if block[0] == "match":
+        return all(terminates(arm[-1]) for arm in block[2])
+    return False
+
+
+class Port:
+    def __init__(self, catalog):
+        self.c = catalog
+        self.stores = set()
+        self.intrinsics = Counter()
+        self.unhandled = Counter()
+        self.examples = {}
+        self.generics = {}
+        self.json_in = set()
+        self.json_out = set()
+        self.casts = Counter()
+        self.functions = {}
+        self.tags = {}
+        self.called = defaultdict(set)
+        self.class_fields = Counter()
+        self.accessed = set()
+        self.used_ifaces = set()
+        self.packed_enums = set()
+
+    @cache
+    def dynamic(self, ty):
+        return ty in self.c.faces or ty == "unknown" or ("|" in ty and len(list(split(ty))) > 1)
+
+    @cache
+    def rt(self, ty):
+        if ty.startswith("(") and ty.endswith(")") and "->" not in ty:
+            return self.rt(ungroup(ty))
+        if ty.endswith("?") and "->" not in ty:
+            return "Option<" + self.rt(bare(ty)) + ">"
+        if self.dynamic(ty):
+            return "Variant"
+        if ty in self.c.classes:
+            return "Id<" + path(ty) + ">"
+        if ty in self.c.enums:
+            return path(ty)
+        if ty.endswith("[]") and "->" not in ty:
+            item = self.rt(element(ty))
+            self.stores.add(f"Vec<{item}>")
+            return f"List<{item}>"
+        if ty.startswith("map<"):
+            k, v = [self.rt(t) for t in parts(ty)]
+            self.stores.add(f"Table<{k}, {v}>")
+            return f"Map<{k}, {v}>"
+        if ty.startswith("baml.future.Future<"):
+            t = self.rt(parts(ty)[0])
+            self.stores.add(f"Task<{t}>")
+            return f"Job<{t}>"
+        if ty.startswith(("baml.errors.", "baml.panics.", "baml.json.", "baml.regex.Error")):
+            return "Fault"
+        if "->" in ty:
+            args, res = ty.split("->")
+            params = [self.rt(t) for t in split(args[1:-1], ",") if t]
+            return "&dyn Fn(" + ", ".join(params) + ") -> Res<" + self.rt(res) + ">"
+        builtin = {
+            "int": "i64",
+            "bigint": "i128",
+            "float": "f64",
+            "bool": "bool",
+            "string": "Text",
+            "uint8array": "Bytes",
+            "void": "()",
+            "null": "Option<()>",
+            "never": "()",
+            "baml.sync.Semaphore": "Permit",
+            "baml.time.Instant": "Tick",
+            "baml.time.Duration": "i128",
+            "baml.fs.File": "FileId",
+            "baml.fs.DirEntry": "DirItem",
+            "baml.sys.Subprocess": "ProcessId",
+            "baml.sys.ReadPipeLines": "PipeId",
+            "baml.sys.WritePipe": "PipeId",
+            "baml.sys.ReadPipe": "PipeId",
+            "baml.sys.Status": "ProcessStatus",
+            "baml.iter.Done": "EndOfInput",
+            "baml.ops.Ordering": "std::cmp::Ordering",
+            "baml.regex.Regex": "Regex",
+            "baml.io.Read": "FileId",
+            "baml.io.Write": "FileId",
+            "T": "T",
+        }
+        if ty not in builtin:
+            raise ValueError("no native type for " + pretty(ty))
+        return builtin[ty]
+
+    def note(self, code, where):
+        self.unhandled[code] += 1
+        self.examples[code] = self.examples.get(code, "")[:390] + where + " "
+
+
+class Lower:
+    def __init__(self, port, sig, specialization=""):
+        self.port = port
+        self.c = port.c
+        self.rt = port.rt
+        self.sig = sig
+        self.ns = sig.ns
+        self.spec = specialization
+        self.result = self.special(sig.result)
+        self.env = {n: Expr(self.special(t), rust(n)) for n, t, _ in sig.args}
+        self.declared = self.env.copy()
+        self.flow = {}
+        self.step = False
+        self.control = []
+        self.temp = 0
+        self.location = sig.location + " " + sig.key
+
+    def fresh(self, stem):
+        self.temp += 1
+        return f"_{stem}{self.temp}"
+
+    def special(self, ty):
+        if not self.spec or "T" not in ty:
+            return ty
+        return self.c.normalize(re.sub(r"\bT\b", lambda _: group(self.spec), ty))
+
+    def ty(self, ty):
+        return self.special(self.c.type(self.ns, ty))
+
+    def save(self):
+        return (self.env.copy(), self.declared.copy(), self.flow.copy(), self.step)
+
+    def restore(self, state):
+        self.env, self.declared, self.flow, self.step = state
+
+    def problem(self, name, detail=""):
+        self.port.note(name, self.location + " " + detail[:250])
+
+    def cast(self, x, ty):
+        if not ty or ty == x.ty or x.ty == "never":
+            return x
+        value, old = x.code, x.ty
+        if "->" in old and "->" in ty:
+            src_arg, src_ret = old.split("->")
+            dst_arg, dst_ret = ty.split("->")
+            arg = self.cast(Expr(dst_arg[1:-1], "_arg"), src_arg[1:-1])
+            call = Expr(src_ret, f"({value})({arg.code})?")
+            return Expr(
+                ty,
+                f"&|_arg: {self.rt(dst_arg[1:-1])}| -> Res<{self.rt(dst_ret)}> {{ Ok({self.cast(call,dst_ret).code}) }}",
+            )
+        if ty == "void":
+            if old == "null":
+                return UNIT
+            return Expr("void", f"{{ {value}; }}")
+        if old == "null":
+            if ty.endswith("?"):
+                return Expr(ty, "None")
+            if self.port.dynamic(ty):
+                return Expr(ty, "Variant::NULL")
+            self.problem("null for " + pretty(ty), value)
+            return Expr(ty, "None")
+        if ty.endswith("?"):
+            if old.endswith("?"):
+                if self.rt(old) == self.rt(ty):
+                    return Expr(ty, value)
+                unwrapped = self.cast(Expr(bare(old), "it"), bare(ty))
+                return Expr(ty, f"({value}).map(|it| {unwrapped.code})")
+            return Expr(ty, "Some(" + self.cast(x, bare(ty)).code + ")")
+        if old.endswith("?"):
+            return self.cast(self.present(x), ty)
+        if self.rt(old) == self.rt(ty):
+            return Expr(ty, value)
+        if self.port.dynamic(ty):
+            if old in self.c.enums:
+                self.port.packed_enums.add(old)
+            return Expr(ty, f"pack({value})")
+        if self.port.dynamic(old):
+            return Expr(ty, f"unpack::<{self.rt(ty)}>({value})")
+        if old in ("int", "bigint", "float") and ty in ("int", "bigint", "float"):
+            return Expr(ty, f"({value} as {self.rt(ty)})")
+        if old.endswith("[]") and ty.endswith("[]"):
+            item = self.cast(Expr(element(old), "it"), element(ty))
+            return Expr(ty, f"({value}).convert(h, |it| {item.code})")
+        self.problem("conversion " + pretty(old) + " -> " + pretty(ty), value)
+        return Expr(ty, value)
+
+    def present(self, x):
+        return Expr(bare(x.ty), f"({x.code}).unwrap()") if x.ty.endswith("?") else x
+
+    def make(self, x, hint=None):
+        out = self.lower(x, hint)
+        if x and x[0] in ("id", "field", "index") and self.flow:
+            key = repr(x)
+            if key in self.flow:
+                out = self.cast(out, self.flow[key])
+        return out
+
+    def value(self, x, ty=None):
+        return self.cast(self.make(x, ty), ty).code
+
+    def narrow(self, test, positive):
+        if not test:
+            return
+        mode = test[0]
+        if mode == "unary" and test[1] == "!":
+            self.narrow(test[2], not positive)
+        elif mode == "binary":
+            op, a, b = test[1:]
+            if op == ("&&" if positive else "||"):
+                self.narrow(a, positive)
+                self.narrow(b, positive)
+            elif op in ("==", "!=") and b == ("literal", "null") and ((op == "!=") == positive):
+                if a[0] == "id" and a[1] in self.env:
+                    self.flow[repr(a)] = bare(self.env[a[1]].ty)
+        elif mode == "is" and positive:
+            self.flow[repr(test[1])] = self.ty(test[2])
+
+    def lower(self, x, hint=None):
+        if not x:
+            return UNIT
+        mode, *args = x
+        if mode == "literal":
+            return literal(args[0])
+        if mode == "id":
+            name = args[0]
+            if name in self.env:
+                return self.env[name]
+            if (
+                name.startswith("root.")
+                and "root" in self.env
+                and name.split(".")[1] not in self.namespaces
+            ):
+                _, a, b = name.split(".")
+                return self.make(("field", ("field", ("id", "root"), a, False), b, False))
+            key = self.symbol(name)
+            if key in self.c.consts:
+                return self.const(key)
+            if key in self.c.functions:
+                return self.fn_value(self.c.functions[key], None)
+            raise ValueError("unknown name " + name)
+        if mode == "field":
+            obj, key, safe = args
+            if obj[0] == "id" and obj[1] not in self.env:
+                owner = self.ty(obj[1])
+                if owner in self.c.enums:
+                    return Expr(owner, path(owner) + "::" + rust(key))
+            receiver = self.make(obj)
+            if safe and receiver.ty.endswith("?"):
+                value = self.field(Expr(bare(receiver.ty), "it"), key)
+                op = "and_then" if value.ty.endswith("?") else "map"
+                return Expr(optional(value.ty), f"({receiver.code}).{op}(|it| {value.code})")
+            return self.field(self.present(receiver), key)
+        if mode == "index":
+            obj, off = args
+            r = self.present(self.make(obj))
+            if r.ty.endswith("[]"):
+                return Expr(element(r.ty), f"{r.code}.item(h, {self.value(off,'int')})")
+            if r.ty == "uint8array":
+                return Expr("int", f"{r.code}.byte(h, {self.value(off,'int')})")
+            if r.ty.startswith("map<"):
+                k, v = parts(r.ty)
+                return Expr(v, f"{r.code}.lookup(h, {self.value(off,k)}).unwrap()")
+            raise ValueError("index into " + pretty(r.ty))
+        if mode == "call":
+            return self.call(*args, hint)
+        if mode == "new":
+            return self.construct(*args)
+        if mode == "binary":
+            return self.binary(*args, hint)
+        if mode == "unary":
+            op, operand = args
+            val = self.present(self.make(operand))
+            if op == "await":
+                if not val.ty.startswith("baml.future.Future<"):
+                    raise ValueError("await " + pretty(val.ty))
+                return Expr(parts(val.ty)[0], f"{val.code}.wait(h)?")
+            if op == "+":
+                return val
+            return Expr(val.ty, f"({'!' if op == '~' else op}{val.code})")
+        if mode == "is":
+            return Expr("bool", self.test(self.make(args[0]), self.ty(args[1])))
+        if mode == "list":
+            items = args[0]
+            ty = bare(hint) if hint else ""
+            want = element(ty) if ty.endswith("[]") else None
+            values = [self.make(it, want) for it in items]
+            if not want and values:
+                want = union(*(v.ty for v in values))
+            if not want:
+                raise ValueError("array without element type")
+            rt = self.rt(seq(want))
+            code = ", ".join(self.cast(v, want).code for v in values)
+            return Expr(
+                seq(want),
+                f"crate::list(h, vec![{code}])" if values else f"new_list::<{self.rt(want)}>(h)",
+            )
+        if mode == "map":
+            ty = bare(hint) if hint else ""
+            if not ty.startswith("map<"):
+                if not args[0] and ty in ("", "void"):
+                    return UNIT
+                raise ValueError("map without type " + pretty(ty))
+            k, v = parts(ty)
+            self.rt(ty)
+            code = f"new_map::<{self.rt(k)}, {self.rt(v)}>(h)"
+            if args[0]:
+                temp = self.fresh("map")
+                lines = [f"let {temp} = {code};"]
+                for key, val in args[0]:
+                    key = key if key.startswith('"') else json.dumps(key)
+                    lines.append(f"{temp}.insert(h, {literal(key).code}, {self.value(val,v)});")
+                code = "{ " + " ".join(lines) + " " + temp + " }"
+            return Expr(ty, code)
+        if mode == "if":
+            return self.conditional(*args, hint)
+        if mode == "match":
+            return self.match(self.make(args[0]), args[0], args[1], hint)
+        if mode == "block":
+            return self.block(x, hint)
+        if mode == "spawn":
+            return self.spawn(*args, hint)
+        if mode == "catch":
+            return self.catch(*args, hint)
+        if mode == "lambda":
+            return self.closure(*args, hint)
+        raise ValueError("expression " + mode)
+
+    def symbol(self, name):
+        return name[5:] if name.startswith("root.") else self.ns + "." + name
+
+    def const(self, key):
+        ns = self.ns
+        self.ns = key.split(".")[0]
+        out = self.make(self.c.consts[key])
+        self.ns = ns
+        return out
+
+    def field(self, r, key):
+        fields = self.c.classes.get(r.ty)
+        if fields is not None and key in fields:
+            self.port.class_fields[(r.ty, key)] += 1
+            return Expr(fields[key], f"{r.code}.read(h).{rust(key)}")
+        method = self.method(r.ty, key)
+        if method:
+            return self.fn_value(method, r)
+        if r.ty.startswith(("baml.errors.", "baml.json.", "baml.panics.", "baml.regex.Error")):
+            return Expr("string", f"{r.code}.message")
+        if r.ty.startswith("baml."):
+            self.port.intrinsics[(r.ty, "field:" + key)] += 1
+            return self.external_field(r, key)
+        raise ValueError("unknown field " + pretty(r.ty) + "." + key)
+
+    def construct(self, name, fields):
+        ty = self.ty(name)
+        if ty.startswith("baml."):
+            message = dict(fields).get("message", ("literal", '""'))
+            return Expr(ty, f"Fault::new(Reason::{ty.rsplit('.',1)[1]}, {self.value(message,'string')})")
+        schema = self.c.classes[ty]
+        args = []
+        base = None
+        used = set()
+        for key, item in fields:
+            if key is None:
+                base = self.value(item, ty)
+            else:
+                used.add(key)
+                val = self.value(item, schema[key])
+                args.append(rust(key) if val == rust(key) else rust(key) + ": " + val)
+        if base:
+            args.append(".." + base + ".read(h)")
+        else:
+            for key in schema:
+                if key not in used:
+                    if not schema[key].endswith("?"):
+                        raise ValueError(f"missing {ty}.{key}")
+                    args.append(rust(key) + ": None")
+        return Expr(ty, f"alloc(h, {path(ty)} {{ " + ", ".join(args) + " })")
+
+    def method(self, ty, name):
+        choices = self.c.methods.get(ty, {}).get(name)
+        if choices:
+            if len(choices) == 1:
+                return choices[0]
+            matching = [s for s in choices if s.interface == self.sig.interface]
+            if matching:
+                return matching[0]
+            return choices[0]
+        return self.c.faces.get(ty, {}).get(name)
+
+    def ref(self, sig, spec=""):
+        if sig.owner in self.c.faces:
+            self.port.used_ifaces.add((sig.owner, sig.name))
+        stem = fn_name(sig)
+        if spec:
+            base = (sig.key, spec)
+            if base not in self.port.generics:
+                self.port.generics[base] = (sig, stem + "_" + str(len(self.port.generics)))
+            stem = self.port.generics[base][1]
+        self.port.called[self.sig.key].add(sig.key)
+        return rust(sig.ns) + "::" + stem
+
+    def fn_value(self, sig, r):
+        params = sig.args[1:] if r else sig.args
+        ty = "(" + ",".join(k for _, k, _ in params) + ")->" + sig.result
+        names = [f"_p{i}" for i in range(len(params))]
+        args = ["h"] + ([r.code] if r else []) + names
+        return Expr(ty, f"&|{', '.join(names)}| {self.ref(sig)}({', '.join(args)})")
+
+    def call(self, callee, args, targs, hint):
+        r = None
+        name = ""
+        if callee[0] == "id":
+            name = callee[1]
+            if name in self.env and "->" in self.env[name].ty:
+                return self.invoke(self.make(callee), args)
+            if name.startswith("baml."):
+                return self.builtin(name, None, args, targs, hint)
+            sig = self.c.functions.get(self.symbol(name))
+            if not sig:
+                raise ValueError("unknown function " + self.symbol(name))
+        elif callee[0] == "field":
+            _, obj, name, safe = callee
+            if obj == ("id", "assert") and name == "equal":
+                eq = self.equality(self.make(args[0][1]), self.make(args[1][1]), True)
+                return Expr("void", f"assert!({eq.code})")
+            if (
+                obj[0] == "id"
+                and obj[1] not in self.env
+                and (obj[1] in PRIMITIVES or obj[1].startswith("baml."))
+            ):
+                return self.builtin(obj[1] + "." + name, None, args, targs, hint)
+            r = self.make(obj)
+            if safe and r.ty.endswith("?"):
+                it = self.fresh("it")
+                self.env[it] = Expr(bare(r.ty), it)
+                result = self.call(("field", ("id", it), name, False), args, targs, hint)
+                del self.env[it]
+                ty = optional(result.ty)
+                return Expr(
+                    ty, f"match {r.code} {{ Some({it}) => {self.cast(result,ty).code}, None => None }}"
+                )
+            r = self.present(r)
+            sig = self.method(r.ty, name)
+            if not sig:
+                return self.builtin(name, r, args, targs, hint)
+        else:
+            return self.invoke(self.make(callee), args)
+        if sig.key in ("identity.same", "identity.index_of", "identity.contains"):
+            return self.identity(sig.name, args)
+        params = sig.args[1:] if r else sig.args
+        by_name = {k: v for k, v in args if k}
+        positioned = [v for k, v in args if k is None]
+        if len(positioned) > len(params) or set(by_name) - {p[0] for p in params}:
+            raise ValueError("wrong arguments for " + sig.key)
+        spec = self.ty(targs[0]) if targs else ""
+        if sig.fn.generic and not spec:
+            for i, (key, ty, _) in enumerate(params):
+                if ty not in ("T", "T?", "T[]", "T[]?"):
+                    continue
+                src = positioned[i] if i < len(positioned) else by_name.get(key)
+                if src:
+                    spec = self.make(src).ty
+                    if ty.endswith("?"):
+                        spec = bare(spec)
+                    if "[]" in ty:
+                        spec = element(spec)
+                    break
+            if not spec and hint:
+                spec = bare(hint)
+                if sig.result.startswith("T[]"):
+                    spec = element(spec)
+            if not spec and sig.name == "array_of":
+                spec = self.make(positioned[1]).ty.split("->")[-1]
+            if not spec:
+                raise ValueError("unresolved generic " + sig.key)
+
+        def concretize(t):
+            if not spec:
+                return t
+            return (
+                self.c.normalize(re.sub(r"\bT\b", lambda _: group(spec), t))
+                if "->" not in t
+                else re.sub(r"\bT\b", lambda _: group(spec), t)
+            )
+
+        items = ["h"]
+        if r:
+            items.append(self.cast(r, sig.args[0][1]).code)
+        for i, (key, ty, default) in enumerate(params):
+            supplied = positioned[i] if i < len(positioned) else by_name.get(key)
+            want = concretize(ty)
+            if supplied:
+                items.append(self.value(supplied, want))
+            elif default is not None:
+                ns = self.ns
+                self.ns = sig.ns
+                items.append(self.value(default, want))
+                self.ns = ns
+            else:
+                raise ValueError("missing " + sig.key + "(" + key + ")")
+        code = self.ref(sig, spec) + "(" + ", ".join(items) + ")?"
+        return Expr(concretize(sig.result), code)
+
+    def identity(self, name, args):
+        a, b = [self.make(v) for _, v in args]
+        if name == "same":
+            if a.ty == "null" or b.ty == "null":
+                return self.equality(a, b, True)
+            want = union(a.ty, b.ty)
+            return Expr("bool", f"({self.cast(a,want).code} == {self.cast(b,want).code})")
+        a = self.present(a)
+        t = element(a.ty)
+        code = f"{a.code}.identity_index(h, {self.cast(b,t).code})"
+        if name == "contains":
+            return Expr("bool", code + ".is_some()")
+        return Expr("int?", code)
+
+    def invoke(self, fn, args):
+        types, result = fn.ty.split("->")
+        params = list(split(types[1:-1], ","))
+        return Expr(
+            result,
+            f"({fn.code})("
+            + ", ".join(self.value(a, t) for (_, a), t in zip(args, params, strict=True))
+            + ")?",
+        )
+
+    def equality(self, a, b, equal):
+        if a.ty == "null" or b.ty == "null":
+            other = b if a.ty == "null" else a
+            if other.ty == "null":
+                return Expr("bool", str(equal).lower())
+            if other.ty.endswith("?"):
+                return Expr("bool", f"({other.code}).is_{'none' if equal else 'some'}()")
+            if self.port.dynamic(other.ty):
+                return Expr("bool", f"({other.code} {'==' if equal else '!='} Variant::NULL)")
+            return Expr("bool", "{ let _ = " + other.code + "; " + str(not equal).lower() + " }")
+        if bare(a.ty) == bare(b.ty):
+            ty = union(a.ty, b.ty)
+        elif {bare(a.ty), bare(b.ty)} <= {"int", "bigint", "float"}:
+            ty = "float" if "float" in (bare(a.ty), bare(b.ty)) else "bigint"
+            if a.ty.endswith("?") or b.ty.endswith("?"):
+                ty = optional(ty)
+        else:
+            ty = union(a.ty, b.ty)
+        av, bv = self.cast(a, ty).code, self.cast(b, ty).code
+        if bare(ty) == "uint8array":
+            return Expr("bool", ("" if equal else "!") + f"same_bytes(h, {av}, {bv})")
+        if self.port.dynamic(bare(ty)):
+            return Expr("bool", ("" if equal else "!") + f"same_value(h, {av}, {bv})")
+        return Expr("bool", f"({av} {'==' if equal else '!='} {bv})")
+
+    def binary(self, op, a, b, hint):
+        left = self.make(a)
+        if op == "??":
+            if left.ty == "null":
+                return self.make(b, hint)
+            if not left.ty.endswith("?"):
+                return left
+            item = bare(left.ty)
+            right = self.make(b, item if b[0] in ("list", "map") else None)
+            target = (
+                item
+                if right.ty == "never" or right.ty in self.c.impls.get(item, [])
+                else union(item, right.ty)
+            )
+            if hint and hint != "void":
+                target = hint
+            tmp = self.fresh("value")
+            yes = self.cast(Expr(item, tmp), target).code
+            return Expr(
+                target,
+                f"match {left.code} {{ Some({tmp}) => {yes}, None => {self.cast(right,target).code} }}",
+            )
+        if op in ("&&", "||"):
+            state = self.save()
+            self.narrow(a, op == "&&")
+            value = self.value(b, "bool")
+            self.restore(state)
+            return Expr("bool", f"({self.cast(left,'bool').code} {op} {value})")
+        right = self.make(b)
+        if op in ("==", "!="):
+            return self.equality(left, right, op == "==")
+        return self.arithmetic(left, right, op)
+
+    def arithmetic(self, left, right, op):
+        a, b = self.present(left), self.present(right)
+        if op == "+" and a.ty == "string":
+            return Expr("string", f"{a.code}.plus(h, {b.code})")
+        if op in ("<", ">", "<=", ">=") and a.ty in ("string", "uint8array"):
+            return Expr("bool", f"({a.code}.compare(h, {b.code}) {op} 0)")
+        ty = a.ty
+        if op not in ("<<", ">>") and a.ty != b.ty:
+            if "float" in (a.ty, b.ty):
+                ty = "float"
+            elif "bigint" in (a.ty, b.ty):
+                ty = "bigint"
+            a, b = self.cast(a, ty), self.cast(b, ty)
+        if ty == "bigint" and op in ("+", "-", "*"):
+            operation = {"+": "add", "-": "sub", "*": "mul"}[op]
+            return Expr(ty, f"({a.code}).wrapping_{operation}({b.code})")
+        if op in ("<<", ">>"):
+            direction = "shl" if op == "<<" else "shr"
+            return Expr(ty, f"({a.code}).wrapping_{direction}({b.code} as u32)")
+        return Expr("bool" if op in ("<", ">", "<=", ">=") else ty, f"({a.code} {op} {b.code})")
+
+    def test(self, val, ty):
+        if ty == "_":
+            return "true"
+        if ty == "null":
+            return self.equality(val, Expr("null", "None"), True).code
+        if val.ty.endswith("?"):
+            if ty == bare(val.ty):
+                return f"({val.code}).is_some()"
+            check = self.test(Expr(bare(val.ty), "it"), ty)
+            return f"matches!({val.code}, Some(it) if {check})"
+        if val.ty.startswith(("baml.errors.", "baml.panics.", "baml.json.", "baml.regex.Error")):
+            kind = ty.rsplit(".", 1)[-1]
+            if kind == "Panic":
+                return f"{val.code}.is_panic()"
+            return f"{val.code}.reason == Reason::{kind}"
+        if self.port.dynamic(val.ty):
+            if self.port.dynamic(ty):
+                tests = self.c.impls.get(ty, []) if ty in self.c.faces else list(split(ty))
+                return "(" + " || ".join(self.test(val, t) for t in tests) + ")" if tests else "false"
+            return f"is::<{self.rt(ty)}>({val.code})"
+        return "true" if ty == val.ty else "false"
+
+    def conditional(self, cond, yes, no, hint):
+        state = self.save()
+        if cond[0] == "let":
+            _, key, annotation, src, _ = cond
+            ty = self.ty(annotation)
+            value = self.make(src)
+            tmp = self.fresh("test")
+            condition = self.test(Expr(value.ty, tmp), ty)
+            self.env[key] = self.cast(Expr(value.ty, tmp), ty)
+            init = f"let {tmp} = {value.code}; "
+        else:
+            condition = self.value(cond, "bool")
+            self.narrow(cond, True)
+            init = ""
+        if no and not hint and yes[-1] == ("list", []):
+            hint = self.make(no).ty
+        positive = self.make(yes, hint if no else "void")
+        self.restore(state)
+        if no:
+            state = self.save()
+            self.narrow(cond, False)
+            negative = self.make(no, positive.ty if no[-1] == ("list", []) else hint)
+            self.restore(state)
+            result = hint if hint else union(positive.ty, negative.ty)
+        else:
+            result = "void"
+            negative = None
+        if positive.ty == "never" and negative and negative.ty == "never":
+            result = "never"
+        code = "if " + condition + " " + braced(self.cast(positive, result).code)
+        if negative:
+            code += " else " + braced(self.cast(negative, result).code)
+        if init:
+            code = "{ " + init + code + " }"
+        return Expr(result, code)
+
+    def match(self, value, src, arms, hint, default=None):
+        tmp = self.fresh("case")
+        target = Expr(value.ty, tmp)
+        branches = []
+        exhaustive = False
+        for labels, guard, body in arms:
+            state = self.save()
+            checks = []
+            narrowed = []
+            for label in labels:
+                if label.startswith("let "):
+                    self.env[label[4:]] = target
+                    checks.append("true")
+                elif label == "_":
+                    checks.append("true")
+                elif (
+                    label == "null"
+                    or label.startswith(('"', 'b"', "-"))
+                    or label[0].isdigit()
+                    or label in ("true", "false")
+                ):
+                    checks.append(self.equality(target, literal(label), True).code)
+                elif "." in label and self.ty(label.rsplit(".", 1)[0]) in self.c.enums:
+                    owner, variant = label.rsplit(".", 1)
+                    ty = self.ty(owner)
+                    checks.append(
+                        self.equality(target, Expr(ty, path(ty) + "::" + rust(variant)), True).code
+                    )
+                elif self.symbol(label) in self.c.consts:
+                    checks.append(self.equality(target, self.const(self.symbol(label)), True).code)
+                else:
+                    ty = self.ty(label)
+                    narrowed.append(ty)
+                    checks.append(self.test(target, ty))
+            if narrowed and len(narrowed) == len(labels) and (default is None or len(narrowed) == 1):
+                self.flow[repr(src)] = union(*narrowed)
+            check = " || ".join(checks)
+            if guard:
+                check = "(" + check + ") && " + self.value(guard, "bool")
+                self.narrow(guard, True)
+            if check == "true" and not guard:
+                exhaustive = True
+            want = branches[0][1].ty if not hint and branches and body == ("list", []) else hint
+            branches.append((check, self.make(body, want)))
+            self.restore(state)
+        ty = hint or union(*(v.ty for _, v in branches))
+        if all(v.ty == "never" for _, v in branches):
+            ty = "never"
+        lines = [f"match {value.code} {{"]
+        for check, v in branches:
+            pat = tmp if check == "true" else tmp + " if " + check
+            lines.append(f"{pat} => {self.cast(v,ty).code},")
+        if not exhaustive:
+            lines.append(default or '_ => unreachable!("non-exhaustive match"),')
+        return Expr(ty, "\n".join(lines) + "\n}")
+
+    def store(self, left, right, op):
+        if left[0] == "id":
+            key = left[1]
+            target = self.declared[key]
+
+            def write(val):
+                return f"{target.code} = {val};"
+
+        elif left[0] == "field":
+            key = left[2]
+            obj = self.present(self.make(left[1]))
+            ty = self.c.classes[obj.ty][key]
+            target = Expr(ty, "")
+
+            def write(val):
+                return f"put!(h, {obj.code}, {rust(key)}, {val});"
+
+        elif left[0] == "index":
+            obj = self.present(self.make(left[1]))
+            if obj.ty.startswith("map<"):
+                kt, ty = parts(obj.ty)
+                method = "insert"
+            elif obj.ty == "uint8array":
+                kt, ty, method = "int", "int", "put_byte"
+            else:
+                kt, ty, method = "int", element(obj.ty), "replace"
+            index = self.value(left[2], kt)
+            target = Expr(ty, "")
+
+            def write(val):
+                return f"{obj.code}.{method}(h, {index}, {val});"
+
+        else:
+            raise ValueError("invalid write")
+        val = self.make(right, target.ty)
+        if op != "=":
+            val = self.arithmetic(self.make(left), val, op[:-1])
+        self.flow.pop(repr(left), None)
+        return write(self.cast(val, target.ty).code)
+
+    def returning(self, value):
+        return "return Ok(" + ("Jump::Return(" + value + ")" if self.control else value) + ")"
+
+    def jump(self, kind):
+        if self.step is None:
+            return "return Ok(Jump::" + kind.title() + ")"
+        if kind == "continue" and self.step:
+            return "{ " + self.step + " continue; }"
+        return kind
+
+    def statements(self, stmts, tail, hint):
+        lines = []
+        for i, s in enumerate(stmts):
+            if s[0] == "defer":
+                state = self.save()
+                self.control.append(True)
+                self.step = None
+                rest = self.statements(stmts[i + 1 :], tail, hint)
+                self.control.pop()
+                self.restore(state)
+                finish = self.value(s[1], "void")
+                value = self.protected(rest, finish, None)
+                return lines, value
+            line = self.statement(s)
+            if line:
+                lines.append(line)
+        if not tail and stmts and terminates(stmts[-1]):
+            value = Expr("never", "unreachable!()")
+        elif tail:
+            value = self.make(tail, hint)
+            if hint and hint != "never":
+                value = self.cast(value, hint)
+        elif hint and hint != "void":
+            value = Expr("never", "unreachable!()")
+        else:
+            value = UNIT
+        return lines, value
+
+    def protected(self, body, finish, handler):
+        lines, value = body
+        result = value.ty
+        if handler:
+            e, caught = handler
+            result = union(result, caught.ty)
+        rt = self.rt(result)
+        if value.ty == "never":
+            inner = value.code
+        else:
+            inner = "Ok(Jump::Next(" + self.cast(value, result).code + "))"
+        task = self.fresh("scope")
+        out = [f"let {task} = (|| -> Res<Jump<{self.rt(self.result)}, {rt}>> {{"]
+        out.extend(lines)
+        out.append(inner + "\n})();")
+        if finish:
+            out.append(finish + ";")
+        out.append(f"match {task} {{")
+        out.append(
+            "Ok(Jump::Next(_)) => unreachable!()," if result == "never" else "Ok(Jump::Next(v)) => v,"
+        )
+        out.append("Ok(Jump::Return(v)) => " + self.returning("v") + ",")
+        for k in ("break", "continue"):
+            jump = self.jump(k) if self.step is not False else "unreachable!()"
+            out.append(f"Ok(Jump::{k.title()}) => {jump},")
+        if handler:
+            out.append(f"Err({e}) => {self.cast(caught,result).code},")
+        else:
+            out.append("Err(e) => return Err(e),")
+        out.append("}")
+        return Expr(result, "{\n" + "\n".join(out) + "\n}")
+
+    def block(self, x, hint):
+        state = self.save()
+        lines, value = self.statements(x[1], x[2], hint)
+        self.restore(state)
+        if value.ty != "void" or value.code != "()":
+            lines.append(value.code)
+        return Expr(value.ty, "{\n" + "\n".join(lines) + "\n}")
+
+    def statement(self, s):
+        mode, *args = s
+        if mode == "comments":
+            return "\n".join(
+                "//" + line.lstrip("/").replace("BAML runtime", "source runtime") for line in args[0]
+            )
+        if mode == "let":
+            name, annotation, x, other = args
+            key = rust(name)
+            ty = self.ty(annotation) if annotation else None
+            val = self.make(x, ty)
+            init = ""
+            if other:
+                branch = self.value(other, "void")
+                slot = self.fresh("subject")
+                init = f"let {slot} = {val.code};\n"
+                val = Expr(val.ty, slot)
+                init += "if !(" + self.test(val, ty) + ") " + braced(branch) + "\n"
+            value = self.cast(val, ty)
+            self.env[name] = self.declared[name] = Expr(value.ty, key)
+            self.flow.pop(repr(("id", name)), None)
+            if value.ty == "never":
+                return value.code + ";"
+            annotation = (
+                ": " + self.rt(value.ty)
+                if ("->" not in value.ty and (ty or value.code == "None"))
+                else ""
+            )
+            return f"{init}let mut {key}{annotation} = {value.code};"
+        if mode == "eval":
+            x = args[0]
+            code = self.make(x, "void")
+            if x[0] == "if" and not x[3] and terminates(x[2]):
+                self.narrow(x[1], False)
+            return code.code + ";"
+        if mode == "assign":
+            return self.store(args[1], args[2], args[0])
+        if mode == "return":
+            val = self.make(args[0], self.result)
+            if val.ty == "never":
+                return val.code + ";"
+            return self.returning(self.cast(val, self.result).code) + ";"
+        if mode == "throw":
+            return "return Err(" + self.value(args[0]) + ");"
+        if mode in ("break", "continue"):
+            return self.jump(mode) + ";"
+        if mode in ("for", "loop"):
+            state = self.save()
+            if mode == "for":
+                name, items, body = args
+                arr = self.present(self.make(items))
+                if arr.ty.endswith("[]"):
+                    ty = element(arr.ty)
+                    iterator = f"{arr.code}.walk(h)"
+                elif arr.ty == "uint8array":
+                    ty = "int"
+                    iterator = f"{arr.code}.octets(h)"
+                elif arr.ty.startswith("map<"):
+                    ty = parts(arr.ty)[0]
+                    iterator = f"{arr.code}.keys(h).walk(h)"
+                else:
+                    raise ValueError("iteration over " + pretty(arr.ty))
+                self.env[name] = self.declared[name] = Expr(ty, rust(name))
+                self.flow.pop(repr(("id", name)), None)
+                self.step = ""
+                result = f"for mut {rust(name)} in {iterator} " + braced(self.value(body, "void"))
+            else:
+                init, test, step, body = args
+                start = self.statement(init) if init else ""
+                condition = self.value(test, "bool") if test else "true"
+                self.narrow(test, True)
+                self.step = self.statement(step) if step else ""
+                block = self.value(body, "void")
+                result = f"while {condition} {{\n{block};\n{self.step}\n}}"
+                if start:
+                    result = "{\n" + start + "\n" + result + "\n}"
+            self.restore(state)
+            return result
+        raise ValueError("unknown statement " + mode)
+
+    def catch(self, x, name, arms, context, op, hint):
+        state = self.save()
+        self.control.append(True)
+        self.step = None
+        body = self.make(x, hint)
+        if hint == "void":
+            body = self.cast(body, "void")
+        self.control.pop()
+        self.restore(state)
+        state = self.save()
+        err = rust(name)
+        self.env[name] = Expr("baml.errors.InvalidArgument", err)
+        if context:
+            self.env[context] = Expr("baml.errors.Context", err)
+        handled = self.match(self.env[name], ("id", name), arms, hint, f"_ => return Err({err}),")
+        self.restore(state)
+        return self.protected(([], body), "", (err, handled))
+
+    def closure(self, params, result, block, hint):
+        state = self.save()
+        argtypes = []
+        want = self.ty(result) if result else None
+        if hint and "->" in hint:
+            names, want = hint.split("->")
+            argtypes = list(split(names[1:-1], ","))
+        old = self.result, self.control
+        self.result, self.control, self.step = want or "void", [], False
+        args, types = [], []
+        for i, (name, ty) in enumerate(params):
+            arg = self.ty(ty) if ty else argtypes[i]
+            types.append(arg)
+            args.append(rust(name) + ": " + self.rt(arg))
+            self.env[name] = self.declared[name] = Expr(arg, rust(name))
+        body = self.make(block, want)
+        self.result, self.control = old
+        self.restore(state)
+        ty = "(" + ",".join(types) + ")->" + body.ty
+        return Expr(
+            ty, "&|" + ", ".join(args) + "| -> Res<" + self.rt(body.ty) + "> { Ok(" + body.code + ") }"
+        )
+
+    def spawn(self, limit, block, hint):
+        want = parts(bare(hint))[0] if hint and hint.startswith("baml.future.Future<") else None
+        old = self.result, self.control, self.step
+        self.result, self.control, self.step = want or "void", [], False
+        body = self.make(block, want)
+        if not want and body.ty != "void" and "Jump<" in body.code:
+            self.result = body.ty
+            body = self.make(block, body.ty)
+        self.result, self.control, self.step = old
+        ty = future(body.ty)
+        self.rt(ty)
+        permit = "Some(" + self.env[limit].code + ")" if limit else "None"
+        return Expr(ty, f"spawn(h, {permit}, move |h| -> Res<{self.rt(body.ty)}> {{ Ok({body.code}) }})")
+
+    def external_field(self, r, key):
+        if r.ty == "baml.fs.DirEntry":
+            return Expr("string" if key == "name" else "bool", r.code + "." + key)
+        if r.ty == "baml.sys.Subprocess":
+            return Expr(
+                "baml.sys.WritePipe?" if key == "stdin" else "baml.sys.ReadPipe?", r.code + "." + key
+            )
+        if r.ty == "baml.sys.Status":
+            return Expr("int", r.code + "." + key)
+        raise ValueError(f"unknown OS field {r.ty}.{key}")
+
+    def builtin(self, name, r, args, targs, hint):
+        t = r.ty if r else ""
+        args = [x for _, x in args]
+        base = (
+            t
+            if t in PRIMITIVES or t.startswith("baml.")
+            else "list" if t.endswith("[]") else "map" if t.startswith("map<") else t
+        )
+        self.port.intrinsics[(base, name)] += 1
+
+        def values(*wants):
+            return ", ".join(
+                self.value(a, wants[i] if i < len(wants) else None) for i, a in enumerate(args)
+            )
+
+        def native(result, method, *wants, fail=False):
+            supplied = values(*wants)
+            code = "h" + (", " + supplied if supplied else "")
+            receiver = r.code + "." if r else ""
+            return Expr(result, receiver + method + "(" + code + ")" + ("?" if fail else ""))
+
+        if not r:
+            if name == "baml.sys.panic":
+                return Expr(
+                    "never", "return Err(Fault::new(Reason::UserPanic, " + values("string") + "))"
+                )
+            if name in ("float.nan", "float.inf"):
+                return Expr("float", "f64::NAN" if name == "float.nan" else "f64::INFINITY")
+            if name in ("float.parse", "int.parse", "bigint.parse"):
+                ty = name.split(".")[0]
+                return native(ty, "parse_" + ty, "string", fail=True)
+            if name in (
+                "uint8array.from_hex",
+                "uint8array.from_array",
+                "uint8array.zeroes",
+                "string.from_utf8",
+                "string.from_code_points",
+            ):
+                ty, method = name.split(".")
+                return native(ty, method, fail=True)
+            if name == "baml.json.decode":
+                ty = self.ty(targs[0])
+                self.port.json_in.add(ty)
+                return native(ty, f"decode::<{self.rt(ty)}>", "string", fail=True)
+            if name == "baml.json.stringify":
+                x = self.make(args[0])
+                self.port.json_out.add(x.ty)
+                return Expr("string", f"encode(h, {x.code})?")
+            if name == "baml.sync.Semaphore.new":
+                return native("baml.sync.Semaphore", "semaphore", "int", fail=True)
+            if name == "baml.time.Instant.now":
+                return Expr("baml.time.Instant", "Tick::now()")
+            if name == "baml.time.Duration.from_nanoseconds":
+                return Expr("baml.time.Duration", values("bigint"))
+            if name == "baml.sys.sleep":
+                return native("void", "sleep")
+            if name == "baml.sys.subprocess":
+                return native(
+                    "baml.sys.Subprocess",
+                    "subprocess",
+                    "string",
+                    "string[]",
+                    "string",
+                    "string",
+                    fail=True,
+                )
+            if name == "baml.future.all_settled":
+                return native(future("void"), "settle_all")
+            if name == "baml.future.__await_any":
+                return native("void", "await_one")
+            if name.startswith("baml.fs."):
+                method = name.split(".")[-1]
+                result = {
+                    "open": "baml.fs.File",
+                    "read": "string",
+                    "read_dir": "baml.fs.DirEntry[]",
+                    "exists": "bool",
+                }[method]
+                return native(result, "fs_" + method, "string", "string", fail=True)
+            if name == "baml.regex.new":
+                return native("baml.regex.Regex", "regex_new", "string", "bool", fail=True)
+            raise ValueError("static function " + name)
+        if name in ("collect", "upcast"):
+            return r
+        if name == "to_string":
+            if t == "string":
+                return r
+            return Expr("string", f"crate::display(h, {r.code})")
+        if name in ("length", "byte_length"):
+            return native("int", name)
+        if name == "concat":
+            return native(t, "concat", t)
+        if name == "slice":
+            return native(t, "slice" if len(args) == 2 else "suffix", "int", "int")
+        if t.endswith("[]"):
+            item = element(t)
+            if name == "remove_at":
+                return native(item, "remove_at", "int")
+            if name == "sort":
+                return native("void", "sort")
+            if name == "push":
+                return native("void", "push", item)
+            if name in ("pop", "at"):
+                result = native(optional(item), name, "int")
+                return Expr(result.ty, result.code + ".flatten()") if item.endswith("?") else result
+            if name == "includes" and item == "uint8array":
+                return native("bool", "includes_bytes", item)
+            if name in ("includes", "index_of"):
+                return native("bool" if name == "includes" else "int?", name, item)
+            if name == "sort_by":
+                return native("void", "sort_by", "(int,int)->baml.ops.Ordering", fail=True)
+            if name == "map":
+                ty = element(bare(hint)) if hint and bare(hint).endswith("[]") else item
+                return native(seq(ty), "map_items", f"({item})->{ty}", fail=True)
+            if name in ("reverse", "clone"):
+                return native(t, rust(name))
+            if name in ("remove", "truncate", "clear"):
+                return native("void", name, "int")
+            if name == "join":
+                return native("string", "join", "string")
+        if t.startswith("map<"):
+            key, val = parts(t)
+            if name == "get":
+                result = native(optional(val), "lookup", key)
+                return Expr(result.ty, result.code + ".flatten()") if val.endswith("?") else result
+            if name in ("keys", "values"):
+                result = seq(key if name == "keys" else val)
+                self.rt(result)
+                return native(result, name)
+            if name in ("has", "delete"):
+                return native("bool", name, key)
+            if name == "set":
+                return native("void", "insert", key, val)
+        if t == "uint8array":
+            if name in ("to_hex", "to_array"):
+                return native("string" if name == "to_hex" else "int[]", name)
+            if name in ("includes", "index_of", "at"):
+                return native("bool" if name == "includes" else "int?", name, "int")
+            if name in ("starts_with", "ends_with", "contains"):
+                return native("bool", name, "uint8array")
+        if t == "string":
+            if name in ("to_lower_case", "to_upper_case"):
+                return native(t, name)
+            if name == "code_point_at":
+                return native("int?", name, "int")
+            if name == "to_code_points":
+                return native("int[]", name)
+            if name == "repeat":
+                return native("string", name, "int", fail=True)
+            if name == "to_utf8":
+                return native("uint8array", name)
+            if name in ("trim", "to_lowercase", "to_uppercase", "replace", "replace_all"):
+                return native(t, name, "string", "string")
+            if name in ("starts_with", "ends_with", "includes", "contains", "index_of", "split"):
+                result = "int?" if name == "index_of" else "string[]" if name == "split" else "bool"
+                return native(result, name, "string")
+            if name == "code_points":
+                return native("int[]", name)
+        if t in ("bigint", "int", "float"):
+            if name in (
+                "min",
+                "max",
+                "abs",
+                "signum",
+                "trunc",
+                "is_nan",
+                "is_infinite",
+                "floor",
+                "ceil",
+                "round",
+                "sqrt",
+                "powf",
+            ):
+                result = "bool" if name.startswith("is_") else t
+                return Expr(result, f"({r.code}).{name}({values(t)})")
+            if name in ("to_int", "itrunc"):
+                return Expr("int", f"to_int(h, {r.code})?" if name == "to_int" else f"({r.code} as i64)")
+            if name in ("ilog", "pow"):
+                return native(t, "big_" + name, t, fail=True)
+            if name == "cmp":
+                return Expr("baml.ops.Ordering", f"({r.code}).cmp(&({values('int')}))")
+        if t.startswith("baml.future.Future<"):
+            if name in ("cancel", "is_settled"):
+                return native("bool" if name == "is_settled" else "void", name)
+        if t.startswith("baml."):
+            if name in ("write", "flush", "close", "kill", "read", "bytes", "lines", "next", "wait"):
+                types = {
+                    "write": "void",
+                    "flush": "void",
+                    "close": "void",
+                    "kill": "void",
+                    "read": "uint8array",
+                    "bytes": "uint8array",
+                    "lines": "baml.sys.ReadPipeLines",
+                    "next": "string|baml.iter.Done",
+                    "wait": "baml.sys.Status",
+                }
+                return native(types[name], name, fail=name not in ("lines",))
+            if name in ("elapsed", "to_nanoseconds"):
+                return Expr(
+                    "baml.time.Duration" if name == "elapsed" else "bigint",
+                    r.code + (".elapsed()" if name == "elapsed" else ""),
+                )
+            if name == "ok":
+                return Expr("bool", "(" + r.code + ".exit_code == 0)")
+            if name == "has_match":
+                return native("bool", name, "string")
+        raise ValueError(f"unresolved call {pretty(base)}.{name}/{len(args)}")
+
+    def function(self):
+        sig = self.sig
+        names = ["h: &Heap"]
+        for key, ty, _ in sig.args:
+            names.append(f"mut {rust(key)}: {self.rt(self.special(ty))}")
+        stem = fn_name(sig) if not self.spec else self.port.generics[sig.key, self.spec][1]
+        decl = "pub fn " + stem + "(" + ", ".join(names) + ") -> Res<" + self.rt(self.result) + ">"
+        lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
+        body = "\n".join(lines)
+        tail = "Ok(" + val.code + ")" if val.ty != "never" else val.code
+        return f"{decl} {{\n{body}\n{tail}\n}}\n"
+
+
+def braced(code):
+    return code if code.startswith("{") and code.endswith("}") else "{ " + code + " }"
+
+
+def translate():
+    p = Port(Catalog())
+    Lower.namespaces = {ns for ns, _ in p.c.files.values()}
+    work = [(sig, "") for sig in p.c.index if not sig.fn.generic and sig.ns != "identity"]
+    generated = 0
+    for sig, spec in work:
+        try:
+            out = Lower(p, sig, spec).function()
+            p.functions[id(sig.fn), spec] = out
+        except (ValueError, KeyError, AssertionError, IndexError) as error:
+            p.note(type(error).__name__ + ": " + str(error)[:260], sig.location + " " + sig.key)
+        if len(p.generics) > generated:
+            work.extend((v[0], k[1]) for k, v in list(p.generics.items())[generated:])
+            generated = len(p.generics)
+    print(f"{len(p.functions)} / {len(work)} definitions, {len(p.stores)} collection types")
+    print(f"{sum(p.unhandled.values())} problems in {len(p.unhandled)} groups")
+    out = ROOT / "target"
+    out.mkdir(exist_ok=True)
+    (out / "issues.txt").write_text(
+        "".join(f"{n:6} {k} :: {p.examples[k]}\n" for k, n in p.unhandled.most_common())
+    )
+    (out / "builtins.txt").write_text(
+        "".join(f"{n:6} {pretty(t)}.{k}\n" for (t, k), n in p.intrinsics.most_common())
+    )
+    (out / "generic.txt").write_text("\n".join(map(str, p.generics)))
+    return p
+
+
+if __name__ == "__main__":
+    p = translate()
+    print((ROOT / "target/issues.txt").read_text()[:2600])
+    print("JSON", sorted(p.json_in), sorted(p.json_out))
+    print("interfaces", len(p.used_ifaces), "pools", len(p.stores))
+    sys.exit(bool(p.unhandled))

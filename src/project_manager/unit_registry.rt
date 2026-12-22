@@ -1,0 +1,285 @@
+// Ported from ns_project_manager/registry.baml
+use crate::*;
+
+// Microsoft TypeScript, Apache-2.0; project/configfileregistry{,builder}.go,
+// fed0bf24149fb1ed36039212648bafdafc1ea10e. Registry ownership is snapshot-local.
+#[derive(Clone, Copy)]
+pub struct ConfigEntry {
+pub name: Bytes,
+pub has_root_files_watch: bool,
+pub pending_reload: i64,
+pub command: Option<Id<options::ParsedCommandLine>>,
+pub projects: Map<Text, bool>,
+pub open_files: Map<Text, bool>,
+pub extending: Map<Text, bool>,
+}
+#[derive(Clone, Copy)]
+pub struct ConfigNames {
+pub nearest: Bytes,
+pub ancestors: Map<Text, Bytes>,
+}
+#[derive(Clone, Copy)]
+pub struct Registry {
+pub context: Id<options::ConfigParseContext>,
+pub custom_name: Bytes,
+pub run_external_code: bool,
+pub entries: Map<Text, Id<project_manager::ConfigEntry>>,
+pub names: Map<Text, Id<project_manager::ConfigNames>>,
+pub open_files: Map<Text, bool>,
+pub extended: Id<project_manager::ExtendedConfigOwnership>,
+}
+
+pub fn project_manager_Registry_key(h: &Heap, mut self_: Id<project_manager::Registry>, mut name: Bytes) -> Res<Text> {
+
+Ok(path::path_key(h, name, vfs::vfs_ResolutionHost_case_sensitivity(h, self_.read(h).context.read(h).host)?)?.to_hex(h))
+}
+
+
+pub fn project_manager_Registry_entry(h: &Heap, mut self_: Id<project_manager::Registry>, mut name: Bytes, mut has_root_files_watch: bool) -> Res<Id<project_manager::ConfigEntry>> {
+let mut key = project_manager::project_manager_Registry_key(h, self_, name)?;
+let mut entry = self_.read(h).entries.lookup(h, key);
+if (entry).is_none() {
+entry = Some(alloc(h, project_manager::ConfigEntry { name, has_root_files_watch, pending_reload: 2i64, command: None, projects: new_map::<Text, bool>(h), open_files: new_map::<Text, bool>(h), extending: new_map::<Text, bool>(h) }));
+self_.read(h).entries.insert(h, key, (entry).unwrap());
+};
+Ok((entry).unwrap())
+}
+
+
+pub fn project_manager_Registry_nearest(h: &Heap, mut self_: Id<project_manager::Registry>, mut file: Bytes, mut logger: Option<Id<project::LogTree>>) -> Res<Bytes> {
+if path::is_dynamic_file_name(h, file)? {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+let mut key = project_manager::project_manager_Registry_key(h, self_, file)?;
+let mut cached = self_.read(h).names.lookup(h, key);
+if (cached).is_some() {
+return Ok((cached).unwrap().read(h).nearest);
+unreachable!()
+};
+let mut name = project_manager::compute_config_file_name(h, self_.read(h).context.read(h).host, file, self_.read(h).custom_name, false, logger)?;
+if self_.read(h).open_files.has(h, key) {
+self_.read(h).names.insert(h, key, alloc(h, project_manager::ConfigNames { nearest: name, ancestors: new_map::<Text, Bytes>(h) }));
+};
+Ok(name)
+}
+
+
+pub fn project_manager_Registry_ancestor(h: &Heap, mut self_: Id<project_manager::Registry>, mut file: Bytes, mut config: Bytes, mut logger: Option<Id<project::LogTree>>) -> Res<Bytes> {
+if path::is_dynamic_file_name(h, file)? {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+let mut key = project_manager::project_manager_Registry_key(h, self_, file)?;
+let mut entry = self_.read(h).names.lookup(h, key);
+if (entry).is_none() {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+let mut previous = (entry).unwrap().read(h).ancestors.lookup(h, config.to_hex(h));
+if (previous).is_some() {
+return Ok((previous).unwrap());
+unreachable!()
+};
+let mut name = project_manager::compute_config_file_name(h, self_.read(h).context.read(h).host, config, self_.read(h).custom_name, true, logger)?;
+if self_.read(h).open_files.has(h, key) {
+(entry).unwrap().read(h).ancestors.insert(h, config.to_hex(h), name);
+};
+Ok(name)
+}
+
+
+pub fn project_manager_Registry_acquire(h: &Heap, mut self_: Id<project_manager::Registry>, mut name: Bytes, mut project: Option<Text>, mut file: Option<Bytes>, mut create: bool, mut logger: Option<Id<project::LogTree>>) -> Res<Option<Id<options::ParsedCommandLine>>> {
+let mut key = project_manager::project_manager_Registry_key(h, self_, name)?;
+if (!create) {
+let mut existing = self_.read(h).entries.lookup(h, key);
+return Ok(if (existing).is_none() {
+None
+} else {
+(existing).unwrap().read(h).command
+});
+unreachable!()
+};
+let mut entry = project_manager::project_manager_Registry_entry(h, self_, name, true)?;
+if (project).is_some() {
+entry.read(h).projects.insert(h, (project).unwrap(), true);
+};
+if ((file).is_some() && self_.read(h).open_files.has(h, project_manager::project_manager_Registry_key(h, self_, (file).unwrap())?)) {
+entry.read(h).open_files.insert(h, project_manager::project_manager_Registry_key(h, self_, (file).unwrap())?, true);
+};
+if (entry.read(h).pending_reload == 0i64) {
+return Ok(entry.read(h).command);
+unreachable!()
+};
+let mut old = entry.read(h).command;
+if ((entry.read(h).pending_reload == 1i64) && (old).is_some()) {
+project_manager::config_log_reload(h, logger, name, true)?;
+put!(h, entry, command, Some(options::options_ParsedCommandLine_reload_file_names(h, (old).unwrap(), pack(alloc(h, vfs::ResolutionDirectoryHost { host: self_.read(h).context.read(h).host })))?));
+} else {
+project_manager::config_log_reload(h, logger, name, false)?;
+let mut options: Option<Id<options::CompilerOptions>> = None;
+if self_.read(h).run_external_code {
+let mut enabled = options::empty_compiler_options(h)?;
+put!(h, enabled, run_external_code, 2i64);
+options = Some(enabled);
+};
+let mut parsed = options::get_parsed_command_line_of_config_file(h, name, options, None, self_.read(h).context)?;
+put!(h, entry, command, parsed.read(h).config);
+project_manager::update_extended_owners(h, self_, key, entry.read(h).command, old)?;
+project_manager::config_log_loaded(h, logger)?;
+};
+put!(h, entry, pending_reload, 0i64);
+Ok(entry.read(h).command)
+}
+
+
+pub fn project_manager_Registry_release_project(h: &Heap, mut self_: Id<project_manager::Registry>, mut path: Text, mut project: Text) -> Res<()> {
+let mut entry = self_.read(h).entries.lookup(h, path);
+Ok(if (entry).is_some() {
+(entry).unwrap().read(h).projects.delete(h, project);
+})
+}
+
+
+pub fn project_manager_Registry_retain_project(h: &Heap, mut self_: Id<project_manager::Registry>, mut path: Text, mut project: Text) -> Res<()> {
+let mut entry = self_.read(h).entries.lookup(h, path);
+Ok(if (entry).is_some() {
+(entry).unwrap().read(h).projects.insert(h, project, true);
+})
+}
+
+
+pub fn project_manager_Registry_close_file(h: &Heap, mut self_: Id<project_manager::Registry>, mut path: Text) -> Res<()> {
+self_.read(h).names.delete(h, path);
+for mut key in self_.read(h).entries.keys(h).walk(h) {
+self_.read(h).entries.lookup(h, key).unwrap().read(h).open_files.delete(h, path);
+}
+Ok(())
+}
+
+
+pub fn project_manager_Registry_cleanup(h: &Heap, mut self_: Id<project_manager::Registry>) -> Res<()> {
+for mut key in self_.read(h).entries.keys(h).walk(h) {
+let mut entry = self_.read(h).entries.lookup(h, key).unwrap();
+if (((entry.read(h).projects.length(h) == 0i64) && (entry.read(h).open_files.length(h) == 0i64)) && (entry.read(h).extending.length(h) == 0i64)) {
+self_.read(h).entries.delete(h, key);
+}
+}
+Ok(())
+}
+
+pub fn empty_registry(h: &Heap, mut context: Id<options::ConfigParseContext>, mut custom_name: Bytes, mut run_external_code: bool, mut extended_cache: Option<Id<project_manager::ExtendedConfigOwnerCache>>, mut owner_id: i128, mut extended_source: Option<Variant>) -> Res<Id<project_manager::Registry>> {
+let mut result = alloc(h, project_manager::Registry { context, custom_name, run_external_code, entries: new_map::<Text, Id<project_manager::ConfigEntry>>(h), names: new_map::<Text, Id<project_manager::ConfigNames>>(h), open_files: new_map::<Text, bool>(h), extended: project_manager::extended_config_ownership(h, match extended_cache { Some(_value1) => _value1, None => project_manager::new_extended_config_cache(h)? }, owner_id, match extended_source { Some(_value2) => _value2, None => pack(alloc(h, project_manager::ResolutionExtendedConfigSource { host: context.read(h).host })) })? });
+put!(h, context, cache, Some(pack(result)));
+Ok(result)
+}
+
+pub fn project_manager_Registry_options_ExtendedConfigCache_get_extended_config(h: &Heap, mut self_: Id<project_manager::Registry>, mut file: Bytes, mut path: Bytes, mut stack: List<Bytes>, mut context: Id<options::ConfigParseContext>) -> Res<Id<options::ExtendedConfigCacheEntry>> {
+
+Ok(project_manager::load_extended_config(h, self_.read(h).extended, file, path, stack, context, match vfs::vfs_ResolutionHost_read_file(h, self_.read(h).context.read(h).host, file)? { Some(_value1) => _value1, None => h.bytes(b"") })?)
+}
+
+pub fn clone_set(h: &Heap, mut source: Map<Text, bool>) -> Res<Map<Text, bool>> {
+let mut result: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut key in source.keys(h).walk(h) {
+result.insert(h, key, source.lookup(h, key).unwrap());
+}
+Ok(result)
+}
+
+pub fn clone_registry(h: &Heap, mut previous: Id<project_manager::Registry>, mut context: Id<options::ConfigParseContext>, mut open_files: Map<Text, bool>, mut owner_id: i128, mut extended_source: Option<Variant>) -> Res<Id<project_manager::Registry>> {
+let mut result = project_manager::empty_registry(h, context, previous.read(h).custom_name, previous.read(h).run_external_code, Some(previous.read(h).extended.read(h).cache), owner_id, extended_source)?;
+put!(h, result, open_files, open_files);
+for mut key in previous.read(h).entries.keys(h).walk(h) {
+let mut entry = previous.read(h).entries.lookup(h, key).unwrap();
+result.read(h).entries.insert(h, key, alloc(h, project_manager::ConfigEntry { name: entry.read(h).name, has_root_files_watch: entry.read(h).has_root_files_watch, pending_reload: entry.read(h).pending_reload, command: entry.read(h).command, projects: project_manager::clone_set(h, entry.read(h).projects)?, open_files: project_manager::clone_set(h, entry.read(h).open_files)?, extending: project_manager::clone_set(h, entry.read(h).extending)? }));
+}
+for mut key in previous.read(h).names.keys(h).walk(h) {
+let mut names = previous.read(h).names.lookup(h, key).unwrap();
+let mut ancestors: Map<Text, Bytes> = new_map::<Text, Bytes>(h);
+for mut name in names.read(h).ancestors.keys(h).walk(h) {
+ancestors.insert(h, name, names.read(h).ancestors.lookup(h, name).unwrap());
+}
+result.read(h).names.insert(h, key, alloc(h, project_manager::ConfigNames { nearest: names.read(h).nearest, ancestors }));
+}
+Ok(result)
+}
+
+pub fn update_extended_owners(h: &Heap, mut registry: Id<project_manager::Registry>, mut extending: Text, mut command: Option<Id<options::ParsedCommandLine>>, mut previous: Option<Id<options::ParsedCommandLine>>) -> Res<()> {
+let mut current: Map<Text, bool> = new_map::<Text, bool>(h);
+if (command).is_some() {
+for mut name in match options::options_ParsedCommandLine_extended_source_files(h, (command).unwrap())? { Some(_value1) => _value1, None => new_list::<Bytes>(h) }.walk(h) {
+let mut key = project_manager::project_manager_Registry_key(h, registry, name)?;
+current.insert(h, key, true);
+project_manager::project_manager_Registry_entry(h, registry, name, false)?.read(h).extending.insert(h, extending, true);
+}
+};
+Ok(if (previous).is_some() {
+for mut name in match options::options_ParsedCommandLine_extended_source_files(h, (previous).unwrap())? { Some(_value2) => _value2, None => new_list::<Bytes>(h) }.walk(h) {
+let mut key = project_manager::project_manager_Registry_key(h, registry, name)?;
+if (!current.has(h, key)) {
+let mut entry = registry.read(h).entries.lookup(h, key);
+if (entry).is_some() {
+(entry).unwrap().read(h).extending.delete(h, extending);
+}
+}
+}
+})
+}
+
+pub fn find_config_in_ancestors(h: &Heap, mut fs: Variant, mut directory: Bytes, mut names: List<Bytes>, mut skip_count: i64) -> Res<Option<Bytes>> {
+while true {
+{
+{
+let mut index = 0i64;
+while (index < names.length(h)) {
+{
+let mut name = path::resolve_rooted_path(h, directory, names.item(h, index))?;
+if ((index >= skip_count) && vfs::vfs_ResolutionHost_file_exists(h, fs, name)?) {
+return Ok(Some(name));
+unreachable!()
+}
+};
+index = (index + 1i64);
+}
+}
+if same_bytes(h, path::base_file_name(h, directory)?, h.bytes(b"node_modules")) {
+return Ok(None);
+unreachable!()
+};
+let mut parent = path::directory_path(h, directory)?;
+if same_bytes(h, parent, directory) {
+return Ok(None);
+unreachable!()
+};
+directory = parent;
+skip_count = 0i64;
+};
+
+}
+unreachable!()
+}
+
+// Search every ancestor for the custom name before trying the standard names.
+pub fn compute_config_file_name(h: &Heap, mut fs: Variant, mut file: Bytes, mut custom_name: Bytes, mut skip_directory: bool, mut logger: Option<Id<project::LogTree>>) -> Res<Bytes> {
+let mut start = path::directory_path(h, file)?;
+let mut skip: i64 = if skip_directory {
+1i64
+} else {
+0i64
+};
+let mut found: Option<Bytes> = None;
+if (custom_name.length(h) != 0i64) {
+found = project_manager::find_config_in_ancestors(h, fs, start, crate::list(h, vec![custom_name]), skip)?;
+};
+if (found).is_none() {
+// A tsconfig can have a solution jsconfig in the same directory.
+if (skip_directory && !same_bytes(h, path::base_file_name(h, file)?, h.bytes(b"tsconfig.json"))) {
+skip = 2i64;
+};
+found = project_manager::find_config_in_ancestors(h, fs, start, crate::list(h, vec![h.bytes(b"tsconfig.json"), h.bytes(b"jsconfig.json")]), skip)?;
+};
+let mut result = match found { Some(_value1) => _value1, None => h.bytes(b"") };
+project_manager::config_log_search(h, logger, file, result)?;
+Ok(result)
+}

@@ -1,0 +1,114 @@
+// Ported from ns_effect_rules/flat_map_conditional_to_filter_or_fail.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct FlatMapConditionalToFilterOrFailMatch {
+pub source_file: Id<ast::SourceFile>,
+pub location: Id<text::TextRange>,
+pub transformation: Id<effect_typeparser::PipingFlowTransformation>,
+pub effect_module_node: Option<Id<ast::Node>>,
+pub parameter_node: Id<ast::Node>,
+pub predicate_node: Id<ast::Node>,
+pub fallback_node: Id<ast::Node>,
+pub preferred_method_name: Bytes,
+pub negate_predicate: bool,
+pub can_fix: bool,
+}
+pub fn identity_succeed(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut expression: Option<Id<ast::Node>>, mut symbol: Id<ast::Symbol>) -> Res<bool> {
+let mut success = effect_rules::effect_constructor_single_argument(h, tp, expression, h.bytes(b"succeed"))?;
+if (success).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut argument = ast::skip_parentheses(h, (success).unwrap().read(h).failure)?;
+let mut actual = if (argument.read(h).kind == ast::Kind::Identifier) {
+effect_typeparser::get_symbol_at_location(h, tp, Some(argument))?
+} else { None };
+Ok(((actual).is_some() && checker::checker_same_reference(h, tp.read(h).checker, (actual).unwrap(), symbol)?))
+}
+
+pub fn filter_parameter_symbol(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut parameter: Id<ast::Node>) -> Res<Option<Id<ast::Symbol>>> {
+let mut name = ast::node_name(h, parameter)?;
+let mut data = parameter.read(h).data;
+let mut plain = match data {
+_case1 if is::<Id<ast::Parameter>>(_case1) => ((unpack::<Id<ast::Parameter>>(data).read(h).rest).is_none() && (unpack::<Id<ast::Parameter>>(data).read(h).initializer).is_none()),
+_case1 => false,
+};
+if (((!plain) || (name).is_none()) || ((name).unwrap().read(h).kind != ast::Kind::Identifier)) {
+return Ok(None);
+unreachable!()
+};
+let mut symbol = effect_typeparser::get_symbol_at_location(h, tp, Some((name).unwrap()))?;
+if ((symbol).is_none() || checker::checker_identifier_assigned(h, tp.read(h).checker, (symbol).unwrap())?) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some((symbol).unwrap()))
+}
+
+pub fn match_flat_map_conditional(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut transformation: Id<effect_typeparser::PipingFlowTransformation>) -> Res<Option<Id<effect_rules::FlatMapConditionalToFilterOrFailMatch>>> {
+let mut callee = transformation.read(h).callee;
+if ((transformation.read(h).args.length(h) != 1i64) || (!effect_typeparser::is_node_reference_to_effect_module_api(h, tp, Some(callee), h.bytes(b"flatMap"))?)) {
+return Ok(None);
+unreachable!()
+};
+let mut parsed = effect_typeparser::parse_returning_dispatch(h, Some(transformation.read(h).args.item(h, 0i64)))?;
+if ((((((parsed).is_none() || ((parsed).unwrap().read(h).params.length(h) != 1i64)) || ((parsed).unwrap().read(h).dispatch.read(h).branches.length(h) != 1i64)) || ((parsed).unwrap().read(h).dispatch.read(h).fallback).is_none()) || ((parsed).unwrap().read(h).dispatch.read(h).branches.item(h, 0i64).read(h).condition.read(h).kind != effect_typeparser::DispatchConditionKind::Predicate)) || (!effect_rules::is_synchronous_function(h, Some((parsed).unwrap().read(h).node))?)) {
+return Ok(None);
+unreachable!()
+};
+let mut parameter = (parsed).unwrap().read(h).params.item(h, 0i64);
+let mut symbol = effect_rules::filter_parameter_symbol(h, tp, parameter)?;
+if (symbol).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut branch = (parsed).unwrap().read(h).dispatch.read(h).branches.item(h, 0i64);
+let mut fallback = match (parsed).unwrap().read(h).dispatch.read(h).fallback { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Filter fallback disappeared"))) };
+let mut branch_identity = effect_rules::identity_succeed(h, tp, Some(branch.read(h).result), (symbol).unwrap())?;
+let mut fallback_identity = effect_rules::identity_succeed(h, tp, Some(fallback), (symbol).unwrap())?;
+if (branch_identity == fallback_identity) {
+return Ok(None);
+unreachable!()
+};
+let mut alternative = if branch_identity {
+fallback
+} else {
+branch.read(h).result
+};
+let mut failure = effect_rules::effect_constructor_single_argument(h, tp, Some(alternative), h.bytes(b"fail"))?;
+let mut method = h.bytes(b"filterOrElse");
+let mut fallback_node = alternative;
+if (failure).is_some() {
+method = h.bytes(b"filterOrFail");
+fallback_node = (failure).unwrap().read(h).failure;
+} else {
+let mut type_ = effect_typeparser::get_type_at_location(h, tp, Some(alternative))?;
+if ((type_).is_none() || (effect_typeparser::effect_type(h, tp, Some((type_).unwrap()))?).is_none()) {
+return Ok(None);
+unreachable!()
+}
+};
+Ok(Some(alloc(h, effect_rules::FlatMapConditionalToFilterOrFailMatch { source_file: sf, location: effect_rules::rule_error_range(h, tp, sf, callee)?, transformation, effect_module_node: effect_rules::effect_module_expression(h, Some(callee))?, parameter_node: parameter, predicate_node: branch.read(h).condition.read(h).subject, fallback_node, preferred_method_name: method, negate_predicate: (!branch_identity), can_fix: true })))
+}
+
+pub fn analyze_flat_map_conditional_to_filter_or_fail(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>) -> Res<List<Id<effect_rules::FlatMapConditionalToFilterOrFailMatch>>> {
+let mut results: List<Id<effect_rules::FlatMapConditionalToFilterOrFailMatch>> = new_list::<Id<effect_rules::FlatMapConditionalToFilterOrFailMatch>>(h);
+for mut flow in effect_typeparser::piping_flows(h, tp, sf.read(h).node, true)?.walk(h) {
+for mut transformation in flow.read(h).transformations.walk(h) {
+let mut found = effect_rules::match_flat_map_conditional(h, tp, sf, transformation)?;
+if (found).is_some() {
+results.push(h, (found).unwrap());
+}
+}
+}
+Ok(results)
+}
+
+pub fn run_flat_map_conditional_to_filter_or_fail(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut found in effect_rules::analyze_flat_map_conditional_to_filter_or_fail(h, ctx.read(h).tp, ctx.read(h).source_file)?.walk(h) {
+results.push(h, effect_rules::new_diagnostic(h, ctx, found.read(h).source_file, found.read(h).location, 377120i64, new_list::<Id<diagnostics::Diagnostic>>(h), crate::list(h, vec![found.read(h).preferred_method_name]))?);
+}
+Ok(results)
+}

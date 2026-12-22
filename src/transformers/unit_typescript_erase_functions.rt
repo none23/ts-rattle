@@ -1,0 +1,124 @@
+// Ported from ns_transformers/typescript_erase_functions.baml
+use crate::*;
+
+// Function cases from the pinned TypeEraser. These preserve async/generator
+// syntax for later transforms. Constructor properties keep only native
+// property modifiers for the separate RuntimeSyntax stage.
+pub fn typescript_erase_this_parameter(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+let mut data = node.read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::Parameter>>(_case1) => {
+(((node.read(h).kind == ast::Kind::Parameter) && (unpack::<Id<ast::Parameter>>(data).read(h).name.read(h).kind == ast::Kind::Identifier)) && same_bytes(h, ast::ast_Node_text(h, unpack::<Id<ast::Parameter>>(data).read(h).name)?, h.bytes(b"this")))
+},
+_case1 => false,
+})
+}
+
+pub fn typescript_erase_function_elided(h: &Heap, mut node: Id<ast::Node>, mut data: Id<ast::FunctionLike>) -> Res<bool> {
+
+Ok(((node.read(h).kind == ast::Kind::FunctionDeclaration) && (ast::node_is_missing(h, data.read(h).body)? || ast::has_syntactic_modifier(h, node, ast::modifier_bit(h, ast::ModifierFlag::Ambient)?)?)))
+}
+
+pub fn typescript_erase_function_supported(h: &Heap, mut node: Id<ast::Node>, mut data: Id<ast::FunctionLike>) -> Res<bool> {
+// Native visits modifiers and parameters even on grammar-invalid functions.
+// Their own visitors decide which nodes are erased or retained.
+Ok((((node.read(h).kind == ast::Kind::FunctionDeclaration) || (node.read(h).kind == ast::Kind::FunctionExpression)) || (node.read(h).kind == ast::Kind::ArrowFunction)))
+}
+
+pub fn typescript_erase_parameters(h: &Heap, mut context: Id<transformers::TypeScriptEraseContext>, mut list: Option<Id<ast::NodeList>>) -> Res<Option<Id<ast::NodeList>>> {
+if (list).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut nodes: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+let mut changed = false;
+for mut parameter in (list).unwrap().read(h).nodes.walk(h) {
+if transformers::typescript_erase_this_parameter(h, parameter)? {
+changed = true;
+} else {
+let mut visited = transformers::transformers_TypeScriptEraseContext_visit_nullable(h, context, parameter)?;
+changed = transformers::transformers_TypeScriptEraseContext_append_list_result(h, context, nodes, parameter, visited, changed)?;
+}
+}
+if (!changed) {
+return Ok(Some((list).unwrap()));
+unreachable!()
+};
+Ok(Some(alloc(h, ast::NodeList { start: (list).unwrap().read(h).start, end: (list).unwrap().read(h).end, nodes, missing: false })))
+}
+
+pub fn typescript_erase_parameter(h: &Heap, mut context: Id<transformers::TypeScriptEraseContext>, mut node: Id<ast::Node>, mut data: Id<ast::Parameter>) -> Res<Id<ast::Node>> {
+// The traversal parent, rather than an original parsed parent, determines
+// constructor context on second passes and synthetic input trees too.
+let mut frame = context.read(h).continuation;
+let mut parent = if (frame).is_some() {
+(frame).unwrap().read(h).parent
+} else { None };
+let mut modifiers = if transformers::typescript_parameter_property(h, node, parent)? {
+transformers::typescript_parameter_extract_modifiers(h, data.read(h).modifiers)?
+} else { None };
+modifiers = transformers::legacy_decorators_erased_parameter_modifiers(h, context, node, modifiers)?;
+// TypeEraser does not retain annotations in EmitContext.typeNode.
+Ok(transformers::transformers_TypeScriptEraseContext_update(h, context, node, pack(alloc(h, ast::Parameter { modifiers, rest: data.read(h).rest, name: transformers::transformers_TypeScriptEraseContext_visit(h, context, data.read(h).name)?, question: None, type_: None, initializer: transformers::transformers_TypeScriptEraseContext_optional(h, context, data.read(h).initializer)? })), ((data.read(h).modifiers).is_none() != (modifiers).is_none()))?)
+}
+
+pub fn typescript_erase_function(h: &Heap, mut context: Id<transformers::TypeScriptEraseContext>, mut node: Id<ast::Node>, mut data: Id<ast::FunctionLike>) -> Res<Id<ast::Node>> {
+if transformers::typescript_erase_function_elided(h, node, data)? {
+return Ok(transformers::transformers_TypeScriptEraseContext_elide(h, context, node)?);
+unreachable!()
+};
+let mut modifiers = transformers::transformers_TypeScriptEraseContext_optional_list(h, context, transformers::typescript_erase_class_modifiers(h, data.read(h).modifiers)?)?;
+let mut name = transformers::transformers_TypeScriptEraseContext_optional(h, context, data.read(h).name)?;
+let mut parameters = transformers::typescript_erase_parameters(h, context, data.read(h).parameters)?;
+let mut body = transformers::transformers_TypeScriptEraseContext_optional(h, context, data.read(h).body)?;
+Ok(transformers::transformers_TypeScriptEraseContext_update(h, context, node, pack(alloc(h, ast::FunctionLike { modifiers, asterisk: data.read(h).asterisk, name, postfix: None, type_parameters: None, parameters, return_type: None, full_signature: None, arrow: data.read(h).arrow, body })), (data.read(h).type_parameters).is_some())?)
+}
+
+pub fn typescript_parameter_property_modifier(h: &Heap, mut kind: ast::Kind) -> Res<bool> {
+
+Ok((((((kind == ast::Kind::PublicKeyword) || (kind == ast::Kind::PrivateKeyword)) || (kind == ast::Kind::ProtectedKeyword)) || (kind == ast::Kind::ReadonlyKeyword)) || (kind == ast::Kind::OverrideKeyword)))
+}
+
+// ast.IsParameterPropertyDeclaration, with an explicit traversal parent.
+pub fn typescript_parameter_property(h: &Heap, mut node: Id<ast::Node>, mut parent: Option<Id<ast::Node>>) -> Res<bool> {
+if (((node.read(h).kind != ast::Kind::Parameter) || (parent).is_none()) || ((parent).unwrap().read(h).kind != ast::Kind::Constructor)) {
+return Ok(false);
+unreachable!()
+};
+let mut modifiers = ast::ast_Node_modifiers(h, node)?;
+if (modifiers).is_some() {
+for mut modifier in (modifiers).unwrap().read(h).nodes.walk(h) {
+if transformers::typescript_parameter_property_modifier(h, modifier.read(h).kind)? {
+return Ok(true);
+unreachable!()
+}
+}
+};
+Ok(false)
+}
+
+pub fn typescript_erase_parameter_supported(h: &Heap, mut node: Id<ast::Node>, mut parent: Option<Id<ast::Node>>) -> Res<bool> {
+let mut data = node.read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::Parameter>>(_case1) => (node.read(h).kind == ast::Kind::Parameter),
+_case1 => false,
+})
+}
+
+pub fn typescript_parameter_extract_modifiers(h: &Heap, mut list: Option<Id<ast::NodeList>>) -> Res<Option<Id<ast::NodeList>>> {
+if (list).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut nodes: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+for mut node in (list).unwrap().read(h).nodes.walk(h) {
+if transformers::typescript_parameter_property_modifier(h, node.read(h).kind)? {
+nodes.push(h, node);
+}
+}
+if (nodes.length(h) == (list).unwrap().read(h).nodes.length(h)) {
+return Ok(Some((list).unwrap()));
+unreachable!()
+};
+Ok(Some(alloc(h, ast::NodeList { start: (list).unwrap().read(h).start, end: (list).unwrap().read(h).end, nodes, missing: false })))
+}

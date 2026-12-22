@@ -1,0 +1,487 @@
+// Ported from ns_project_manager/builder.baml
+use crate::*;
+
+// project/projectcollectionbuilder.go configured search and canonical Program update.
+#[derive(Clone, Copy)]
+pub struct Builder {
+pub logs: Option<Id<project::LogTree>>,
+pub ata: Option<Id<ata::Session>>,
+pub snapshot_fs: Id<project_snapshotfs::Builder>,
+pub owner: Id<api::Session>,
+pub acquisitions: Id<api_cache::AcquisitionStage>,
+pub collection: Id<project_manager::Collection>,
+pub filesystem: Id<api_requestfs::FileSystem>,
+pub source: Variant,
+pub overlays: Map<Text, Id<project_documents::FileHandle>>,
+pub current: Bytes,
+pub generation: i64,
+pub inferred_options: Option<Id<options::CompilerOptions>>,
+pub inferred_mappers: Option<List<Id<contentmapper::Mapper>>>,
+pub inferred_extensions: List<Bytes>,
+pub structure_changed: bool,
+pub defaults_invalidated: bool,
+pub rebuilt_programs: Map<Text, bool>,
+}
+
+pub fn project_manager_Builder_key(h: &Heap, mut self_: Id<project_manager::Builder>, mut name: Bytes) -> Res<Text> {
+
+Ok(project_manager::project_manager_Registry_key(h, self_.read(h).collection.read(h).registry, name)?)
+}
+
+
+pub fn project_manager_Builder_path_set(h: &Heap, mut self_: Id<project_manager::Builder>, mut names: List<Bytes>) -> Res<Map<Text, bool>> {
+let mut keys: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut name in names.walk(h) {
+keys.insert(h, project_manager::project_manager_Builder_key(h, self_, name)?, true);
+}
+Ok(keys)
+}
+
+
+pub fn project_manager_Builder_configured(h: &Heap, mut self_: Id<project_manager::Builder>, mut name: Bytes, mut create: bool) -> Res<Option<Id<project_manager::Project>>> {
+let mut key = project_manager::project_manager_Builder_key(h, self_, name)?;
+let mut existing = self_.read(h).collection.read(h).configured.lookup(h, key);
+if ((existing).is_some() || (!create)) {
+return Ok(existing);
+unreachable!()
+};
+project_manager::config_log_project_created(h, self_.read(h).logs, 1i64, project_manager::key_bytes(h, key)?, path::directory_path(h, name)?)?;
+let mut project = alloc(h, project_manager::Project { ata: None, mapper_watched_files: None, id: crate::display(h, project_manager::key_bytes(h, key)?), kind: 1i64, directory: path::directory_path(h, name)?, config_name: name, command: None, program: None, dirty: true, potential_references: new_map::<Text, bool>(h), update_kind: 0i64, last_update: 0i64 });
+self_.read(h).collection.read(h).configured.insert(h, key, project);
+Ok(Some(project))
+}
+
+
+pub fn project_manager_Builder_delete(h: &Heap, mut self_: Id<project_manager::Builder>, mut project: Id<project_manager::Project>) -> Res<()> {
+project_manager::collection_delete_log(h, self_.read(h).logs, project)?;
+for mut key in project_manager::reference_paths(h, project.read(h).program)?.keys(h).walk(h) {
+project_manager::project_manager_Registry_release_project(h, self_.read(h).collection.read(h).registry, key, project.read(h).id)?;
+}
+Ok(if (project.read(h).kind == 0i64) {
+put!(h, self_.read(h).collection, inferred, None);
+} else { if (project.read(h).kind == 1i64) {
+project_manager::project_manager_Registry_release_project(h, self_.read(h).collection.read(h).registry, project_manager::project_manager_Builder_key(h, self_, project.read(h).config_name)?, project.read(h).id)?;
+self_.read(h).collection.read(h).configured.delete(h, project_manager::project_manager_Builder_key(h, self_, project.read(h).config_name)?);
+} else {
+self_.read(h).collection.read(h).synthetic.delete(h, project.read(h).id);
+} })
+}
+
+
+pub fn project_manager_Builder_update(h: &Heap, mut self_: Id<project_manager::Builder>, mut project: Id<project_manager::Project>) -> Res<bool> {
+let mut started = Tick::now();
+let mut registry = self_.read(h).collection.read(h).registry;
+if (project.read(h).kind == 1i64) {
+let mut command = project_manager::project_manager_Registry_acquire(h, registry, project.read(h).config_name, Some(project.read(h).id), None, true, project::log_tree_fork(h, self_.read(h).logs, h.bytes(b"Acquiring config for project"))?)?;
+if (command).is_none() {
+project_manager::project_manager_Builder_delete(h, self_, project)?;
+put!(h, self_, structure_changed, true);
+return Ok(true);
+unreachable!()
+};
+let mut previous = project.read(h).command;
+if ((previous).is_none() || (!((previous).unwrap() == (command).unwrap()))) {
+project_manager::project_manager_Project_set_command(h, project, (command).unwrap())?;
+}
+};
+let mut old = project.read(h).program;
+if (((!project.read(h).dirty) && (old).is_some()) && (!(old).unwrap().read(h).dirty)) {
+return Ok(false);
+unreachable!()
+};
+let mut command = match ata::project_command(h, project)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Project update requires command line"))) };
+let mut prepared = alloc(h, api_cache::PreparedProgram { config: command, options_json: api_cache::compiler_options_json(h, command.read(h).parsed_config.read(h).compiler_options)?, context: registry.read(h).context });
+let mut logs = project::log_tree_fork(h, self_.read(h).logs, h.bytes(b"CompilerHost"))?;
+let mut update = project_manager::program_update(h, self_.read(h).owner, project.read(h).id, old, if (old).is_none() {
+api::record(h)?
+} else {
+(old).unwrap().read(h).input
+}, self_.read(h).filesystem.read(h).host, self_.read(h).acquisitions, Some(prepared), false, None, Some(alloc(h, api_cache::ProgramLoadOptions { file_source: Some(self_.read(h).source), logger: logs, defer_resolution_error: false, use_project_reference_source: true, typings_location: ata::project_typings_location(h, self_.read(h).ata, project)?, reference_host: Some(pack(alloc(h, project_manager::RegistryProjectReferenceHost { registry, project: project.read(h).id, logs }))) })))?;
+let mut program = update.read(h).program;
+for mut file in program.read(h).state.read(h).includes.read(h).files.read(h).files.walk(h) {
+compiler::bind_program_file(h, program.read(h).state, file, registry.read(h).context.read(h).characters)?;
+}
+let mut references = project_manager::reference_paths(h, Some(program))?;
+for mut key in project_manager::reference_paths(h, old)?.keys(h).walk(h) {
+if (!references.has(h, key)) {
+project_manager::project_manager_Registry_release_project(h, registry, key, project.read(h).id)?;
+}
+}
+let mut files_changed = (update.read(h).kind == 3i64);
+put!(h, project, program, Some(program));
+contentmapper_project::capture_project_watches(h, self_.read(h).owner, project)?;
+put!(h, project, dirty, false);
+put!(h, project, update_kind, update.read(h).kind);
+put!(h, project, last_update, self_.read(h).generation);
+project_manager::program_clone_record(h, self_, project.read(h).id, update.read(h).kind)?;
+project_manager::collection_duration_log(h, self_.read(h).logs, h.bytes(b"Program update for ").concat(h, project.read(h).id.to_utf8(h)).concat(h, h.bytes(b" completed in ")), started.elapsed(), h.bytes(b""))?;
+put!(h, self_, structure_changed, (self_.read(h).structure_changed || files_changed));
+Ok(files_changed)
+}
+
+
+pub fn project_manager_Builder_search(h: &Heap, mut self_: Id<project_manager::Builder>, mut file: Bytes, mut create: bool) -> Res<Id<project_manager::SearchResult>> {
+let mut path = project_manager::project_manager_Builder_key(h, self_, file)?;
+let mut cached = self_.read(h).collection.read(h).defaults.lookup(h, path);
+if (cached).is_some() {
+return Ok(alloc(h, project_manager::SearchResult { project: if ((cached).unwrap() == h.text("/dev/null/inferred")) {
+None
+} else {
+project_manager::project_manager_Collection_project(h, self_.read(h).collection, (cached).unwrap())?
+}, retain: new_map::<Text, bool>(h) }));
+unreachable!()
+};
+let mut name = project_manager::project_manager_Registry_nearest(h, self_.read(h).collection.read(h).registry, file, self_.read(h).logs)?;
+if (name.length(h) == 0i64) {
+return Ok(alloc(h, project_manager::SearchResult { project: None, retain: new_map::<Text, bool>(h) }));
+unreachable!()
+};
+let mut started = Tick::now();
+let mut result = project_manager::search_configured(h, self_, file, name, create, new_map::<Text, bool>(h), None, project::log_tree_fork(h, self_.read(h).logs, h.bytes(b"Searching for default configured project for ").concat(h, file))?)?;
+let mut project = result.read(h).project;
+if (project).is_some() {
+self_.read(h).collection.read(h).defaults.insert(h, path, (project).unwrap().read(h).id);
+};
+project_manager::collection_search_result_log(h, self_.read(h).logs, file, project, started.elapsed())?;
+Ok(result)
+}
+
+
+pub fn project_manager_Builder_ensure(h: &Heap, mut self_: Id<project_manager::Builder>, mut file: Bytes) -> Res<Id<project_manager::SearchResult>> {
+let mut result = project_manager::project_manager_Builder_search(h, self_, file, true)?;
+let mut project = result.read(h).project;
+if ((project).is_none() || (!self_.read(h).overlays.has(h, project_manager::project_manager_Builder_key(h, self_, file)?))) {
+return Ok(result);
+unreachable!()
+};
+let mut current: Id<project_manager::Project> = (project).unwrap();
+while true {
+{
+let mut command = current.read(h).command;
+if ((command).is_some() && (((command).unwrap().read(h).parsed_config.read(h).compiler_options.read(h).composite != 2i64) || ((command).unwrap().read(h).parsed_config.read(h).compiler_options.read(h).disable_solution_searching == 2i64))) {
+break;
+unreachable!()
+};
+let mut name = project_manager::project_manager_Registry_ancestor(h, self_.read(h).collection.read(h).registry, file, current.read(h).config_name, None)?;
+if (name.length(h) == 0i64) {
+break;
+unreachable!()
+};
+let mut ancestor = match project_manager::project_manager_Builder_configured(h, self_, name, true)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Creating configured ancestor failed"))) };
+result.read(h).retain.insert(h, project_manager::project_manager_Builder_key(h, self_, name)?, true);
+if ((ancestor.read(h).command).is_none() && ((command).is_none() || ((command).unwrap().read(h).parsed_config.read(h).compiler_options.read(h).composite == 2i64))) {
+ancestor.read(h).potential_references.insert(h, project_manager::project_manager_Builder_key(h, self_, current.read(h).config_name)?, true);
+};
+current = ancestor;
+};
+
+}
+Ok(result)
+}
+
+
+pub fn project_manager_Builder_find_configured(h: &Heap, mut self_: Id<project_manager::Builder>, mut file: Bytes) -> Res<Option<Id<project_manager::Project>>> {
+let mut path = project_manager::project_manager_Builder_key(h, self_, file)?;
+let mut id = self_.read(h).collection.read(h).defaults.lookup(h, path);
+if (id).is_some() {
+let mut project = project_manager::project_manager_Collection_project(h, self_.read(h).collection, (id).unwrap())?;
+if ((project).is_some() && ((project).unwrap().read(h).kind == 1i64)) {
+return Ok(Some((project).unwrap()));
+unreachable!()
+}
+};
+let mut choice = project_manager::inclusion_choice(h, self_.read(h).collection, path)?;
+if choice.read(h).multiple {
+let mut found = project_manager::project_manager_Builder_search(h, self_, file, false)?.read(h).project;
+if (found).is_some() {
+return Ok(Some((found).unwrap()));
+unreachable!()
+}
+};
+Ok(choice.read(h).project)
+}
+
+
+pub fn project_manager_Builder_find_default(h: &Heap, mut self_: Id<project_manager::Builder>, mut file: Bytes) -> Res<Option<Id<project_manager::Project>>> {
+let mut configured = project_manager::project_manager_Builder_find_configured(h, self_, file)?;
+if (configured).is_some() {
+return Ok(Some((configured).unwrap()));
+unreachable!()
+};
+let mut inferred = self_.read(h).collection.read(h).inferred;
+if ((inferred).is_some() && ((self_.read(h).collection.read(h).defaults.lookup(h, project_manager::project_manager_Builder_key(h, self_, file)?) == Some(h.text("/dev/null/inferred"))) || project_manager::project_manager_Project_contains(h, (inferred).unwrap(), project_manager::project_manager_Builder_key(h, self_, file)?)?)) {
+self_.read(h).collection.read(h).defaults.insert(h, project_manager::project_manager_Builder_key(h, self_, file)?, (inferred).unwrap().read(h).id);
+return Ok(Some((inferred).unwrap()));
+unreachable!()
+};
+Ok(None)
+}
+
+#[derive(Clone, Copy)]
+pub struct RegistryProjectReferenceHost {
+pub registry: Id<project_manager::Registry>,
+pub project: Text,
+pub logs: Option<Id<project::LogTree>>,
+}
+pub fn project_manager_RegistryProjectReferenceHost_compiler_ProjectReferenceHost_get_resolved_project_reference(h: &Heap, mut self_: Id<project_manager::RegistryProjectReferenceHost>, mut file: Bytes, mut path: Bytes) -> Res<Option<Id<options::ParsedCommandLine>>> {
+
+Ok(project_manager::project_manager_Registry_acquire(h, self_.read(h).registry, file, Some(self_.read(h).project), None, true, self_.read(h).logs)?)
+}
+
+#[derive(Clone, Copy)]
+pub struct SearchNode {
+pub name: Bytes,
+pub create: bool,
+pub path: List<Bytes>,
+pub logs: Option<Id<project::LogTree>>,
+}
+#[derive(Clone, Copy)]
+pub struct SearchResult {
+pub project: Option<Id<project_manager::Project>>,
+pub retain: Map<Text, bool>,
+}
+#[derive(Clone, Copy)]
+pub struct ConfiguredMatch {
+pub result: Id<project_manager::SearchResult>,
+pub direct: bool,
+}
+pub fn search_node_key(h: &Heap, mut node: Id<project_manager::SearchNode>) -> Res<Text> {
+
+Ok(node.read(h).name.to_hex(h).plus(h, if node.read(h).create {
+h.text("/1")
+} else {
+h.text("/0")
+}))
+}
+
+// A create request supersedes a find for the same config at this BFS level.
+pub fn search_level_creates(h: &Heap, mut level: List<Id<project_manager::SearchNode>>) -> Res<Map<Text, bool>> {
+let mut creates: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut node in level.walk(h) {
+if node.read(h).create {
+creates.insert(h, node.read(h).name.to_hex(h), true);
+}
+}
+Ok(creates)
+}
+
+pub fn acquire_search_config(h: &Heap, mut registry: Id<project_manager::Registry>, mut file: Bytes, mut node: Id<project_manager::SearchNode>, mut creates: Map<Text, bool>, mut visited: Map<Text, bool>) -> Res<Option<Id<options::ParsedCommandLine>>> {
+if ((!node.read(h).create) && creates.has(h, node.read(h).name.to_hex(h))) {
+return Ok(None);
+unreachable!()
+};
+let mut key = project_manager::search_node_key(h, node)?;
+if visited.has(h, key) {
+return Ok(None);
+unreachable!()
+};
+visited.insert(h, key, true);
+let mut command = project_manager::project_manager_Registry_acquire(h, registry, node.read(h).name, None, Some(file), node.read(h).create, project::log_tree_fork(h, node.read(h).logs, h.bytes(b"Acquiring config for open file"))?)?;
+if (command).is_none() {
+project::log_tree_log(h, node.read(h).logs, h.bytes(b"Config file for project does not already exist"))?;
+};
+Ok(command)
+}
+
+pub fn search_containing_project(h: &Heap, mut builder: Id<project_manager::Builder>, mut node: Id<project_manager::SearchNode>, mut command: Id<options::ParsedCommandLine>, mut path: Text) -> Res<Option<Id<project_manager::Project>>> {
+if (command.read(h).parsed_config.read(h).file_names.length(h) == 0i64) {
+project::log_tree_log(h, node.read(h).logs, h.bytes(b"Project does not contain file (no root files)"))?;
+return Ok(None);
+unreachable!()
+};
+if ((command.read(h).parsed_config.read(h).compiler_options.read(h).composite == 2i64) && (!match options::options_ParsedCommandLine_file_paths(h, command)? { Some(_value1) => _value1, None => new_map::<Text, bool>(h) }.has(h, path))) {
+project::log_tree_log(h, node.read(h).logs, h.bytes(b"Project does not contain file (by composite config inclusion)"))?;
+return Ok(None);
+unreachable!()
+};
+let mut project = project_manager::collection_configured_at(h, builder, node.read(h).name, node.read(h).create, node.read(h).logs)?;
+if (project).is_none() {
+project::log_tree_log(h, node.read(h).logs, h.bytes(b"Project does not already exist"))?;
+return Ok(None);
+unreachable!()
+};
+if node.read(h).create {
+project_manager::collection_update_at(h, builder, (project).unwrap(), node.read(h).logs)?;
+};
+if project_manager::project_manager_Project_contains(h, (project).unwrap(), path)? {
+return Ok(Some((project).unwrap()));
+unreachable!()
+};
+project::log_tree_log(h, node.read(h).logs, h.bytes(b"Project does not contain file"))?;
+Ok(None)
+}
+
+pub fn project_search_match(h: &Heap, mut builder: Id<project_manager::Builder>, mut node: Id<project_manager::SearchNode>, mut project: Id<project_manager::Project>, mut path: Text) -> Res<Id<project_manager::ConfiguredMatch>> {
+let mut retain: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut name in node.read(h).path.walk(h) {
+retain.insert(h, project_manager::project_manager_Builder_key(h, builder, name)?, true);
+}
+let mut direct = (!project_manager::project_manager_Project_source_reference(h, project, path)?);
+let mut inclusion = if direct {
+h.bytes(b"directly")
+} else {
+h.bytes(b"as a source of a referenced project")
+};
+project::log_tree_log(h, node.read(h).logs, h.bytes(b"Project contains file ").concat(h, inclusion))?;
+Ok(alloc(h, project_manager::ConfiguredMatch { result: alloc(h, project_manager::SearchResult { project: Some(project), retain }), direct }))
+}
+
+pub fn enqueue_search_references(h: &Heap, mut node: Id<project_manager::SearchNode>, mut references: List<Bytes>, mut options: Id<options::CompilerOptions>, mut next: List<Id<project_manager::SearchNode>>) -> Res<()> {
+if (references.length(h) == 0i64) {
+return Ok(());
+unreachable!()
+};
+let mut ref_logs = project::log_tree_fork(h, node.read(h).logs, h.bytes(b"Searching ").concat(h, crate::display(h, references.length(h)).to_utf8(h)).concat(h, h.bytes(b" project references of ")).concat(h, node.read(h).name))?;
+for mut reference in references.walk(h) {
+let mut ancestors = node.read(h).path.slice(h, 0i64, node.read(h).path.length(h));
+ancestors.push(h, reference);
+next.push(h, alloc(h, project_manager::SearchNode { name: reference, create: (node.read(h).create && (options.read(h).disable_referenced_project_load != 2i64)), path: ancestors, logs: project::log_tree_fork(h, ref_logs, h.bytes(b"Searching project reference ").concat(h, reference))? }));
+}
+Ok(())
+}
+
+// A direct match ends the search. Keep the first indirect match in each config's
+// reference graph as the fallback when continuing to an ancestor config.
+pub fn search_reference_graph(h: &Heap, mut builder: Id<project_manager::Builder>, mut file: Bytes, mut start: Id<project_manager::SearchNode>, mut visited: Map<Text, bool>, mut configs: Map<Text, Id<options::ParsedCommandLine>>) -> Res<Option<Id<project_manager::ConfiguredMatch>>> {
+let mut path = project_manager::project_manager_Builder_key(h, builder, file)?;
+let mut level = crate::list(h, vec![start]);
+let mut result: Option<Id<project_manager::ConfiguredMatch>> = None;
+while (level.length(h) != 0i64) {
+{
+let mut creates = project_manager::search_level_creates(h, level)?;
+let mut next: List<Id<project_manager::SearchNode>> = new_list::<Id<project_manager::SearchNode>>(h);
+for mut node in level.walk(h) {
+let mut command = project_manager::acquire_search_config(h, builder.read(h).collection.read(h).registry, file, node, creates, visited)?;
+if (command).is_none() {
+continue;
+unreachable!()
+};
+configs.insert(h, project_manager::project_manager_Builder_key(h, builder, node.read(h).name)?, (command).unwrap());
+let mut options = (command).unwrap().read(h).parsed_config.read(h).compiler_options;
+let mut project = project_manager::search_containing_project(h, builder, node, (command).unwrap(), path)?;
+if (project).is_some() {
+let mut found = project_manager::project_search_match(h, builder, node, (project).unwrap(), path)?;
+if found.read(h).direct {
+return Ok(Some(found));
+unreachable!()
+};
+result = match result { Some(_value1) => Some(_value1), None => Some(found) };
+};
+project_manager::enqueue_search_references(h, node, match options::options_ParsedCommandLine_resolved_project_reference_paths(h, (command).unwrap())? { Some(_value2) => _value2, None => new_list::<Bytes>(h) }, options, next)?;
+}
+level = next;
+};
+
+}
+Ok(result)
+}
+
+pub fn search_configured(h: &Heap, mut builder: Id<project_manager::Builder>, mut file: Bytes, mut config: Bytes, mut create: bool, mut visited: Map<Text, bool>, mut fallback: Option<Id<project_manager::SearchResult>>, mut logger: Option<Id<project::LogTree>>) -> Res<Id<project_manager::SearchResult>> {
+let mut start = alloc(h, project_manager::SearchNode { name: config, create, path: crate::list(h, vec![config]), logs: logger });
+let mut configs: Map<Text, Id<options::ParsedCommandLine>> = new_map::<Text, Id<options::ParsedCommandLine>>(h);
+let mut found = project_manager::search_reference_graph(h, builder, file, start, visited, configs)?;
+if (found).is_some() {
+if (found).unwrap().read(h).direct {
+return Ok((found).unwrap().read(h).result);
+unreachable!()
+};
+fallback = Some((found).unwrap().read(h).result);
+};
+let mut command = configs.lookup(h, project_manager::project_manager_Builder_key(h, builder, config)?);
+if (((command).is_some() && ((command).unwrap().read(h).parsed_config.read(h).compiler_options.read(h).disable_solution_searching == 2i64)) && (fallback).is_some()) {
+return Ok((fallback).unwrap());
+unreachable!()
+};
+let mut ancestor = project_manager::project_manager_Registry_ancestor(h, builder.read(h).collection.read(h).registry, file, config, logger)?;
+if (ancestor.length(h) != 0i64) {
+return Ok(project_manager::search_configured(h, builder, file, ancestor, create, visited, fallback, project::log_tree_fork(h, logger, h.bytes(b"Searching ancestor config file at ").concat(h, ancestor))?)?);
+unreachable!()
+};
+if (fallback).is_some() {
+return Ok((fallback).unwrap());
+unreachable!()
+};
+let mut retain: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut key in visited.keys(h).walk(h) {
+let mut bytes = key.to_utf8(h);
+let mut suffix = (bytes.length(h) - 2i64);
+retain.insert(h, project_manager::project_manager_Builder_key(h, builder, project_manager::key_bytes(h, crate::display(h, bytes.slice(h, 0i64, suffix)))?)?, true);
+}
+Ok(alloc(h, project_manager::SearchResult { project: None, retain }))
+}
+
+pub fn reference_paths(h: &Heap, mut program: Option<Id<api::Program>>) -> Res<Map<Text, bool>> {
+let mut result: Map<Text, bool> = new_map::<Text, bool>(h);
+if (program).is_none() {
+return Ok(result);
+unreachable!()
+};
+let mut mapper = (program).unwrap().read(h).state.read(h).includes.read(h).files.read(h).project_reference_mapper;
+if (mapper).is_none() {
+return Ok(result);
+unreachable!()
+};
+let mut references = (mapper).unwrap().read(h).references;
+if (references).is_none() {
+return Ok(result);
+unreachable!()
+};
+let mut root_key = compiler::compiler_ProjectReferenceFileMapper_root_config_path(h, (mapper).unwrap())?.to_hex(h);
+let mut seen: Map<Text, bool> = new_map::<Text, bool>(h);
+seen.insert(h, root_key, true);
+let mut first = match (references).unwrap().lookup(h, root_key).flatten() { Some(_value1) => _value1, None => new_list::<Bytes>(h) };
+let mut queue = first.slice(h, 0i64, first.length(h));
+let mut next = 0i64;
+while (next < queue.length(h)) {
+{
+let mut path = queue.item(h, next);
+next = (next + 1i64);
+let mut key = path.to_hex(h);
+if seen.has(h, key) {
+continue;
+unreachable!()
+};
+seen.insert(h, key, true);
+result.insert(h, key, true);
+for mut child in match (references).unwrap().lookup(h, key).flatten() { Some(_value2) => _value2, None => new_list::<Bytes>(h) }.walk(h) {
+queue.push(h, child);
+}
+};
+
+}
+Ok(result)
+}
+
+pub fn same_file_names(h: &Heap, mut previous: Option<Id<api::Program>>, mut next: Id<api::Program>) -> Res<bool> {
+if (previous).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut left = (previous).unwrap().read(h).state.read(h).includes.read(h).files;
+let mut right = next.read(h).state.read(h).includes.read(h).files;
+if (left.read(h).files_by_path.length(h) != right.read(h).files_by_path.length(h)) {
+return Ok(false);
+unreachable!()
+};
+for mut path in left.read(h).files_by_path.keys(h).walk(h) {
+let mut replacement = right.read(h).files_by_path.lookup(h, path);
+if ((replacement).is_none() || !same_bytes(h, left.read(h).files_by_path.lookup(h, path).unwrap().read(h).file_name, (replacement).unwrap().read(h).file_name)) {
+return Ok(false);
+unreachable!()
+}
+}
+let mut a = match left.read(h).redirect_files { Some(_value1) => _value1, None => new_map::<Text, Id<compiler::RedirectFile>>(h) };
+let mut b = match right.read(h).redirect_files { Some(_value2) => _value2, None => new_map::<Text, Id<compiler::RedirectFile>>(h) };
+if (a.length(h) != b.length(h)) {
+return Ok(false);
+unreachable!()
+};
+for mut path in a.keys(h).walk(h) {
+let mut replacement = b.lookup(h, path);
+if ((replacement).is_none() || !same_bytes(h, a.lookup(h, path).unwrap().read(h).file_name, (replacement).unwrap().read(h).file_name)) {
+return Ok(false);
+unreachable!()
+}
+}
+Ok(true)
+}

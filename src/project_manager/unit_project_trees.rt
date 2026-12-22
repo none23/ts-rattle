@@ -1,0 +1,135 @@
+// Ported from ns_project_manager/project_trees.baml
+use crate::*;
+
+// projectcollectionbuilder.go DidRequestProjectTrees/ensureProjectTree and
+// compiler/projectreferencefilemapper.go rangeResolvedProjectReferenceInChildConfig.
+pub fn potential_reference(h: &Heap, mut builder: Id<project_manager::Builder>, mut project: Id<project_manager::Project>, mut selected: Map<Text, bool>) -> Res<bool> {
+let mut command = project.read(h).command;
+if (command).is_some() {
+for mut name in match options::options_ParsedCommandLine_resolved_project_reference_paths(h, (command).unwrap())? { Some(_value1) => _value1, None => new_list::<Bytes>(h) }.walk(h) {
+if selected.has(h, project_manager::project_manager_Builder_key(h, builder, name)?) {
+return Ok(true);
+unreachable!()
+}
+}
+} else {
+for mut key in project.read(h).potential_references.keys(h).walk(h) {
+if selected.has(h, key) {
+return Ok(true);
+unreachable!()
+}
+}
+};
+Ok(false)
+}
+
+pub fn child_references_any(h: &Heap, mut mapper: Id<compiler::ProjectReferenceFileMapper>, mut child: Id<options::ParsedCommandLine>, mut selected: Map<Text, bool>) -> Res<bool> {
+let mut source = child.read(h).config_file;
+if (source).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut root_key = (source).unwrap().read(h).source.read(h).path_key.to_hex(h);
+let mut references = mapper.read(h).references;
+if (references).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut seen: Map<Text, bool> = new_map::<Text, bool>(h);
+seen.insert(h, root_key, true);
+let mut children = match (references).unwrap().lookup(h, root_key).flatten() { Some(_value1) => _value1, None => new_list::<Bytes>(h) };
+let mut queue = children.slice(h, 0i64, children.length(h));
+let mut next = 0i64;
+while (next < queue.length(h)) {
+{
+let mut path = queue.item(h, next);
+next = (next + 1i64);
+let mut key = path.to_hex(h);
+if seen.has(h, key) {
+continue;
+unreachable!()
+};
+seen.insert(h, key, true);
+if selected.has(h, key) {
+return Ok(true);
+unreachable!()
+};
+for mut reference in match (references).unwrap().lookup(h, key).flatten() { Some(_value2) => _value2, None => new_list::<Bytes>(h) }.walk(h) {
+queue.push(h, reference);
+}
+};
+
+}
+Ok(false)
+}
+
+pub fn enqueue_project_children(h: &Heap, mut builder: Id<project_manager::Builder>, mut project: Id<project_manager::Project>, mut selected: Option<Map<Text, bool>>, mut queue: List<Id<project_manager::Project>>) -> Res<()> {
+let mut program = project.read(h).program;
+if ((program).is_none() || ((program).unwrap().read(h).config.read(h).parsed_config.read(h).compiler_options.read(h).disable_referenced_project_load == 2i64)) {
+return Ok(());
+unreachable!()
+};
+let mut mapper = (program).unwrap().read(h).state.read(h).includes.read(h).files.read(h).project_reference_mapper;
+if (mapper).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut configs = (mapper).unwrap().read(h).configs;
+if (configs).is_none() {
+return Ok(());
+unreachable!()
+};
+for mut name in match options::options_ParsedCommandLine_resolved_project_reference_paths(h, (program).unwrap().read(h).config)? { Some(_value1) => _value1, None => new_list::<Bytes>(h) }.walk(h) {
+let mut config = (configs).unwrap().lookup(h, project_manager::project_manager_Builder_key(h, builder, name)?).flatten();
+if (config).is_none() {
+continue;
+unreachable!()
+};
+if ((selected).is_some() && (!project_manager::child_references_any(h, (mapper).unwrap(), (config).unwrap(), (selected).unwrap())?)) {
+continue;
+unreachable!()
+};
+let mut child = match project_manager::project_manager_Builder_configured(h, builder, name, true)? { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Creating referenced project failed"))) };
+project_manager::project_manager_Builder_update(h, builder, child)?;
+queue.push(h, child);
+}
+Ok(())
+}
+
+pub fn request_project_trees(h: &Heap, mut builder: Id<project_manager::Builder>, mut selected: Option<Map<Text, bool>>) -> Res<()> {
+let mut started = Tick::now();
+let mut queue = project_manager::project_manager_Collection_configured_projects(h, builder.read(h).collection)?;
+for mut project in queue.walk(h) {
+if ((selected).is_none() || project_manager::potential_reference(h, builder, project, (selected).unwrap())?) {
+project_manager::project_manager_Builder_update(h, builder, project)?;
+}
+}
+let mut seen: Map<Text, bool> = new_map::<Text, bool>(h);
+let mut next = 0i64;
+while (next < queue.length(h)) {
+{
+let mut project = queue.item(h, next);
+next = (next + 1i64);
+if seen.has(h, project.read(h).id) {
+continue;
+unreachable!()
+};
+seen.insert(h, project.read(h).id, true);
+project_manager::enqueue_project_children(h, builder, project, selected, queue)?;
+};
+
+}
+project_manager::cleanup_inferred(h, builder)?;
+let mut inferred = builder.read(h).collection.read(h).inferred;
+if (inferred).is_some() {
+project_manager::project_manager_Builder_update(h, builder, (inferred).unwrap())?;
+};
+let mut names: List<Bytes> = new_list::<Bytes>(h);
+if (selected).is_some() {
+for mut key in (selected).unwrap().keys(h).walk(h) {
+names.push(h, project_manager::key_bytes(h, key)?);
+}
+};
+project_manager::collection_duration_log(h, builder.read(h).logs, h.bytes(b"Completed project tree request for ").concat(h, project_manager::log_list(h, names)?).concat(h, h.bytes(b" in ")), started.elapsed(), h.bytes(b""))?;
+Ok(())
+}

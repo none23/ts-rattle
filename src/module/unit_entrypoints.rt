@@ -1,0 +1,318 @@
+// Ported from ns_module/entrypoints.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct ResolvedEntrypoint {
+pub original_file_name: Bytes,
+pub resolved_file_name: Bytes,
+pub resolved_path: Bytes,
+pub module_specifier: Bytes,
+pub ending: i64,
+pub include_conditions: Option<Map<Text, bool>>,
+pub exclude_conditions: Option<Map<Text, bool>>,
+}
+
+pub fn module_ResolvedEntrypoint_symlink_or_realpath(h: &Heap, mut self_: Id<module::ResolvedEntrypoint>) -> Res<Bytes> {
+if (self_.read(h).original_file_name.length(h) > 0i64) {
+return Ok(self_.read(h).original_file_name);
+unreachable!()
+};
+Ok(self_.read(h).resolved_file_name)
+}
+
+pub fn create_entrypoint(h: &Heap, mut resolver: Id<module::DefaultResolver>, mut file: Bytes, mut specifier: Bytes, mut includes: Option<Map<Text, bool>>, mut excludes: Option<Map<Text, bool>>, mut ending: i64) -> Res<Id<module::ResolvedEntrypoint>> {
+let mut real = vfs::vfs_ResolutionHost_real_path(h, resolver.read(h).host, file)?;
+let mut original = h.bytes(b"");
+if !same_bytes(h, real, file) {
+original = file;
+};
+Ok(alloc(h, module::ResolvedEntrypoint { original_file_name: original, resolved_file_name: real, resolved_path: path::path_key(h, real, resolver.read(h).cases)?, module_specifier: specifier, ending, include_conditions: includes, exclude_conditions: excludes }))
+}
+
+pub fn package_entrypoints(h: &Heap, mut resolver: Id<module::DefaultResolver>, mut info: Option<Id<packagejson::InfoCacheEntry>>, mut name: Bytes, mut search_directories: bool) -> Res<Option<List<Id<module::ResolvedEntrypoint>>>> {
+if (info).is_none() {
+return Err(Fault::new(Reason::UserPanic, h.text("runtime error: invalid memory address or nil pointer dereference")));
+unreachable!()
+};
+let mut state = module::new_resolution_state(h, h.bytes(b""), h.bytes(b""), false, 0i64, resolver.read(h).data.read(h).compiler_options, None, resolver, None)?;
+put!(h, state, extensions, 5i64);
+put!(h, state, features, 31i64);
+put!(h, state, esm_mode, false);
+put!(h, state, conditions, new_list::<Bytes>(h));
+let mut dynamic = path::is_encoded_dynamic_file_name(h, (info).unwrap().read(h).directory.read(h).name)?;
+if dynamic {
+name = path::dynamic_uri_path_to_module_specifier(h, name)?;
+};
+let mut contents = (info).unwrap().read(h).contents;
+if ((contents).is_some() && packagejson::packagejson_JSONValue_present(h, (contents).unwrap().read(h).fields.read(h).exports)?) {
+return Ok(module::entrypoints_from_export_map(h, state, (info).unwrap(), name, (contents).unwrap().read(h).fields.read(h).exports)?);
+unreachable!()
+};
+let mut results: List<Id<module::ResolvedEntrypoint>> = new_list::<Id<module::ResolvedEntrypoint>>(h);
+let mut main = module::load_directory_worker(h, state, 5i64, (info).unwrap().read(h).directory.read(h).name, Some((info).unwrap()))?;
+if ((main).is_some() && module::module_Resolution_is_resolved(h, (main).unwrap())?) {
+results.push(h, module::create_entrypoint(h, resolver, (main).unwrap().read(h).path, name, None, None, 0i64)?);
+};
+if search_directories {
+module::collect_directory_entrypoints(h, resolver, (info).unwrap().read(h).directory.read(h).name, name, dynamic, main, results)?;
+};
+if (results.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(results))
+}
+
+pub fn collect_directory_entrypoints(h: &Heap, mut resolver: Id<module::DefaultResolver>, mut directory: Bytes, mut name: Bytes, mut dynamic: bool, mut main: Option<Id<module::Resolution>>, mut results: List<Id<module::ResolvedEntrypoint>>) -> Res<()> {
+let mut host = alloc(h, vfs::ResolutionDirectoryHost { host: resolver.read(h).host });
+let mut files = vfsmatch::read_directory(h, pack(host), directory, module::extension_array(h, 5i64)?, crate::list(h, vec![h.bytes(b"node_modules")]), crate::list(h, vec![h.bytes(b"**/*")]), 9223372036854775807i128)?;
+for mut file in match files { Some(_value1) => _value1, None => new_list::<Bytes>(h) }.walk(h) {
+if (((main).is_some() && module::module_Resolution_is_resolved(h, (main).unwrap())?) && (path::compare_rooted_paths(h, file, (main).unwrap().read(h).path, resolver.read(h).cases)? == 0i64)) {
+continue;
+unreachable!()
+};
+let mut relative = match path::trim_contained_path(h, directory, file, resolver.read(h).cases)? { Some(_value2) => _value2, None => h.bytes(b"") };
+if dynamic {
+relative = path::dynamic_uri_path_to_module_specifier(h, relative)?;
+};
+results.push(h, module::create_entrypoint(h, resolver, file, name.concat(h, h.bytes(b"/")).concat(h, relative), None, None, 2i64)?);
+}
+Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct EntrypointTask {
+pub subpath: Bytes,
+pub includes: Option<Map<Text, bool>>,
+pub excludes: Option<Map<Text, bool>>,
+pub target: Id<packagejson::JSONValue>,
+}
+pub fn copy_condition_set(h: &Heap, mut input: Option<Map<Text, bool>>) -> Res<Option<Map<Text, bool>>> {
+if (input).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut result: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut key in (input).unwrap().keys(h).walk(h) {
+result.insert(h, key, (input).unwrap().lookup(h, key).unwrap());
+}
+Ok(Some(result))
+}
+
+pub fn entrypoints_from_export_map(h: &Heap, mut r: Id<module::ResolutionState>, mut info: Id<packagejson::InfoCacheEntry>, mut name: Bytes, mut exports: Id<packagejson::JSONValue>) -> Res<Option<List<Id<module::ResolvedEntrypoint>>>> {
+let mut stack = module::export_map_tasks(h, exports)?;
+let mut results: List<Id<module::ResolvedEntrypoint>> = new_list::<Id<module::ResolvedEntrypoint>>(h);
+while true {
+{
+let mut task = stack.pop(h);
+if (task).is_none() {
+break;
+unreachable!()
+};
+match (task).unwrap().read(h).target.read(h).kind {
+_case1 if (_case1 == 2i64) => module::collect_string_entrypoints(h, r, info.read(h).directory.read(h).name, name, (task).unwrap(), results)?,
+_case1 if (_case1 == 5i64) => module::push_array_entrypoints(h, stack, (task).unwrap())?,
+_case1 if (_case1 == 6i64) => module::push_conditional_entrypoints(h, stack, (task).unwrap(), r.read(h).resolver.read(h).compiler_version)?,
+_case1 => {
+
+},
+}
+};
+
+}
+if (results.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(results))
+}
+
+pub fn export_map_tasks(h: &Heap, mut exports: Id<packagejson::JSONValue>) -> Res<List<Id<module::EntrypointTask>>> {
+if (packagejson::packagejson_JSONValue_object_kind(h, exports)? != 1i64) {
+return Ok(crate::list(h, vec![alloc(h, module::EntrypointTask { subpath: h.bytes(b"."), includes: None, excludes: None, target: exports })]));
+unreachable!()
+};
+let mut stack: List<Id<module::EntrypointTask>> = new_list::<Id<module::EntrypointTask>>(h);
+let mut entries = packagejson::packagejson_JSONValue_as_object(h, exports, false)?.read(h).entries;
+// Push in reverse so the traversal visits subpaths in declaration order.
+{
+let mut i = (entries.length(h) - 1i64);
+while (i >= 0i64) {
+{
+let mut entry = entries.item(h, i);
+stack.push(h, alloc(h, module::EntrypointTask { subpath: entry.read(h).key, includes: None, excludes: None, target: entry.read(h).value }));
+};
+i = (i - 1i64);
+}
+}
+Ok(stack)
+}
+
+pub fn push_array_entrypoints(h: &Heap, mut stack: List<Id<module::EntrypointTask>>, mut task: Id<module::EntrypointTask>) -> Res<()> {
+let mut elements = match packagejson::packagejson_JSONValue_as_array(h, task.read(h).target, false)? { Some(_value1) => _value1, None => new_list::<Id<packagejson::JSONValue>>(h) };
+{
+let mut i = (elements.length(h) - 1i64);
+while (i >= 0i64) {
+{
+stack.push(h, alloc(h, module::EntrypointTask { subpath: task.read(h).subpath, includes: task.read(h).includes, excludes: task.read(h).excludes, target: elements.item(h, i) }));
+};
+i = (i - 1i64);
+}
+}
+Ok(())
+}
+
+pub fn push_conditional_entrypoints(h: &Heap, mut stack: List<Id<module::EntrypointTask>>, mut task: Id<module::EntrypointTask>, mut compiler_version: Id<semver::Version>) -> Res<()> {
+let mut children: List<Id<module::EntrypointTask>> = new_list::<Id<module::EntrypointTask>>(h);
+let mut excludes = task.read(h).excludes;
+let mut previous: Option<Text> = None;
+for mut entry in packagejson::packagejson_JSONValue_as_object(h, task.read(h).target, false)?.read(h).entries.walk(h) {
+let mut key = entry.read(h).key.to_hex(h);
+if ((excludes).is_some() && ((excludes).unwrap().lookup(h, key) == Some(true))) {
+continue;
+unreachable!()
+};
+let mut child = alloc(h, module::EntrypointTask { subpath: task.read(h).subpath, includes: task.read(h).includes, excludes, target: entry.read(h).value });
+children.push(h, child);
+// An unconditional target inherits the current sets and ends this object.
+if ((same_bytes(h, entry.read(h).key, h.bytes(b"default")) || same_bytes(h, entry.read(h).key, h.bytes(b"types"))) || semver::applicable_types_key(h, entry.read(h).key, compiler_version)?) {
+break;
+unreachable!()
+};
+let mut includes = match module::copy_condition_set(h, task.read(h).includes)? { Some(_value1) => _value1, None => new_map::<Text, bool>(h) };
+includes.insert(h, key, true);
+put!(h, child, includes, Some(includes));
+// Earlier exclusions are already in the set. Add the last conditional sibling.
+excludes = module::copy_condition_set(h, excludes)?;
+if (previous).is_some() {
+excludes = match excludes { Some(_value2) => Some(_value2), None => Some(new_map::<Text, bool>(h)) };
+(excludes).unwrap().insert(h, (previous).unwrap(), true);
+};
+put!(h, child, excludes, excludes);
+previous = Some(key);
+}
+{
+let mut i = (children.length(h) - 1i64);
+while (i >= 0i64) {
+{
+stack.push(h, children.item(h, i));
+};
+i = (i - 1i64);
+}
+}
+Ok(())
+}
+
+pub fn collect_string_entrypoints(h: &Heap, mut r: Id<module::ResolutionState>, mut directory: Bytes, mut name: Bytes, mut task: Id<module::EntrypointTask>, mut results: List<Id<module::ResolvedEntrypoint>>) -> Res<()> {
+let mut value = packagejson::packagejson_JSONValue_as_string(h, task.read(h).target)?;
+if (!path::starts_with(h, value, h.bytes(b"./"))?) {
+return Ok(());
+unreachable!()
+};
+let mut star = path::index_byte(h, value, 42i64, 2i64)?;
+if (star < 0i64) {
+let mut entry = module::resolve_file_entrypoint(h, r, directory, name, task, value)?;
+if (entry).is_some() {
+results.push(h, (entry).unwrap());
+};
+return Ok(());
+unreachable!()
+};
+if (path::index_byte(h, value, 42i64, (star + 1i64))? >= 0i64) {
+return Ok(());
+unreachable!()
+};
+let mut dynamic = path::is_encoded_dynamic_file_name(h, directory)?;
+let mut glob = if dynamic {
+h.bytes(b"**/*")
+} else {
+path::change_full_extension(h, module::replace_star(h, value, h.bytes(b"**/*"), false)?, h.bytes(b".*"), r.read(h).resolver.read(h).cases.read(h).tables)?
+};
+let mut host = alloc(h, vfs::ResolutionDirectoryHost { host: r.read(h).resolver.read(h).host });
+let mut files = vfsmatch::read_directory(h, pack(host), directory, module::extension_array(h, r.read(h).extensions)?, new_list::<Bytes>(h), crate::list(h, vec![glob]), 9223372036854775807i128)?;
+let mut leading = value.slice(h, 2i64, star);
+let mut trailing = value.slice(h, (star + 1i64), value.length(h));
+let mut ending = if (trailing.length(h) == 0i64) {
+1i64
+} else {
+0i64
+};
+for mut file in match files { Some(_value1) => _value1, None => new_list::<Bytes>(h) }.walk(h) {
+let mut relative = path::trim_contained_path(h, directory, file, r.read(h).resolver.read(h).cases)?;
+if (relative).is_none() {
+continue;
+unreachable!()
+};
+let mut subpath = module::wildcard_entrypoint_subpath(h, r, task.read(h).subpath, (relative).unwrap(), leading, trailing, dynamic)?;
+if (subpath).is_some() {
+results.push(h, module::create_entrypoint(h, r.read(h).resolver, file, name.concat(h, h.bytes(b"/")).concat(h, (subpath).unwrap()), task.read(h).includes, task.read(h).excludes, ending)?);
+}
+}
+Ok(())
+}
+
+pub fn resolve_file_entrypoint(h: &Heap, mut r: Id<module::ResolutionState>, mut directory: Bytes, mut name: Bytes, mut task: Id<module::EntrypointTask>, mut value: Bytes) -> Res<Option<Id<module::ResolvedEntrypoint>>> {
+if module::invalid_target_parts(h, path::path_components(h, value)?, 2i64)? {
+return Ok(None);
+unreachable!()
+};
+let mut candidate = module::candidate_from_directory_path(h, directory, value)?;
+let mut resolved = module::load_file_from_package_field(h, r, r.read(h).extensions, candidate, value)?;
+if ((resolved).is_none() || (!module::module_Resolution_is_resolved(h, (resolved).unwrap())?)) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(module::create_entrypoint(h, r.read(h).resolver, (resolved).unwrap().read(h).path, path::resolve_path(h, name, crate::list(h, vec![task.read(h).subpath]))?, task.read(h).includes, task.read(h).excludes, 0i64)?))
+}
+
+pub fn wildcard_entrypoint_subpath(h: &Heap, mut r: Id<module::ResolutionState>, mut subpath: Bytes, mut relative: Bytes, mut leading: Bytes, mut trailing: Bytes, mut dynamic: bool) -> Res<Option<Bytes>> {
+if dynamic {
+relative = path::decode_dynamic_uri_path(h, relative)?;
+};
+let mut matched = module::matched_entrypoint_star(h, r, relative, leading, trailing, dynamic)?;
+if (matched).is_none() {
+return Ok(None);
+unreachable!()
+};
+if dynamic {
+matched = Some(path::encode_dynamic_logical_module_specifier(h, (matched).unwrap())?);
+};
+let mut result = module::replace_star(h, subpath, (matched).unwrap(), false)?;
+if path::starts_with(h, result, h.bytes(b"./"))? {
+result = result.slice(h, 2i64, result.length(h));
+};
+if (result.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(result))
+}
+
+pub fn prefix_suffix_without_overlap(h: &Heap, mut text: Bytes, mut prefix: Bytes, mut suffix: Bytes, mut cases: Id<path::CaseSensitivity>) -> Res<bool> {
+if ((prefix.length(h) + suffix.length(h)) > text.length(h)) {
+return Ok(false);
+unreachable!()
+};
+return Ok((path::path_CaseSensitivity_equal(h, cases, text.slice(h, 0i64, prefix.length(h)), prefix)? && path::path_CaseSensitivity_equal(h, cases, text.slice(h, (text.length(h) - suffix.length(h)), text.length(h)), suffix)?));
+unreachable!()
+}
+
+pub fn matched_entrypoint_star(h: &Heap, mut r: Id<module::ResolutionState>, mut file: Bytes, mut leading: Bytes, mut trailing: Bytes, mut force_sensitive: bool) -> Res<Option<Bytes>> {
+let mut cases = r.read(h).resolver.read(h).cases;
+if force_sensitive {
+cases = alloc(h, path::CaseSensitivity { sensitive: true, tables: cases.read(h).tables });
+};
+if module::prefix_suffix_without_overlap(h, file, leading, trailing, cases)? {
+return Ok(Some(file.slice(h, leading.length(h), (file.length(h) - trailing.length(h)))));
+unreachable!()
+};
+let mut ext = module::js_extension_for_file(h, file, r.read(h).options)?;
+if (ext.length(h) > 0i64) {
+let mut swapped = path::change_full_extension(h, file, ext, cases.read(h).tables)?;
+if module::prefix_suffix_without_overlap(h, swapped, leading, trailing, cases)? {
+return Ok(Some(swapped.slice(h, leading.length(h), (swapped.length(h) - trailing.length(h)))));
+unreachable!()
+}
+};
+Ok(None)
+}

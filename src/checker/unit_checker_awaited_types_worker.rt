@@ -1,0 +1,229 @@
+// Ported from ns_checker/checker_awaited_types_worker.baml
+use crate::*;
+
+// Native getAwaitedTypeNoAliasEx with explicit Promise and union continuations.
+// The shared native awaitedTypeStack remains distinct from this evaluator stack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CheckerAwaitedStage {
+Enter,
+Union,
+Promise,
+}
+#[derive(Clone, Copy)]
+pub struct CheckerAwaitedFrame {
+pub type_: Id<checker::Type>,
+pub stage: checker::CheckerAwaitedStage,
+pub mappings: List<Id<checker::UnionMappingFrame>>,
+pub child: Option<Id<checker::Type>>,
+pub child_ready: bool,
+}
+pub fn checker_awaited_frame(h: &Heap, mut type_: Id<checker::Type>) -> Res<Id<checker::CheckerAwaitedFrame>> {
+
+Ok(alloc(h, checker::CheckerAwaitedFrame { type_, stage: checker::CheckerAwaitedStage::Enter, mappings: new_list::<Id<checker::UnionMappingFrame>>(h), child: None, child_ready: false }))
+}
+
+pub fn checker_awaited_stack_contains(h: &Heap, mut types: List<Id<checker::Type>>, mut type_: Id<checker::Type>) -> Res<bool> {
+for mut current in types.walk(h) {
+if checker::same_type(h, Some(current), Some(type_))? {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+pub fn checker_awaited_accept_mapping(h: &Heap, mut frame: Id<checker::UnionMappingFrame>, mut result: Option<Id<checker::Type>>) -> Res<()> {
+if (!checker::same_type(h, Some(frame.read(h).members.item(h, frame.read(h).index)), result)?) {
+put!(h, frame, changed, true);
+};
+if (result).is_some() {
+frame.read(h).mapped.push(h, (result).unwrap());
+};
+put!(h, frame, index, (frame.read(h).index + 1i64));
+Ok(())
+}
+
+pub fn checker_awaited_report_cycle(h: &Heap, mut checker: Id<checker::Checker>, mut error_node: Option<Id<ast::Node>>) -> Res<()> {
+
+Ok(if (error_node).is_some() {
+checker::checker_Checker_error(h, checker, Some((error_node).unwrap()), 1062i64, Some(new_list::<Variant>(h)))?;
+})
+}
+
+pub fn checker_awaited_report_thenable(h: &Heap, mut checker: Id<checker::Checker>, mut type_: Id<checker::Type>, mut bad_this: Option<Id<checker::Type>>, mut node: Id<ast::Node>, mut diagnostic_code: Option<i64>, mut arguments: Option<List<Variant>>) -> Res<()> {
+let mut code = match diagnostic_code { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Awaited thenable reporting requires a diagnostic message"))) };
+let mut diagnostic = checker::checker_Checker_diagnostic_for_node(h, checker, Some(node), code, match arguments { Some(_value2) => Some(_value2), None => Some(new_list::<Variant>(h)) })?;
+if (bad_this).is_some() {
+diagnostics::diagnostics_Diagnostic_add_chain(h, diagnostic, Some(checker::checker_Checker_diagnostic_for_node(h, checker, Some(node), 2684i64, Some(crate::list(h, vec![pack(checker::type_to_string(h, checker, type_)?), pack(checker::type_to_string(h, checker, (bad_this).unwrap())?)])))?))?;
+};
+checker::checker_add_diagnostic(h, checker, diagnostic)?;
+Ok(())
+}
+
+// A stage returns its frame to keep evaluating, or the completed Type? (including null).
+pub fn checker_get_awaited_type_no_alias_ex(h: &Heap, mut checker: Id<checker::Checker>, mut input: Id<checker::Type>, mut error_node: Option<Id<ast::Node>>, mut diagnostic_code: Option<i64>, mut arguments: Option<List<Variant>>) -> Res<Option<Id<checker::Type>>> {
+let mut immediate = checker::checker_awaited_immediate_type(h, checker, input)?;
+if (immediate).is_some() {
+return Ok(Some((immediate).unwrap()));
+unreachable!()
+};
+let mut stack = crate::list(h, vec![checker::checker_awaited_frame(h, input)?]);
+while (stack.length(h) != 0i64) {
+{
+let mut frame = stack.item(h, (stack.length(h) - 1i64));
+let mut step = match frame.read(h).stage {
+_case1 if (_case1 == checker::CheckerAwaitedStage::Enter) => checker::checker_awaited_enter(h, checker, frame, stack, error_node, diagnostic_code, arguments)?,
+_case1 if (_case1 == checker::CheckerAwaitedStage::Promise) => (checker::checker_awaited_finish_promise(h, checker.read(h).awaited_types, frame)?).map(|it| pack(it)),
+_case1 if (_case1 == checker::CheckerAwaitedStage::Union) => checker::checker_awaited_map_union(h, checker, frame, stack)?,
+_ => unreachable!("non-exhaustive match"),
+};
+let mut result: Option<Id<checker::Type>> = match step {
+_case2 if matches!(_case2, Some(it) if is::<Id<checker::CheckerAwaitedFrame>>(it)) => {
+continue;
+unreachable!()
+},
+_case2 => (step).map(|it| unpack::<Id<checker::Type>>(it)),
+};
+stack.pop(h);
+if (stack.length(h) == 0i64) {
+return Ok(result);
+unreachable!()
+};
+let mut parent = stack.item(h, (stack.length(h) - 1i64));
+put!(h, parent, child, result);
+put!(h, parent, child_ready, true);
+};
+
+}
+return Err(Fault::new(Reason::UserPanic, h.text("Awaited type evaluator ended without a root result")));
+unreachable!()
+}
+
+// Only types that need evaluation get a stack frame.
+pub fn checker_awaited_immediate_type(h: &Heap, mut checker: Id<checker::Checker>, mut type_: Id<checker::Type>) -> Res<Option<Id<checker::Type>>> {
+if (((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Any)?) != 0i64) || checker::checker_is_awaited_type_instantiation(h, checker, type_)?) {
+return Ok(Some(type_));
+unreachable!()
+};
+Ok(checker.read(h).awaited_types.read(h).awaited.lookup(h, crate::display(h, type_.read(h).id)).flatten())
+}
+
+pub fn checker_awaited_enter(h: &Heap, mut checker: Id<checker::Checker>, mut frame: Id<checker::CheckerAwaitedFrame>, mut stack: List<Id<checker::CheckerAwaitedFrame>>, mut error_node: Option<Id<ast::Node>>, mut diagnostic_code: Option<i64>, mut arguments: Option<List<Variant>>) -> Res<Option<Variant>> {
+let mut type_ = frame.read(h).type_;
+let mut state = checker.read(h).awaited_types;
+if checker::checker_Type_is_union(h, type_)? {
+if checker::checker_awaited_stack_contains(h, state.read(h).stack, type_)? {
+checker::checker_awaited_report_cycle(h, checker, error_node)?;
+return Ok(None);
+unreachable!()
+};
+state.read(h).stack.push(h, type_);
+put!(h, frame, stage, checker::CheckerAwaitedStage::Union);
+frame.read(h).mappings.push(h, checker::union_mapping_frame(h, type_)?);
+return Ok(Some(pack(frame)));
+unreachable!()
+};
+if checker::checker_is_awaited_type_needed(h, checker, type_)? {
+state.read(h).awaited.insert(h, crate::display(h, type_.read(h).id), Some(type_));
+return Ok(Some(pack(type_)));
+unreachable!()
+};
+let mut this_error = alloc(h, checker::CheckerAwaitedThisType { type_: None });
+let mut promised = checker::checker_get_promised_type_of_promise_ex(h, checker, type_, None, Some(this_error))?;
+if (promised).is_some() {
+return Ok(checker::checker_awaited_start_promise(h, checker, frame, stack, (promised).unwrap(), error_node)?);
+unreachable!()
+};
+if checker::checker_is_thenable_type(h, checker, type_)? {
+if (error_node).is_some() {
+checker::checker_awaited_report_thenable(h, checker, type_, this_error.read(h).type_, (error_node).unwrap(), diagnostic_code, arguments)?;
+};
+return Ok(None);
+unreachable!()
+};
+state.read(h).awaited.insert(h, crate::display(h, type_.read(h).id), Some(type_));
+Ok(Some(pack(type_)))
+}
+
+pub fn checker_awaited_start_promise(h: &Heap, mut checker: Id<checker::Checker>, mut frame: Id<checker::CheckerAwaitedFrame>, mut stack: List<Id<checker::CheckerAwaitedFrame>>, mut promised: Id<checker::Type>, mut error_node: Option<Id<ast::Node>>) -> Res<Option<Variant>> {
+let mut state = checker.read(h).awaited_types;
+if (checker::same_type(h, Some(frame.read(h).type_), Some(promised))? || checker::checker_awaited_stack_contains(h, state.read(h).stack, promised)?) {
+checker::checker_awaited_report_cycle(h, checker, error_node)?;
+return Ok(None);
+unreachable!()
+};
+state.read(h).stack.push(h, frame.read(h).type_);
+put!(h, frame, stage, checker::CheckerAwaitedStage::Promise);
+let mut immediate = checker::checker_awaited_immediate_type(h, checker, promised)?;
+if (immediate).is_some() {
+put!(h, frame, child, Some((immediate).unwrap()));
+put!(h, frame, child_ready, true);
+return Ok((checker::checker_awaited_finish_promise(h, state, frame)?).map(|it| pack(it)));
+unreachable!()
+};
+stack.push(h, checker::checker_awaited_frame(h, promised)?);
+Ok(Some(pack(frame)))
+}
+
+pub fn checker_awaited_finish_promise(h: &Heap, mut state: Id<checker::CheckerAwaitedTypeState>, mut frame: Id<checker::CheckerAwaitedFrame>) -> Res<Option<Id<checker::Type>>> {
+if (!frame.read(h).child_ready) {
+return Err(Fault::new(Reason::UserPanic, h.text("Awaited Promise continuation has no result")));
+unreachable!()
+};
+state.read(h).stack.pop(h);
+let mut result = frame.read(h).child;
+if (result).is_some() {
+state.read(h).awaited.insert(h, crate::display(h, frame.read(h).type_.read(h).id), Some((result).unwrap()));
+};
+Ok(result)
+}
+
+pub fn checker_awaited_map_union(h: &Heap, mut checker: Id<checker::Checker>, mut frame: Id<checker::CheckerAwaitedFrame>, mut stack: List<Id<checker::CheckerAwaitedFrame>>) -> Res<Option<Variant>> {
+let mut mapping = frame.read(h).mappings.item(h, (frame.read(h).mappings.length(h) - 1i64));
+if frame.read(h).child_ready {
+checker::checker_awaited_accept_mapping(h, mapping, frame.read(h).child)?;
+put!(h, frame, child, None);
+put!(h, frame, child_ready, false);
+};
+while (mapping.read(h).index < mapping.read(h).members.length(h)) {
+{
+let mut member = mapping.read(h).members.item(h, mapping.read(h).index);
+if checker::checker_Type_is_union(h, member)? {
+frame.read(h).mappings.push(h, checker::union_mapping_frame(h, member)?);
+return Ok(Some(pack(frame)));
+unreachable!()
+};
+let mut immediate = checker::checker_awaited_immediate_type(h, checker, member)?;
+if (immediate).is_none() {
+stack.push(h, checker::checker_awaited_frame(h, member)?);
+return Ok(Some(pack(frame)));
+unreachable!()
+};
+checker::checker_awaited_accept_mapping(h, mapping, Some((immediate).unwrap()))?;
+};
+
+}
+let mut result = checker::checker_awaited_mapped_union(h, checker, mapping)?;
+frame.read(h).mappings.pop(h);
+if (frame.read(h).mappings.length(h) != 0i64) {
+checker::checker_awaited_accept_mapping(h, frame.read(h).mappings.item(h, (frame.read(h).mappings.length(h) - 1i64)), result)?;
+return Ok(Some(pack(frame)));
+unreachable!()
+};
+let mut state = checker.read(h).awaited_types;
+state.read(h).stack.pop(h);
+state.read(h).awaited.insert(h, crate::display(h, frame.read(h).type_.read(h).id), result);
+Ok((result).map(|it| pack(it)))
+}
+
+pub fn checker_awaited_mapped_union(h: &Heap, mut checker: Id<checker::Checker>, mut mapping: Id<checker::UnionMappingFrame>) -> Res<Option<Id<checker::Type>>> {
+if (!mapping.read(h).changed) {
+return Ok(Some(mapping.read(h).type_));
+unreachable!()
+};
+if (mapping.read(h).mapped.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(checker::checker_UnionTypeConstructor_get_union_type(h, checker.read(h).unions, Some(mapping.read(h).mapped), checker::UnionReduction::Literal, None, None)?))
+}

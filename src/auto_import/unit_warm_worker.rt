@@ -1,0 +1,179 @@
+// Ported from ns_auto_import/warm_worker.baml
+use crate::*;
+
+pub fn warm_file(h: &Heap, mut snapshot: Id<project_manager::Snapshot>, mut changes: Id<project_documents::ChangeSummary>) -> Res<Option<Bytes>> {
+let mut changed = changes.read(h).changed.keys(h);
+if (changed.length(h) != 1i64) {
+return Ok(None);
+unreachable!()
+};
+let mut file = document_uri::file_name(h, changes.read(h).changed.lookup(h, changed.item(h, 0i64)).unwrap())?;
+let mut path = path::path_key(h, file, vfs::vfs_ResolutionHost_case_sensitivity(h, snapshot.read(h).resource.read(h).host)?)?.to_hex(h);
+if (!snapshot.read(h).overlays.has(h, path)) {
+return Ok(None);
+unreachable!()
+};
+let mut preferences = snapshot.read(h).user_preferences;
+if (preferences.read(h).completion.read(h).include_completions_for_module_exports == 1i64) {
+return Ok(None);
+unreachable!()
+};
+let mut project = project_manager::project_manager_Collection_default_project(h, snapshot.read(h).collection, path)?;
+if (project).is_none() {
+return Ok(None);
+unreachable!()
+};
+if auto_import::is_prepared_for_importing_file(h, snapshot.read(h).auto_imports, file, (project).unwrap().read(h).id, preferences)? {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(file))
+}
+
+pub fn warm_try_retain(h: &Heap, mut manager: Id<project_manager::Manager>, mut snapshot: Id<project_manager::Snapshot>) -> Res<bool> {
+let mut mutex = api::session_lock_projects(h, manager.read(h).owner)?;
+Ok({
+let _scope1 = (|| -> Res<Jump<bool, bool>> {
+Ok(Jump::Next(project_manager::manager_try_retain(h, manager, snapshot)?))
+})();
+{
+api::session_unlock_projects(h, mutex)?;
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn warm_release(h: &Heap, mut manager: Id<project_manager::Manager>, mut snapshot: Id<project_manager::Snapshot>) -> Res<()> {
+let mut mutex = api::session_lock_projects(h, manager.read(h).owner)?;
+Ok({
+let _scope3 = (|| -> Res<Jump<(), ()>> {
+{
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(project_manager::project_manager_Manager_release(h, manager, snapshot)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+Ok(Jump::Break) => return Ok(Jump::Break),
+Ok(Jump::Continue) => return Ok(Jump::Continue),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => return Err(Fault::new(Reason::UserPanic, h.text("Warm auto-import snapshot reference disappeared: ").plus(h, error.message))),
+_ => return Err(error),
+},
+}
+};
+Ok(Jump::Next(()))
+})();
+{
+api::session_unlock_projects(h, mutex)?;
+};
+match _scope3 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn warm_clone(h: &Heap, mut owner: Id<api::Session>, mut base: Id<project_manager::Snapshot>, mut file: Bytes, mut uri: Bytes) -> Res<Id<project_manager::Snapshot>> {
+let mut manager = project_manager::manager(h, owner, None, base.read(h).collection.read(h).registry.read(h).custom_name, base.read(h).collection.read(h).registry.read(h).run_external_code)?;
+put!(h, manager, current, Some(base));
+let mut request = project_manager::update_request(h, base.read(h).resource.read(h).filesystem, base.read(h).overlays)?;
+auto_import::request_auto_imports(h, request, Some(base), file)?;
+put!(h, request, log_request, project_manager::snapshot_log_request(h, 9i64, crate::list(h, vec![uri]), new_list::<Bytes>(h))?);
+let mut next = project_manager::build_update(h, manager, request, None, None, false, None, true, None)?;
+put!(h, next, clients, 1i64);
+Ok(next)
+}
+
+pub fn warm_run(h: &Heap, mut state: Id<auto_import::WarmScheduler>, mut task: Id<auto_import::WarmTask>) -> Res<i64> {
+
+Ok({
+let _scope4 = (|| -> Res<Jump<i64, i64>> {
+let mut base = match task.read(h).snapshot { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Warm task lost its snapshot before entry"))) };
+let mut file = auto_import::warm_file(h, base, task.read(h).changes)?;
+if (file).is_none() {
+return Ok(Jump::Return(0i64));
+unreachable!()
+};
+watch_manager::watch_manager_WatchMutex_lock(h, state.read(h).mutex)?;
+if (state.read(h).closed || task.read(h).cancelled) {
+watch_manager::watch_manager_WatchMutex_unlock(h, state.read(h).mutex)?;
+return Ok(Jump::Return(0i64));
+unreachable!()
+};
+auto_import::warm_cancel_task(h, state, state.read(h).active)?;
+put!(h, task, file_name, (file).unwrap());
+put!(h, state, active, Some(task));
+watch_manager::watch_manager_WatchMutex_unlock(h, state.read(h).mutex)?;
+if (auto_import::warm_cancelled(h, state, task)? || (!auto_import::warm_try_retain(h, state.read(h).manager, base)?)) {
+return Ok(Jump::Return(0i64));
+unreachable!()
+};
+Ok(Jump::Next({
+let _scope3 = (|| -> Res<Jump<i64, i64>> {
+let mut uri = task.read(h).changes.read(h).changed.lookup(h, task.read(h).changes.read(h).changed.keys(h).item(h, 0i64)).unwrap();
+let mut next = auto_import::warm_clone(h, state.read(h).manager.read(h).owner, base, (file).unwrap(), uri)?;
+let mut transferred = false;
+Ok(Jump::Next({
+let _scope2 = (|| -> Res<Jump<i64, i64>> {
+if auto_import::warm_cancelled(h, state, task)? {
+return Ok(Jump::Return(0i64));
+unreachable!()
+};
+// The existing serialized adoption queue applies Native's same-base guard.
+// It owns the clone's initial ref, including discard/queue-close cleanup.
+let mut job = alloc(h, auto_import::AdoptionJob { owner: state.read(h).manager.read(h).owner, manager: state.read(h).manager, base, next, pending: true });
+auto_import::auto_import_AdoptionQueue_enqueue(h, state.read(h).queue, job)?;
+transferred = true;
+Ok(Jump::Next(0i64))
+})();
+{
+if (!transferred) {
+auto_import::release_hidden_snapshot(h, state.read(h).manager.read(h).owner, next)?;
+}
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+Ok(Jump::Break) => return Ok(Jump::Break),
+Ok(Jump::Continue) => return Ok(Jump::Continue),
+Err(e) => return Err(e),
+}
+}))
+})();
+{
+auto_import::warm_release(h, state.read(h).manager, base)?;
+};
+match _scope3 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+Ok(Jump::Break) => return Ok(Jump::Break),
+Ok(Jump::Continue) => return Ok(Jump::Continue),
+Err(e) => return Err(e),
+}
+}))
+})();
+{
+watch_manager::watch_manager_WatchMutex_lock(h, state.read(h).mutex)?;
+put!(h, task, done, true);
+put!(h, task, snapshot, None);
+watch_manager::watch_manager_WatchMutex_unlock(h, state.read(h).mutex)?;
+};
+match _scope4 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}

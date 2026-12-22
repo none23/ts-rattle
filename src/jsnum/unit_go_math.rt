@@ -1,0 +1,363 @@
+// Ported from ns_jsnum/go_math.baml
+use crate::*;
+
+// Copyright 2009, 2010 The Go Authors. All rights reserved.
+// BSD-3-Clause; see third_party/go.LICENSE.
+// Port of the pinned Go 1.27.1 amd64 arithmetic path, with FMA enabled.
+#[derive(Clone, Copy)]
+pub struct BinaryFloat {
+pub fraction: f64,
+pub exponent: i64,
+}
+pub fn binary_fraction(h: &Heap, mut value: f64) -> Res<Id<jsnum::BinaryFloat>> {
+if (((value == 0.0f64) || (value).is_nan()) || (value).is_infinite()) {
+return Ok(alloc(h, jsnum::BinaryFloat { fraction: value, exponent: 0i64 }));
+unreachable!()
+};
+let mut fraction = (value).abs();
+let mut exponent = 0i64;
+while (fraction >= 1.0f64) {
+{
+fraction = (fraction * 0.5f64);
+exponent = (exponent + 1i64);
+};
+
+}
+while (fraction < 0.5f64) {
+{
+fraction = (fraction * 2.0f64);
+exponent = (exponent - 1i64);
+};
+
+}
+Ok(alloc(h, jsnum::BinaryFloat { fraction: (fraction * (value).signum()), exponent }))
+}
+
+// Callers use the normal binary64 range, so every step is exact.
+pub fn normal_power_of_two(h: &Heap, mut exponent: i64) -> Res<f64> {
+let mut result = 1.0f64;
+while (exponent > 0i64) {
+{
+result = (result * 2.0f64);
+exponent = (exponent - 1i64);
+};
+
+}
+while (exponent < 0i64) {
+{
+result = (result * 0.5f64);
+exponent = (exponent + 1i64);
+};
+
+}
+Ok(result)
+}
+
+pub fn scale_binary(h: &Heap, mut value: f64, mut exponent: i64) -> Res<f64> {
+if (((value == 0.0f64) || (value).is_nan()) || (value).is_infinite()) {
+return Ok(value);
+unreachable!()
+};
+let mut parts = jsnum::binary_fraction(h, value)?;
+exponent = (exponent + parts.read(h).exponent);
+let mut fraction = parts.read(h).fraction;
+if (exponent > 1024i64) {
+return Ok(((fraction).signum() * f64::INFINITY));
+unreachable!()
+};
+if (exponent < (-1074i64)) {
+return Ok(((fraction).signum() * 0.0f64));
+unreachable!()
+};
+if (exponent == 1024i64) {
+return Ok(((fraction * jsnum::normal_power_of_two(h, 1023i64)?) * 2.0f64));
+unreachable!()
+};
+if (exponent <= (-1022i64)) {
+// Only the final multiplication may round a subnormal result.
+return Ok(((fraction * jsnum::normal_power_of_two(h, (exponent + 1022i64))?) * jsnum::normal_power_of_two(h, (-1022i64))?));
+unreachable!()
+};
+Ok((fraction * jsnum::normal_power_of_two(h, exponent)?))
+}
+
+pub fn exact_binary_float(h: &Heap, mut value: i128, mut exponent: i64) -> Res<f64> {
+if (exponent >= 0i64) {
+return Ok(parse_float(h, crate::display(h, (value).wrapping_shl((0i128).wrapping_add((exponent as i128)) as u32)))?);
+unreachable!()
+};
+let mut places = (-exponent);
+let mut decimal = (value).wrapping_mul(5i128.big_pow(h, (0i128).wrapping_add((places as i128)))?);
+Ok(parse_float(h, crate::display(h, decimal).plus(h, h.text("e-")).plus(h, crate::display(h, places)))?)
+}
+
+// Align exact significands, then let the decimal parser round only once.
+pub fn fused_multiply_add(h: &Heap, mut left: f64, mut right: f64, mut add: f64) -> Res<f64> {
+if (((left).is_nan() || (right).is_nan()) || (add).is_nan()) {
+return Ok(f64::NAN);
+unreachable!()
+};
+if ((left).is_infinite() || (right).is_infinite()) {
+return Ok(((left * right) + add));
+unreachable!()
+};
+if (add).is_infinite() {
+return Ok(add);
+unreachable!()
+};
+let mut l = jsnum::binary_fraction(h, left)?;
+let mut r = jsnum::binary_fraction(h, right)?;
+let mut a = jsnum::binary_fraction(h, add)?;
+let mut lm = (0i128).wrapping_add((((l.read(h).fraction * 9007199254740992.0f64) as i64) as i128));
+let mut rm = (0i128).wrapping_add((((r.read(h).fraction * 9007199254740992.0f64) as i64) as i128));
+let mut am = (0i128).wrapping_add((((a.read(h).fraction * 9007199254740992.0f64) as i64) as i128));
+let mut product_exponent = ((l.read(h).exponent + r.read(h).exponent) - 106i64);
+let mut add_exponent = (a.read(h).exponent - 53i64);
+let mut common = (product_exponent).min(add_exponent);
+let mut sum = (((lm).wrapping_mul(rm)).wrapping_shl(((0i128).wrapping_add((product_exponent as i128))).wrapping_sub((common as i128)) as u32)).wrapping_add((am).wrapping_shl(((0i128).wrapping_add((add_exponent as i128))).wrapping_sub((common as i128)) as u32));
+if (sum == 0i128) {
+return Ok(((left * right) + add));
+unreachable!()
+};
+Ok(jsnum::exact_binary_float(h, sum, common)?)
+}
+
+pub fn go_log(h: &Heap, mut value: f64) -> Res<f64> {
+if ((value).is_nan() || (value == f64::INFINITY)) {
+return Ok(value);
+unreachable!()
+};
+if (value < 0.0f64) {
+return Ok(f64::NAN);
+unreachable!()
+};
+if (value == 0.0f64) {
+return Ok((-f64::INFINITY));
+unreachable!()
+};
+let mut parts = jsnum::binary_fraction(h, value)?;
+let mut fraction = parts.read(h).fraction;
+let mut exponent = parts.read(h).exponent;
+if (value < 2.2250738585072014e-308f64) {
+// Match the pinned amd64 assembly's direct exponent-bit extraction.
+fraction = (0.5f64 + ((value / 5e-324f64) * 1.1102230246251565e-16f64));
+exponent = (-1022i64);
+};
+// The amd64 CMPNLT instruction includes equality at this branch boundary.
+if (fraction <= 0.707106781186547524401f64) {
+fraction = (fraction * 2.0f64);
+exponent = (exponent - 1i64);
+};
+let mut f = (fraction - 1.0f64);
+let mut k = ((exponent as f64) * 1.0f64);
+let mut s = (f / (2.0f64 + f));
+let mut s2 = (s * s);
+let mut s4 = (s2 * s2);
+let mut t1 = (s2 * (0.6666666666666735130f64 + (s4 * (0.2857142874366239149f64 + (s4 * (0.1818357216161805012f64 + (s4 * 0.1479819860511658591f64)))))));
+let mut t2 = (s4 * (0.3999999999940941908f64 + (s4 * (0.2222219843214978396f64 + (s4 * 0.1531383769920937332f64)))));
+let mut remainder = (t1 + t2);
+let mut half_square = ((0.5f64 * f) * f);
+Ok(((k * 0.693147180369123816490f64) - ((half_square - ((s * (half_square + remainder)) + (k * 1.90821492927058770002e-10f64))) - f)))
+}
+
+pub fn go_log2(h: &Heap, mut value: f64) -> Res<f64> {
+let mut parts = jsnum::binary_fraction(h, value)?;
+if (parts.read(h).fraction == 0.5f64) {
+return Ok((((parts.read(h).exponent - 1i64) as f64) * 1.0f64));
+unreachable!()
+};
+Ok(((jsnum::go_log(h, parts.read(h).fraction)? * 1.4426950408889634073599246810018920f64) + ((parts.read(h).exponent as f64) * 1.0f64)))
+}
+
+pub fn go_exp(h: &Heap, mut value: f64) -> Res<f64> {
+if ((value).is_nan() || (value == f64::INFINITY)) {
+return Ok(value);
+unreachable!()
+};
+if ((value == (-f64::INFINITY)) || (value < (-746.0f64))) {
+return Ok(0.0f64);
+unreachable!()
+};
+if (value > 709.782712893384f64) {
+return Ok(f64::INFINITY);
+unreachable!()
+};
+let mut scaled = (value * 1.4426950408889634073599246810018920f64);
+let mut floor = (scaled).floor();
+let mut remainder = (scaled - floor);
+let mut exponent = (floor as i64);
+if ((remainder > 0.5f64) || ((remainder == 0.5f64) && ((exponent & 1i64) != 0i64))) {
+exponent = (exponent + 1i64);
+};
+let mut k = ((exponent as f64) * 1.0f64);
+let mut x = jsnum::fused_multiply_add(h, (-0.69314718055966295651160180568695068359375f64), k, value)?;
+x = jsnum::fused_multiply_add(h, (-0.28235290563031577122588448175013436025525412068e-12f64), k, x)?;
+x = (x * 0.0625f64);
+let mut polynomial = 2.4801587301587301587e-5f64;
+for mut coefficient in crate::list(h, vec![1.9841269841269841270e-4f64, 1.3888888888888888889e-3f64, 8.3333333333333333333e-3f64, 4.1666666666666666667e-2f64, 1.6666666666666666667e-1f64, 0.5f64, 1.0f64]).walk(h) {
+polynomial = jsnum::fused_multiply_add(h, polynomial, x, coefficient)?;
+}
+x = (x * polynomial);
+{
+let mut i = 0i64;
+while (i < 3i64) {
+{
+x = (x * (2.0f64 + x));
+};
+i = (i + 1i64);
+}
+}
+x = jsnum::fused_multiply_add(h, x, (2.0f64 + x), 1.0f64)?;
+if (exponent >= 1024i64) {
+return Ok(f64::INFINITY);
+unreachable!()
+};
+if (exponent <= (-1023i64)) {
+if (exponent < (-1075i64)) {
+return Ok(0.0f64);
+unreachable!()
+};
+return Ok(((x * jsnum::normal_power_of_two(h, (exponent + 1022i64))?) * jsnum::normal_power_of_two(h, (-1022i64))?));
+unreachable!()
+};
+Ok((x * jsnum::normal_power_of_two(h, exponent)?))
+}
+
+pub fn odd_integer(h: &Heap, mut value: f64) -> Res<bool> {
+if ((value).is_nan() || ((value).abs() >= 9007199254740992.0f64)) {
+return Ok(false);
+unreachable!()
+};
+Ok(((value == (value).trunc()) && ((value % 2.0f64) != 0.0f64)))
+}
+
+pub fn zero_power(h: &Heap, mut base: f64, mut exponent: f64) -> Res<f64> {
+let mut negative = (((base).signum() < 0.0f64) && jsnum::odd_integer(h, exponent)?);
+if (exponent < 0.0f64) {
+return Ok(if negative {
+(-f64::INFINITY)
+} else {
+f64::INFINITY
+});
+unreachable!()
+};
+Ok(if negative {
+base
+} else {
+0.0f64
+})
+}
+
+// Infinite exponents and finite exponents too large for int64 have the same limits.
+pub fn power_limit(h: &Heap, mut base: f64, mut exponent: f64) -> Res<f64> {
+if (base == (-1.0f64)) {
+return Ok(1.0f64);
+unreachable!()
+};
+Ok(if (((base).abs() < 1.0f64) == (exponent > 0.0f64)) {
+0.0f64
+} else {
+f64::INFINITY
+})
+}
+
+pub fn go_power(h: &Heap, mut base: f64, mut exponent: f64) -> Res<f64> {
+if ((exponent == 0.0f64) || (base == 1.0f64)) {
+return Ok(1.0f64);
+unreachable!()
+};
+if (exponent == 1.0f64) {
+return Ok(base);
+unreachable!()
+};
+if ((base).is_nan() || (exponent).is_nan()) {
+return Ok(f64::NAN);
+unreachable!()
+};
+if (base == 0.0f64) {
+return Ok(jsnum::zero_power(h, base, exponent)?);
+unreachable!()
+};
+if (exponent).is_infinite() {
+return Ok(jsnum::power_limit(h, base, exponent)?);
+unreachable!()
+};
+if (base).is_infinite() {
+if (base < 0.0f64) {
+return Ok(jsnum::go_power(h, (1.0f64 / base), (-exponent))?);
+unreachable!()
+};
+return Ok(if (exponent < 0.0f64) {
+0.0f64
+} else {
+f64::INFINITY
+});
+unreachable!()
+};
+Ok(jsnum::finite_power(h, base, exponent)?)
+}
+
+pub fn finite_power(h: &Heap, mut base: f64, mut exponent: f64) -> Res<f64> {
+if (exponent == 0.5f64) {
+return Ok((base).sqrt());
+unreachable!()
+};
+if (exponent == (-0.5f64)) {
+return Ok((1.0f64 / (base).sqrt()));
+unreachable!()
+};
+let mut integer = ((exponent).abs()).trunc();
+let mut fraction = ((exponent).abs() - integer);
+if ((fraction != 0.0f64) && (base < 0.0f64)) {
+return Ok(f64::NAN);
+unreachable!()
+};
+if (integer >= 9223372036854775808.0f64) {
+return Ok(jsnum::power_limit(h, base, exponent)?);
+unreachable!()
+};
+let mut value = 1.0f64;
+if (fraction != 0.0f64) {
+if (fraction > 0.5f64) {
+fraction = (fraction - 1.0f64);
+integer = (integer + 1.0f64);
+};
+value = jsnum::go_exp(h, (fraction * jsnum::go_log(h, base)?))?;
+};
+Ok(jsnum::multiply_integer_power(h, value, base, integer, (exponent < 0.0f64))?)
+}
+
+// Keep the binary scale separate while squaring to avoid premature overflow.
+pub fn multiply_integer_power(h: &Heap, mut value: f64, mut base: f64, mut integer: f64, mut invert: bool) -> Res<f64> {
+let mut parts = jsnum::binary_fraction(h, base)?;
+let mut x = parts.read(h).fraction;
+let mut e = parts.read(h).exponent;
+let mut power = 0i64;
+let mut remaining = jsnum::int64_from_float(h, integer)?;
+while (remaining != 0i128) {
+{
+if ((e < (-4096i64)) || (e > 4096i64)) {
+power = (power + e);
+break;
+unreachable!()
+};
+if ((remaining & 1i128) == 1i128) {
+value = (value * x);
+power = (power + e);
+};
+x = (x * x);
+e = (e).wrapping_shl(1i64 as u32);
+if (x < 0.5f64) {
+x = (x + x);
+e = (e - 1i64);
+};
+remaining = (remaining).wrapping_shr(1i128 as u32);
+};
+
+}
+if invert {
+value = (1.0f64 / value);
+power = (-power);
+};
+Ok(jsnum::scale_binary(h, value, power)?)
+}

@@ -1,0 +1,476 @@
+// Ported from ns_options/command_line.baml
+use crate::*;
+
+// Microsoft TypeScript commandlineparser.go at the revision in UPSTREAM.json.
+#[derive(Clone, Copy)]
+pub struct ParsedBuildCommandLine {
+pub compiler_options: Id<options::CompilerOptions>,
+pub build_options: Id<options::BuildOptions>,
+pub projects: List<Bytes>,
+pub errors: List<Id<diagnostics::Diagnostic>>,
+pub raw: Id<options::OptionObject>,
+pub current_directory: Bytes,
+pub resolved_projects: Option<List<Bytes>>,
+}
+
+pub fn options_ParsedBuildCommandLine_resolved_project_paths(h: &Heap, mut self_: Id<options::ParsedBuildCommandLine>) -> Res<List<Bytes>> {
+let mut cached = self_.read(h).resolved_projects;
+if (cached).is_some() {
+return Ok((cached).unwrap());
+unreachable!()
+};
+let mut paths: List<Bytes> = new_list::<Bytes>(h);
+for mut project in self_.read(h).projects.walk(h) {
+paths.push(h, options::resolve_project_reference_path(h, path::resolve_rooted_path(h, self_.read(h).current_directory, project)?)?);
+}
+put!(h, self_, resolved_projects, Some(paths));
+Ok(paths)
+}
+
+#[derive(Clone, Copy)]
+pub struct CommandLineParser {
+pub catalog: Id<options::OptionCatalog>,
+pub names: Id<options::OptionNameMap>,
+pub alternate_names: Id<options::OptionNameMap>,
+pub cases: Id<text::CaseTables>,
+pub locales: Id<locale::LocaleTables>,
+pub host: Variant,
+pub current_directory: Bytes,
+pub build: bool,
+pub values: Id<options::CommandLineValues>,
+pub file_names: List<Bytes>,
+pub errors: List<Id<diagnostics::Diagnostic>>,
+pub response_stack: Map<Text, bool>,
+}
+
+pub fn options_CommandLineParser_error(h: &Heap, mut self_: Id<options::CommandLineParser>, mut code: i64, mut arguments: List<Variant>) -> Res<()> {
+self_.read(h).errors.push(h, options::compiler_diagnostic(h, code, arguments)?);
+Ok(())
+}
+
+
+pub fn options_CommandLineParser_invalid_enum(h: &Heap, mut self_: Id<options::CommandLineParser>, mut option: Id<options::OptionDeclaration>) -> Res<()> {
+options::options_CommandLineParser_error(h, self_, 6046i64, crate::list(h, vec![pack(h.text("--").plus(h, option.read(h).name)), pack(options::enum_type_keys(h, option)?)]))?;
+Ok(())
+}
+
+
+pub fn options_CommandLineParser_unknown(h: &Heap, mut self_: Id<options::CommandLineParser>, mut name: Bytes, mut original: Bytes) -> Res<()> {
+let mut alternate = options::options_OptionNameMap_get(h, self_.read(h).alternate_names, name)?;
+if (alternate).is_some() {
+options::options_CommandLineParser_error(h, self_, if ((alternate).unwrap().read(h).name == h.text("build")) {
+6369i64
+} else { if self_.read(h).build {
+5094i64
+} else {
+5093i64
+} }, crate::list(h, vec![pack(name)]))?;
+return Ok(());
+unreachable!()
+};
+let mut declarations = if self_.read(h).build {
+self_.read(h).catalog.read(h).build
+} else {
+self_.read(h).catalog.read(h).compiler
+};
+let mut suggestion = options::option_spelling_suggestion(h, declarations, name, self_.read(h).cases)?;
+Ok(if (suggestion).is_some() {
+options::options_CommandLineParser_error(h, self_, if self_.read(h).build {
+5077i64
+} else {
+5025i64
+}, crate::list(h, vec![pack(original), pack((suggestion).unwrap().read(h).name)]))?;
+} else {
+options::options_CommandLineParser_error(h, self_, if self_.read(h).build {
+5072i64
+} else {
+5023i64
+}, crate::list(h, vec![pack(original)]))?;
+})
+}
+
+
+pub fn options_CommandLineParser_validate_string(h: &Heap, mut self_: Id<options::CommandLineParser>, mut option: Id<options::OptionDeclaration>, mut value: Bytes) -> Res<bool> {
+if ((option.read(h).extra_validation == h.text("locale")) && (!locale::is_valid(h, value, self_.read(h).locales)?)) {
+options::options_CommandLineParser_error(h, self_, 6048i64, crate::list(h, vec![pack(h.text("en")), pack(h.text("ja-jp"))]))?;
+return Ok(false);
+unreachable!()
+};
+Ok(true)
+}
+
+
+pub fn options_CommandLineParser_enum_value(h: &Heap, mut self_: Id<options::CommandLineParser>, mut option: Id<options::OptionDeclaration>, mut value: Bytes) -> Res<Option<Variant>> {
+if (value.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut choices = option.read(h).enum_values;
+if (choices).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut key = options::lower_option_name(h, value, self_.read(h).cases)?;
+for mut choice in (choices).unwrap().walk(h) {
+if (choice.read(h).name == key) {
+let mut selected = choice.read(h).value;
+match selected {
+_case1 if is::<Text>(_case1) => {
+return Ok(Some(pack(unpack::<Text>(selected).to_utf8(h))));
+unreachable!()
+},
+_case1 if is::<i64>(_case1) => {
+return Ok(Some(pack(unpack::<i64>(selected))));
+unreachable!()
+},
+_ => unreachable!("non-exhaustive match"),
+}
+}
+}
+options::options_CommandLineParser_invalid_enum(h, self_, option)?;
+Ok(None)
+}
+
+
+pub fn options_CommandLineParser_list_item(h: &Heap, mut self_: Id<options::CommandLineParser>, mut element: Id<options::OptionDeclaration>, mut item: Bytes) -> Res<Option<Bytes>> {
+if (element.read(h).kind == h.text("string")) {
+if options::options_CommandLineParser_validate_string(h, self_, element, item)? {
+return Ok(Some(item));
+unreachable!()
+};
+return Ok(None);
+unreachable!()
+};
+if (element.read(h).kind != h.text("enum")) {
+return Err(Fault::new(Reason::UserPanic, h.text("List of ").plus(h, element.read(h).kind).plus(h, h.text(" is not yet supported."))));
+unreachable!()
+};
+let mut converted = options::options_CommandLineParser_enum_value(h, self_, element, options::trim_option_value(h, item, false)?)?;
+Ok(match converted {
+_case1 if matches!(_case1, Some(it) if is::<Bytes>(it)) => Some(unpack::<Bytes>((converted).unwrap())),
+_case1 => None,
+})
+}
+
+
+pub fn options_CommandLineParser_list_value(h: &Heap, mut self_: Id<options::CommandLineParser>, mut option: Id<options::OptionDeclaration>, mut value: Bytes) -> Res<Id<options::CommandLineList>> {
+value = options::trim_option_value(h, value, true)?;
+let mut items: List<Bytes> = new_list::<Bytes>(h);
+let mut result = alloc(h, options::CommandLineList { values: Some(items), native_strings: false });
+if ((value.length(h) == 0i64) || (value.byte(h, 0i64) == 45i64)) {
+return Ok(result);
+unreachable!()
+};
+let mut element = option.read(h).element;
+if (element).is_none() {
+return Err(Fault::new(Reason::UserPanic, h.text("missing list element declaration")));
+unreachable!()
+};
+let mut start = 0i64;
+let mut i = 0i64;
+while (i <= value.length(h)) {
+{
+if ((i == value.length(h)) || (value.byte(h, i) == 44i64)) {
+let mut item = options::options_CommandLineParser_list_item(h, self_, (element).unwrap(), value.slice(h, start, i))?;
+if ((item).is_some() && ((item).unwrap().length(h) != 0i64)) {
+items.push(h, (item).unwrap());
+};
+start = (i + 1i64);
+};
+i = (i + 1i64);
+};
+
+}
+if (items.length(h) == 0i64) {
+put!(h, result, values, None);
+};
+Ok(result)
+}
+
+
+pub fn options_CommandLineParser_config_only_value(h: &Heap, mut self_: Id<options::CommandLineParser>, mut option: Id<options::OptionDeclaration>, mut next: Bytes, mut index: i64) -> Res<i64> {
+if (option.read(h).kind == h.text("boolean")) {
+if same_bytes(h, next, h.bytes(b"false")) {
+options::options_CommandLineValues_set(h, self_.read(h).values, option.read(h).name, Some(pack(false)))?;
+return Ok((index + 1i64));
+unreachable!()
+};
+options::options_CommandLineParser_error(h, self_, 6230i64, crate::list(h, vec![pack(option.read(h).name)]))?;
+return Ok((index + if same_bytes(h, next, h.bytes(b"true")) {
+1i64
+} else {
+0i64
+}));
+unreachable!()
+};
+options::options_CommandLineParser_error(h, self_, 6064i64, crate::list(h, vec![pack(option.read(h).name)]))?;
+Ok((index + if ((next.length(h) > 0i64) && (next.byte(h, 0i64) != 45i64)) {
+1i64
+} else {
+0i64
+}))
+}
+
+
+pub fn options_CommandLineParser_missing_value(h: &Heap, mut self_: Id<options::CommandLineParser>, mut option: Id<options::OptionDeclaration>, mut mismatch: i64) -> Res<()> {
+if (option.read(h).kind == h.text("boolean")) {
+options::options_CommandLineValues_set(h, self_.read(h).values, option.read(h).name, Some(pack(true)))?;
+return Ok(());
+unreachable!()
+};
+options::options_CommandLineParser_error(h, self_, mismatch, crate::list(h, vec![pack(option.read(h).name), pack(options::option_value_type(h, option)?)]))?;
+Ok(if (option.read(h).kind == h.text("list")) {
+options::options_CommandLineValues_set(h, self_.read(h).values, option.read(h).name, Some(pack(alloc(h, options::CommandLineList { values: Some(new_list::<Bytes>(h)), native_strings: true }))))?;
+} else { if (option.read(h).kind == h.text("enum")) {
+options::options_CommandLineParser_invalid_enum(h, self_, option)?;
+} })
+}
+
+
+pub fn options_CommandLineParser_number_value(h: &Heap, mut self_: Id<options::CommandLineParser>, mut option: Id<options::OptionDeclaration>, mut next: Bytes, mut mismatch: i64) -> Res<()> {
+let mut number = options::command_line_integer(h, next)?;
+Ok(if (number).is_none() {
+options::options_CommandLineParser_error(h, self_, mismatch, crate::list(h, vec![pack(option.read(h).name), pack(h.text("number"))]))?;
+} else { if ((number).unwrap() < (0i128).wrapping_add((option.read(h).min_value as i128))) {
+options::options_CommandLineParser_error(h, self_, 5002i64, crate::list(h, vec![pack(option.read(h).name), pack(crate::display(h, option.read(h).min_value))]))?;
+} else {
+options::options_CommandLineValues_set(h, self_.read(h).values, option.read(h).name, Some(pack((number).unwrap())))?;
+} })
+}
+
+
+pub fn options_CommandLineParser_option_value(h: &Heap, mut self_: Id<options::CommandLineParser>, mut args: List<Bytes>, mut index: i64, mut option: Id<options::OptionDeclaration>) -> Res<i64> {
+let mut next = if (index < args.length(h)) {
+args.item(h, index)
+} else {
+h.bytes(b"")
+};
+if same_bytes(h, next, h.bytes(b"null")) {
+options::options_CommandLineValues_set(h, self_.read(h).values, option.read(h).name, None)?;
+return Ok((index + 1i64));
+unreachable!()
+};
+if option.read(h).is_ts_config_only {
+return Ok(options::options_CommandLineParser_config_only_value(h, self_, option, next, index)?);
+unreachable!()
+};
+let mut mismatch = if self_.read(h).build {
+5073i64
+} else {
+6044i64
+};
+if (index >= args.length(h)) {
+options::options_CommandLineParser_missing_value(h, self_, option, mismatch)?;
+return Ok(index);
+unreachable!()
+};
+return Ok((index + options::options_CommandLineParser_consume_value(h, self_, option, next, mismatch)?));
+unreachable!()
+}
+
+
+pub fn options_CommandLineParser_consume_value(h: &Heap, mut self_: Id<options::CommandLineParser>, mut option: Id<options::OptionDeclaration>, mut next: Bytes, mut mismatch: i64) -> Res<i64> {
+match option.read(h).kind {
+_case1 if (_case1 == h.text("number")) => options::options_CommandLineParser_number_value(h, self_, option, next, mismatch)?,
+_case1 if (_case1 == h.text("boolean")) => {
+options::options_CommandLineValues_set(h, self_.read(h).values, option.read(h).name, Some(pack(!same_bytes(h, next, h.bytes(b"false")))))?;
+if (!same_bytes(h, next, h.bytes(b"false")) && !same_bytes(h, next, h.bytes(b"true"))) {
+return Ok(0i64);
+unreachable!()
+}
+},
+_case1 if (_case1 == h.text("string")) => {
+if options::options_CommandLineParser_validate_string(h, self_, option, next)? {
+options::options_CommandLineValues_set(h, self_.read(h).values, option.read(h).name, Some(pack(next)))?;
+}
+},
+_case1 if (_case1 == h.text("list")) => {
+let mut error_count = self_.read(h).errors.length(h);
+let mut value = options::options_CommandLineParser_list_value(h, self_, option, next)?;
+options::options_CommandLineValues_set(h, self_.read(h).values, option.read(h).name, Some(pack(value)))?;
+if ((options::options_CommandLineList_length(h, value)? == 0i64) && (self_.read(h).errors.length(h) == error_count)) {
+return Ok(0i64);
+unreachable!()
+}
+},
+_case1 if (_case1 == h.text("listOrElement")) => return Err(Fault::new(Reason::UserPanic, h.text("listOrElement not supported here"))),
+_case1 => options::options_CommandLineValues_set(h, self_.read(h).values, option.read(h).name, options::options_CommandLineParser_enum_value(h, self_, option, options::trim_option_value(h, next, false)?)?)?,
+};
+Ok(1i64)
+}
+
+
+pub fn options_CommandLineParser_parse_option(h: &Heap, mut self_: Id<options::CommandLineParser>, mut argument: Bytes, mut args: List<Bytes>, mut index: i64) -> Res<i64> {
+let mut start = if ((argument.length(h) > 1i64) && (argument.byte(h, 1i64) == 45i64)) {
+2i64
+} else {
+1i64
+};
+let mut name = argument.slice(h, start, argument.length(h));
+let mut option = options::options_OptionNameMap_lookup(h, self_.read(h).names, name, true)?;
+if (option).is_none() {
+options::options_CommandLineParser_unknown(h, self_, name, argument)?;
+return Ok(index);
+unreachable!()
+};
+Ok(options::options_CommandLineParser_option_value(h, self_, args, index, (option).unwrap())?)
+}
+
+
+pub fn options_CommandLineParser_parse(h: &Heap, mut self_: Id<options::CommandLineParser>, mut args: List<Bytes>) -> Res<()> {
+let mut i = 0i64;
+while (i < args.length(h)) {
+{
+let mut argument = args.item(h, i);
+i = (i + 1i64);
+if (argument.length(h) == 0i64) {
+continue;
+unreachable!()
+};
+if (argument.byte(h, 0i64) == 64i64) {
+options::options_CommandLineParser_response_file(h, self_, argument.slice(h, 1i64, argument.length(h)))?;
+} else { if (argument.byte(h, 0i64) == 45i64) {
+i = options::options_CommandLineParser_parse_option(h, self_, argument, args, i)?;
+} else {
+self_.read(h).file_names.push(h, argument);
+} }
+};
+
+}
+Ok(())
+}
+
+
+pub fn options_CommandLineParser_response_arguments(h: &Heap, mut self_: Id<options::CommandLineParser>, mut contents: Bytes, mut file_name: Bytes) -> Res<List<Bytes>> {
+// Replace malformed UTF-8 before splitting the response file into arguments.
+let mut text = path::path_message(h, contents)?.to_utf8(h);
+let mut args: List<Bytes> = new_list::<Bytes>(h);
+let mut pos = 0i64;
+while (pos < text.length(h)) {
+{
+if (text.byte(h, pos) <= 32i64) {
+pos = (pos + 1i64);
+continue;
+unreachable!()
+};
+let mut start = pos;
+if (text.byte(h, start) != 34i64) {
+while ((pos < text.length(h)) && (text.byte(h, pos) > 32i64)) {
+{
+pos = (pos + 1i64);
+};
+
+}
+args.push(h, text.slice(h, start, pos));
+continue;
+unreachable!()
+};
+pos = (pos + 1i64);
+while ((pos < text.length(h)) && (text.byte(h, pos) != 34i64)) {
+{
+pos = (pos + 1i64);
+};
+
+}
+if (pos == text.length(h)) {
+options::options_CommandLineParser_error(h, self_, 6045i64, crate::list(h, vec![pack(file_name)]))?;
+break;
+unreachable!()
+};
+args.push(h, text.slice(h, (start + 1i64), pos));
+pos = (pos + 1i64);
+};
+
+}
+Ok(args)
+}
+
+
+pub fn options_CommandLineParser_response_file(h: &Heap, mut self_: Id<options::CommandLineParser>, mut file_name: Bytes) -> Res<()> {
+let mut path = if (file_name.length(h) == 0i64) {
+self_.read(h).current_directory
+} else {
+path::to_rooted_path(h, file_name, self_.read(h).current_directory)?
+};
+let mut key = path::path_key(h, path, vfs::vfs_ReadFileHost_case_sensitivity(h, self_.read(h).host)?)?.to_hex(h);
+if (self_.read(h).response_stack.lookup(h, key) == Some(true)) {
+return Ok(());
+unreachable!()
+};
+self_.read(h).response_stack.insert(h, key, true);
+let mut contents = vfs::vfs_ReadFileHost_read_file(h, self_.read(h).host, path)?;
+if (contents).is_none() {
+options::options_CommandLineParser_error(h, self_, 5083i64, crate::list(h, vec![pack(path)]))?;
+} else { if ((contents).unwrap().length(h) > 0i64) {
+options::options_CommandLineParser_parse(h, self_, options::options_CommandLineParser_response_arguments(h, self_, (contents).unwrap(), file_name)?)?;
+} };
+self_.read(h).response_stack.insert(h, key, false);
+Ok(())
+}
+
+pub fn command_line_parser(h: &Heap, mut host: Variant, mut current_directory: Bytes, mut catalog: Id<options::OptionCatalog>, mut cases: Id<text::CaseTables>, mut locales: Id<locale::LocaleTables>, mut build: bool) -> Res<Id<options::CommandLineParser>> {
+
+Ok(alloc(h, options::CommandLineParser { host, current_directory, catalog, cases, locales, build, names: options::option_name_map(h, if build {
+catalog.read(h).build
+} else {
+catalog.read(h).compiler
+}, cases)?, alternate_names: options::option_name_map(h, if build {
+catalog.read(h).compiler
+} else {
+catalog.read(h).build
+}, cases)?, values: alloc(h, options::CommandLineValues { entries: new_list::<Id<options::CommandLineEntry>>(h), indices: new_map::<Text, i64>(h) }), file_names: new_list::<Bytes>(h), errors: new_list::<Id<diagnostics::Diagnostic>>(h), response_stack: new_map::<Text, bool>(h) }))
+}
+
+pub fn parse_command_line(h: &Heap, mut args: List<Bytes>, mut host: Variant, mut current_directory: Bytes, mut catalog: Id<options::OptionCatalog>, mut cases: Id<text::CaseTables>, mut locales: Id<locale::LocaleTables>) -> Res<Id<options::ParsedCommandLine>> {
+let mut parser = options::command_line_parser(h, host, current_directory, catalog, cases, locales, false)?;
+options::options_CommandLineParser_parse(h, parser, args)?;
+let mut options = options::empty_compiler_options(h)?;
+for mut entry in parser.read(h).values.read(h).entries.walk(h) {
+let mut declaration = options::options_OptionNameMap_get(h, parser.read(h).names, entry.read(h).name.to_utf8(h))?;
+let mut value = if (declaration).is_none() {
+entry.read(h).value
+} else {
+options::command_line_absolute_value(h, (declaration).unwrap(), entry.read(h).value, current_directory)?
+};
+options::apply_compiler_command_line_option(h, options, entry.read(h).name, value)?;
+}
+let mut file_names: List<Bytes> = new_list::<Bytes>(h);
+for mut name in parser.read(h).file_names.walk(h) {
+file_names.push(h, path::to_rooted_path(h, name, current_directory)?);
+}
+let mut result = options::new_parsed_command_line(h, options, file_names, None, current_directory, vfs::vfs_ReadFileHost_case_sensitivity(h, host)?)?;
+put!(h, result, root_file_names_for_diagnostics, Some(parser.read(h).file_names));
+put!(h, result, errors, Some(parser.read(h).errors));
+put!(h, result, raw, Some(pack(options::command_line_raw_values(h, parser.read(h).values)?)));
+Ok(result)
+}
+
+pub fn parse_build_command_line(h: &Heap, mut args: List<Bytes>, mut host: Variant, mut current_directory: Bytes, mut catalog: Id<options::OptionCatalog>, mut cases: Id<text::CaseTables>, mut locales: Id<locale::LocaleTables>) -> Res<Id<options::ParsedBuildCommandLine>> {
+let mut parser = options::command_line_parser(h, host, current_directory, catalog, cases, locales, true)?;
+options::options_CommandLineParser_parse(h, parser, args)?;
+let mut options = options::empty_compiler_options(h)?;
+let mut build_options = options::empty_build_options(h)?;
+for mut entry in parser.read(h).values.read(h).entries.walk(h) {
+let mut declaration = options::options_OptionNameMap_get(h, parser.read(h).names, entry.read(h).name.to_utf8(h))?;
+if ((declaration).is_some() && (((declaration).unwrap().read(h).name == h.text("build")) || catalog.read(h).compiler.identity_index(h, (declaration).unwrap()).is_some())) {
+options::apply_compiler_command_line_option(h, options, entry.read(h).name, entry.read(h).value)?;
+};
+options::apply_build_command_line_option(h, build_options, entry.read(h).name, entry.read(h).value)?;
+}
+if (parser.read(h).file_names.length(h) == 0i64) {
+parser.read(h).file_names.push(h, h.bytes(b"."));
+};
+if ((build_options.read(h).clean == 2i64) && (build_options.read(h).force == 2i64)) {
+options::options_CommandLineParser_error(h, parser, 6370i64, crate::list(h, vec![pack(h.text("clean")), pack(h.text("force"))]))?;
+};
+if ((build_options.read(h).clean == 2i64) && (build_options.read(h).verbose == 2i64)) {
+options::options_CommandLineParser_error(h, parser, 6370i64, crate::list(h, vec![pack(h.text("clean")), pack(h.text("verbose"))]))?;
+};
+if ((build_options.read(h).clean == 2i64) && (options.read(h).watch == 2i64)) {
+options::options_CommandLineParser_error(h, parser, 6370i64, crate::list(h, vec![pack(h.text("clean")), pack(h.text("watch"))]))?;
+};
+if ((options.read(h).watch == 2i64) && (build_options.read(h).dry == 2i64)) {
+options::options_CommandLineParser_error(h, parser, 6370i64, crate::list(h, vec![pack(h.text("watch")), pack(h.text("dry"))]))?;
+};
+Ok(alloc(h, options::ParsedBuildCommandLine { compiler_options: options, build_options, projects: parser.read(h).file_names, errors: parser.read(h).errors, raw: options::command_line_raw_values(h, parser.read(h).values)?, current_directory, resolved_projects: None }))
+}

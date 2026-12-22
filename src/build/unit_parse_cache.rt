@@ -1,0 +1,131 @@
+// Ported from ns_build/parse_cache.baml
+use crate::*;
+
+// Native parseCache loadOrStore permits cached nil for project references but
+// reparses nil source files. Calls are serialized by the owning build host;
+// a parallel host must lock one cache entry across lookup, parsing and store.
+#[derive(Clone, Copy)]
+pub struct ConfigCacheEntry {
+pub value: Option<Id<options::ParsedCommandLine>>,
+}
+#[derive(Clone, Copy)]
+pub struct ConfigParseCache {
+pub entries: Map<Text, Id<build::ConfigCacheEntry>>,
+}
+#[derive(Clone, Copy)]
+pub struct CachedConfigLoader {
+pub command: Id<options::ParsedBuildCommandLine>,
+pub context: Id<options::ConfigParseContext>,
+pub cache: Id<build::ConfigParseCache>,
+}
+pub fn build_CachedConfigLoader_build_ConfigLoader_resolve(h: &Heap, mut self_: Id<build::CachedConfigLoader>, mut config: Bytes, mut path: Bytes) -> Res<Option<Id<options::ParsedCommandLine>>> {
+let mut key = path.to_hex(h);
+let mut existing = self_.read(h).cache.read(h).entries.lookup(h, key);
+if (existing).is_some() {
+return Ok((existing).unwrap().read(h).value);
+unreachable!()
+};
+let mut wrapped = options::option_object(h, true, false)?;
+options::options_OptionObject_set(h, wrapped, h.bytes(b"compilerOptions"), Some(pack(self_.read(h).command.read(h).raw)))?;
+let mut loaded = options::get_parsed_command_line_of_config_file_path(h, config, path, Some(self_.read(h).command.read(h).compiler_options), Some(pack(wrapped)), self_.read(h).context)?;
+self_.read(h).cache.read(h).entries.insert(h, key, alloc(h, build::ConfigCacheEntry { value: loaded.read(h).config }));
+Ok(loaded.read(h).config)
+}
+
+pub fn new_config_loader(h: &Heap, mut command: Id<options::ParsedBuildCommandLine>, mut context: Id<options::ConfigParseContext>) -> Res<Id<build::CachedConfigLoader>> {
+
+Ok(alloc(h, build::CachedConfigLoader { command, context, cache: alloc(h, build::ConfigParseCache { entries: new_map::<Text, Id<build::ConfigCacheEntry>>(h) }) }))
+}
+
+pub fn config_cache_store(h: &Heap, mut cache: Id<build::ConfigParseCache>, mut path: Bytes, mut value: Option<Id<options::ParsedCommandLine>>) -> Res<()> {
+cache.read(h).entries.insert(h, path.to_hex(h), alloc(h, build::ConfigCacheEntry { value }));
+Ok(())
+}
+
+pub fn config_cache_delete(h: &Heap, mut cache: Id<build::ConfigParseCache>, mut path: Bytes) -> Res<()> {
+cache.read(h).entries.delete(h, path.to_hex(h));
+Ok(())
+}
+
+pub fn config_cache_reset(h: &Heap, mut cache: Id<build::ConfigParseCache>) -> Res<()> {
+put!(h, cache, entries, new_map::<Text, Id<build::ConfigCacheEntry>>(h));
+Ok(())
+}
+
+pub fn build_SourceFileParser_parse(h: &Heap, self_: Variant, options: Id<ast::SourceFileParseOptions>) -> Res<Option<Id<ast::SourceFile>>> {
+match self_.tag {
+<build::BuildSourceParser as Stored>::TAG => build::build_BuildSourceParser_build_SourceFileParser_parse(h, unpack(self_), options),
+_ => unreachable!("invalid receiver for build.SourceFileParser.parse"),
+}
+}
+#[derive(Clone, Copy)]
+pub struct SourceParseCacheEntry {
+pub options: Id<ast::SourceFileParseOptions>,
+pub value: Option<Id<ast::SourceFile>>,
+}
+#[derive(Clone, Copy)]
+pub struct SourceParseCache {
+pub entries: List<Id<build::SourceParseCacheEntry>>,
+}
+pub fn source_parse_key(h: &Heap, mut options: Id<ast::SourceFileParseOptions>) -> Res<Id<ast::SourceFileParseOptions>> {
+
+Ok(alloc(h, ast::SourceFileParseOptions { file_name: options.read(h).file_name.slice(h, 0i64, options.read(h).file_name.length(h)), path_key: options.read(h).path_key.slice(h, 0i64, options.read(h).path_key.length(h)), module_options: alloc(h, ast::ExternalModuleIndicatorOptions { jsx: options.read(h).module_options.read(h).jsx, force: options.read(h).module_options.read(h).force }) }))
+}
+
+pub fn source_parse_options_equal(h: &Heap, mut a: Id<ast::SourceFileParseOptions>, mut b: Id<ast::SourceFileParseOptions>) -> Res<bool> {
+
+Ok((((same_bytes(h, a.read(h).file_name, b.read(h).file_name) && same_bytes(h, a.read(h).path_key, b.read(h).path_key)) && (a.read(h).module_options.read(h).jsx == b.read(h).module_options.read(h).jsx)) && (a.read(h).module_options.read(h).force == b.read(h).module_options.read(h).force)))
+}
+
+pub fn source_cache_load_or_store(h: &Heap, mut cache: Id<build::SourceParseCache>, mut options: Id<ast::SourceFileParseOptions>, mut parser: Variant, mut allow_zero: bool) -> Res<Option<Id<ast::SourceFile>>> {
+for mut entry in cache.read(h).entries.walk(h) {
+if build::source_parse_options_equal(h, options, entry.read(h).options)? {
+if (allow_zero || (entry.read(h).value).is_some()) {
+return Ok(entry.read(h).value);
+unreachable!()
+};
+put!(h, entry, value, build::build_SourceFileParser_parse(h, parser, options)?);
+return Ok(entry.read(h).value);
+unreachable!()
+}
+}
+let mut value = build::build_SourceFileParser_parse(h, parser, options)?;
+cache.read(h).entries.push(h, alloc(h, build::SourceParseCacheEntry { options: build::source_parse_key(h, options)?, value }));
+Ok(value)
+}
+
+pub fn source_cache_store(h: &Heap, mut cache: Id<build::SourceParseCache>, mut options: Id<ast::SourceFileParseOptions>, mut value: Option<Id<ast::SourceFile>>) -> Res<()> {
+for mut entry in cache.read(h).entries.walk(h) {
+if build::source_parse_options_equal(h, options, entry.read(h).options)? {
+put!(h, entry, value, value);
+return Ok(());
+unreachable!()
+}
+}
+cache.read(h).entries.push(h, alloc(h, build::SourceParseCacheEntry { options: build::source_parse_key(h, options)?, value }));
+Ok(())
+}
+
+pub fn source_cache_delete(h: &Heap, mut cache: Id<build::SourceParseCache>, mut options: Id<ast::SourceFileParseOptions>) -> Res<()> {
+let mut retained: List<Id<build::SourceParseCacheEntry>> = new_list::<Id<build::SourceParseCacheEntry>>(h);
+for mut entry in cache.read(h).entries.walk(h) {
+if (!build::source_parse_options_equal(h, options, entry.read(h).options)?) {
+retained.push(h, entry);
+}
+}
+put!(h, cache, entries, retained);
+Ok(())
+}
+
+pub fn source_cache_reset(h: &Heap, mut cache: Id<build::SourceParseCache>) -> Res<()> {
+put!(h, cache, entries, new_list::<Id<build::SourceParseCacheEntry>>(h));
+Ok(())
+}
+
+pub fn get_build_source_file(h: &Heap, mut cache: Id<build::SourceParseCache>, mut options: Id<ast::SourceFileParseOptions>, mut parser: Variant) -> Res<Option<Id<ast::SourceFile>>> {
+if (path::is_declaration_file_name(h, options.read(h).file_name)? || path::file_extension_is(h, options.read(h).file_name, h.bytes(b".json"))?) {
+return Ok(build::source_cache_load_or_store(h, cache, options, parser, false)?);
+unreachable!()
+};
+Ok(build::build_SourceFileParser_parse(h, parser, options)?)
+}

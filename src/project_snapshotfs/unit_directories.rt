@@ -1,0 +1,185 @@
+// Ported from ns_project_snapshotfs/directories.baml
+use crate::*;
+
+pub fn directory(h: &Heap, mut builder: Id<project_snapshotfs::Builder>, mut path: Text) -> Res<Option<Map<Text, Bytes>>> {
+let mut changed = builder.read(h).directory_edits.lookup(h, path);
+if (changed).is_some() {
+if (changed).unwrap().read(h).deleted {
+return Ok(None);
+unreachable!()
+};
+return Ok((changed).unwrap().read(h).children);
+unreachable!()
+};
+let mut base = builder.read(h).base;
+Ok(if (base).is_none() {
+None
+} else {
+(base).unwrap().read(h).directories.lookup(h, path)
+})
+}
+
+pub fn copy_paths(h: &Heap, mut values: Map<Text, Bytes>) -> Res<Map<Text, Bytes>> {
+let mut result: Map<Text, Bytes> = new_map::<Text, Bytes>(h);
+for mut key in values.keys(h).walk(h) {
+result.insert(h, key, values.lookup(h, key).unwrap());
+}
+Ok(result)
+}
+
+pub fn change_directory(h: &Heap, mut builder: Id<project_snapshotfs::Builder>, mut path: Text) -> Res<Map<Text, Bytes>> {
+let mut changed = builder.read(h).directory_edits.lookup(h, path);
+if ((changed).is_some() && (!(changed).unwrap().read(h).deleted)) {
+return Ok(match (changed).unwrap().read(h).children { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Directory edit lost its children"))) });
+unreachable!()
+};
+let mut old = project_snapshotfs::directory(h, builder, path)?;
+let mut children: Map<Text, Bytes> = if (old).is_none() {
+new_map::<Text, Bytes>(h)
+} else {
+project_snapshotfs::copy_paths(h, (old).unwrap())?
+};
+builder.read(h).directory_edits.insert(h, path, alloc(h, project_snapshotfs::DirectoryEdit { children: Some(children), deleted: false }));
+Ok(children)
+}
+
+pub fn add_file_directory(h: &Heap, mut builder: Id<project_snapshotfs::Builder>, mut name: Bytes, mut path: Bytes) -> Res<()> {
+let mut child = name;
+let mut child_path = path;
+while true {
+{
+let mut parent = path::directory_path(h, child)?;
+let mut parent_path = path::directory_path(h, child_path)?;
+if same_bytes(h, parent_path, child_path) {
+return Ok(());
+unreachable!()
+};
+let mut existed = (project_snapshotfs::directory(h, builder, parent_path.to_hex(h))?).is_some();
+project_snapshotfs::change_directory(h, builder, parent_path.to_hex(h))?.insert(h, child_path.to_hex(h), path::base_file_name(h, child)?);
+if existed {
+return Ok(());
+unreachable!()
+};
+child = parent;
+child_path = parent_path;
+};
+
+}
+Ok(())
+}
+
+pub fn delete_file_directory(h: &Heap, mut builder: Id<project_snapshotfs::Builder>, mut path: Bytes) -> Res<()> {
+let mut child = path;
+while true {
+{
+let mut parent = path::directory_path(h, child)?;
+if (project_snapshotfs::directory(h, builder, parent.to_hex(h))?).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut children = project_snapshotfs::change_directory(h, builder, parent.to_hex(h))?;
+children.delete(h, child.to_hex(h));
+if (children.length(h) != 0i64) {
+return Ok(());
+unreachable!()
+};
+builder.read(h).directory_edits.insert(h, parent.to_hex(h), alloc(h, project_snapshotfs::DirectoryEdit { children: None, deleted: true }));
+child = parent;
+};
+
+}
+Ok(())
+}
+
+pub fn merge_entries(h: &Heap, mut lower: Id<project_snapshotfs::Lower>, mut name: Bytes, mut children: Map<Text, Bytes>, mut files: Option<Map<Text, Id<project_documents::FileHandle>>>, mut builder: Option<Id<project_snapshotfs::Builder>>) -> Res<Id<vfs::DirectoryEntries>> {
+let mut original = project_snapshotfs::project_snapshotfs_Lower_vfs_ResolutionHost_accessible_entries(h, lower, name)?;
+let mut copied = api_requestfs::clone_entries(h, original)?;
+let mut result = alloc(h, vfs::DirectoryEntries { files: new_list::<Bytes>(h), directories: new_list::<Bytes>(h), symlinks: copied.read(h).symlinks });
+let mut sensitivity = project_snapshotfs::cases(h, lower)?;
+for mut path in children.keys(h).walk(h) {
+let mut child = children.lookup(h, path).unwrap();
+let mut links = result.read(h).symlinks;
+if (links).is_some() {
+api_requestfs::delete_symlink_name(h, (links).unwrap(), child, sensitivity)?;
+};
+let mut cached = if (builder).is_none() {
+((files).is_some() && (files).unwrap().has(h, path))
+} else {
+(project_snapshotfs::file_entry(h, (builder).unwrap(), path)?).is_some()
+};
+if (cached || project_snapshotfs::project_snapshotfs_Lower_vfs_ResolutionHost_file_exists(h, lower, path::resolve_rooted_path(h, name, child)?)?) {
+result.read(h).files.push(h, child);
+} else {
+result.read(h).directories.push(h, child);
+}
+}
+project_snapshotfs::append_missing_entries(h, result, original.read(h).files, result.read(h).files, sensitivity)?;
+project_snapshotfs::append_missing_entries(h, result, original.read(h).directories, result.read(h).directories, sensitivity)?;
+Ok(result)
+}
+
+pub fn append_missing_entries(h: &Heap, mut entries: Id<vfs::DirectoryEntries>, mut names: List<Bytes>, mut target: List<Bytes>, mut sensitivity: Id<path::CaseSensitivity>) -> Res<()> {
+for mut name in names.walk(h) {
+if ((!project_snapshotfs::contains_name(h, entries.read(h).files, name, sensitivity)?) && (!project_snapshotfs::contains_name(h, entries.read(h).directories, name, sensitivity)?)) {
+target.push(h, name);
+}
+}
+Ok(())
+}
+
+pub fn contains_name(h: &Heap, mut values: List<Bytes>, mut name: Bytes, mut cases: Id<path::CaseSensitivity>) -> Res<bool> {
+for mut value in values.walk(h) {
+if path::path_CaseSensitivity_equal(h, cases, value, name)? {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+pub fn accessible_entries(h: &Heap, mut builder: Id<project_snapshotfs::Builder>, mut name: Bytes) -> Res<Id<vfs::DirectoryEntries>> {
+let mut children = project_snapshotfs::directory(h, builder, project_snapshotfs::key(h, builder.read(h).lower, name)?)?;
+if (children).is_none() {
+return Ok(project_snapshotfs::project_snapshotfs_Lower_vfs_ResolutionHost_accessible_entries(h, builder.read(h).lower, name)?);
+unreachable!()
+};
+Ok(project_snapshotfs::merge_entries(h, builder.read(h).lower, name, (children).unwrap(), None, Some(builder))?)
+}
+
+pub fn snapshot_entries(h: &Heap, mut snapshot: Id<project_snapshotfs::Snapshot>, mut name: Bytes) -> Res<Id<vfs::DirectoryEntries>> {
+let mut children = snapshot.read(h).directories.lookup(h, project_snapshotfs::key(h, snapshot.read(h).lower, name)?);
+if (children).is_none() {
+return Ok(project_snapshotfs::project_snapshotfs_Lower_vfs_ResolutionHost_accessible_entries(h, snapshot.read(h).lower, name)?);
+unreachable!()
+};
+Ok(project_snapshotfs::merge_entries(h, snapshot.read(h).lower, name, (children).unwrap(), Some(snapshot.read(h).files), None)?)
+}
+
+pub fn contains_directory(h: &Heap, mut snapshot: Id<project_snapshotfs::Snapshot>, mut name: Bytes) -> Res<bool> {
+
+Ok(snapshot.read(h).directories.has(h, project_snapshotfs::key(h, snapshot.read(h).lower, path::remove_trailing_separator(h, name)?)?))
+}
+
+pub fn change_alias(h: &Heap, mut builder: Id<project_snapshotfs::Builder>, mut path: Text) -> Res<Id<project_snapshotfs::AliasEdit>> {
+let mut existing = builder.read(h).alias_edits.lookup(h, path);
+if ((existing).is_some() && (!(existing).unwrap().read(h).deleted)) {
+return Ok((existing).unwrap());
+unreachable!()
+};
+let mut base = builder.read(h).base;
+let mut old = if (base).is_none() { None } else {
+(base).unwrap().read(h).aliases.lookup(h, path)
+};
+let mut result = alloc(h, project_snapshotfs::AliasEdit { paths: if (old).is_none() {
+new_map::<Text, Bytes>(h)
+} else {
+project_snapshotfs::copy_paths(h, (old).unwrap())?
+}, deleted: false });
+builder.read(h).alias_edits.insert(h, path, result);
+Ok(result)
+}
+
+pub fn aliases(h: &Heap, mut snapshot: Id<project_snapshotfs::Snapshot>, mut path: Text) -> Res<Option<Map<Text, Bytes>>> {
+
+Ok(snapshot.read(h).aliases.lookup(h, path))
+}

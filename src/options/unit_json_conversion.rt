@@ -1,0 +1,664 @@
+// Ported from ns_options/json_conversion.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct ParsedCompilerOptions {
+pub options: Id<options::CompilerOptions>,
+pub unresolved_paths: Id<options::OptionObject>,
+}
+pub fn default_compiler_options(h: &Heap, mut config_file_name: Bytes) -> Res<Id<options::ParsedCompilerOptions>> {
+let mut options = options::empty_compiler_options(h)?;
+if ((config_file_name.length(h) > 0i64) && same_bytes(h, path::base_file_name_from_normalized(h, config_file_name)?, h.bytes(b"jsconfig.json"))) {
+put!(h, options, allow_js, 2i64);
+put!(h, options, no_emit, 2i64);
+put!(h, options, skip_lib_check, 2i64);
+put!(h, options, max_node_module_js_depth, Some(2i128));
+};
+Ok(alloc(h, options::ParsedCompilerOptions { options, unresolved_paths: options::option_object(h, true, false)? }))
+}
+
+pub fn default_type_acquisition(h: &Heap, mut config_file_name: Bytes) -> Res<Id<options::TypeAcquisition>> {
+let mut options = options::empty_type_acquisition(h)?;
+if ((config_file_name.length(h) > 0i64) && same_bytes(h, path::base_file_name_from_normalized(h, config_file_name)?, h.bytes(b"jsconfig.json"))) {
+put!(h, options, enable, 2i64);
+};
+Ok(options)
+}
+
+pub fn config_dir_template(h: &Heap, mut value: Bytes, mut cases: Id<text::CaseTables>) -> Res<bool> {
+
+Ok(options::lower_option_name(h, value, cases)?.starts_with(h, h.text("${configdir}")))
+}
+
+pub fn substitute_config_dir(h: &Heap, mut value: Bytes, mut base: Bytes) -> Res<Bytes> {
+// The upstream prefix test ignores case, but replacement is case-sensitive.
+let mut offset = path::index_sequence(h, value, h.bytes(b"${configDir}"), 0i64)?;
+if (offset >= 0i64) {
+value = value.slice(h, 0i64, offset).concat(h, h.bytes(b"./")).concat(h, value.slice(h, (offset + 12i64), value.length(h)));
+};
+Ok(path::normalized_absolute_path(h, value, base)?)
+}
+
+pub fn option_contains_config_dir(h: &Heap, mut option: Option<Id<options::OptionDeclaration>>, mut value: Option<Variant>, mut cases: Id<text::CaseTables>) -> Res<bool> {
+if (option).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut kind = (option).unwrap().read(h).path_kind;
+if ((option).unwrap().read(h).kind == h.text("list")) {
+let mut element = (option).unwrap().read(h).element;
+if (element).is_none() {
+return Ok(false);
+unreachable!()
+};
+kind = (element).unwrap().read(h).path_kind;
+};
+if (!options::path_kind_is_rooted(h, kind)?) {
+return Ok(false);
+unreachable!()
+};
+if ((option).unwrap().read(h).kind == h.text("list")) {
+let mut values = options::parse_option_strings(h, value, false)?;
+if (values).is_none() {
+return Ok(false);
+unreachable!()
+};
+for mut item in (values).unwrap().walk(h) {
+if options::config_dir_template(h, item, cases)? {
+return Ok(true);
+unreachable!()
+}
+}
+return Ok(false);
+unreachable!()
+};
+Ok(match value {
+_case1 if matches!(_case1, Some(it) if is::<Bytes>(it)) => options::config_dir_template(h, unpack::<Bytes>((value).unwrap()), cases)?,
+_case1 => false,
+})
+}
+
+pub fn is_json_option_value(h: &Heap, mut option: Option<Id<options::OptionDeclaration>>, mut value: Option<Variant>) -> Res<bool> {
+if (option).is_none() {
+return Ok(false);
+unreachable!()
+};
+if (value).is_none() {
+return Ok((!options::disallow_null_option(h, (option).unwrap())?));
+unreachable!()
+};
+if ((option).unwrap().read(h).kind == h.text("listOrElement")) {
+match (value).unwrap() {
+_case1 if is::<Id<options::OptionArray>>(_case1) => {
+return Ok(true);
+unreachable!()
+},
+_case1 => {
+
+},
+};
+return Ok(options::is_json_option_value(h, (option).unwrap().read(h).element, Some((value).unwrap()))?);
+unreachable!()
+};
+Ok(match (value).unwrap() {
+_case2 if is::<Id<options::OptionArray>>(_case2) => ((option).unwrap().read(h).kind == h.text("list")),
+_case2 if is::<Bytes>(_case2) => (((option).unwrap().read(h).kind == h.text("string")) || ((option).unwrap().read(h).kind == h.text("enum"))),
+_case2 if is::<bool>(_case2) => ((option).unwrap().read(h).kind == h.text("boolean")),
+_case2 if is::<f64>(_case2) => ((option).unwrap().read(h).kind == h.text("number")),
+_case2 if is::<Id<options::OptionObject>>(_case2) => (((option).unwrap().read(h).kind == h.text("object")) && unpack::<Id<options::OptionObject>>((value).unwrap()).read(h).ordered),
+_case2 => false,
+})
+}
+
+pub fn option_list_falsy(h: &Heap, mut value: Option<Variant>) -> Res<bool> {
+// Native interface equality distinguishes float64(0) from int(0).
+Ok(match value {
+_case1 if (_case1).is_none() => true,
+_case1 if matches!(_case1, Some(it) if is::<bool>(it)) => (!unpack::<bool>((value).unwrap())),
+_case1 if matches!(_case1, Some(it) if is::<i128>(it)) => (unpack::<i128>((value).unwrap()) == 0i128),
+_case1 if matches!(_case1, Some(it) if is::<Bytes>(it)) => (unpack::<Bytes>((value).unwrap()).length(h) == 0i64),
+_case1 => false,
+})
+}
+
+pub fn config_list_expression(h: &Heap, mut node: Option<Id<ast::Node>>, mut index: i64) -> Res<Option<Id<ast::Node>>> {
+if (node).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut data = (node).unwrap().read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::CollectionLiteral>>(_case1) => Some(ast::node_list_nodes(h, unpack::<Id<ast::CollectionLiteral>>(data).read(h).elements)?.item(h, index)),
+_case1 => None,
+})
+}
+
+#[derive(Clone, Copy)]
+pub struct ConfigOptionParser {
+pub catalog: Id<options::OptionCatalog>,
+pub cases: Id<text::CaseTables>,
+pub locales: Id<locale::LocaleTables>,
+pub compiler_map: Map<Text, Id<options::OptionDeclaration>>,
+pub source: Option<Id<ast::SourceFile>>,
+pub errors: List<Id<diagnostics::Diagnostic>>,
+}
+
+pub fn options_ConfigOptionParser_report(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut code: i64, mut arguments: List<Variant>, mut node: Option<Id<ast::Node>>) -> Res<()> {
+let mut diagnostic = options::compiler_diagnostic(h, code, arguments)?;
+let mut source = self_.read(h).source;
+if ((source).is_some() && (node).is_some()) {
+put!(h, diagnostic, file, Some((source).unwrap()));
+put!(h, diagnostic, location, text::text_range(h, scanner::skip_trivia(h, (source).unwrap().read(h).text, (node).unwrap().read(h).start, None, (-1i64))?, (node).unwrap().read(h).end)?);
+};
+self_.read(h).errors.push(h, diagnostic);
+Ok(())
+}
+
+
+pub fn options_ConfigOptionParser_validate(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut option: Id<options::OptionDeclaration>, mut value: Option<Variant>, mut node: Option<Id<ast::Node>>) -> Res<Option<Variant>> {
+if (value).is_none() {
+return Ok(None);
+unreachable!()
+};
+if (option.read(h).extra_validation == h.text("locale")) {
+match (value).unwrap() {
+_case1 if is::<Bytes>(_case1) => {
+if (!locale::is_valid(h, unpack::<Bytes>((value).unwrap()), self_.read(h).locales)?) {
+options::options_ConfigOptionParser_report(h, self_, 6048i64, crate::list(h, vec![pack(h.text("en")), pack(h.text("ja-jp"))]), node)?;
+return Ok(None);
+unreachable!()
+}
+},
+_case1 => {
+return Err(Fault::new(Reason::UserPanic, h.text("interface conversion: interface {} is ").plus(h, options::option_type_name(h, Some((value).unwrap()))?).plus(h, h.text(", not string"))));
+unreachable!()
+},
+}
+};
+Ok(Some((value).unwrap()))
+}
+
+
+pub fn options_ConfigOptionParser_enum_value(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut option: Id<options::OptionDeclaration>, mut text: Bytes, mut node: Option<Id<ast::Node>>) -> Res<Option<Variant>> {
+if (text.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut values = option.read(h).enum_values;
+if (values).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut key = options::lower_option_name(h, text, self_.read(h).cases)?;
+for mut entry in (values).unwrap().walk(h) {
+if (entry.read(h).name == key) {
+let mut value = entry.read(h).value;
+match value {
+_case1 if is::<i64>(_case1) => {
+return Ok(options::options_ConfigOptionParser_validate(h, self_, option, Some(pack(alloc(h, options::OptionEnum { kind: options::option_enum_kind(h, option.read(h).name)?, value: unpack::<i64>(value) }))), node)?);
+unreachable!()
+},
+_case1 if is::<Text>(_case1) => {
+return Ok(options::options_ConfigOptionParser_validate(h, self_, option, Some(pack(unpack::<Text>(value).to_utf8(h))), node)?);
+unreachable!()
+},
+_ => unreachable!("non-exhaustive match"),
+}
+}
+}
+options::options_ConfigOptionParser_report(h, self_, 6046i64, crate::list(h, vec![pack(h.text("--").plus(h, option.read(h).name)), pack(options::enum_type_keys(h, option)?)]), node)?;
+Ok(None)
+}
+
+
+pub fn options_ConfigOptionParser_convert_list(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut option: Id<options::OptionDeclaration>, mut value: Option<Variant>, mut base: Bytes, mut property: Option<Id<ast::Node>>, mut node: Option<Id<ast::Node>>) -> Res<Id<options::OptionArray>> {
+let mut result = alloc(h, options::OptionArray { values: None, native_strings: false });
+match value {
+_case1 if matches!(_case1, Some(it) if is::<Id<options::OptionArray>>(it)) => {
+let mut values = unpack::<Id<options::OptionArray>>((value).unwrap()).read(h).values;
+if (unpack::<Id<options::OptionArray>>((value).unwrap()).read(h).native_strings || (values).is_none()) {
+return Ok(result);
+unreachable!()
+};
+let mut mapped: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+let mut element = option.read(h).element;
+if (element).is_none() {
+return Err(Fault::new(Reason::UserPanic, h.text("missing list element declaration")));
+unreachable!()
+};
+{
+let mut i = 0i64;
+while (i < (values).unwrap().length(h)) {
+{
+let mut expression = options::config_list_expression(h, node, i)?;
+let mut converted = options::options_ConfigOptionParser_convert(h, self_, (element).unwrap(), (values).unwrap().item(h, i), base, property, expression)?;
+if (option.read(h).list_preserve_falsy_values || (!options::option_list_falsy(h, converted)?)) {
+mapped.push(h, converted);
+}
+};
+i = (i + 1i64);
+}
+}
+put!(h, result, values, Some(mapped));
+},
+_case1 => {
+
+},
+};
+Ok(result)
+}
+
+
+pub fn options_ConfigOptionParser_convert(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut option: Id<options::OptionDeclaration>, mut value: Option<Variant>, mut base: Bytes, mut property: Option<Id<ast::Node>>, mut node: Option<Id<ast::Node>>) -> Res<Option<Variant>> {
+if option.read(h).is_command_line_only {
+let mut name: Option<Id<ast::Node>> = None;
+if (property).is_some() {
+name = ast::node_name(h, (property).unwrap())?;
+};
+options::options_ConfigOptionParser_report(h, self_, 6266i64, crate::list(h, vec![pack(option.read(h).name)]), name)?;
+return Ok(None);
+unreachable!()
+};
+if (!options::is_json_option_value(h, Some(option), value)?) {
+options::options_ConfigOptionParser_report(h, self_, 5024i64, crate::list(h, vec![pack(option.read(h).name), pack(options::option_value_type(h, option)?)]), node)?;
+return Ok(None);
+unreachable!()
+};
+if (option.read(h).kind == h.text("list")) {
+return Ok(Some(pack(options::options_ConfigOptionParser_convert_list(h, self_, option, value, base, property, node)?)));
+unreachable!()
+};
+if (option.read(h).kind == h.text("listOrElement")) {
+match value {
+_case1 if matches!(_case1, Some(it) if is::<Id<options::OptionArray>>(it)) => {
+return Ok(Some(pack(options::options_ConfigOptionParser_convert_list(h, self_, option, Some(pack(unpack::<Id<options::OptionArray>>((value).unwrap()))), base, property, node)?)));
+unreachable!()
+},
+_case1 => {
+
+},
+};
+let mut element = option.read(h).element;
+if (element).is_none() {
+return Err(Fault::new(Reason::UserPanic, h.text("missing list element declaration")));
+unreachable!()
+};
+return Ok(options::options_ConfigOptionParser_convert(h, self_, (element).unwrap(), value, base, property, node)?);
+unreachable!()
+};
+Ok(options::options_ConfigOptionParser_convert_scalar(h, self_, option, value, base, node)?)
+}
+
+
+pub fn options_ConfigOptionParser_convert_scalar(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut option: Id<options::OptionDeclaration>, mut value: Option<Variant>, mut base: Bytes, mut node: Option<Id<ast::Node>>) -> Res<Option<Variant>> {
+if (option.read(h).kind == h.text("enum")) {
+if (value).is_none() {
+return Ok(None);
+unreachable!()
+};
+return Ok(options::options_ConfigOptionParser_enum_value(h, self_, option, options::parse_option_string(h, Some((value).unwrap()))?, node)?);
+unreachable!()
+};
+let mut validated = options::options_ConfigOptionParser_validate(h, self_, option, value, node)?;
+if (validated).is_none() {
+return Ok(None);
+unreachable!()
+};
+if options::path_kind_is_rooted(h, option.read(h).path_kind)? {
+let mut path = path::normalize_slashes(h, options::parse_option_string(h, Some((validated).unwrap()))?)?;
+if (!options::config_dir_template(h, path, self_.read(h).cases)?) {
+path = path::normalized_absolute_path(h, path, base)?;
+};
+if (path.length(h) == 0i64) {
+return Ok(Some(pack(h.bytes(b"."))));
+unreachable!()
+};
+return Ok(Some(pack(path)));
+unreachable!()
+};
+Ok(Some((validated).unwrap()))
+}
+
+
+pub fn options_ConfigOptionParser_parse_compiler(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut options: Id<options::CompilerOptions>, mut key: Bytes, mut value: Option<Variant>) -> Res<()> {
+let mut option = options::find_declaration(h, self_.read(h).compiler_map, key, self_.read(h).cases)?;
+options::assign_compiler_option(h, options, if (option).is_none() {
+crate::display(h, key)
+} else {
+(option).unwrap().read(h).name
+}, value)?;
+Ok(())
+}
+
+
+pub fn options_ConfigOptionParser_parse_build(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut options: Id<options::BuildOptions>, mut key: Bytes, mut value: Option<Variant>) -> Res<()> {
+let mut option = options::options_OptionNameMap_get(h, options::option_name_map(h, self_.read(h).catalog.read(h).build, self_.read(h).cases)?, key)?;
+options::assign_build_option(h, options, if (option).is_none() {
+crate::display(h, key)
+} else {
+(option).unwrap().read(h).name
+}, value)?;
+Ok(())
+}
+
+
+pub fn options_ConfigOptionParser_parse_deferred_compiler(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut parsed: Id<options::ParsedCompilerOptions>, mut key: Bytes, mut value: Option<Variant>) -> Res<()> {
+let mut option = options::find_declaration(h, self_.read(h).compiler_map, key, self_.read(h).cases)?;
+Ok(if options::option_contains_config_dir(h, option, value, self_.read(h).cases)? {
+options::options_OptionObject_set(h, parsed.read(h).unresolved_paths, key, value)?;
+} else {
+options::options_ConfigOptionParser_parse_compiler(h, self_, parsed.read(h).options, key, value)?;
+})
+}
+
+
+pub fn options_ConfigOptionParser_find_config_option(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut declarations: List<Id<options::OptionDeclaration>>, mut key: Bytes, mut acquisition: bool) -> Res<Option<Id<options::OptionDeclaration>>> {
+let mut option = options::find_declaration(h, options::declaration_name_map(h, declarations, self_.read(h).cases)?, key, self_.read(h).cases)?;
+if ((option).is_some() && same_bytes(h, (option).unwrap().read(h).name.to_utf8(h), key)) {
+return Ok(Some((option).unwrap()));
+unreachable!()
+};
+let mut suggestion = option;
+if (suggestion).is_none() {
+suggestion = options::option_spelling_suggestion(h, declarations, key, self_.read(h).cases)?;
+};
+if (suggestion).is_some() {
+options::options_ConfigOptionParser_report(h, self_, if acquisition {
+17018i64
+} else {
+5025i64
+}, crate::list(h, vec![pack(key), pack((suggestion).unwrap().read(h).name)]), None)?;
+} else {
+options::options_ConfigOptionParser_report(h, self_, if acquisition {
+17010i64
+} else {
+5023i64
+}, crate::list(h, vec![pack(key)]), None)?;
+};
+Ok(None)
+}
+
+
+pub fn options_ConfigOptionParser_compiler_from_json(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut json: Option<Variant>, mut base: Bytes, mut config: Bytes) -> Res<Id<options::ParsedCompilerOptions>> {
+let mut parsed = options::default_compiler_options(h, config)?;
+match json {
+_case1 if matches!(_case1, Some(it) if is::<Id<options::OptionObject>>(it)) => {
+if unpack::<Id<options::OptionObject>>((json).unwrap()).read(h).ordered {
+for mut entry in unpack::<Id<options::OptionObject>>((json).unwrap()).read(h).entries.walk(h) {
+let mut option = options::options_ConfigOptionParser_find_config_option(h, self_, self_.read(h).catalog.read(h).compiler, entry.read(h).key, false)?;
+if (option).is_some() {
+options::options_ConfigOptionParser_parse_deferred_compiler(h, self_, parsed, entry.read(h).key, options::options_ConfigOptionParser_convert(h, self_, (option).unwrap(), entry.read(h).value, base, None, None)?)?;
+}
+}
+}
+},
+_case1 => {
+
+},
+};
+if (config.length(h) > 0i64) {
+put!(h, parsed.read(h).options, config_file_path, config);
+};
+Ok(parsed)
+}
+
+
+pub fn options_ConfigOptionParser_acquisition_from_json(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut json: Option<Variant>, mut base: Bytes, mut config: Bytes) -> Res<Id<options::TypeAcquisition>> {
+let mut options = options::default_type_acquisition(h, config)?;
+match json {
+_case1 if matches!(_case1, Some(it) if is::<Id<options::OptionObject>>(it)) => {
+if unpack::<Id<options::OptionObject>>((json).unwrap()).read(h).ordered {
+for mut entry in unpack::<Id<options::OptionObject>>((json).unwrap()).read(h).entries.walk(h) {
+let mut option = options::options_ConfigOptionParser_find_config_option(h, self_, self_.read(h).catalog.read(h).type_acquisition, entry.read(h).key, true)?;
+if (option).is_some() {
+options::assign_type_acquisition(h, options, crate::display(h, entry.read(h).key), options::options_ConfigOptionParser_convert(h, self_, (option).unwrap(), entry.read(h).value, base, None, None)?)?;
+}
+}
+}
+},
+_case1 => {
+
+},
+};
+Ok(options)
+}
+
+
+pub fn options_ConfigOptionParser_substitute_path_targets(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut values: Option<List<Bytes>>, mut base: Bytes) -> Res<Option<List<Bytes>>> {
+if (values).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut items: List<Bytes> = new_list::<Bytes>(h);
+let mut changed = false;
+for mut item in (values).unwrap().walk(h) {
+if options::config_dir_template(h, item, self_.read(h).cases)? {
+items.push(h, options::substitute_config_dir(h, item, base)?);
+changed = true;
+} else {
+items.push(h, item);
+}
+}
+Ok(if changed {
+Some(items)
+} else {
+None
+})
+}
+
+
+pub fn options_ConfigOptionParser_substitute_path_mappings(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut options: Id<options::CompilerOptions>, mut base: Bytes) -> Res<()> {
+let mut paths = options.read(h).paths;
+if (paths).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut changed = false;
+let mut replacement: List<Id<options::PathMapping>> = new_list::<Id<options::PathMapping>>(h);
+for mut entry in (paths).unwrap().walk(h) {
+let mut updated = options::options_ConfigOptionParser_substitute_path_targets(h, self_, entry.read(h).value, base)?;
+if (updated).is_some() {
+changed = true;
+};
+replacement.push(h, alloc(h, options::PathMapping { key: entry.read(h).key, value: match updated { Some(_value1) => Some(_value1), None => entry.read(h).value } }));
+}
+Ok(if changed {
+put!(h, options, paths, Some(replacement));
+})
+}
+
+
+pub fn options_ConfigOptionParser_substitute_paths(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut parsed: Id<options::ParsedCompilerOptions>, mut base: Bytes) -> Res<()> {
+options::options_ConfigOptionParser_substitute_path_mappings(h, self_, parsed.read(h).options, base)?;
+for mut entry in parsed.read(h).unresolved_paths.read(h).entries.walk(h) {
+let mut option = match options::find_declaration(h, self_.read(h).compiler_map, entry.read(h).key, self_.read(h).cases)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("missing deferred option declaration"))) };
+let mut value: Option<Variant> = if (option.read(h).kind == h.text("list")) {
+Some(pack(options::options_ConfigOptionParser_resolve_path_list(h, self_, entry.read(h).value, base, true)?))
+} else {
+Some(pack(options::substitute_config_dir(h, options::parse_option_string(h, entry.read(h).value)?, base)?))
+};
+options::options_ConfigOptionParser_parse_compiler(h, self_, parsed.read(h).options, entry.read(h).key, value)?;
+}
+options::options_OptionObject_clear(h, parsed.read(h).unresolved_paths)?;
+Ok(())
+}
+
+
+pub fn options_ConfigOptionParser_resolve_raw_path(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut path: Bytes, mut base: Bytes) -> Res<Bytes> {
+
+Ok(if options::config_dir_template(h, path, self_.read(h).cases)? {
+options::substitute_config_dir(h, path, base)?
+} else {
+path::normalized_absolute_path(h, path, base)?
+})
+}
+
+
+pub fn options_ConfigOptionParser_resolve_path_list(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut value: Option<Variant>, mut base: Bytes, mut deferred: bool) -> Res<Id<options::OptionArray>> {
+let mut strings = options::parse_option_strings(h, value, false)?;
+if (strings).is_none() {
+return Ok(alloc(h, options::OptionArray { values: None, native_strings: false }));
+unreachable!()
+};
+let mut items: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+for mut path in (strings).unwrap().walk(h) {
+// Deferred options substitute every path, including non-template entries.
+if deferred {
+items.push(h, Some(pack(options::substitute_config_dir(h, path, base)?)));
+} else {
+items.push(h, Some(pack(options::options_ConfigOptionParser_resolve_raw_path(h, self_, path, base)?)));
+}
+}
+Ok(alloc(h, options::OptionArray { values: Some(items), native_strings: false }))
+}
+
+
+pub fn options_ConfigOptionParser_resolve_raw_option(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut option: Option<Id<options::OptionDeclaration>>, mut value: Option<Variant>, mut base: Bytes) -> Res<Option<Variant>> {
+if ((option).is_some() && ((option).unwrap().read(h).kind == h.text("list"))) {
+return Ok(Some(pack(options::options_ConfigOptionParser_resolve_path_list(h, self_, value, base, false)?)));
+unreachable!()
+};
+match value {
+_case1 if matches!(_case1, Some(it) if is::<Bytes>(it)) => {
+if (unpack::<Bytes>((value).unwrap()).length(h) > 0i64) {
+return Ok(Some(pack(options::options_ConfigOptionParser_resolve_raw_path(h, self_, unpack::<Bytes>((value).unwrap()), base)?)));
+unreachable!()
+}
+},
+_case1 => {
+
+},
+};
+Ok(value)
+}
+
+
+pub fn options_ConfigOptionParser_finalize_raw(h: &Heap, mut self_: Id<options::ConfigOptionParser>, mut raw: Option<Id<options::OptionObject>>, mut base: Bytes) -> Res<Id<options::CompilerOptions>> {
+let mut options = options::empty_compiler_options(h)?;
+if (raw).is_none() {
+return Ok(options);
+unreachable!()
+};
+for mut entry in (raw).unwrap().read(h).entries.walk(h) {
+let mut option = options::find_declaration(h, self_.read(h).compiler_map, entry.read(h).key, self_.read(h).cases)?;
+let mut kind = options::raw_option_path_kind(h, option, entry.read(h).key)?;
+if (kind).is_none() {
+continue;
+unreachable!()
+};
+let mut value = entry.read(h).value;
+if options::path_kind_is_rooted(h, (kind).unwrap())? {
+value = options::options_ConfigOptionParser_resolve_raw_option(h, self_, option, value, base)?;
+};
+options::options_ConfigOptionParser_parse_compiler(h, self_, options, entry.read(h).key, value)?;
+}
+Ok(options)
+}
+
+// Null skips unrecognized or mis-cased keys. A zero path kind keeps the raw value.
+pub fn raw_option_path_kind(h: &Heap, mut option: Option<Id<options::OptionDeclaration>>, mut key: Bytes) -> Res<Option<i64>> {
+if (option).is_none() {
+if same_bytes(h, key, h.bytes(b"configFilePath")) {
+return Ok(Some(1i64));
+unreachable!()
+};
+if (same_bytes(h, key, h.bytes(b"allowNonTsExtensions")) || same_bytes(h, key, h.bytes(b"suppressOutputPathCheck"))) {
+return Ok(Some(0i64));
+unreachable!()
+};
+return Ok(None);
+unreachable!()
+};
+if !same_bytes(h, (option).unwrap().read(h).name.to_utf8(h), key) {
+return Ok(None);
+unreachable!()
+};
+let mut element = (option).unwrap().read(h).element;
+if (((option).unwrap().read(h).kind == h.text("list")) && (element).is_some()) {
+return Ok(Some((element).unwrap().read(h).path_kind));
+unreachable!()
+};
+Ok(Some((option).unwrap().read(h).path_kind))
+}
+
+pub fn config_option_parser(h: &Heap, mut catalog: Id<options::OptionCatalog>, mut cases: Id<text::CaseTables>, mut locales: Id<locale::LocaleTables>, mut source: Option<Id<ast::SourceFile>>) -> Res<Id<options::ConfigOptionParser>> {
+
+Ok(alloc(h, options::ConfigOptionParser { catalog, cases, locales, compiler_map: options::declaration_name_map(h, catalog.read(h).compiler, cases)?, source, errors: new_list::<Id<diagnostics::Diagnostic>>(h) }))
+}
+
+pub fn merge_compiler_options(h: &Heap, mut target: Id<options::CompilerOptions>, mut source: Option<Id<options::CompilerOptions>>, mut raw_source: Option<Variant>, mut source_config_path: Bytes, mut base_path: Bytes) -> Res<Id<options::CompilerOptions>> {
+if (source).is_none() {
+return Ok(target);
+unreachable!()
+};
+let mut raw = match raw_source {
+_case1 if matches!(_case1, Some(it) if is::<Id<options::OptionObject>>(it)) => Some(unpack::<Id<options::OptionObject>>((raw_source).unwrap())),
+_case1 => None,
+};
+let mut compiler = options::raw_compiler_options(h, raw)?;
+let mut explicit_null: Map<Text, bool> = new_map::<Text, bool>(h);
+if (compiler).is_some() {
+for mut entry in (compiler).unwrap().read(h).entries.walk(h) {
+if (entry.read(h).value).is_none() {
+explicit_null.insert(h, crate::display(h, entry.read(h).key), true);
+}
+}
+};
+options::merge_compiler_option_fields(h, target, (source).unwrap(), explicit_null)?;
+put!(h, target, effect, effect_options::merge_effect_compiler_options(h, target.read(h).effect, (source).unwrap().read(h).effect, raw, source_config_path, base_path)?);
+Ok(target)
+}
+
+#[derive(Clone, Copy)]
+pub struct AbsoluteOptionValue {
+pub value: Option<Variant>,
+pub converted: bool,
+}
+pub fn absolute_path_array(h: &Heap, mut value: Id<options::OptionArray>, mut base: Bytes) -> Res<Id<options::OptionArray>> {
+let mut values = value.read(h).values;
+if (values).is_none() {
+return Ok(alloc(h, options::OptionArray { values: None, native_strings: value.read(h).native_strings }));
+unreachable!()
+};
+let mut items: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+for mut item in (values).unwrap().walk(h) {
+items.push(h, match item {
+_case1 if matches!(_case1, Some(it) if is::<Bytes>(it)) => Some(pack(path::normalized_absolute_path(h, unpack::<Bytes>((item).unwrap()), base)?)),
+_case1 => item,
+});
+}
+Ok(alloc(h, options::OptionArray { values: Some(items), native_strings: value.read(h).native_strings }))
+}
+
+pub fn option_to_absolute_path(h: &Heap, mut option: Option<Id<options::OptionDeclaration>>, mut value: Option<Variant>, mut base: Bytes) -> Res<Id<options::AbsoluteOptionValue>> {
+let mut result = alloc(h, options::AbsoluteOptionValue { value: None, converted: false });
+if (option).is_none() {
+return Ok(result);
+unreachable!()
+};
+if ((option).unwrap().read(h).kind == h.text("list")) {
+let mut element = (option).unwrap().read(h).element;
+if ((element).is_some() && (element).unwrap().read(h).is_file_path) {
+match value {
+_case1 if matches!(_case1, Some(it) if is::<Id<options::OptionArray>>(it)) => {
+put!(h, result, value, Some(pack(options::absolute_path_array(h, unpack::<Id<options::OptionArray>>((value).unwrap()), base)?)));
+put!(h, result, converted, true);
+},
+_case1 => {
+
+},
+}
+}
+} else { if (option).unwrap().read(h).is_file_path {
+match value {
+_case2 if matches!(_case2, Some(it) if is::<Bytes>(it)) => {
+put!(h, result, value, Some(pack(path::normalized_absolute_path(h, unpack::<Bytes>((value).unwrap()), base)?)));
+put!(h, result, converted, true);
+},
+_case2 => {
+
+},
+}
+} };
+Ok(result)
+}

@@ -1,0 +1,162 @@
+// Ported from ns_parser/control_flow.baml
+use crate::*;
+
+pub fn parenthesized_condition(h: &Heap, mut p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
+let mut open_pos = p.read(h).scanner.read(h).state.read(h).start;
+let mut opened = parser::expected(h, p, ast::Kind::OpenParenToken)?;
+let mut result = parser::expression_allow_in(h, p)?;
+parser::matching_bracket(h, p, ast::Kind::OpenParenToken, ast::Kind::CloseParenToken, opened, open_pos)?;
+Ok(result)
+}
+
+pub fn if_statement(h: &Heap, mut p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
+let mut pos = parser::parser_Parser_node_pos(h, p)?;
+let mut jsdoc = p.read(h).scanner.read(h).state.read(h).flags;
+parser::expected(h, p, ast::Kind::IfKeyword)?;
+let mut condition = parser::parenthesized_condition(h, p)?;
+let mut then_statement = parser::statement(h, p)?;
+let mut else_statement = if parser::parser_Parser_optional(h, p, ast::Kind::ElseKeyword)? { Some({
+parser::statement(h, p)?
+}) } else { None };
+Ok(parser::with_jsdoc(h, p, parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::IfStatement, pack(alloc(h, ast::IfStatement { expression: condition, then_statement, else_statement })), None)?, pos)?, jsdoc)?)
+}
+
+pub fn guarded_statement(h: &Heap, mut p: Id<parser::Parser>, mut kind: ast::Kind) -> Res<Id<ast::Node>> {
+let mut pos = parser::parser_Parser_node_pos(h, p)?;
+let mut jsdoc = p.read(h).scanner.read(h).state.read(h).flags;
+parser::parser_Parser_next(h, p, true)?;
+if (kind == ast::Kind::DoStatement) {
+let mut body = parser::statement(h, p)?;
+parser::expected(h, p, ast::Kind::WhileKeyword)?;
+let mut condition = parser::parenthesized_condition(h, p)?;
+parser::parser_Parser_optional(h, p, ast::Kind::SemicolonToken)?;
+return Ok(parser::with_jsdoc(h, p, parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, kind, pack(alloc(h, ast::GuardedStatement { expression: condition, statement: body })), None)?, pos)?, jsdoc)?);
+unreachable!()
+};
+let mut condition = parser::parenthesized_condition(h, p)?;
+let mut saved = p.read(h).context_flags;
+if (kind == ast::Kind::WithStatement) {
+put!(h, p, context_flags, (p.read(h).context_flags | ast::node_bit(h, ast::NodeFlag::InWithStatement)?));
+};
+let mut body = parser::statement(h, p)?;
+put!(h, p, context_flags, saved);
+Ok(parser::with_jsdoc(h, p, parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, kind, pack(alloc(h, ast::GuardedStatement { expression: condition, statement: body })), None)?, pos)?, jsdoc)?)
+}
+
+pub fn for_initializer(h: &Heap, mut p: Id<parser::Parser>) -> Res<Option<Id<ast::Node>>> {
+match p.read(h).token {
+_case1 if (_case1 == ast::Kind::SemicolonToken) => {
+return Ok(None);
+unreachable!()
+},
+_case1 if (_case1 == ast::Kind::VarKeyword) || (_case1 == ast::Kind::LetKeyword) || (_case1 == ast::Kind::ConstKeyword) => {
+return Ok(Some(parser::variable_declaration_list(h, p, true)?));
+unreachable!()
+},
+_case1 if ((_case1 == ast::Kind::UsingKeyword)) && parser::using_declaration(h, p, false, true)? => {
+return Ok(Some(parser::variable_declaration_list(h, p, true)?));
+unreachable!()
+},
+_case1 if ((_case1 == ast::Kind::AwaitKeyword)) && parser::using_declaration(h, p, true, false)? => {
+return Ok(Some(parser::variable_declaration_list(h, p, true)?));
+unreachable!()
+},
+_case1 => {
+
+},
+};
+let mut saved = p.read(h).context_flags;
+put!(h, p, context_flags, (p.read(h).context_flags | ast::node_bit(h, ast::NodeFlag::DisallowInContext)?));
+let mut init = parser::expression(h, p)?;
+put!(h, p, context_flags, saved);
+Ok(Some(init))
+}
+
+pub fn for_statement(h: &Heap, mut p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
+let mut pos = parser::parser_Parser_node_pos(h, p)?;
+let mut jsdoc = p.read(h).scanner.read(h).state.read(h).flags;
+parser::expected(h, p, ast::Kind::ForKeyword)?;
+let mut await_token = parser::optional_token(h, p, ast::Kind::AwaitKeyword)?;
+parser::expected(h, p, ast::Kind::OpenParenToken)?;
+let mut init = parser::for_initializer(h, p)?;
+let mut of = if (await_token).is_some() {
+parser::expected(h, p, ast::Kind::OfKeyword)?
+} else {
+parser::parser_Parser_optional(h, p, ast::Kind::OfKeyword)?
+};
+let mut result = if of {
+let mut saved = p.read(h).context_flags;
+put!(h, p, context_flags, (p.read(h).context_flags & (!ast::node_bit(h, ast::NodeFlag::DisallowInContext)?)));
+let mut iterable = parser::assignment(h, p, true)?;
+put!(h, p, context_flags, saved);
+parser::expected(h, p, ast::Kind::CloseParenToken)?;
+ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::ForOfStatement, pack(alloc(h, ast::ForInOfStatement { await_token, initializer: init, expression: iterable, statement: parser::statement(h, p)? })), None)?
+} else { if parser::parser_Parser_optional(h, p, ast::Kind::InKeyword)? {
+let mut object = parser::expression_allow_in(h, p)?;
+parser::expected(h, p, ast::Kind::CloseParenToken)?;
+ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::ForInStatement, pack(alloc(h, ast::ForInOfStatement { await_token: None, initializer: init, expression: object, statement: parser::statement(h, p)? })), None)?
+} else {
+parser::expected(h, p, ast::Kind::SemicolonToken)?;
+let mut condition = if ((p.read(h).token != ast::Kind::SemicolonToken) && (p.read(h).token != ast::Kind::CloseParenToken)) { Some({
+parser::expression_allow_in(h, p)?
+}) } else { None };
+parser::expected(h, p, ast::Kind::SemicolonToken)?;
+let mut incrementor = if (p.read(h).token != ast::Kind::CloseParenToken) { Some({
+parser::expression_allow_in(h, p)?
+}) } else { None };
+parser::expected(h, p, ast::Kind::CloseParenToken)?;
+ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::ForStatement, pack(alloc(h, ast::ForStatement { initializer: init, condition, incrementor, statement: parser::statement(h, p)? })), None)?
+} };
+Ok(parser::with_jsdoc(h, p, parser::parser_Parser_finish(h, p, result, pos)?, jsdoc)?)
+}
+
+pub fn case_clause(h: &Heap, mut p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
+let mut pos = parser::parser_Parser_node_pos(h, p)?;
+let mut jsdoc = p.read(h).scanner.read(h).state.read(h).flags;
+let mut is_case = (p.read(h).token == ast::Kind::CaseKeyword);
+parser::expected(h, p, if is_case {
+ast::Kind::CaseKeyword
+} else {
+ast::Kind::DefaultKeyword
+})?;
+let mut value = if is_case { Some({
+parser::expression_allow_in(h, p)?
+}) } else { None };
+parser::expected(h, p, ast::Kind::ColonToken)?;
+let mut statements = parser::node_list(h, p, parser::ListContext::SwitchStatements, false)?;
+Ok(parser::with_jsdoc(h, p, parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, if is_case {
+ast::Kind::CaseClause
+} else {
+ast::Kind::DefaultClause
+}, pack(alloc(h, ast::CaseClause { expression: value, statements })), None)?, pos)?, jsdoc)?)
+}
+
+pub fn case_block(h: &Heap, mut p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
+let mut pos = parser::parser_Parser_node_pos(h, p)?;
+let mut jsdoc = p.read(h).scanner.read(h).state.read(h).flags;
+parser::expected(h, p, ast::Kind::OpenBraceToken)?;
+let mut clauses = parser::node_list(h, p, parser::ListContext::SwitchClauses, false)?;
+parser::expected(h, p, ast::Kind::CloseBraceToken)?;
+Ok(parser::with_jsdoc(h, p, parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::CaseBlock, pack(alloc(h, ast::CaseBlock { clauses })), None)?, pos)?, jsdoc)?)
+}
+
+pub fn switch_statement(h: &Heap, mut p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
+let mut pos = parser::parser_Parser_node_pos(h, p)?;
+let mut jsdoc = p.read(h).scanner.read(h).state.read(h).flags;
+parser::expected(h, p, ast::Kind::SwitchKeyword)?;
+parser::expected(h, p, ast::Kind::OpenParenToken)?;
+let mut value = parser::expression_allow_in(h, p)?;
+parser::expected(h, p, ast::Kind::CloseParenToken)?;
+let mut clauses = parser::case_block(h, p)?;
+Ok(parser::with_jsdoc(h, p, parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::SwitchStatement, pack(alloc(h, ast::SwitchStatement { expression: value, case_block: clauses })), None)?, pos)?, jsdoc)?)
+}
+
+pub fn catch_clause(h: &Heap, mut p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
+
+Ok(parser::parse_block_try(h, p, ast::Kind::CatchClause, false, 0i64)?)
+}
+
+pub fn try_statement(h: &Heap, mut p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
+
+Ok(parser::parse_block_try(h, p, ast::Kind::TryStatement, false, 0i64)?)
+}

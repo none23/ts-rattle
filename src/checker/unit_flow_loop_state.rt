@@ -1,0 +1,182 @@
+// Ported from ns_checker/flow_loop_state.baml
+use crate::*;
+
+// Microsoft TypeScript, Apache-2.0; see third_party/.
+// Source revision: fed0bf24149fb1ed36039212648bafdafc1ea10e
+#[derive(Clone, Copy)]
+pub struct ReferenceFlowType {
+pub type_: Id<checker::Type>,
+pub incomplete: bool,
+}
+pub fn reference_flow_type(h: &Heap, mut checker: Id<checker::Checker>, mut type_: Id<checker::Type>, mut incomplete: bool) -> Res<Id<checker::ReferenceFlowType>> {
+
+Ok(alloc(h, checker::ReferenceFlowType { type_: if (incomplete && ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Never)?) != 0i64)) {
+checker.read(h).types.read(h).silent_never_type
+} else {
+type_
+}, incomplete }))
+}
+
+// Native FlowLoopKey: flow-node identity plus the serialized reference hash.
+#[derive(Clone, Copy)]
+pub struct ReferenceLoopKey {
+pub flow: Id<ast::FlowNode>,
+pub reference_key: Id<hash::Hash128>,
+}
+#[derive(Clone, Copy)]
+pub struct ReferenceLoopCacheEntry {
+pub key: Id<checker::ReferenceLoopKey>,
+pub type_: Id<checker::Type>,
+}
+#[derive(Clone, Copy)]
+pub struct ReferenceLoopInfo {
+pub key: Id<checker::ReferenceLoopKey>,
+pub types: List<Id<checker::Type>>,
+}
+#[derive(Clone, Copy)]
+pub struct ReferenceSharedFlow {
+pub flow: Id<ast::FlowNode>,
+pub type_: Id<checker::ReferenceFlowType>,
+}
+#[derive(Clone, Copy)]
+pub struct ReferenceExpressionType {
+pub node: Id<ast::Node>,
+pub type_: Id<checker::Type>,
+}
+#[derive(Clone, Copy)]
+pub struct ReferenceLoopState {
+pub cache: List<Id<checker::ReferenceLoopCacheEntry>>,
+pub stack: List<Id<checker::ReferenceLoopInfo>>,
+pub shared: List<Id<checker::ReferenceSharedFlow>>,
+pub expression_types: Map<i64, List<Id<checker::ReferenceExpressionType>>>,
+pub invocation_count: i64,
+pub switch_links: Map<Text, Id<checker::CheckerFlowSwitchLinks>>,
+pub narrowed_types: Map<Text, Id<checker::Type>>,
+}
+pub fn new_reference_loop_state(h: &Heap) -> Res<Id<checker::ReferenceLoopState>> {
+
+Ok(alloc(h, checker::ReferenceLoopState { cache: new_list::<Id<checker::ReferenceLoopCacheEntry>>(h), stack: new_list::<Id<checker::ReferenceLoopInfo>>(h), shared: new_list::<Id<checker::ReferenceSharedFlow>>(h), expression_types: new_map::<i64, List<Id<checker::ReferenceExpressionType>>>(h), invocation_count: 0i64, switch_links: new_map::<Text, Id<checker::CheckerFlowSwitchLinks>>(h), narrowed_types: new_map::<Text, Id<checker::Type>>(h) }))
+}
+
+// Factory IDs select a small bucket. Node references remain the cache keys.
+pub fn cached_reference_expression_type(h: &Heap, mut cache: Map<i64, List<Id<checker::ReferenceExpressionType>>>, mut node: Id<ast::Node>) -> Res<Option<Id<checker::Type>>> {
+let mut bucket = cache.lookup(h, node.read(h).id);
+if (bucket).is_some() {
+for mut entry in (bucket).unwrap().walk(h) {
+if ast::same_node(h, Some(entry.read(h).node), Some(node))? {
+return Ok(Some(entry.read(h).type_));
+unreachable!()
+}
+}
+};
+Ok(None)
+}
+
+pub fn cache_reference_expression_type(h: &Heap, mut cache: Map<i64, List<Id<checker::ReferenceExpressionType>>>, mut node: Id<ast::Node>, mut type_: Id<checker::Type>) -> Res<()> {
+let mut bucket = cache.lookup(h, node.read(h).id);
+if (bucket).is_none() {
+cache.insert(h, node.read(h).id, crate::list(h, vec![alloc(h, checker::ReferenceExpressionType { node, type_ })]));
+return Ok(());
+unreachable!()
+};
+for mut entry in (bucket).unwrap().walk(h) {
+if ast::same_node(h, Some(entry.read(h).node), Some(node))? {
+put!(h, entry, type_, type_);
+return Ok(());
+unreachable!()
+}
+}
+(bucket).unwrap().push(h, alloc(h, checker::ReferenceExpressionType { node, type_ }));
+Ok(())
+}
+
+pub fn same_reference_loop_key(h: &Heap, mut left: Id<checker::ReferenceLoopKey>, mut right: Id<checker::ReferenceLoopKey>) -> Res<bool> {
+
+Ok(((ast::same_flow(h, Some(left.read(h).flow), Some(right.read(h).flow))? && (left.read(h).reference_key.read(h).high == right.read(h).reference_key.read(h).high)) && (left.read(h).reference_key.read(h).low == right.read(h).reference_key.read(h).low)))
+}
+
+pub fn cached_reference_loop_type(h: &Heap, mut state: Id<checker::ReferenceLoopState>, mut key: Id<checker::ReferenceLoopKey>) -> Res<Option<Id<checker::Type>>> {
+for mut entry in state.read(h).cache.walk(h) {
+if checker::same_reference_loop_key(h, entry.read(h).key, key)? {
+return Ok(Some(entry.read(h).type_));
+unreachable!()
+}
+}
+Ok(None)
+}
+
+pub fn cache_reference_loop_type(h: &Heap, mut state: Id<checker::ReferenceLoopState>, mut key: Id<checker::ReferenceLoopKey>, mut type_: Id<checker::Type>) -> Res<()> {
+for mut entry in state.read(h).cache.walk(h) {
+if checker::same_reference_loop_key(h, entry.read(h).key, key)? {
+put!(h, entry, type_, type_);
+return Ok(());
+unreachable!()
+}
+}
+state.read(h).cache.push(h, alloc(h, checker::ReferenceLoopCacheEntry { key, type_ }));
+Ok(())
+}
+
+// checkExpressionCachedEx computes permanent expression types from a fresh loop
+// stack. The loop cache survives reentry; only transient expression types reset.
+pub fn check_expression_with_fresh_loop_stack(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>) -> Res<Id<checker::Type>> {
+let mut state = checker.read(h).flow_loops;
+let mut saved_stack = state.read(h).stack;
+let mut saved_types = state.read(h).expression_types;
+Ok({
+let _scope1 = (|| -> Res<Jump<Id<checker::Type>, Id<checker::Type>>> {
+put!(h, state, stack, new_list::<Id<checker::ReferenceLoopInfo>>(h));
+put!(h, state, expression_types, new_map::<i64, List<Id<checker::ReferenceExpressionType>>>(h));
+let mut type_ = checker::check_expression_uncached(h, checker, node)?;
+Ok(Jump::Next(type_))
+})();
+{
+put!(h, state, expression_types, saved_types);
+put!(h, state, stack, saved_stack);
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+// Assignment and contextual queries share native getTypeOfExpression's
+// TypeOnly path and transient flow cache, distinct from resolved node types.
+pub fn loop_assigned_expression_type(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>) -> Res<Id<checker::Type>> {
+
+Ok(checker::type_of_expression(h, checker, node)?)
+}
+
+// getTypeOfInitializer reuses an already resolved initializer, then reflects
+// transient loop types without populating the permanent resolvedType cache.
+pub fn loop_initial_type_of_variable_declaration(h: &Heap, mut checker: Id<checker::Checker>, mut declaration: Id<ast::Node>) -> Res<Id<checker::Type>> {
+let mut initializer = checker::variable_declaration(h, declaration)?.read(h).initializer;
+if (initializer).is_none() {
+let mut list = declaration.read(h).parent;
+let mut owner = if (list).is_none() { None } else {
+(list).unwrap().read(h).parent
+};
+if ((owner).is_some() && ((owner).unwrap().read(h).kind == ast::Kind::ForInStatement)) {
+return Ok(checker.read(h).types.read(h).string_type);
+unreachable!()
+};
+if ((owner).is_some() && ((owner).unwrap().read(h).kind == ast::Kind::ForOfStatement)) {
+return Ok(checker::checker_check_right_hand_side_of_for_of(h, checker, (owner).unwrap())?);
+unreachable!()
+};
+return Ok(checker.read(h).types.read(h).error_type);
+unreachable!()
+};
+let mut cached = checker.read(h).node_types.lookup(h, checker::checker_CheckerHost_node_key(h, checker.read(h).host, (initializer).unwrap())?);
+Ok(match cached { Some(_value1) => _value1, None => checker::loop_assigned_expression_type(h, checker, (initializer).unwrap())? })
+}
+
+// getUnionOrEvolvingArrayType for the existing primitive flow types.
+pub fn reference_flow_union(h: &Heap, mut checker: Id<checker::Checker>, mut types: List<Id<checker::Type>>, mut declared_type: Id<checker::Type>, mut subtype_reduction: bool) -> Res<Id<checker::Type>> {
+
+Ok(checker::checker_union_or_evolving_array_type(h, checker, types, declared_type, subtype_reduction)?)
+}

@@ -1,0 +1,55 @@
+// Ported from ns_runtime_profiling/language_server.baml
+use crate::*;
+
+// lsp/server.go developer handlers share the real profiler, but deliberately
+// return plain errors and paths rather than API client-error wrapping.
+pub fn is_language_server_profile_method(h: &Heap, mut method: Bytes) -> Res<bool> {
+
+Ok(crate::list(h, vec![h.bytes(b"custom/runGC"), h.bytes(b"custom/saveHeapProfile"), h.bytes(b"custom/saveAllocProfile"), h.bytes(b"custom/startCPUProfile"), h.bytes(b"custom/stopCPUProfile")]).includes_bytes(h, method))
+}
+
+pub fn language_server_profile_method(h: &Heap, mut server: Id<lsp_server::Server>, mut profiler: Id<runtime_profiling::CPUProfiler>, mut method: Bytes, mut params: Id<options::OptionObject>) -> Res<Option<Variant>> {
+if same_bytes(h, method, h.bytes(b"custom/runGC")) {
+runtime_profiling::runtime_profiling_ProfileHost_run_gc(h, profiler.read(h).host)?;
+lsp_server::log(h, server, 3i64, h.bytes(b"GC triggered"))?;
+return Ok(None);
+unreachable!()
+};
+let mut result = alloc(h, runtime_profiling::ProfilePathResult { path: h.bytes(b""), error: None });
+let mut message = h.bytes(b"");
+if same_bytes(h, method, h.bytes(b"custom/stopCPUProfile")) {
+result = runtime_profiling::stop_cpu_profile(h, profiler)?;
+message = h.bytes(b"CPU profile saved to: ");
+} else {
+let mut directory = api::text(h, options::options_OptionObject_value(h, params, h.bytes(b"dir"))?)?;
+if same_bytes(h, method, h.bytes(b"custom/startCPUProfile")) {
+let mut error = runtime_profiling::start_cpu_profile(h, profiler, directory)?;
+if (error).is_some() {
+return Err(Fault::new(Reason::InvalidArgument, crate::display(h, (error).unwrap())));
+unreachable!()
+};
+lsp_server::log(h, server, 3i64, h.bytes(b"CPU profiling started, will save to: ").concat(h, directory))?;
+return Ok(None);
+unreachable!()
+};
+if same_bytes(h, method, h.bytes(b"custom/saveHeapProfile")) {
+result = runtime_profiling::save_heap_profile(h, profiler.read(h).host, directory)?;
+message = h.bytes(b"Heap profile saved to: ");
+} else { if same_bytes(h, method, h.bytes(b"custom/saveAllocProfile")) {
+result = runtime_profiling::save_alloc_profile(h, profiler.read(h).host, directory)?;
+message = h.bytes(b"Allocation profile saved to: ");
+} else {
+return Err(Fault::new(Reason::UserPanic, h.text("Unknown language server profiling method")));
+unreachable!()
+} }
+};
+let mut error = result.read(h).error;
+if (error).is_some() {
+return Err(Fault::new(Reason::InvalidArgument, crate::display(h, (error).unwrap())));
+unreachable!()
+};
+lsp_server::log(h, server, 3i64, message.concat(h, result.read(h).path))?;
+let mut value = api::record(h)?;
+options::options_OptionObject_set(h, value, h.bytes(b"file"), Some(pack(result.read(h).path)))?;
+Ok(Some(pack(value)))
+}

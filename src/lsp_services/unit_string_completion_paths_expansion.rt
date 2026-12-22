@@ -1,0 +1,158 @@
+// Ported from ns_lsp_services/string_completion_paths_expansion.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct StringPathExpansion {
+pub context: Id<lsp_services::CompletionContext>,
+pub options: Id<lsp_services::CompletionExtensionOptions>,
+pub directory: Bytes,
+pub prefix_base: Bytes,
+pub fragment_has_path: bool,
+pub suffixes: List<Bytes>,
+pub include_globs: List<Bytes>,
+pub wildcard: bool,
+}
+pub fn string_path_original_directory(h: &Heap, mut context: Id<lsp_services::CompletionContext>, mut path: Bytes, mut output: Bytes) -> Res<Bytes> {
+if (output.length(h) == 0i64) {
+return Ok(path);
+unreachable!()
+};
+let mut relative = path::try_relative_from_rooted_directory(h, output, path, vfs::vfs_ResolutionHost_case_sensitivity(h, context.read(h).host)?)?;
+if (relative).is_none() {
+return Ok(path);
+unreachable!()
+};
+Ok(path::resolve_rooted_path(h, compiler::compiler_ProgramFileState_compute_common_source_directory(h, context.read(h).program.read(h).state)?, (relative).unwrap())?)
+}
+
+pub fn string_path_trim_suffixes(h: &Heap, mut path: Bytes, mut prefix: Bytes, mut suffixes: List<Bytes>) -> Res<Bytes> {
+for mut suffix in suffixes.walk(h) {
+let mut inner = lsp_services::string_path_without(h, path::normalize_path(h, path)?, prefix, suffix)?;
+if (inner).is_some() {
+return Ok(lsp_services::string_path_strip_prefix(h, (inner).unwrap(), h.bytes(b"/"))?);
+unreachable!()
+}
+}
+let mut empty: Bytes = h.bytes(b"");
+Ok(empty)
+}
+
+pub fn string_path_file_matches(h: &Heap, mut expansion: Id<lsp_services::StringPathExpansion>, mut directory: Bytes) -> Res<List<Id<lsp_services::ModuleCompletion>>> {
+let mut context = expansion.read(h).context;
+let mut prefix = if expansion.read(h).fragment_has_path {
+directory
+} else {
+path::ensure_trailing_separator(h, directory)?.concat(h, expansion.read(h).prefix_base)
+};
+let mut result: List<Id<lsp_services::ModuleCompletion>> = new_list::<Id<lsp_services::ModuleCompletion>>(h);
+for mut file in lsp_services::string_path_read(h, context, directory, expansion.read(h).options.read(h).extensions_to_search, expansion.read(h).include_globs)?.walk(h) {
+let mut trimmed = lsp_services::string_path_trim_suffixes(h, file, prefix, expansion.read(h).suffixes)?;
+if (trimmed.length(h) == 0i64) {
+continue;
+unreachable!()
+};
+if (path::index_byte(h, trimmed, 47i64, 0i64)? >= 0i64) {
+let mut components = path::path_components(h, lsp_services::string_path_strip_prefix(h, trimmed, h.bytes(b"/"))?)?;
+if (components.length(h) > 1i64) {
+result.push(h, alloc(h, lsp_services::ModuleCompletion { name: components.item(h, 1i64), kind: 0i64, extension: h.bytes(b"") }));
+}
+} else {
+let mut entry = lsp_services::string_path_filename(h, context, trimmed, expansion.read(h).options, expansion.read(h).wildcard)?;
+if (entry.read(h).extension.length(h) == 0i64) {
+put!(h, entry, extension, lsp_services::string_path_extension(h, file)?);
+};
+result.push(h, entry);
+}
+}
+Ok(result)
+}
+
+pub fn string_path_directory_matches(h: &Heap, mut context: Id<lsp_services::CompletionContext>, mut directory: Bytes) -> Res<List<Id<lsp_services::ModuleCompletion>>> {
+let mut result: List<Id<lsp_services::ModuleCompletion>> = new_list::<Id<lsp_services::ModuleCompletion>>(h);
+for mut name in lsp_services::string_path_directories(h, context, directory)?.walk(h) {
+if !same_bytes(h, name, h.bytes(b"node_modules")) {
+result.push(h, alloc(h, lsp_services::ModuleCompletion { name, kind: 0i64, extension: h.bytes(b"") }));
+}
+}
+Ok(result)
+}
+
+pub fn string_path_pattern_directories(h: &Heap, mut context: Id<lsp_services::CompletionContext>, mut base: Bytes, mut imports: bool) -> Res<List<Bytes>> {
+let mut directories = crate::list(h, vec![base]);
+let mut options = lsp_services::string_path_options(h, context)?;
+if imports {
+if (options.read(h).out_dir.length(h) != 0i64) {
+directories.push(h, lsp_services::string_path_original_directory(h, context, base, options.read(h).out_dir)?);
+};
+if (options.read(h).declaration_dir.length(h) != 0i64) {
+directories.push(h, lsp_services::string_path_original_directory(h, context, base, options.read(h).declaration_dir)?);
+}
+};
+Ok(directories)
+}
+
+pub fn string_path_pattern_suffixes(h: &Heap, mut context: Id<lsp_services::CompletionContext>, mut normalized_suffix: Bytes) -> Res<List<Bytes>> {
+let mut suffixes: List<Bytes> = new_list::<Bytes>(h);
+if (normalized_suffix.length(h) > 0i64) {
+let mut extension = path::declaration_emit_extension(h, h.bytes(b"_").concat(h, normalized_suffix))?;
+if (extension.length(h) > 0i64) {
+suffixes.push(h, path::change_extension(h, normalized_suffix, extension, context.read(h).owner.read(h).context.read(h).cases)?);
+};
+for mut input_extension in path::possible_original_input_extensions(h, h.bytes(b"_").concat(h, normalized_suffix))?.walk(h) {
+suffixes.push(h, path::change_extension(h, normalized_suffix, input_extension, context.read(h).owner.read(h).context.read(h).cases)?);
+}
+};
+suffixes.push(h, normalized_suffix);
+Ok(suffixes)
+}
+
+pub fn string_path_expansion_matches(h: &Heap, mut expansion: Id<lsp_services::StringPathExpansion>, mut directories: List<Bytes>, mut include_directories: bool) -> Res<List<Id<lsp_services::ModuleCompletion>>> {
+let mut result: List<Id<lsp_services::ModuleCompletion>> = new_list::<Id<lsp_services::ModuleCompletion>>(h);
+for mut directory in directories.walk(h) {
+result = result.concat(h, lsp_services::string_path_file_matches(h, expansion, directory)?);
+}
+if include_directories {
+for mut directory in directories.walk(h) {
+result = result.concat(h, lsp_services::string_path_directory_matches(h, expansion.read(h).context, directory)?);
+}
+};
+Ok(result)
+}
+
+pub fn string_path_pattern_modules(h: &Heap, mut context: Id<lsp_services::CompletionContext>, mut fragment: Bytes, mut package_directory: Bytes, mut pattern: Bytes, mut exports: bool, mut imports: bool, mut extensions: Id<lsp_services::CompletionExtensionOptions>) -> Res<List<Id<lsp_services::ModuleCompletion>>> {
+let mut parsed = lsp_services::string_path_pattern(h, pattern)?;
+if ((!parsed.read(h).valid) || (parsed.read(h).star < 0i64)) {
+return Ok(new_list::<Id<lsp_services::ModuleCompletion>>(h));
+unreachable!()
+};
+let mut prefix = pattern.slice(h, 0i64, parsed.read(h).star);
+let mut suffix = pattern.slice(h, (parsed.read(h).star + 1i64), pattern.length(h));
+let mut normalized_prefix = path::resolve_path(h, prefix, new_list::<Bytes>(h))?;
+let mut prefix_directory = normalized_prefix;
+let mut prefix_base = h.bytes(b"");
+if (!path::has_trailing_separator(h, prefix)?) {
+prefix_directory = path::directory_path(h, normalized_prefix)?;
+prefix_base = path::base_file_name(h, normalized_prefix)?;
+};
+let mut fragment_has_path = (path::index_byte(h, fragment, 47i64, 0i64)? >= 0i64);
+let mut fragment_directory = lsp_services::string_path_fragment_directory(h, fragment)?;
+let mut expanded = if fragment_has_path {
+path::combine_paths(h, prefix_directory, crate::list(h, vec![prefix_base.concat(h, fragment_directory)]))?
+} else {
+prefix_directory
+};
+let mut base = path::resolve_rooted_path(h, package_directory, expanded)?;
+let mut directories = lsp_services::string_path_pattern_directories(h, context, base, imports)?;
+let mut normalized_suffix = path::normalize_path(h, suffix)?;
+let mut suffixes = lsp_services::string_path_pattern_suffixes(h, context, normalized_suffix)?;
+let mut includes: List<Bytes> = new_list::<Bytes>(h);
+if (normalized_suffix.length(h) == 0i64) {
+includes = crate::list(h, vec![h.bytes(b"./*")]);
+} else {
+for mut candidate in suffixes.walk(h) {
+includes.push(h, h.bytes(b"**/*").concat(h, candidate));
+}
+};
+let mut expansion = alloc(h, lsp_services::StringPathExpansion { context, options: extensions, directory: base, prefix_base, fragment_has_path, suffixes, include_globs: includes, wildcard: ((exports || imports) && path::ends_with(h, pattern, h.bytes(b"/*"))?) });
+Ok(lsp_services::string_path_expansion_matches(h, expansion, directories, (normalized_suffix.length(h) == 0i64))?)
+}

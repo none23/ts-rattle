@@ -1,0 +1,313 @@
+// Ported from ns_binder/bind.baml
+use crate::*;
+
+// A source file is bound once; the context is shared across files in a program.
+pub fn bind_source_file(h: &Heap, mut file_node: Id<ast::Node>, mut context: Id<binder::BindingContext>, mut tables: Id<scanner::CharacterTables>) -> Res<()> {
+let mut data = file_node.read(h).data;
+match data {
+_case1 if is::<Id<ast::SourceFile>>(_case1) => {
+if unpack::<Id<ast::SourceFile>>(data).read(h).is_bound {
+return Ok(());
+unreachable!()
+};
+put!(h, unpack::<Id<ast::SourceFile>>(data), is_bound, true);
+let mut b = binder::create_binder(h, file_node, context, tables)?;
+binder::bind(h, b, Some(file_node))?;
+binder::bind_deferred_expando_assignments(h, b)?;
+put!(h, unpack::<Id<ast::SourceFile>>(data), symbol_count, b.read(h).symbol_count);
+},
+_case1 => {
+return Err(Fault::new(Reason::UserPanic, h.text("Expected SourceFile payload")));
+unreachable!()
+},
+};
+Ok(())
+}
+
+pub fn bind(h: &Heap, mut b: Id<binder::Binder>, mut node: Option<Id<ast::Node>>) -> Res<()> {
+if (node).is_none() {
+return Ok(());
+unreachable!()
+};
+if binder::iterative_expression(h, (node).unwrap())? {
+binder::bind_expression_iterative(h, b, (node).unwrap())?;
+return Ok(());
+unreachable!()
+};
+binder::bind_worker(h, b, (node).unwrap())?;
+let mut subtree_has_error = (((node).unwrap().read(h).flags & ast::node_bit(h, ast::NodeFlag::ThisNodeHasError)?) != 0i64);
+if (ast::kind_value(h, (node).unwrap().read(h).kind)? > ast::kind_value(h, ast::Kind::SourceKeyword)?) {
+let mut saved = b.read(h).seen_parse_error;
+put!(h, b, seen_parse_error, false);
+let mut flags = binder::container_flags(h, (node).unwrap())?;
+if (flags == 0i64) {
+binder::bind_children(h, b, (node).unwrap())?;
+} else {
+binder::bind_container(h, b, (node).unwrap(), flags)?;
+};
+if b.read(h).seen_parse_error {
+subtree_has_error = true;
+};
+put!(h, b, seen_parse_error, saved);
+};
+Ok(if subtree_has_error {
+put!(h, (node).unwrap(), flags, ((node).unwrap().read(h).flags | ast::node_bit(h, ast::NodeFlag::ThisNodeOrAnySubNodesHasError)?));
+put!(h, b, seen_parse_error, true);
+})
+}
+
+pub fn bind_binary_expression(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+match ast::assignment_declaration_kind(h, node)? {
+_case1 if (_case1 == 1i64) => {
+binder::bind_module_exports_assignment(h, b, node)?;
+},
+_case1 if (_case1 == 2i64) => {
+binder::bind_exports_property(h, b, node)?;
+},
+_case1 if (_case1 == 3i64) => {
+binder::bind_this_property_assignment(h, b, node)?;
+},
+_case1 if (_case1 == 4i64) => {
+binder::defer_expando_assignment(h, b, node)?;
+},
+_case1 => {
+
+},
+};
+binder::check_strict_binary(h, b, node)?;
+Ok(())
+}
+
+pub fn bind_property_declaration(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+let mut auto_accessor = ((node.read(h).kind == ast::Kind::PropertyDeclaration) && ast::has_syntactic_modifier(h, node, ast::modifier_bit(h, ast::ModifierFlag::Accessor)?)?);
+let mut flags = if auto_accessor {
+ast::symbol_bit(h, ast::SymbolFlag::Accessor)?
+} else {
+ast::symbol_bit(h, ast::SymbolFlag::Property)?
+};
+let mut includes = (flags | binder::optional_symbol_flag(h, node)?);
+let mut excludes = if auto_accessor {
+ast::symbol_bit(h, ast::SymbolFlag::AccessorExcludes)?
+} else {
+ast::symbol_bit(h, ast::SymbolFlag::PropertyExcludes)?
+};
+binder::bind_property_or_method(h, b, node, includes, excludes)?;
+Ok(())
+}
+
+pub fn bind_method_declaration(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+binder::bind_property_or_method(h, b, node, (ast::symbol_bit(h, ast::SymbolFlag::Method)? | binder::optional_symbol_flag(h, node)?), if ((node.read(h).kind == ast::Kind::MethodDeclaration) && (binder::required_parent(h, node)?.read(h).kind == ast::Kind::ObjectLiteralExpression)) {
+ast::symbol_bit(h, ast::SymbolFlag::Value)?
+} else {
+ast::symbol_bit(h, ast::SymbolFlag::MethodExcludes)?
+})?;
+Ok(())
+}
+
+pub fn bind_call_expression(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+match ast::assignment_declaration_kind(h, node)? {
+_case1 if (_case1 == 5i64) => {
+binder::defer_expando_assignment(h, b, node)?;
+},
+_case1 if (_case1 == 6i64) => {
+binder::bind_exports_property(h, b, node)?;
+},
+_case1 => {
+
+},
+};
+Ok(if ((ast::is_in_js_file(h, node)? && (b.read(h).file.read(h).commonjs_module_indicator).is_none()) && binder::is_require_call(h, node, false)?) {
+binder::set_commonjs_indicator(h, b, node)?;
+})
+}
+
+// Run the native pre-order work before descending into a node.
+pub fn bind_worker(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+match node.read(h).kind {
+_case1 if (_case1 == ast::Kind::Identifier) => {
+put!(h, node, flow_node, b.read(h).current_flow);
+binder::check_contextual_identifier(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ThisKeyword) || (_case1 == ast::Kind::SuperKeyword) => {
+if (node.read(h).kind == ast::Kind::ThisKeyword) {
+put!(h, b, seen_this_keyword, true);
+};
+put!(h, node, flow_node, b.read(h).current_flow);
+},
+_case1 if (_case1 == ast::Kind::QualifiedName) => {
+if ((b.read(h).current_flow).is_some() && binder::part_of_type_query(h, node)?) {
+put!(h, node, flow_node, b.read(h).current_flow);
+}
+},
+_case1 if (_case1 == ast::Kind::MetaProperty) => {
+put!(h, node, flow_node, b.read(h).current_flow);
+},
+_case1 if (_case1 == ast::Kind::PrivateIdentifier) => {
+binder::check_private_identifier(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::PropertyAccessExpression) || (_case1 == ast::Kind::ElementAccessExpression) => {
+if ((b.read(h).current_flow).is_some() && binder::is_narrowable_reference(h, node)?) {
+binder::set_flow_node(h, node, b.read(h).current_flow)?;
+}
+},
+_case1 if (_case1 == ast::Kind::BinaryExpression) => {
+binder::bind_binary_expression(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::CatchClause) => {
+binder::check_strict_catch(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::DeleteExpression) => {
+binder::check_strict_delete(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::PostfixUnaryExpression) || (_case1 == ast::Kind::PrefixUnaryExpression) => {
+binder::check_strict_unary(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::WithStatement) => {
+binder::error_on_first_token(h, b, node, 1101i64, new_list::<Variant>(h))?;
+},
+_case1 if (_case1 == ast::Kind::LabeledStatement) => {
+binder::check_strict_label(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ThisType) => {
+put!(h, b, seen_this_keyword, true);
+},
+_case1 if (_case1 == ast::Kind::TypeParameter) => {
+binder::bind_type_parameter(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::Parameter) => {
+binder::bind_parameter(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::VariableDeclaration) => {
+binder::bind_variable_or_binding_element(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::BindingElement) => {
+put!(h, node, flow_node, b.read(h).current_flow);
+binder::bind_variable_or_binding_element(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::PropertyDeclaration) || (_case1 == ast::Kind::PropertySignature) => {
+binder::bind_property_declaration(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::PropertyAssignment) || (_case1 == ast::Kind::ShorthandPropertyAssignment) => {
+binder::bind_property_or_method(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::Property)?, ast::symbol_bit(h, ast::SymbolFlag::PropertyExcludes)?)?;
+},
+_case1 if (_case1 == ast::Kind::EnumMember) => {
+binder::bind_property_or_method(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::EnumMember)?, ast::symbol_bit(h, ast::SymbolFlag::EnumMemberExcludes)?)?;
+},
+_case1 if (_case1 == ast::Kind::CallSignature) || (_case1 == ast::Kind::ConstructSignature) || (_case1 == ast::Kind::IndexSignature) => {
+binder::declare_in_container(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::Signature)?, 0i64)?;
+},
+_case1 if (_case1 == ast::Kind::MethodDeclaration) || (_case1 == ast::Kind::MethodSignature) => {
+binder::bind_method_declaration(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::FunctionDeclaration) => {
+binder::bind_function_declaration(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::Constructor) => {
+binder::declare_in_container(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::Constructor)?, 0i64)?;
+},
+_case1 if (_case1 == ast::Kind::GetAccessor) => {
+binder::bind_property_or_method(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::GetAccessor)?, ast::symbol_bit(h, ast::SymbolFlag::GetAccessorExcludes)?)?;
+},
+_case1 if (_case1 == ast::Kind::SetAccessor) => {
+binder::bind_property_or_method(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::SetAccessor)?, ast::symbol_bit(h, ast::SymbolFlag::SetAccessorExcludes)?)?;
+},
+_case1 if (_case1 == ast::Kind::FunctionType) || (_case1 == ast::Kind::ConstructorType) => {
+binder::bind_function_or_constructor_type(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::TypeLiteral) || (_case1 == ast::Kind::MappedType) => {
+binder::bind_anonymous_declaration(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::TypeLiteral)?, ast::internal_symbol_name(h, ast::InternalSymbolName::Type)?)?;
+},
+_case1 if (_case1 == ast::Kind::ObjectLiteralExpression) => {
+binder::bind_anonymous_declaration(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::ObjectLiteral)?, ast::internal_symbol_name(h, ast::InternalSymbolName::Object)?)?;
+},
+_case1 if (_case1 == ast::Kind::FunctionExpression) || (_case1 == ast::Kind::ArrowFunction) => {
+binder::bind_function_expression(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ClassExpression) || (_case1 == ast::Kind::ClassDeclaration) => {
+binder::bind_class(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::InterfaceDeclaration) => {
+binder::bind_block_scoped_declaration(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::Interface)?, ast::symbol_bit(h, ast::SymbolFlag::InterfaceExcludes)?)?;
+},
+_case1 if (_case1 == ast::Kind::CallExpression) => {
+binder::bind_call_expression(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::TypeAliasDeclaration) => {
+binder::bind_block_scoped_declaration(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::TypeAlias)?, ast::symbol_bit(h, ast::SymbolFlag::TypeAliasExcludes)?)?;
+},
+_case1 if (_case1 == ast::Kind::JSTypeAliasDeclaration) => {
+if (b.read(h).block_scope_container.read(h).kind != ast::Kind::SourceFile) {
+binder::bind_block_scoped_declaration(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::TypeAlias)?, ast::symbol_bit(h, ast::SymbolFlag::TypeAliasExcludes)?)?;
+}
+},
+_case1 if (_case1 == ast::Kind::EnumDeclaration) => {
+binder::bind_enum(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ModuleDeclaration) => {
+binder::bind_module_declaration(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ImportEqualsDeclaration) || (_case1 == ast::Kind::NamespaceImport) || (_case1 == ast::Kind::ImportSpecifier) || (_case1 == ast::Kind::ExportSpecifier) => {
+binder::declare_in_container(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::Alias)?, ast::symbol_bit(h, ast::SymbolFlag::AliasExcludes)?)?;
+},
+_case1 if (_case1 == ast::Kind::NamespaceExportDeclaration) => {
+binder::bind_namespace_export(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ImportClause) => {
+if (ast::node_name(h, node)?).is_some() {
+binder::declare_in_container(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::Alias)?, ast::symbol_bit(h, ast::SymbolFlag::AliasExcludes)?)?;
+}
+},
+_case1 if (_case1 == ast::Kind::ExportDeclaration) => {
+binder::bind_export_declaration(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ExportAssignment) => {
+binder::bind_export_assignment(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::SourceFile) => {
+binder::bind_source_if_external_module(h, b)?;
+},
+_case1 if (_case1 == ast::Kind::JsxAttributes) => {
+binder::bind_anonymous_declaration(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::ObjectLiteral)?, ast::internal_symbol_name(h, ast::InternalSymbolName::JSXAttributes)?)?;
+},
+_case1 if (_case1 == ast::Kind::JsxAttribute) => {
+binder::declare_in_container(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::Property)?, ast::symbol_bit(h, ast::SymbolFlag::PropertyExcludes)?)?;
+},
+_case1 => {
+
+},
+};
+Ok(())
+}
+
+pub fn bind_each(h: &Heap, mut b: Id<binder::Binder>, mut nodes: List<Id<ast::Node>>) -> Res<()> {
+for mut node in nodes.walk(h) {
+binder::bind(h, b, Some(node))?;
+}
+Ok(())
+}
+
+pub fn bind_each_child(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+binder::bind_each(h, b, ast::ast_Node_children(h, node)?)?;
+Ok(())
+}
+
+pub fn bind_list(h: &Heap, mut b: Id<binder::Binder>, mut list: Option<Id<ast::NodeList>>) -> Res<()> {
+
+Ok(if (list).is_some() {
+binder::bind_each(h, b, (list).unwrap().read(h).nodes)?;
+})
+}
+
+pub fn bind_statements_functions_first(h: &Heap, mut b: Id<binder::Binder>, mut nodes: List<Id<ast::Node>>) -> Res<()> {
+for mut node in nodes.walk(h) {
+if (node.read(h).kind == ast::Kind::FunctionDeclaration) {
+binder::bind(h, b, Some(node))?;
+}
+}
+for mut node in nodes.walk(h) {
+if (node.read(h).kind != ast::Kind::FunctionDeclaration) {
+binder::bind(h, b, Some(node))?;
+}
+}
+Ok(())
+}

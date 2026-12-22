@@ -1,0 +1,162 @@
+// Ported from ns_checker/checker_subtype_reduction.baml
+use crate::*;
+
+// Microsoft TypeScript, Apache-2.0; see third_party/.
+// checker.go removeSubtypes, fed0bf24149fb1ed36039212648bafdafc1ea10e.
+pub fn checker_remove_subtypes(h: &Heap, mut checker: Id<checker::Checker>, mut types: List<Id<checker::Type>>, mut has_objects: bool) -> Res<Option<List<Id<checker::Type>>>> {
+if (types.length(h) < 2i64) {
+return Ok(Some(types));
+unreachable!()
+};
+let mut key = hash::hash_Hash128_bytes(h, checker::type_list_key(h, Some(types))?)?.to_hex(h);
+let mut cached = checker.read(h).subtype_reduction_cache.lookup(h, key);
+if (cached).is_some() {
+return Ok(Some((cached).unwrap()));
+unreachable!()
+};
+let mut has_empty_object = (has_objects && checker::checker_union_has_empty_object(h, checker, types)?);
+let mut length = types.length(h);
+let mut count = 0i64;
+{
+let mut i = (length - 1i64);
+while (i >= 0i64) {
+{
+let mut source = types.item(h, i);
+// Union construction has already removed redundant primitives and any/unknown.
+if ((!has_empty_object) && ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::StructuredOrInstantiable)?) == 0i64)) {
+{ i = (i - 1i64); continue; };
+unreachable!()
+};
+if (checker::checker_Type_is_type_parameter(h, source)? && checker::checker_Type_is_union(h, checker::checker_BaseConstraintTypes_base_constraint_or_type(h, checker::checker_type_services(h, checker)?.read(h).base, source)?)?) {
+types = checker::checker_reduce_union_parameter(h, checker, types, i)?;
+{ i = (i - 1i64); continue; };
+unreachable!()
+};
+let mut signed_count = checker::checker_scan_subtype_targets(h, checker, types, i, length, count)?;
+if (signed_count).is_none() {
+return Ok(None);
+unreachable!()
+};
+count = ((signed_count).unwrap()).abs();
+if ((signed_count).unwrap() < 0i64) {
+types = checker::delete_union_member(h, types, i)?;
+}
+};
+i = (i - 1i64);
+}
+}
+checker.read(h).subtype_reduction_cache.insert(h, key, types);
+Ok(Some(types))
+}
+
+pub fn checker_union_has_empty_object(h: &Heap, mut checker: Id<checker::Checker>, mut types: List<Id<checker::Type>>) -> Res<bool> {
+for mut type_ in types.walk(h) {
+if (((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64) && checker::checker_structured_is_empty_object_type(h, checker, type_)?) {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+// T extends A|B can be below the remaining union without being below any
+// individual constituent. Replace every occurrence of T before testing it.
+pub fn checker_reduce_union_parameter(h: &Heap, mut checker: Id<checker::Checker>, mut types: List<Id<checker::Type>>, mut i: i64) -> Res<List<Id<checker::Type>>> {
+let mut source = types.item(h, i);
+let mut others: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
+for mut member in types.walk(h) {
+others.push(h, if checker::same_type(h, Some(member), Some(source))? {
+checker.read(h).types.read(h).never_type
+} else {
+member
+});
+}
+if checker::checker_type_related_to(h, checker, source, checker::checker_UnionTypeConstructor_get_union_type(h, checker.read(h).unions, Some(others), checker::UnionReduction::Literal, None, None)?, checker::TypeRelationKind::StrictSubtype)? {
+return Ok(checker::delete_union_member(h, types, i)?);
+unreachable!()
+};
+Ok(types)
+}
+
+// Return the running pair count, negated on a match to avoid allocating a
+// result per source. A match always consumes at least one comparison.
+pub fn checker_scan_subtype_targets(h: &Heap, mut checker: Id<checker::Checker>, mut types: List<Id<checker::Type>>, mut i: i64, mut length: i64, mut count: i64) -> Res<Option<i64>> {
+let mut source = types.item(h, i);
+let mut property = checker::checker_subtype_discriminant(h, checker, source)?;
+let mut literal = if (property).is_some() { Some({
+checker::regular_literal_type(h, checker::get_type_of_symbol(h, checker, (property).unwrap())?)?
+}) } else { None };
+for mut target in types.walk(h) {
+if checker::same_type(h, Some(source), Some(target))? {
+continue;
+unreachable!()
+};
+// Count even pairs rejected by the discriminant shortcut.
+if ((count == 100000i64) && checker::checker_subtype_limit_exceeded(h, checker, count, length, i)?) {
+return Ok(None);
+unreachable!()
+};
+count = (count + 1i64);
+if checker::checker_is_redundant_subtype(h, checker, source, target, property, literal)? {
+return Ok(Some((-count)));
+unreachable!()
+}
+}
+Ok(Some(count))
+}
+
+pub fn checker_subtype_discriminant(h: &Heap, mut checker: Id<checker::Checker>, mut source: Id<checker::Type>) -> Res<Option<Id<ast::Symbol>>> {
+if ((source.read(h).flags & ((checker::type_bit(h, checker::TypeFlag::Object)? | checker::type_bit(h, checker::TypeFlag::Intersection)?) | checker::type_bit(h, checker::TypeFlag::InstantiableNonPrimitive)?)) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+for mut property in match checker::checker_get_properties_of_type(h, checker, source)? { Some(_value1) => _value1, None => new_list::<Id<ast::Symbol>>(h) }.walk(h) {
+if checker::is_unit_type(h, checker::get_type_of_symbol(h, checker, property)?)? {
+return Ok(Some(property));
+unreachable!()
+}
+}
+Ok(None)
+}
+
+pub fn checker_is_redundant_subtype(h: &Heap, mut checker: Id<checker::Checker>, mut source: Id<checker::Type>, mut target: Id<checker::Type>, mut property: Option<Id<ast::Symbol>>, mut literal: Option<Id<checker::Type>>) -> Res<bool> {
+if ((property).is_some() && ((target.read(h).flags & ((checker::type_bit(h, checker::TypeFlag::Object)? | checker::type_bit(h, checker::TypeFlag::Intersection)?) | checker::type_bit(h, checker::TypeFlag::InstantiableNonPrimitive)?)) != 0i64)) {
+let mut property_type = checker::checker_get_type_of_property_of_type(h, checker, target, (property).unwrap().read(h).name)?;
+if (((property_type).is_some() && checker::is_unit_type(h, (property_type).unwrap())?) && (!checker::same_type(h, Some(checker::regular_literal_type(h, (property_type).unwrap())?), literal)?)) {
+return Ok(false);
+unreachable!()
+}
+};
+if (((checker::same_type(h, Some(source), Some(checker.read(h).types.read(h).empty_object_type))? || checker::same_type(h, Some(source), Some(checker.read(h).types.read(h).unknown_empty_object_type))?) && (target.read(h).symbol).is_some()) && checker::checker_empty_anonymous_object(h, checker, target)?) {
+return Ok(false);
+unreachable!()
+};
+if (!checker::checker_type_related_to(h, checker, source, target, checker::TypeRelationKind::StrictSubtype)?) {
+return Ok(false);
+unreachable!()
+};
+// Structurally compatible classes must also be related by inheritance.
+let mut source_definition = match checker::target_type(h, source)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Reference has no target"))) };
+if ((source_definition.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::Class)?) == 0i64) {
+return Ok(true);
+unreachable!()
+};
+let mut target_definition = match checker::target_type(h, target)? { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Reference has no target"))) };
+return Ok((((target_definition.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::Class)?) == 0i64) || checker::checker_is_type_derived_from(h, checker, source, target)?));
+unreachable!()
+}
+
+pub fn checker_subtype_limit_exceeded(h: &Heap, mut checker: Id<checker::Checker>, mut count: i64, mut length: i64, mut i: i64) -> Res<bool> {
+// Use integer division and the original length, even after deletions.
+let mut estimated_count = ((count / (length - i)) * length);
+if (estimated_count <= 1000000i64) {
+return Ok(false);
+unreachable!()
+};
+let mut recorder = checker.read(h).tracing;
+if (recorder).is_some() {
+runtime_profiling::trace_checker_instant(h, Some((recorder).unwrap()), h.bytes(b"checkTypes"), h.bytes(b"removeSubtypes_DepthLimit"), Some(runtime_profiling::trace_single_argument(h, h.bytes(b"estimatedCount"), Some(pack((0i128).wrapping_add((estimated_count as i128)))))?))?;
+};
+checker::checker_Checker_error(h, checker, checker.read(h).current_node, 2590i64, Some(new_list::<Variant>(h)))?;
+Ok(true)
+}

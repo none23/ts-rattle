@@ -1,0 +1,176 @@
+use crate::*;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::hash::Hash;
+
+pub type List<T> = Id<Vec<T>>;
+pub fn list<T>(h: &Heap, items: Vec<T>) -> List<T> where Vec<T>: Stored {
+    alloc(h, items)
+}
+
+pub fn new_list<T>(h: &Heap) -> List<T> where Vec<T>: Stored { list(h, Vec::new()) }
+
+pub fn bounds(start: i64, end: i64, size: usize) -> (usize, usize) {
+    let n = size as i64;
+    let a = (if start < 0 { n + start } else { start }).max(0).min(n);
+    let b = (if end < 0 { n + end } else { end }).max(a).min(n);
+    (a as usize, b as usize)
+}
+
+pub struct Walk<'a, T> { h: &'a Heap, items: List<T>, index: i64 }
+impl<'a, T: Copy> Iterator for Walk<'a, T> where Vec<T>: Stored {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        let item = self.items.at(self.h, self.index);
+        self.index += 1;
+        item
+    }
+}
+
+impl<T: Copy> Id<Vec<T>> where Vec<T>: Stored {
+    pub fn walk(self, h: &Heap) -> Walk<'_, T> { Walk { h, items: self, index: 0 } }
+
+    #[inline(always)]
+    pub fn length(self, h: &Heap) -> i64 {
+        self.storage(h).borrow()[self.index()].len() as i64
+    }
+
+    #[inline(always)]
+    pub fn item(self, h: &Heap, i: i64) -> T {
+        let data = self.storage(h).borrow();
+        let row = &data[self.index()];
+        let n = if i < 0 { i + row.len() as i64 } else { i };
+        row[n as usize]
+    }
+
+    pub fn at(self, h: &Heap, i: i64) -> Option<T> {
+        let data = self.storage(h).borrow();
+        let row = &data[self.index()];
+        let n = if i < 0 { i + row.len() as i64 } else { i };
+        row.get(n as usize).copied()
+    }
+
+    pub fn push(self, h: &Heap, item: T) { self.storage(h).borrow_mut()[self.index()].push(item); }
+    pub fn pop(self, h: &Heap) -> Option<T> { self.storage(h).borrow_mut()[self.index()].pop() }
+    pub fn clear(self, h: &Heap) { self.storage(h).borrow_mut()[self.index()].clear(); }
+    pub fn remove_at(self, h: &Heap, i: i64) -> T {
+        self.storage(h).borrow_mut()[self.index()].remove(i as usize)
+    }
+    pub fn replace(self, h: &Heap, i: i64, item: T) {
+        let mut data = self.storage(h).borrow_mut();
+        let row = &mut data[self.index()];
+        let n = if i < 0 { i + row.len() as i64 } else { i };
+        row[n as usize] = item;
+    }
+    pub fn concat(self, h: &Heap, other: Self) -> Self {
+        let mut items = Vec::with_capacity((self.length(h) + other.length(h)) as usize);
+        let data = self.storage(h).borrow();
+        items.extend_from_slice(&data[self.index()]);
+        items.extend_from_slice(&data[other.index()]);
+        drop(data);
+        list(h, items)
+    }
+
+    pub fn slice(self, h: &Heap, start: i64, end: i64) -> Self {
+        let (a, b) = bounds(start, end, self.length(h) as usize);
+        let items = self.storage(h).borrow()[self.index()][a..b].to_vec();
+        list(h, items)
+    }
+    pub fn suffix(self, h: &Heap, start: i64) -> Self { self.slice(h, start, self.length(h)) }
+    pub fn includes(self, h: &Heap, item: T) -> bool where T: PartialEq {
+        self.storage(h).borrow()[self.index()].contains(&item)
+    }
+    pub fn identity_index(self, h: &Heap, item: T) -> Option<i64> where T: PartialEq {
+        self.storage(h).borrow()[self.index()].iter().position(|x| *x == item).map(|i| i as i64)
+    }
+    pub fn convert<U, F: Fn(T) -> U>(self, h: &Heap, f: F) -> List<U> where Vec<U>: Stored {
+        list(h, self.walk(h).map(f).collect())
+    }
+    pub fn map_items<U, F: Fn(T) -> Res<U>>(self, h: &Heap, f: F) -> Res<List<U>> where Vec<U>: Stored {
+        let mut out = Vec::with_capacity(self.length(h) as usize);
+        for item in self.walk(h) { out.push(f(item)?); }
+        Ok(list(h, out))
+    }
+}
+
+impl Id<Vec<Bytes>> {
+    pub fn includes_bytes(self, h: &Heap, item: Bytes) -> bool {
+        self.walk(h).any(|x| same_bytes(h, x, item))
+    }
+}
+
+impl Id<Vec<Text>> {
+    pub fn join(self, h: &Heap, sep: Text) -> Text {
+        let mut out = String::new();
+        for (i, value) in self.walk(h).enumerate() {
+            if i != 0 { sep.append(h, &mut out); }
+            value.append(h, &mut out);
+        }
+        h.text(&out)
+    }
+    pub fn sort(self, h: &Heap) {
+        self.storage(h).borrow_mut()[self.index()].sort_by(|a, b| a.compare(h, *b).cmp(&0));
+    }
+}
+
+impl Id<Vec<i64>> {
+    pub fn sort_by(self, h: &Heap, f: &dyn Fn(i64, i64) -> Res<Ordering>) -> Res<()> {
+        let mut err = None;
+        let mut values = self.storage(h).borrow()[self.index()].clone();
+        values.sort_by(|a, b| match f(*a, *b) {
+            Ok(v) => v,
+            Err(e) => { err = Some(e); Ordering::Equal }
+        });
+        if let Some(e) = err { return Err(e); }
+        self.storage(h).borrow_mut()[self.index()] = values;
+        Ok(())
+    }
+}
+
+// Enumeration uses insertion order. A delete followed by an insert moves a key
+// to the end. A snapshot of the keys stays valid across mutations of the map.
+pub struct Table<K, V> {
+    index: HashMap<K, usize>,
+    items: Vec<Option<(K, V)>>,
+}
+pub type Map<K, V> = Id<Table<K, V>>;
+
+pub fn new_map<K: Copy + Eq + Hash, V>(h: &Heap) -> Map<K, V> where Table<K,V>: Stored {
+    alloc(h, Table { index: HashMap::new(), items: Vec::new() })
+}
+
+impl<K: Copy + Eq + Hash, V: Copy> Id<Table<K, V>> where Table<K, V>: Stored {
+    pub fn length(self, h: &Heap) -> i64 { self.storage(h).borrow()[self.index()].index.len() as i64 }
+    pub fn has(self, h: &Heap, key: K) -> bool {
+        self.storage(h).borrow()[self.index()].index.contains_key(&key)
+    }
+    pub fn insert(self, h: &Heap, key: K, value: V) {
+        let mut pool = self.storage(h).borrow_mut();
+        let table = &mut pool[self.index()];
+        let pos = table.index.entry(key).or_insert(table.items.len());
+        if *pos == table.items.len() { table.items.push(Some((key, value))); }
+        else { table.items[*pos] = Some((key, value)); }
+    }
+    pub fn lookup(self, h: &Heap, key: K) -> Option<V> {
+        let pool = self.storage(h).borrow();
+        let table = &pool[self.index()];
+        table.items[*table.index.get(&key)?].map(|pair| pair.1)
+    }
+    pub fn delete(self, h: &Heap, key: K) -> bool {
+        let mut pool = self.storage(h).borrow_mut();
+        let table = &mut pool[self.index()];
+        if let Some(pos) = table.index.remove(&key) {
+            table.items[pos] = None;
+            return true;
+        }
+        false
+    }
+    pub fn keys(self, h: &Heap) -> List<K> where Vec<K>: Stored {
+        let pool = self.storage(h).borrow();
+        list(h, pool[self.index()].items.iter().filter_map(|v| v.map(|pair| pair.0)).collect())
+    }
+    pub fn values(self, h: &Heap) -> List<V> where Vec<V>: Stored {
+        let pool = self.storage(h).borrow();
+        list(h, pool[self.index()].items.iter().filter_map(|v| v.map(|pair| pair.1)).collect())
+    }
+}

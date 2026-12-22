@@ -1,0 +1,280 @@
+"""Rebuild the standalone compiler source. No BAML toolchain or runtime is linked."""
+
+from collections import defaultdict
+from pathlib import Path
+import json
+import re
+import sys
+
+from emit import Expr, Lower, Port, ROOT, bare, element, fn_name, path, parts, pretty, rust, translate
+
+SRC = ROOT / "src"
+ENTRIES = [
+    "compile",
+    "compiler_request",
+    "fixture_assertions",
+    "command_serve",
+    "watch_serve",
+    "native_api_serve",
+    "native_api_command_serve",
+    "native_api_flags",
+    "language_server_serve",
+]
+
+
+def write(name, body):
+    f = SRC / name
+    f.parent.mkdir(parents=True, exist_ok=True)
+    text = body.rstrip() + "\n"
+    if not f.exists() or f.read_text() != text:
+        f.write_text(text)
+
+
+def dispatch(p, sig):
+    c = p.c
+    args = ["h: &Heap"] + [f"{rust(k)}: {p.rt(t)}" for k, t, _ in sig.args]
+    name = fn_name(sig)
+    out = [f"pub fn {name}({', '.join(args)}) -> Res<{p.rt(sig.result)}> {{", "match self_.tag {"]
+    for owner in c.impls[sig.owner]:
+        options = [item for item in c.methods[owner].get(sig.name, []) if item.interface == sig.owner]
+        if not options and sig.fn.body:
+            continue
+        if len(options) != 1:
+            raise ValueError(f"No unique method {sig.owner}.{sig.name} on {owner}")
+        impl = options[0]
+        p.called[sig.key].add(impl.key)
+        args = ["h", "unpack(self_)"] + [rust(k) for k, _, _ in sig.args[1:]]
+        callee = rust(impl.ns) + "::" + fn_name(impl)
+        call = f"{callee}({', '.join(args)})"
+        if impl.result != sig.result:
+            converted = Lower(p, sig).cast(Expr(impl.result, call + "?"), sig.result)
+            call = "Ok(" + converted.code + ")"
+        out.append(f"<{path(owner)} as Stored>::TAG => {call},")
+    out.append(f'_ => unreachable!("invalid receiver for {sig.key}"),')
+    return "\n".join(out + ["}", "}"])
+
+
+def schema(p, sym):
+    fields = p.c.classes[sym]
+    out = ["#[derive(Clone, Copy)]", "pub struct " + rust(sym.split(".")[-1]) + " {"]
+    for name, ty in fields.items():
+        out.append(f"pub {rust(name)}: {p.rt(ty)},")
+    out.append("}")
+    return "\n".join(out)
+
+
+def enumeration(p, sym):
+    values = p.c.enums[sym]
+    name = rust(sym.split(".")[-1])
+    out = ["#[derive(Clone, Copy, PartialEq, Eq)]", f"pub enum {name} {{"]
+    out.extend(f"{rust(k)}," for k in values)
+    out += ["}"]
+    if sym in p.packed_enums:
+        tag = 110000 + sorted(p.c.enums).index(sym)
+        out += [
+            f"impl Pack for {name} {{",
+            f"const KIND: u32 = {tag};",
+            "fn bits(self) -> i128 { self as i128 }",
+            "fn from_bits(bits: i128) -> Self { match bits {",
+        ]
+        out.extend(f"{i} => Self::{rust(k)}," for i, k in enumerate(values))
+        out += ["_ => unreachable!(),", "} }", "}"]
+    if (sym, "to_string") in p.intrinsics:
+        out += [f"impl Show for {name} {{", "fn show(self, h: &Heap) -> Text { h.text(match self {"]
+        out.extend(f'{name}::{rust(k)} => "{k}",' for k in values)
+        out += ["}) }", "}"]
+    return "\n".join(out)
+
+
+def compiler(p):
+    modules = defaultdict(list)
+    generics = defaultdict(list)
+    for (key, t), (sig, stem) in p.generics.items():
+        generics[id(sig.fn)].append(t)
+    done = set()
+    for file, (ns, decls) in p.c.files.items():
+        parts = []
+        if ns == "identity":
+            continue
+        for decl in decls:
+            sym = ns + "." + decl.name
+            items = []
+            if decl.kind == "class":
+                items.append(schema(p, sym))
+            if decl.kind == "enum":
+                items.append(enumeration(p, sym))
+            if decl.kind == "interface":
+                for name, sig in p.c.faces[sym].items():
+                    if (sym, name) in p.used_ifaces and sig.fn.body is None:
+                        items.append(dispatch(p, sig))
+            functions = decl.methods if decl.kind != "function" else [decl.data]
+            for fn in functions:
+                if fn.body is not None:
+                    for t in generics[id(fn)] if fn.generic else [""]:
+                        items.append(p.functions[id(fn), t])
+                        done.add((id(fn), t))
+            if items:
+                parts.extend("//" + x.lstrip("/") for x in decl.comments)
+                parts.append("\n\n".join(items))
+        if not parts:
+            continue
+        folder = rust(ns)
+        name = "unit_" + Path(file).stem
+        modules[folder].append(name)
+        write(
+            folder + "/" + name + ".rt", f"// Ported from {file}\nuse crate::*;\n\n" + "\n".join(parts)
+        )
+    if len(done) != len(p.functions):
+        raise ValueError("Dropped functions during module assembly")
+    for ns, items in modules.items():
+        write(ns + ".rt", "\n".join(f"mod {i};\npub use self::{i}::*;" for i in items))
+    write(
+        "main.rt",
+        """#![dialect(Rust)]
+#[macro_use]
+mod runtime;
+pub use runtime::*;
+mod heap;
+pub use heap::Pools;
+mod entry;
+mod driver;
+
+fn main() { driver::run(); }
+
+""" + "\n".join(f"pub mod {ns};" for ns in modules),
+    )
+    return modules
+
+
+def stores(p):
+    rows = sorted(path(t) for t in p.c.classes)
+    buckets = rows + sorted(p.stores | {"Vec<i64>", "Vec<Text>", "Vec<u8>", "Task<()>", "Vec<DirItem>"})
+    code = ["use crate::*;"]
+    top = ["pub struct Pools {", "pub data: Runtime,"]
+    init = ["impl Pools {", "pub fn new() -> Self {", "Self {", "data: Runtime::new(),"]
+    for start in range(0, len(buckets), 64):
+        i = start // 64
+        group = list(enumerate(buckets[start : start + 64], start + 1))
+        code += [f"struct Group{i} {{"]
+        code += [f"field_{slot}: RefCell<Vec<{t}>>," for slot, t in group]
+        code += ["}", f"impl Group{i} {{", "fn new() -> Box<Self> {", "Box::new(Self {"]
+        code += [f"field_{slot}: RefCell::new(Vec::new())," for slot, t in group]
+        code += ["})", "}", "}"]
+        for slot, t in group:
+            code += [
+                f"impl Stored for {t} {{",
+                f"const TAG: u32 = {slot};",
+                f"fn pool(h: &Heap) -> &RefCell<Vec<Self>> {{ &h.inner.group_{i}.field_{slot} }}",
+                "}",
+            ]
+        top.append(f"group_{i}: Box<Group{i}>,")
+        init.append(f"group_{i}: Group{i}::new(),")
+    write("heap.rt", "\n".join(code + top + ["}"] + init + ["}", "}", "}"]))
+    print(len(buckets), "typed storage pools")
+
+
+def records(p, types, read):
+    done = set()
+    out = []
+
+    def visit(ty):
+        if ty in done:
+            return
+        done.add(ty)
+        if ty.endswith("?"):
+            visit(bare(ty))
+        elif ty.endswith("[]"):
+            p.rt(ty)
+            visit(element(ty))
+        elif ty.startswith("map<"):
+            p.rt(ty)
+            for item in parts(ty):
+                visit(item)
+        elif ty in p.c.classes:
+            fields = p.c.classes[ty]
+            if read:
+                out.extend(
+                    [
+                        f"impl FromJson for Id<{path(ty)}> {{",
+                        "fn from_json(h: &Heap, value: &Json) -> Res<Self> {",
+                        "value.check_object(h)?;",
+                        "Ok(alloc(h, " + path(ty) + " {",
+                    ]
+                )
+                for key, ty2 in fields.items():
+                    out.append(f'{rust(key)}: FromJson::from_json(h, value.field("{key}"))?,')
+                out.extend(["}))", "}", "}"])
+            else:
+                out.extend(
+                    [
+                        f"impl ToJson for Id<{path(ty)}> {{",
+                        "fn to_json(self, h: &Heap) -> Json {",
+                        "let value = self.read(h);",
+                        "Json::Object(vec![",
+                    ]
+                )
+                for key in fields:
+                    out.append(f'("{key}".to_string(), value.{rust(key)}.to_json(h)),')
+                out.extend(["])", "}", "}"])
+            for ty2 in fields.values():
+                visit(ty2)
+        elif ty not in (
+            "string",
+            "int",
+            "bigint",
+            "float",
+            "bool",
+            "uint8array",
+            "void",
+            "baml.panics.Panic",
+            "baml.panics.UserPanic",
+        ):
+            raise ValueError("JSON " + ty)
+
+    for ty in sorted(types):
+        visit(ty)
+    return "\n".join(out)
+
+
+def entry(p):
+    dispatch = ["pub fn run(h: &Heap, entry: &str, input: &Json) -> Res<Json> {", "match entry {"]
+    for key in ENTRIES:
+        sig = p.c.functions["cli." + key]
+        call = ["h"]
+        dispatch.append(f'"{key}" => {{')
+        lower = Lower(p, sig)
+        for name, t, default in sig.args:
+            p.json_in.add(t)
+            read = f'FromJson::from_json(h, input.field("{name}"))?'
+            if default:
+                read = f'if input.has("{name}") {{ {read} }} else {{ {lower.value(default,t)} }}'
+            dispatch.append(f"let {rust(name)}: {p.rt(t)} = {read};")
+            call.append(rust(name))
+        dispatch.extend([f"Ok(cli::{key}({', '.join(call)})?.to_json(h))", "},"])
+        p.json_out.add(sig.result)
+    dispatch.extend(['_ => Err(h.error(Reason::InvalidArgument,"unknown compiler entry")),', "}", "}"])
+    write(
+        "entry.rt",
+        "use crate::*;\n"
+        + records(p, p.json_in, True)
+        + "\n"
+        + records(p, p.json_out, False)
+        + "\n"
+        + "\n".join(dispatch),
+    )
+
+
+def main():
+    p = translate()
+    if p.unhandled:
+        print((ROOT / "target/issues.txt").read_text()[:3000])
+        sys.exit(1)
+    modules = compiler(p)
+    entry(p)
+    stores(p)
+    print(len(modules), "namespaces,", len(p.used_ifaces), "interface methods")
+    print("input", sorted(p.json_in), "output", sorted(p.json_out))
+
+
+if __name__ == "__main__":
+    main()

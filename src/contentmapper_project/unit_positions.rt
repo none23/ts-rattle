@@ -1,0 +1,294 @@
+// Ported from ns_contentmapper_project/positions.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct PositionNormalizer {
+pub text: Bytes,
+pub encoding: Bytes,
+pub offsets: List<i64>,
+pub length: i128,
+}
+pub fn position_normalizer(h: &Heap, mut text: Bytes, mut encoding: Bytes) -> Res<Id<contentmapper_project::PositionNormalizer>> {
+if (!same_bytes(h, encoding, h.bytes(b"utf-8")) && !same_bytes(h, encoding, h.bytes(b"utf-16"))) {
+contentmapper_project::invalid(h, h.text("unsupported position encoding"))?;
+};
+let mut offsets: List<i64> = new_list::<i64>(h);
+let mut offset = 0i64;
+if same_bytes(h, encoding, h.bytes(b"utf-16")) {
+while (offset < text.length(h)) {
+{
+let mut rune = text::decode_js_string_rune(h, text, offset)?;
+offsets.push(h, offset);
+if (rune.read(h).code_point >= 65536i64) {
+offsets.push(h, (offset + 1i64));
+};
+offset = (offset + rune.read(h).width);
+};
+
+}
+offsets.push(h, text.length(h));
+};
+Ok(alloc(h, contentmapper_project::PositionNormalizer { text, encoding, offsets, length: if same_bytes(h, encoding, h.bytes(b"utf-8")) {
+(0i128).wrapping_add((text.length(h) as i128))
+} else {
+((0i128).wrapping_add((offsets.length(h) as i128))).wrapping_sub(1i128)
+} }))
+}
+
+pub fn normalize(h: &Heap, mut position: i128, mut normalizer: Id<contentmapper_project::PositionNormalizer>) -> Res<i64> {
+if (position < 0i128) {
+contentmapper_project::invalid(h, h.text("position ").plus(h, crate::display(h, position)).plus(h, h.text(" is negative")))?;
+};
+if (position > normalizer.read(h).length) {
+contentmapper_project::invalid(h, h.text("position ").plus(h, crate::display(h, position)).plus(h, h.text(" exceeds ")).plus(h, crate::display(h, normalizer.read(h).encoding)).plus(h, h.text(" length ")).plus(h, crate::display(h, normalizer.read(h).length)))?;
+};
+let mut index = to_int(h, position)?;
+let mut byte_position = if same_bytes(h, normalizer.read(h).encoding, h.bytes(b"utf-8")) {
+index
+} else {
+normalizer.read(h).offsets.item(h, index)
+};
+if ((byte_position < normalizer.read(h).text.length(h)) && ((normalizer.read(h).text.byte(h, byte_position) & 192i64) == 128i64)) {
+contentmapper_project::invalid(h, h.text("position ").plus(h, crate::display(h, position)).plus(h, h.text(" splits a Unicode code point")))?;
+};
+Ok(byte_position)
+}
+
+pub fn normalize_mappings(h: &Heap, mut value: Option<Id<packagejson::RawJSON>>, mut virtual_: Id<contentmapper_project::PositionNormalizer>, mut original: Id<contentmapper_project::PositionNormalizer>) -> Res<Id<spanmap::SpanMap>> {
+// UnmarshalJSON maps absent/null segments to a non-nil empty SpanMap.
+if (value).is_none() {
+return Ok(spanmap::span_map(h, None)?);
+unreachable!()
+};
+let mut tuples = match contentmapper_project::items(h, Some((value).unwrap()))? { Some(_value1) => _value1, None => new_list::<Id<packagejson::RawJSON>>(h) };
+let mut segments: List<Id<spanmap::Segment>> = new_list::<Id<spanmap::Segment>>(h);
+{
+let mut i = 0i64;
+while (i < tuples.length(h)) {
+{
+let mut tuple = tuples.item(h, i);
+let mut values = match contentmapper_project::items(h, Some(tuple))? { Some(_value2) => _value2, None => new_list::<Id<packagejson::RawJSON>>(h) };
+if ((values.length(h) != 5i64) && (values.length(h) != 6i64)) {
+contentmapper_project::invalid(h, h.text("span map segment ").plus(h, crate::display(h, i)).plus(h, h.text(": expected 5 or 6 values, got ")).plus(h, crate::display(h, values.length(h))))?;
+};
+let mut numbers: List<i64> = new_list::<i64>(h);
+for mut number in values.walk(h) {
+numbers.push(h, to_int(h, contentmapper_project::integer(h, Some(number), 32i64)?)?);
+}
+let mut virtual_start = text::signed_position(h, numbers.item(h, 0i64))?;
+let mut virtual_end = text::signed_position(h, (numbers.item(h, 0i64) + numbers.item(h, 1i64)))?;
+let mut original_start = text::signed_position(h, numbers.item(h, 2i64))?;
+let mut original_end = text::signed_position(h, (numbers.item(h, 2i64) + numbers.item(h, 3i64)))?;
+segments.push(h, alloc(h, spanmap::Segment { virtual_start: contentmapper_project::normalize(h, (0i128).wrapping_add((virtual_start as i128)), virtual_)?, virtual_end: contentmapper_project::normalize(h, (0i128).wrapping_add((virtual_end as i128)), virtual_)?, original_start: contentmapper_project::normalize(h, (0i128).wrapping_add((original_start as i128)), original)?, original_end: contentmapper_project::normalize(h, (0i128).wrapping_add((original_end as i128)), original)?, kind: numbers.item(h, 4i64), features: if (numbers.length(h) == 6i64) {
+numbers.item(h, 5i64)
+} else {
+0xFFFFFi64
+} }));
+};
+i = (i + 1i64);
+}
+}
+Ok(spanmap::span_map(h, Some(segments))?)
+}
+
+#[derive(Clone, Copy)]
+pub struct DirectivesResult {
+pub values: Option<List<Id<ast::MappedDiagnosticDirective>>>,
+pub failure: Option<Id<contentmapper_project::Failure>>,
+}
+pub fn directive_failure(h: &Heap, mut kind: i64, mut index: i64, mut policy: i64) -> Res<Id<contentmapper_project::DirectivesResult>> {
+let mut error = contentmapper_project::failure(h, None, h.bytes(b""))?;
+put!(h, error.read(h).error, directive, Some(alloc(h, contentmapper::DirectiveFailure { kind, index: (0i128).wrapping_add((index as i128)), supplemental_index: (-1i128), policy })));
+Ok(alloc(h, contentmapper_project::DirectivesResult { values: None, failure: Some(error) }))
+}
+
+pub fn directive_numbers(h: &Heap, mut value: Id<packagejson::RawJSON>) -> Res<List<i128>> {
+let mut tuple = match contentmapper_project::items(h, Some(value))? { Some(_value1) => _value1, None => new_list::<Id<packagejson::RawJSON>>(h) };
+if ((tuple.length(h) != 5i64) && (tuple.length(h) != 6i64)) {
+contentmapper_project::invalid(h, h.text("expected 5 or 6 diagnostic directive values"))?;
+};
+let mut numbers: List<i128> = new_list::<i128>(h);
+for mut number in tuple.walk(h) {
+numbers.push(h, contentmapper_project::integer(h, Some(number), 64i64)?);
+}
+if ((numbers.item(h, 4i64) < 0i128) || (numbers.item(h, 4i64) > 255i128)) {
+contentmapper_project::invalid(h, h.text("diagnostic directive policy out of uint8 range"))?;
+};
+Ok(numbers)
+}
+
+pub fn directive_virtual_range(h: &Heap, mut start: i128, mut end: i128, mut virtual_: Id<contentmapper_project::PositionNormalizer>) -> Res<Option<Id<text::TextRange>>> {
+if ((start < 0i128) || (end < start)) {
+return Ok(None);
+unreachable!()
+};
+Ok({
+let _scope2 = (|| -> Res<Jump<Option<Id<text::TextRange>>, Option<Id<text::TextRange>>>> {
+Ok(Jump::Next({
+Some(text::text_range(h, contentmapper_project::normalize(h, start, virtual_)?, contentmapper_project::normalize(h, end, virtual_)?)?)
+}))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => None,
+_ => return Err(error),
+},
+}
+})
+}
+
+pub fn directive_original_range(h: &Heap, mut start: i128, mut length: i128, mut original: Id<contentmapper_project::PositionNormalizer>) -> Res<Option<Id<text::TextRange>>> {
+if (((start < 0i128) || (length < 0i128)) || (start > (9223372036854775807i128).wrapping_sub(length))) {
+return Ok(None);
+unreachable!()
+};
+let mut valid = true;
+let mut first = {
+let _scope2 = (|| -> Res<Jump<Option<Id<text::TextRange>>, i64>> {
+Ok(Jump::Next(contentmapper_project::normalize(h, start, original)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => {
+valid = false;
+0i64
+},
+_ => return Err(error),
+},
+}
+};
+let mut last = {
+let _scope4 = (|| -> Res<Jump<Option<Id<text::TextRange>>, i64>> {
+Ok(Jump::Next(contentmapper_project::normalize(h, (start).wrapping_add(length), original)?))
+})();
+match _scope4 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case3 if _case3.reason == Reason::InvalidArgument => {
+valid = false;
+0i64
+},
+_ => return Err(error),
+},
+}
+};
+Ok(if valid {
+Some(text::text_range(h, first, last)?)
+} else {
+None
+})
+}
+
+pub fn normalize_directive(h: &Heap, mut numbers: List<i128>, mut i: i64, mut unused: List<Id<packagejson::RawJSON>>, mut virtual_: Id<contentmapper_project::PositionNormalizer>, mut original: Id<contentmapper_project::PositionNormalizer>, mut source: Bytes, mut out: List<Id<ast::MappedDiagnosticDirective>>) -> Res<Option<Id<contentmapper_project::DirectivesResult>>> {
+let mut policy = numbers.item(h, 4i64);
+let mut normalized = alloc(h, ast::MappedDiagnosticDirective { original_range: text::text_range(h, 0i64, 0i64)?, virtual_range: text::text_range(h, 0i64, 0i64)?, policy: to_int(h, policy)?, unused_code: 0i64, unused_message_text: h.bytes(b""), source });
+if (policy == 1i128) {
+if ((numbers.length(h) == 5i64) && (unused.length(h) != 1i64)) {
+return Ok(Some(contentmapper_project::directive_failure(h, 2i64, i, 0i64)?));
+unreachable!()
+};
+let mut index = if (numbers.length(h) == 6i64) {
+numbers.item(h, 5i64)
+} else {
+0i128
+};
+if ((index < 0i128) || (index >= (0i128).wrapping_add((unused.length(h) as i128)))) {
+return Ok(Some(contentmapper_project::directive_failure(h, 3i64, i, 0i64)?));
+unreachable!()
+};
+let mut diagnostic = contentmapper_project::object(h, Some(unused.item(h, to_int(h, index)?)))?;
+put!(h, normalized, unused_code, to_int(h, contentmapper_project::integer(h, contentmapper_project::member(h, diagnostic, h.bytes(b"code"))?, 32i64)?)?);
+put!(h, normalized, unused_message_text, contentmapper_project::text(h, contentmapper_project::member(h, diagnostic, h.bytes(b"messageText"))?)?);
+} else { if (policy != 0i128) {
+return Ok(Some(contentmapper_project::directive_failure(h, 1i64, i, to_int(h, policy)?)?));
+unreachable!()
+} };
+let mut virtual_range = contentmapper_project::directive_virtual_range(h, numbers.item(h, 2i64), numbers.item(h, 3i64), virtual_)?;
+if (virtual_range).is_none() {
+return Ok(Some(contentmapper_project::directive_failure(h, 0i64, i, 0i64)?));
+unreachable!()
+};
+put!(h, normalized, virtual_range, (virtual_range).unwrap());
+// Only expect directives require a valid original location.
+let mut location = contentmapper_project::directive_original_range(h, numbers.item(h, 0i64), numbers.item(h, 1i64), original)?;
+if (location).is_some() {
+put!(h, normalized, original_range, (location).unwrap());
+} else { if (policy == 1i128) {
+return Ok(Some(contentmapper_project::directive_failure(h, 0i64, i, 0i64)?));
+unreachable!()
+} };
+out.push(h, normalized);
+Ok(None)
+}
+
+// Check overlaps in virtual order while retaining the original wire index.
+pub fn checked_directives(h: &Heap, mut out: List<Id<ast::MappedDiagnosticDirective>>) -> Res<Id<contentmapper_project::DirectivesResult>> {
+let mut order: List<i64> = new_list::<i64>(h);
+{
+let mut i = 0i64;
+while (i < out.length(h)) {
+{
+order.push(h, i);
+let mut j = i;
+while ((j > 0i64) && (out.item(h, i).read(h).virtual_range.read(h).start < out.item(h, order.item(h, (j - 1i64))).read(h).virtual_range.read(h).start)) {
+{
+order.replace(h, j, order.item(h, (j - 1i64)));
+j = (j - 1i64);
+};
+
+}
+order.replace(h, j, i);
+};
+i = (i + 1i64);
+}
+}
+{
+let mut i = 1i64;
+while (i < order.length(h)) {
+{
+if (out.item(h, order.item(h, i)).read(h).virtual_range.read(h).start < out.item(h, order.item(h, (i - 1i64))).read(h).virtual_range.read(h).end) {
+return Ok(contentmapper_project::directive_failure(h, 4i64, order.item(h, i), 0i64)?);
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(alloc(h, contentmapper_project::DirectivesResult { values: Some(out), failure: None }))
+}
+
+pub fn normalize_directives(h: &Heap, mut value: Option<Id<packagejson::RawJSON>>, mut virtual_: Id<contentmapper_project::PositionNormalizer>, mut original: Id<contentmapper_project::PositionNormalizer>, mut source: Bytes) -> Res<Id<contentmapper_project::DirectivesResult>> {
+if ((value).is_none() || ((value).unwrap().read(h).kind == 1i64)) {
+return Ok(alloc(h, contentmapper_project::DirectivesResult { values: None, failure: None }));
+unreachable!()
+};
+let mut info = contentmapper_project::object(h, Some((value).unwrap()))?;
+let mut unused = match contentmapper_project::items(h, contentmapper_project::member(h, info, h.bytes(b"unusedExpectDirectiveDiagnostics"))?)? { Some(_value1) => _value1, None => new_list::<Id<packagejson::RawJSON>>(h) };
+let mut raw = match contentmapper_project::items(h, contentmapper_project::member(h, info, h.bytes(b"directives"))?)? { Some(_value2) => _value2, None => new_list::<Id<packagejson::RawJSON>>(h) };
+let mut out: List<Id<ast::MappedDiagnosticDirective>> = new_list::<Id<ast::MappedDiagnosticDirective>>(h);
+{
+let mut i = 0i64;
+while (i < raw.length(h)) {
+{
+let mut error = contentmapper_project::normalize_directive(h, contentmapper_project::directive_numbers(h, raw.item(h, i))?, i, unused, virtual_, original, source, out)?;
+if (error).is_some() {
+return Ok((error).unwrap());
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(contentmapper_project::checked_directives(h, out)?)
+}

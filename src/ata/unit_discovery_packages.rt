@@ -1,0 +1,110 @@
+// Ported from ns_ata/discovery_packages.baml
+use crate::*;
+
+// Top-level DependencyFields uses json.Unmarshal, while installed dependency
+// manifests use packagejson.Parse (which permits duplicate outer field names).
+pub fn discover_dependency_names(h: &Heap, mut text: Bytes) -> Res<List<Bytes>> {
+let mut raw = packagejson::parse_raw_json(h, text)?;
+if (((raw).is_none() || ((raw).unwrap().read(h).kind != 6i64)) || packagejson::has_duplicate_names(h, (raw).unwrap())?) {
+return Ok(new_list::<Bytes>(h));
+unreachable!()
+};
+let mut names: List<Bytes> = new_list::<Bytes>(h);
+for mut key in crate::list(h, vec![h.bytes(b"dependencies"), h.bytes(b"devDependencies"), h.bytes(b"optionalDependencies"), h.bytes(b"peerDependencies")]).walk(h) {
+let mut group = packagejson::expected_dependencies(h)?;
+for mut property in (raw).unwrap().read(h).properties.walk(h) {
+if same_bytes(h, property.read(h).key, key) {
+packagejson::packagejson_ExpectedDependencies_read(h, group, property.read(h).value)?;
+break;
+unreachable!()
+}
+}
+let mut values = group.read(h).value;
+if (values).is_none() {
+continue;
+unreachable!()
+};
+for mut item in (values).unwrap().read(h).entries.walk(h) {
+names.push(h, item.read(h).key);
+}
+}
+Ok(names)
+}
+
+pub fn package_manifests(h: &Heap, mut host: Variant, mut folder: Bytes, mut modules_name: Bytes, mut manifest_name: Bytes, mut names: List<Bytes>) -> Res<List<Bytes>> {
+let mut manifests: List<Bytes> = new_list::<Bytes>(h);
+if (names.length(h) != 0i64) {
+for mut name in names.walk(h) {
+manifests.push(h, path::to_rooted_path(h, name.concat(h, h.bytes(b"/")).concat(h, manifest_name), folder)?);
+}
+return Ok(manifests);
+unreachable!()
+};
+for mut path in match vfsmatch::read_directory(h, pack(alloc(h, vfs::ResolutionDirectoryHost { host })), folder, crate::list(h, vec![h.bytes(b".json")]), new_list::<Bytes>(h), new_list::<Bytes>(h), 3i128)? { Some(_value1) => _value1, None => new_list::<Bytes>(h) }.walk(h) {
+if !same_bytes(h, path::base_file_name(h, path)?, manifest_name) {
+continue;
+unreachable!()
+};
+let mut components = path::path_components(h, path)?;
+let mut parent = (components.length(h) - 3i64);
+if ((parent >= 0i64) && path::starts_with(h, components.item(h, parent), h.bytes(b"@"))?) {
+parent = (parent - 1i64);
+};
+if ((parent >= 0i64) && same_bytes(h, path::file_name_lower_case(h, components.item(h, parent), vfs::vfs_ResolutionHost_case_sensitivity(h, host)?.read(h).tables)?, modules_name)) {
+manifests.push(h, path);
+}
+}
+Ok(manifests)
+}
+
+pub fn discover_packages(h: &Heap, mut filesystem: Id<api_requestfs::FileSystem>, mut logger: Option<Variant>, mut inferred: Map<Text, Bytes>, mut watch: List<Bytes>, mut directory: Bytes, mut manifest_name: Bytes, mut modules_name: Bytes) -> Res<()> {
+let mut host = filesystem.read(h).host;
+let mut manifest_path = path::to_rooted_path(h, manifest_name, directory)?;
+let mut text = vfs::vfs_ResolutionHost_read_file(h, host, manifest_path)?;
+let mut names: List<Bytes> = new_list::<Bytes>(h);
+if (text).is_some() {
+watch.push(h, manifest_path);
+names = ata::discover_dependency_names(h, (text).unwrap())?;
+ata::infer_many(h, inferred, names, logger, h.text("Typing names in '").plus(h, crate::display(h, manifest_path)).plus(h, h.text("' dependencies")))?;
+};
+let mut folder = path::to_rooted_path(h, modules_name, directory)?;
+watch.push(h, folder);
+if (!vfs::vfs_ResolutionHost_directory_exists(h, host, folder)?) {
+return Ok(());
+unreachable!()
+};
+let mut manifests = ata::package_manifests(h, host, folder, modules_name, manifest_name, names)?;
+ata::log(h, logger, h.text("ATA:: Searching for typing names in ").plus(h, crate::display(h, folder)).plus(h, h.text("; all files: ")).plus(h, ata::format_names(h, manifests)?))?;
+let mut packages: List<Bytes> = new_list::<Bytes>(h);
+for mut path in manifests.walk(h) {
+let mut content = vfs::vfs_ResolutionHost_read_file(h, host, path)?;
+if (content).is_none() {
+continue;
+unreachable!()
+};
+let mut parsed = packagejson::parse_fields(h, (content).unwrap())?;
+let mut fields = parsed.read(h).fields;
+if ((!parsed.read(h).parseable) || (fields.read(h).name.read(h).value.length(h) == 0i64)) {
+continue;
+unreachable!()
+};
+let mut own = fields.read(h).types.read(h).value;
+if (own.length(h) == 0i64) {
+own = fields.read(h).typings.read(h).value;
+};
+if (own.length(h) == 0i64) {
+packages.push(h, fields.read(h).name.read(h).value);
+continue;
+unreachable!()
+};
+let mut file = path::to_rooted_path(h, own, path::directory_path(h, path)?)?;
+if vfs::vfs_ResolutionHost_file_exists(h, host, file)? {
+inferred.insert(h, crate::display(h, fields.read(h).name.read(h).value), file);
+ata::log(h, logger, h.text("ATA::     Package '").plus(h, crate::display(h, fields.read(h).name.read(h).value)).plus(h, h.text("' provides its own types.")))?;
+} else {
+ata::log(h, logger, h.text("ATA::     Package '").plus(h, crate::display(h, fields.read(h).name.read(h).value)).plus(h, h.text("' provides its own types but they are missing.")))?;
+}
+}
+ata::infer_many(h, inferred, packages, logger, h.text("    Found package names"))?;
+Ok(())
+}

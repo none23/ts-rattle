@@ -1,0 +1,1028 @@
+// Ported from ns_checker/checker.baml
+use crate::*;
+
+// Microsoft TypeScript, Apache-2.0; see third_party/.
+// Source revision: fed0bf24149fb1ed36039212648bafdafc1ea10e
+// Checker construction follows native NewChecker and initializeChecker. Type and
+// symbol allocation order is observable through ids, so keep statements in order.
+// Per-Checker intrinsic values, initialized in native NewChecker order.
+#[derive(Clone, Copy)]
+pub struct IntrinsicTypes {
+pub any_base_type_index_info: Id<checker::IndexInfo>,
+pub any_type: Id<checker::Type>,
+pub auto_type: Id<checker::Type>,
+pub wildcard_type: Id<checker::Type>,
+pub blocked_string_type: Id<checker::Type>,
+pub error_type: Id<checker::Type>,
+pub unresolved_type: Id<checker::Type>,
+pub non_inferrable_any_type: Id<checker::Type>,
+pub intrinsic_marker_type: Id<checker::Type>,
+pub unknown_type: Id<checker::Type>,
+pub undefined_type: Id<checker::Type>,
+pub undefined_widening_type: Id<checker::Type>,
+pub missing_type: Id<checker::Type>,
+pub optional_type: Id<checker::Type>,
+pub null_type: Id<checker::Type>,
+pub null_widening_type: Id<checker::Type>,
+pub string_type: Id<checker::Type>,
+pub number_type: Id<checker::Type>,
+pub bigint_type: Id<checker::Type>,
+pub regular_false_type: Id<checker::Type>,
+pub false_type: Id<checker::Type>,
+pub regular_true_type: Id<checker::Type>,
+pub true_type: Id<checker::Type>,
+pub boolean_type: Id<checker::Type>,
+pub es_symbol_type: Id<checker::Type>,
+pub void_type: Id<checker::Type>,
+pub never_type: Id<checker::Type>,
+pub silent_never_type: Id<checker::Type>,
+pub implicit_never_type: Id<checker::Type>,
+pub unreachable_never_type: Id<checker::Type>,
+pub non_primitive_type: Id<checker::Type>,
+pub string_or_number_type: Id<checker::Type>,
+pub string_number_symbol_type: Id<checker::Type>,
+pub number_or_bigint_type: Id<checker::Type>,
+pub numeric_string_type: Id<checker::Type>,
+pub template_constraint_type: Id<checker::Type>,
+pub unique_literal_type: Id<checker::Type>,
+pub empty_object_type: Id<checker::Type>,
+pub empty_jsx_object_type: Id<checker::Type>,
+pub empty_fresh_jsx_object_type: Id<checker::Type>,
+pub empty_type_literal_type: Id<checker::Type>,
+pub unknown_empty_object_type: Id<checker::Type>,
+pub unknown_union_type: Id<checker::Type>,
+pub empty_generic_type: Id<checker::Type>,
+pub any_function_type: Id<checker::Type>,
+pub no_constraint_type: Id<checker::Type>,
+pub circular_constraint_type: Id<checker::Type>,
+pub resolving_default_type: Id<checker::Type>,
+pub marker_super_type: Id<checker::Type>,
+pub marker_sub_type: Id<checker::Type>,
+pub marker_other_type: Id<checker::Type>,
+pub marker_super_type_for_check: Id<checker::Type>,
+pub marker_sub_type_for_check: Id<checker::Type>,
+pub no_type_predicate: Id<checker::TypePredicate>,
+pub any_signature: Id<checker::Signature>,
+pub unknown_signature: Id<checker::Signature>,
+pub resolving_signature: Id<checker::Signature>,
+pub silent_never_signature: Id<checker::Signature>,
+pub empty_string_type: Id<checker::Type>,
+pub zero_type: Id<checker::Type>,
+pub zero_bigint_type: Id<checker::Type>,
+pub typeof_type: Id<checker::Type>,
+}
+// Global types resolved by initializeChecker.
+#[derive(Clone, Copy)]
+pub struct GlobalTypes {
+pub array_type: Id<checker::Type>,
+pub object_type: Id<checker::Type>,
+pub function_type: Id<checker::Type>,
+pub callable_function_type: Id<checker::Type>,
+pub newable_function_type: Id<checker::Type>,
+pub string_type: Id<checker::Type>,
+pub number_type: Id<checker::Type>,
+pub boolean_type: Id<checker::Type>,
+pub regexp_type: Id<checker::Type>,
+pub any_array_type: Id<checker::Type>,
+pub auto_array_type: Id<checker::Type>,
+pub readonly_array_type: Id<checker::Type>,
+pub any_readonly_array_type: Id<checker::Type>,
+pub this_type: Id<checker::Type>,
+}
+// Adapts checker services to the narrow interfaces used by type construction.
+// `checker` is set once the Checker exists; construction services need the host first.
+#[derive(Clone, Copy)]
+pub struct CheckerHost {
+pub checker: Option<Id<checker::Checker>>,
+pub node_identity_owner: Id<ast::NodeIdentityOwner>,
+pub next_node_id: i64,
+pub node_identities: Map<Text, List<Id<checker::CheckerNodeIdentity>>>,
+pub symbol_identity_owner: Id<ast::SymbolIdentityOwner>,
+pub next_symbol_id: i64,
+pub symbol_entries: List<Id<checker::CheckerSymbolIdentity>>,
+pub symbol_identities: Map<Text, List<Id<checker::CheckerSymbolIdentity>>>,
+pub files: List<Id<checker::SourceFileOrder>>,
+}
+
+pub fn checker_CheckerHost_node_key(h: &Heap, mut self_: Id<checker::CheckerHost>, mut node: Id<ast::Node>) -> Res<Text> {
+
+Ok(crate::display(h, checker::checker_node_identity(h, self_, node)?))
+}
+
+pub fn checker_CheckerHost_checker_CacheKeyIdentities_node_id(h: &Heap, mut self_: Id<checker::CheckerHost>, mut node: Id<ast::Node>) -> Res<i128> {
+
+Ok((0i128).wrapping_add((checker::checker_node_identity(h, self_, node)? as i128)))
+}
+
+
+pub fn checker_CheckerHost_checker_CacheKeyIdentities_symbol_id(h: &Heap, mut self_: Id<checker::CheckerHost>, mut symbol: Id<ast::Symbol>) -> Res<i128> {
+
+Ok((0i128).wrapping_add((checker::symbol_key(h, self_, symbol)? as i128)))
+}
+
+pub fn symbol_key(h: &Heap, mut host: Id<checker::CheckerHost>, mut symbol: Id<ast::Symbol>) -> Res<i64> {
+let mut existing = checker::existing_symbol_key(h, host, symbol)?;
+if (existing).is_some() {
+return Ok((existing).unwrap());
+unreachable!()
+};
+put!(h, host, next_symbol_id, (host.read(h).next_symbol_id + 1i64));
+// A foreign memo retains the first registration bucket across renames.
+let mut memo = symbol.read(h).identity_memo;
+let mut bucket_name = if (memo).is_none() {
+symbol.read(h).name.to_hex(h)
+} else {
+(memo).unwrap().read(h).bucket
+};
+let mut bucket = match host.read(h).symbol_identities.lookup(h, bucket_name) { Some(_value1) => _value1, None => new_list::<Id<checker::CheckerSymbolIdentity>>(h) };
+let mut entry = alloc(h, checker::CheckerSymbolIdentity { symbol, key: host.read(h).next_symbol_id, value_type: None, signature_links: None });
+host.read(h).symbol_entries.push(h, entry);
+bucket.push(h, entry);
+host.read(h).symbol_identities.insert(h, bucket_name, bucket);
+put!(h, symbol, identity_memo, Some(alloc(h, ast::SymbolIdentityMemo { owner: host.read(h).symbol_identity_owner, key: host.read(h).next_symbol_id, bucket: bucket_name })));
+Ok(host.read(h).next_symbol_id)
+}
+
+pub fn checker_CheckerHost_checker_UnionTypeResolver_base_constraint(h: &Heap, mut self_: Id<checker::CheckerHost>, mut type_: Id<checker::Type>) -> Res<Option<Id<checker::Type>>> {
+
+Ok(checker::checker_BaseConstraintTypes_base_constraint(h, checker::checker_type_services(h, match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) })?.read(h).base, type_)?)
+}
+
+
+pub fn checker_CheckerHost_checker_UnionTypeResolver_matches_pattern(h: &Heap, mut self_: Id<checker::CheckerHost>, mut type_: Id<checker::Type>, mut pattern: Id<checker::Type>) -> Res<bool> {
+let mut checker = match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) };
+let mut relations = checker::checker_template_type_relations(h, checker)?;
+if ((pattern.read(h).flags & checker::type_bit(h, checker::TypeFlag::TemplateLiteral)?) != 0i64) {
+let mut data = pattern.read(h).data;
+let mut template = match data {
+_case2 if is::<Id<checker::TemplateLiteralType>>(_case2) => unpack::<Id<checker::TemplateLiteralType>>(data),
+_case2 => return Err(Fault::new(Reason::UserPanic, h.text("Template pattern has no template payload"))),
+};
+return Ok(checker::checker_TemplateTypeRelations_is_type_matched_by_template_literal_type(h, relations, type_, template)?);
+unreachable!()
+};
+Ok(checker::checker_TemplateTypeRelations_is_member_of_string_mapping(h, relations, type_, pattern)?)
+}
+
+
+pub fn checker_CheckerHost_checker_UnionTypeResolver_remove_subtypes(h: &Heap, mut self_: Id<checker::CheckerHost>, mut types: List<Id<checker::Type>>, mut has_objects: bool) -> Res<Option<List<Id<checker::Type>>>> {
+
+Ok(checker::checker_remove_subtypes(h, match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) }, types, has_objects)?)
+}
+
+pub fn checker_CheckerHost_checker_TemplateRelationResolver_base_constraint_or_type(h: &Heap, mut self_: Id<checker::CheckerHost>, mut type_: Id<checker::Type>) -> Res<Id<checker::Type>> {
+
+Ok(checker::checker_BaseConstraintTypes_base_constraint_or_type(h, checker::checker_type_services(h, match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) })?.read(h).base, type_)?)
+}
+
+
+pub fn checker_CheckerHost_checker_TemplateRelationResolver_assignable(h: &Heap, mut self_: Id<checker::CheckerHost>, mut source: Id<checker::Type>, mut target: Id<checker::Type>) -> Res<bool> {
+
+Ok(checker::is_type_assignable_to(h, match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) }, source, target)?)
+}
+
+pub fn checker_CheckerHost_checker_TypeConstructionReporter_report_type_construction_error(h: &Heap, mut self_: Id<checker::CheckerHost>, mut error: checker::TypeConstructionError) -> Res<()> {
+let mut checker = match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) };
+checker::checker_Checker_error(h, checker, checker.read(h).current_node, match error {
+_case2 if (_case2 == checker::TypeConstructionError::UnionTooComplex) => 2590i64,
+_case2 if (_case2 == checker::TypeConstructionError::TypeTooDeep) => 2589i64,
+_ => unreachable!("non-exhaustive match"),
+}, Some(new_list::<Variant>(h)))?;
+Ok(())
+}
+
+pub fn checker_CheckerHost_checker_MappedTypeQueryResolver_constraint_type(h: &Heap, mut self_: Id<checker::CheckerHost>, mut type_: Id<checker::Type>) -> Res<Id<checker::Type>> {
+
+Ok(checker::checker_MappedTypeDeclarations_get_constraint_type(h, checker::checker_type_services(h, match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) })?.read(h).declarations, type_)?)
+}
+
+
+pub fn checker_CheckerHost_checker_MappedTypeQueryResolver_name_type(h: &Heap, mut self_: Id<checker::CheckerHost>, mut type_: Id<checker::Type>) -> Res<Option<Id<checker::Type>>> {
+
+Ok(checker::checker_MappedTypeDeclarations_get_name_type(h, checker::checker_type_services(h, match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) })?.read(h).declarations, type_)?)
+}
+
+
+pub fn checker_CheckerHost_checker_MappedTypeQueryResolver_type_parameter(h: &Heap, mut self_: Id<checker::CheckerHost>, mut type_: Id<checker::Type>) -> Res<Id<checker::Type>> {
+
+Ok(checker::checker_MappedTypeDeclarations_get_type_parameter(h, checker::checker_type_services(h, match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) })?.read(h).declarations, type_)?)
+}
+
+pub fn checker_CheckerHost_checker_TypeInstantiator_instantiate_type(h: &Heap, mut self_: Id<checker::CheckerHost>, mut type_: Id<checker::Type>, mut mapper: Id<checker::TypeMapper>) -> Res<Id<checker::Type>> {
+
+Ok(checker::checker_TypeInstantiationEngine_checker_TypeInstantiator_instantiate_type(h, checker::checker_type_services(h, match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) })?.read(h).instantiation, type_, mapper)?)
+}
+
+pub fn checker_CheckerHost_checker_TypeResolutionLinks_symbol_has_property(h: &Heap, mut self_: Id<checker::CheckerHost>, mut symbol: Id<ast::Symbol>, mut property: checker::TypeResolutionProperty) -> Res<bool> {
+let mut checker = match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) };
+Ok(match property {
+_case2 if (_case2 == checker::TypeResolutionProperty::Type) => (checker::checker_Checker_symbol_entry(h, checker, symbol)?.read(h).value_type).is_some(),
+_case2 if (_case2 == checker::TypeResolutionProperty::WriteType) => {
+let mut entry = checker::checker_Checker_existing_symbol_entry(h, checker, symbol)?;
+let mut links = if (entry).is_none() { None } else {
+(entry).unwrap().read(h).signature_links
+};
+((links).is_some() && ((links).unwrap().read(h).write_type).is_some())
+},
+_case2 if (_case2 == checker::TypeResolutionProperty::AliasTarget) => {
+let mut key = checker::checker_Checker_existing_key(h, checker, symbol)?;
+let mut links = if (key).is_none() { None } else {
+checker.read(h).alias_symbol_links.lookup(h, (key).unwrap())
+};
+((links).is_some() && ((links).unwrap().read(h).alias_target).is_some())
+},
+_case2 if (_case2 == checker::TypeResolutionProperty::DeclaredType) => {
+let mut key = checker::checker_Checker_existing_key(h, checker, symbol)?;
+let mut links = if (key).is_none() { None } else {
+checker.read(h).declared_type_aliases.lookup(h, (key).unwrap())
+};
+((links).is_some() && ((links).unwrap().read(h).declared_type).is_some())
+},
+_case2 => return Err(Fault::new(Reason::UserPanic, h.text("unported: symbol resolution property"))),
+})
+}
+
+
+pub fn checker_CheckerHost_checker_TypeResolutionLinks_node_check_flags(h: &Heap, mut self_: Id<checker::CheckerHost>, mut node: Id<ast::Node>) -> Res<i64> {
+let mut checker = match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) };
+Ok(match checker.read(h).node_check_flags.lookup(h, checker::checker_CheckerHost_node_key(h, self_, node)?) { Some(_value2) => _value2, None => 0i64 })
+}
+
+pub fn checker_CheckerHost_checker_IntersectionTypeResolver_empty_anonymous_object(h: &Heap, mut self_: Id<checker::CheckerHost>, mut type_: Id<checker::Type>) -> Res<bool> {
+
+Ok(checker::checker_empty_anonymous_object(h, match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) }, type_)?)
+}
+
+pub fn checker_CheckerHost_checker_EnumTypeRelationResolver_enum_related_to(h: &Heap, mut self_: Id<checker::CheckerHost>, mut source: Id<ast::Symbol>, mut target: Id<ast::Symbol>, mut reporter: Option<Variant>) -> Res<bool> {
+let mut checker = match self_.read(h).checker { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("CheckerHost has no checker"))) };
+Ok(checker::checker_EnumTypeRelations_related_to(h, checker::checker_enum_type_relations(h, checker)?, source, target, reporter)?)
+}
+
+#[derive(Clone, Copy)]
+pub struct Checker {
+pub effect_hooks: Option<Variant>,
+pub effect_links: Option<Id<effect_typeparser::EffectLinks>>,
+pub tracing: Option<Id<runtime_profiling::TypeTracer>>,
+pub host: Id<checker::CheckerHost>,
+pub program: Option<Variant>,
+pub symbol_accessibility: Id<checker::CheckerSymbolAccessibilityState>,
+pub node_builder: Option<Id<checker::CheckerNodeBuilder>>,
+pub serialization_level: i64,
+pub variance_type_parameter: Option<Id<checker::Type>>,
+pub skip_direct_inference_nodes: Map<Text, bool>,
+pub reverse_mapped: Id<checker::CheckerReverseMappedState>,
+pub alias_symbol_links: Map<Text, Id<checker::CheckerAliasSymbolLinks>>,
+pub referenced_alias_symbols: Map<Text, bool>,
+pub import_export_emit_links: Map<Text, Id<checker::CheckerImportExportEmitLinks>>,
+pub global_abstract_module_source_type: Option<Id<checker::Type>>,
+pub module_symbol_links: Map<Text, Id<checker::CheckerModuleSymbolLinks>>,
+pub files: List<Id<ast::SourceFile>>,
+pub options: Id<options::CompilerOptions>,
+pub language_version: i64,
+pub current_node: Option<Id<ast::Node>>,
+pub within_unreachable_code: bool,
+pub reported_unreachable_nodes: Map<Text, bool>,
+pub flow_analysis_disabled: bool,
+pub context: Option<Variant>,
+pub was_canceled: bool,
+pub deferred_diagnostic_callbacks: List<Variant>,
+pub renamed_binding_elements_in_types: List<Id<ast::Node>>,
+pub expression_check_mode: i64,
+pub assertion_expression_types: Map<Text, Id<checker::Type>>,
+pub characters: Id<scanner::CharacterTables>,
+pub strict_null_checks: bool,
+pub strict_bind_call_apply: bool,
+pub factory: Id<checker::TypeFactory>,
+pub symbols: Id<checker::SymbolFactory>,
+pub ordering: Id<checker::TypeOrdering>,
+pub unions: Id<checker::UnionTypeConstructor>,
+pub templates: Id<checker::TemplateTypeConstructor>,
+pub references: Id<checker::TypeReferenceConstructor>,
+pub diagnostics: Id<diagnostics::Collection>,
+pub suggestion_diagnostics: Id<diagnostics::Collection>,
+pub globals: Id<ast::SymbolTable>,
+pub merged_symbols: Map<Text, Id<ast::Symbol>>,
+pub mapped_symbol_links: Map<Text, Id<checker::CheckerMappedMemberLinks>>,
+pub instantiated_signatures: Map<Text, Id<checker::Signature>>,
+pub explicit_generic_metadata: Map<Text, bool>,
+pub explicit_generic_annotation_memos: Map<Text, Map<Text, bool>>,
+pub members_and_exports_links: Map<Text, Id<checker::CheckerMembersAndExportsLinks>>,
+pub unique_es_symbol_types: Map<Text, Id<checker::Type>>,
+pub late_bound_symbols: Map<Text, Id<ast::Symbol>>,
+pub module_value_type_cache: Map<Text, Id<checker::Type>>,
+pub array_literal_type_cache: Map<Text, Id<checker::Type>>,
+pub literal_union_base_types: Map<Text, Id<checker::Type>>,
+pub export_type_links: Map<Text, Id<checker::CheckerModuleValueExportTypeLinks>>,
+pub pattern_ambient_modules: List<Id<ast::PatternAmbientModule>>,
+pub pattern_ambient_module_augmentations: Option<Id<ast::SymbolTable>>,
+pub pattern_ambient_module_augmentation_targets: Option<Id<ast::SymbolTable>>,
+pub undefined_symbol: Id<ast::Symbol>,
+pub arguments_symbol: Id<ast::Symbol>,
+pub require_symbol: Id<ast::Symbol>,
+pub unknown_symbol: Id<ast::Symbol>,
+pub global_this_symbol: Id<ast::Symbol>,
+pub types: Id<checker::IntrinsicTypes>,
+pub global: Option<Id<checker::GlobalTypes>>,
+pub source_file_checks: List<Id<checker::SourceFileCheckRecord>>,
+pub resolutions: Id<checker::TypeResolutionStack>,
+pub node_types: Map<Text, Id<checker::Type>>,
+pub node_signatures: Map<Text, Id<checker::Signature>>,
+pub decorator_state: Id<checker::CheckerDecoratorState>,
+pub jsx: Id<checker::CheckerJsxState>,
+pub call_resolution_stack: List<Id<ast::Node>>,
+pub is_inference_partially_blocked: bool,
+pub apparent_argument_count: Option<i64>,
+pub contextual_infos: List<Id<checker::CheckerArgumentContextualInfo>>,
+pub contextual_type_patterns: Map<Text, Id<ast::Node>>,
+pub object_literal_name_links: Map<Text, Id<checker::CheckerObjectLiteralNameLinks>>,
+pub regular_object_literal_types: Map<Text, Id<checker::Type>>,
+pub context_free_types: Map<Text, Id<checker::Type>>,
+pub discriminated_contextual_types: Map<Text, Id<checker::Type>>,
+pub instantiation_expression_types: Map<Text, Id<checker::Type>>,
+pub nil_inference_context_infos: List<Id<checker::CheckerArgumentNilInferenceInfo>>,
+pub global_promise_type: Option<Id<checker::Type>>,
+pub awaited_types: Id<checker::CheckerAwaitedTypeState>,
+pub inference_widened_types: Map<Text, Id<checker::Type>>,
+pub undefined_properties: Map<Text, Id<ast::Symbol>>,
+pub resolved_symbols: Map<Text, Id<ast::Symbol>>,
+pub symbol_reference_kinds: Map<Text, i64>,
+pub name_scope_changes: Map<Text, i64>,
+pub relations: Id<checker::SimpleTypeRelations>,
+pub assignable_relation: Id<checker::Relation>,
+pub subtype_relation: Id<checker::Relation>,
+pub strict_subtype_relation: Id<checker::Relation>,
+pub structured_relations: Id<checker::CheckerStructuredRelationState>,
+pub subtype_reduction_cache: Map<Text, List<Id<checker::Type>>>,
+pub flow_loops: Id<checker::ReferenceLoopState>,
+pub flow_reachability: Id<checker::CheckerFlowReachability>,
+pub constructor_flow: Id<checker::CheckerConstructorFlowState>,
+pub flow_condition_inline_level: i64,
+pub evolving_array_types: Id<checker::TypeIdentityMap>,
+pub type_services: Option<Id<checker::CheckerTypeServices>>,
+pub declared_type_parameters: Map<Text, Id<checker::Type>>,
+pub declared_enum_types: Map<Text, Id<checker::Type>>,
+pub enum_literal_types: Map<Text, Id<checker::Type>>,
+pub enum_nan_literal_types: Map<Text, Id<checker::Type>>,
+pub declared_class_interface_types: Map<Text, Id<checker::Type>>,
+pub class_declaration_check_flags: Map<Text, i64>,
+pub declaration_emit_visibility_marked: Map<Text, bool>,
+pub declared_type_aliases: Map<Text, Id<checker::CheckerTypeAliasLinks>>,
+pub declared_alias_types: Map<Text, Id<checker::Type>>,
+pub unresolved_symbols: Map<Text, Id<ast::Symbol>>,
+pub reference_error_types: Map<Text, Id<checker::Type>>,
+pub node_outer_type_parameters: Map<Text, List<Id<checker::Type>>>,
+pub node_check_flags: Map<Text, i64>,
+pub property_missing: Id<checker::CheckerPropertyMissingState>,
+pub iteration_statements: Id<checker::CheckerIterationStatementState>,
+pub reported_ambient_statements: Map<Text, bool>,
+pub merged_exports_checked: Map<Text, bool>,
+pub function_or_constructor_checked: Map<Text, bool>,
+pub arguments_referenced: Map<Text, bool>,
+pub contextual_binding_patterns: List<Id<ast::Node>>,
+pub marked_assignment_symbol_links: Map<Text, Id<checker::CheckerMarkedAssignmentLinks>>,
+pub lazy_global_types: Map<Text, Id<checker::Type>>,
+pub global_intrinsics: Id<checker::CheckerGlobalIntrinsics>,
+pub iteration_protocol: Id<checker::CheckerIterationProtocolState>,
+pub binding_elements: Id<checker::CheckerBindingElementState>,
+pub enum_evaluation: Id<checker::CheckerEnumEvaluationState>,
+pub global_symbol_constructor_type_symbol: Option<Id<ast::Symbol>>,
+pub global_symbol_constructor_type_symbol_resolved: bool,
+}
+
+pub fn checker_Checker_optionality(h: &Heap, mut self_: Id<checker::Checker>) -> Res<Id<checker::TypeOptionality>> {
+
+Ok(alloc(h, checker::TypeOptionality { unions: self_.read(h).unions, exact_optional_property_types: (self_.read(h).options.read(h).exact_optional_property_types == 2i64), optional_type: self_.read(h).types.read(h).optional_type }))
+}
+
+
+pub fn checker_Checker_symbol_entry(h: &Heap, mut self_: Id<checker::Checker>, mut symbol: Id<ast::Symbol>) -> Res<Id<checker::CheckerSymbolIdentity>> {
+let mut id = checker::symbol_key(h, self_.read(h).host, symbol)?;
+Ok(self_.read(h).host.read(h).symbol_entries.item(h, (id - 1i64)))
+}
+
+
+pub fn checker_Checker_existing_symbol_entry(h: &Heap, mut self_: Id<checker::Checker>, mut symbol: Id<ast::Symbol>) -> Res<Option<Id<checker::CheckerSymbolIdentity>>> {
+let mut id = checker::existing_symbol_key(h, self_.read(h).host, symbol)?;
+Ok(if (id).is_none() {
+None
+} else {
+Some(self_.read(h).host.read(h).symbol_entries.item(h, ((id).unwrap() - 1i64)))
+})
+}
+
+
+pub fn checker_Checker_key(h: &Heap, mut self_: Id<checker::Checker>, mut symbol: Id<ast::Symbol>) -> Res<Text> {
+
+Ok(crate::display(h, checker::symbol_key(h, self_.read(h).host, symbol)?))
+}
+
+
+pub fn checker_Checker_existing_key(h: &Heap, mut self_: Id<checker::Checker>, mut symbol: Id<ast::Symbol>) -> Res<Option<Text>> {
+let mut key = checker::existing_symbol_key(h, self_.read(h).host, symbol)?;
+Ok(if (key).is_none() {
+None
+} else {
+Some(crate::display(h, (key).unwrap()))
+})
+}
+
+
+pub fn checker_Checker_error(h: &Heap, mut self_: Id<checker::Checker>, mut location: Option<Id<ast::Node>>, mut code: i64, mut arguments: Option<List<Variant>>) -> Res<Id<diagnostics::Diagnostic>> {
+
+Ok(checker::checker_add_diagnostic(h, self_, checker::checker_Checker_diagnostic_for_node(h, self_, location, code, arguments)?)?)
+}
+
+
+pub fn checker_Checker_diagnostic_for_node(h: &Heap, mut self_: Id<checker::Checker>, mut location: Option<Id<ast::Node>>, mut code: i64, mut arguments: Option<List<Variant>>) -> Res<Id<diagnostics::Diagnostic>> {
+if (location).is_none() {
+return Ok(diagnostics::diagnostic_for_code(h, None, text::text_range(h, 0i64, 0i64)?, code, arguments)?);
+unreachable!()
+};
+let mut file = checker::node_source_file(h, (location).unwrap())?;
+let mut span = scanner::error_range_for_node(h, file, (location).unwrap(), self_.read(h).characters)?;
+Ok(diagnostics::diagnostic_for_code(h, Some(file), text::text_range(h, span.read(h).start, span.read(h).end)?, code, arguments)?)
+}
+
+
+pub fn checker_Checker_get_merged_symbol(h: &Heap, mut self_: Id<checker::Checker>, mut symbol: Option<Id<ast::Symbol>>) -> Res<Option<Id<ast::Symbol>>> {
+if ((symbol).is_none() || (!(symbol).unwrap().read(h).has_merge_entry)) {
+return Ok(symbol);
+unreachable!()
+};
+let mut key = checker::checker_Checker_existing_key(h, self_, (symbol).unwrap())?;
+Ok(if (key).is_none() {
+Some((symbol).unwrap())
+} else {
+match self_.read(h).merged_symbols.lookup(h, (key).unwrap()) { Some(_value1) => Some(_value1), None => Some((symbol).unwrap()) }
+})
+}
+
+
+pub fn checker_Checker_merge_global_symbol(h: &Heap, mut self_: Id<checker::Checker>, mut symbol: Id<ast::Symbol>) -> Res<()> {
+let mut existing = ast::ast_SymbolTable_get(h, self_.read(h).globals, symbol.read(h).name)?;
+let mut merged = if (existing).is_some() {
+checker::checker_Checker_merge_symbol(h, self_, (existing).unwrap(), symbol, false)?
+} else {
+match checker::checker_Checker_get_merged_symbol(h, self_, Some(symbol))? { Some(_value1) => _value1, None => symbol }
+};
+ast::ast_SymbolTable_set(h, self_.read(h).globals, symbol.read(h).name, merged)?;
+Ok(())
+}
+
+
+pub fn checker_Checker_combine_symbol_tables(h: &Heap, mut self_: Id<checker::Checker>, mut first: Option<Id<ast::SymbolTable>>, mut second: Option<Id<ast::SymbolTable>>) -> Res<Option<Id<ast::SymbolTable>>> {
+
+Ok(checker::checker_combine_symbol_tables(h, self_, first, second)?)
+}
+
+
+pub fn checker_Checker_merge_symbol_table(h: &Heap, mut self_: Id<checker::Checker>, mut target: Id<ast::SymbolTable>, mut source: Id<ast::SymbolTable>, mut unidirectional: bool, mut merged_parent: Option<Id<ast::Symbol>>) -> Res<()> {
+checker::checker_merge_symbol_table(h, self_, target, source, unidirectional, merged_parent)?;
+Ok(())
+}
+
+
+pub fn checker_Checker_merge_symbol(h: &Heap, mut self_: Id<checker::Checker>, mut target: Id<ast::Symbol>, mut source: Id<ast::Symbol>, mut unidirectional: bool) -> Res<Id<ast::Symbol>> {
+
+Ok(checker::checker_merge_symbol(h, self_, target, source, unidirectional)?)
+}
+
+
+pub fn checker_Checker_clone_symbol(h: &Heap, mut self_: Id<checker::Checker>, mut symbol: Id<ast::Symbol>) -> Res<Id<ast::Symbol>> {
+
+Ok(checker::checker_clone_symbol(h, self_, symbol)?)
+}
+
+
+pub fn checker_Checker_record_merged_symbol(h: &Heap, mut self_: Id<checker::Checker>, mut target: Id<ast::Symbol>, mut source: Id<ast::Symbol>) -> Res<()> {
+put!(h, source, has_merge_entry, true);
+self_.read(h).merged_symbols.insert(h, checker::checker_Checker_key(h, self_, source)?, target);
+Ok(())
+}
+
+
+pub fn checker_Checker_get_symbol(h: &Heap, mut self_: Id<checker::Checker>, mut symbols: Option<Id<ast::SymbolTable>>, mut name: Bytes, mut meaning: i64) -> Res<Option<Id<ast::Symbol>>> {
+if ((symbols).is_none() || ((meaning & ast::symbol_bit(h, ast::SymbolFlag::All)?) == 0i64)) {
+return Ok(None);
+unreachable!()
+};
+let mut symbol = checker::checker_Checker_get_merged_symbol(h, self_, ast::ast_SymbolTable_get(h, (symbols).unwrap(), name)?)?;
+if ((symbol).is_none() || (((symbol).unwrap().read(h).flags & meaning) != 0i64)) {
+return Ok(symbol);
+unreachable!()
+};
+if ((((symbol).unwrap().read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Alias)?) != 0i64) && ((checker::checker_Checker_checker_CheckerAliasResolver_get_symbol_flags(h, self_, (symbol).unwrap())? & meaning) != 0i64)) {
+return Ok(Some((symbol).unwrap()));
+unreachable!()
+};
+Ok(None)
+}
+
+
+pub fn checker_Checker_resolve_name(h: &Heap, mut self_: Id<checker::Checker>, mut location: Option<Id<ast::Node>>, mut name: Bytes, mut meaning: i64, mut message: Option<i64>, mut is_use: bool, mut exclude_globals: bool) -> Res<Option<Id<ast::Symbol>>> {
+
+Ok(binder::binder_NameResolver_resolve(h, checker::checker_name_resolver(h, self_, false)?, location, name, meaning, message, is_use, exclude_globals)?)
+}
+
+
+pub fn checker_Checker_on_failed_to_resolve_symbol(h: &Heap, mut self_: Id<checker::Checker>, mut location: Option<Id<ast::Node>>, mut name: Bytes, mut meaning: i64, mut message: i64) -> Res<()> {
+checker::checker_name_failed(h, self_, location, name, meaning, message)?;
+Ok(())
+}
+
+
+pub fn checker_Checker_suggestion_for_symbol_name_lookup(h: &Heap, mut self_: Id<checker::Checker>, mut symbols: Id<ast::SymbolTable>, mut name: Bytes, mut meaning: i64) -> Res<Option<Id<ast::Symbol>>> {
+let mut symbol = checker::checker_Checker_get_symbol(h, self_, Some(symbols), name, meaning)?;
+if (symbol).is_some() {
+return Ok(Some((symbol).unwrap()));
+unreachable!()
+};
+let mut candidates = symbols.read(h).entries.values(h);
+if ((meaning & ast::symbol_bit(h, ast::SymbolFlag::GlobalLookup)?) == 0i64) {
+return Ok(checker::checker_Checker_spelling_suggestion_for_name(h, self_, name, candidates, meaning)?);
+unreachable!()
+};
+for mut alias in checker::primitive_type_alias_suggestions(h)?.walk(h) {
+if (ast::ast_SymbolTable_get(h, symbols, alias.read(h).builtin)?).is_some() {
+candidates.push(h, alias.read(h).symbol);
+}
+}
+Ok(checker::checker_Checker_spelling_suggestion_for_name(h, self_, name, candidates, meaning)?)
+}
+
+
+pub fn checker_Checker_spelling_suggestion_for_name(h: &Heap, mut self_: Id<checker::Checker>, mut name: Bytes, mut candidates: List<Id<ast::Symbol>>, mut meaning: i64) -> Res<Option<Id<ast::Symbol>>> {
+let mut points = text::code_points(h, name)?;
+let mut length = parse_float(h, crate::display(h, points.length(h)))?;
+let mut difference = (((length * 0.34f64) as i64)).max(2i64);
+let mut best_distance = (((length * 0.4f64)).floor() + 0.9f64);
+let mut cases = text::case_tables(h)?;
+let mut best: Option<Id<ast::Symbol>> = None;
+for mut candidate in candidates.walk(h) {
+let mut candidate_name = checker::checker_Checker_candidate_name(h, self_, candidate, meaning)?;
+// Native compares the candidate's byte length with the name's rune count.
+if (((candidate_name.length(h) == 0i64) || (((candidate_name.length(h) - points.length(h))).abs() > difference)) || same_bytes(h, candidate_name, name)) {
+continue;
+unreachable!()
+};
+let mut candidate_points = text::code_points(h, candidate_name)?;
+if ((candidate_name.length(h) < 3i64) && (!text::text_CaseTables_equal_fold(h, cases, candidate_points, points)?)) {
+continue;
+unreachable!()
+};
+let mut distance = text::spelling_distance(h, points, candidate_points, best_distance, cases)?;
+if (distance < 0.0f64) {
+continue;
+unreachable!()
+};
+if (distance < best_distance) {
+best_distance = distance;
+best = Some(candidate);
+} else { if ((best).is_none() || (checker::checker_TypeOrdering_compare_symbols(h, self_.read(h).ordering, Some(candidate), Some((best).unwrap()))? < 0i64)) {
+best = Some(candidate);
+} }
+}
+Ok(best)
+}
+
+
+pub fn checker_Checker_candidate_name(h: &Heap, mut self_: Id<checker::Checker>, mut candidate: Id<ast::Symbol>, mut meaning: i64) -> Res<Bytes> {
+let mut name = ast::symbol_name(h, candidate)?;
+if (((name.length(h) == 0i64) || (name.byte(h, 0i64) == 34i64)) || (name.byte(h, 0i64) == 0xFEi64)) {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+if ((candidate.read(h).flags & meaning) != 0i64) {
+return Ok(name);
+unreachable!()
+};
+if ((candidate.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Alias)?) != 0i64) {
+let mut alias = checker::checker_Checker_checker_CheckerAliasResolver_try_resolve_alias(h, self_, candidate)?;
+if ((alias).is_some() && (((alias).unwrap().read(h).flags & meaning) != 0i64)) {
+return Ok(name);
+unreachable!()
+}
+};
+return Ok(h.bytes(b""));
+unreachable!()
+}
+
+
+pub fn checker_Checker_get_global_type(h: &Heap, mut self_: Id<checker::Checker>, mut name: Bytes, mut arity: i64, mut report_errors: bool) -> Res<Id<checker::Type>> {
+let mut symbol = checker::checker_Checker_resolve_name(h, self_, None, name, ast::symbol_bit(h, ast::SymbolFlag::Type)?, if report_errors {
+Some(2318i64)
+} else {
+None
+}, false, false)?;
+let mut fallback = if (arity == 0i64) {
+self_.read(h).types.read(h).empty_object_type
+} else {
+self_.read(h).types.read(h).empty_generic_type
+};
+if (symbol).is_none() {
+return Ok(fallback);
+unreachable!()
+};
+let mut class_or_interface = (ast::symbol_bit(h, ast::SymbolFlag::Class)? | ast::symbol_bit(h, ast::SymbolFlag::Interface)?);
+if (((symbol).unwrap().read(h).flags & class_or_interface) == 0i64) {
+if report_errors {
+checker::checker_Checker_error(h, self_, checker::checker_global_type_declaration(h, (symbol).unwrap())?, 2316i64, Some(crate::list(h, vec![pack(ast::symbol_name(h, (symbol).unwrap())?)])))?;
+};
+return Ok(fallback);
+unreachable!()
+};
+let mut type_ = checker::checker_declared_class_or_interface_type(h, self_, (symbol).unwrap())?;
+let mut data = match checker::checker_Type_as_interface_type(h, type_)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Global target has no interface payload"))) };
+if (match checker::checker_InterfaceType_type_parameters(h, data)? { Some(_value2) => _value2, None => new_list::<Id<checker::Type>>(h) }.length(h) == arity) {
+return Ok(type_);
+unreachable!()
+};
+if report_errors {
+checker::checker_Checker_error(h, self_, checker::checker_global_type_declaration(h, (symbol).unwrap())?, 2317i64, Some(crate::list(h, vec![pack(ast::symbol_name(h, (symbol).unwrap())?), pack(crate::display(h, arity))])))?;
+};
+Ok(fallback)
+}
+
+
+pub fn checker_Checker_create_type_from_generic_global_type(h: &Heap, mut self_: Id<checker::Checker>, mut target: Id<checker::Type>, mut arguments: List<Id<checker::Type>>) -> Res<Id<checker::Type>> {
+if checker::same_type(h, Some(target), Some(self_.read(h).types.read(h).empty_generic_type))? {
+return Ok(self_.read(h).types.read(h).empty_object_type);
+unreachable!()
+};
+Ok(checker::checker_TypeReferenceConstructor_create_type_reference(h, self_.read(h).references, target, Some(arguments), 0i64)?)
+}
+
+
+pub fn checker_Checker_new_anonymous_type(h: &Heap, mut self_: Id<checker::Checker>, mut symbol: Option<Id<ast::Symbol>>) -> Res<Id<checker::Type>> {
+let mut type_ = checker::checker_TypeFactory_new_object_type(h, self_.read(h).factory, checker::object_bit(h, checker::ObjectFlag::Anonymous)?, symbol)?;
+// setStructuredTypeMembers with no members leaves every member list empty.
+put!(h, type_, object_flags, (type_.read(h).object_flags | checker::object_bit(h, checker::ObjectFlag::MembersResolved)?));
+Ok(type_)
+}
+
+
+pub fn checker_Checker_collect_script_globals(h: &Heap, mut self_: Id<checker::Checker>, mut locals: Id<ast::SymbolTable>, mut ambient_modules: List<Id<ast::Symbol>>) -> Res<()> {
+let mut own_global_this = ast::ast_SymbolTable_get(h, locals, h.bytes(b"globalThis"))?;
+if (own_global_this).is_some() {
+for mut declaration in match (own_global_this).unwrap().read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) }.walk(h) {
+checker::checker_Checker_error(h, self_, Some(declaration), 2397i64, Some(crate::list(h, vec![pack(h.text("globalThis"))])))?;
+}
+};
+for mut key in locals.read(h).entries.keys(h).walk(h) {
+let mut symbol = locals.read(h).entries.lookup(h, key).unwrap();
+if (((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Module)?) != 0i64) && (ast::ambient_module_name(h, symbol.read(h).name)?).is_some()) {
+ambient_modules.push(h, symbol);
+} else {
+checker::checker_Checker_merge_global_symbol(h, self_, symbol)?;
+}
+}
+Ok(())
+}
+
+
+pub fn checker_Checker_add_missing_global_exports(h: &Heap, mut self_: Id<checker::Checker>, mut exports: Id<ast::SymbolTable>) -> Res<()> {
+for mut key in exports.read(h).entries.keys(h).walk(h) {
+if (self_.read(h).globals.read(h).entries.lookup(h, key)).is_none() {
+self_.read(h).globals.read(h).entries.insert(h, key, exports.read(h).entries.lookup(h, key).unwrap());
+}
+}
+Ok(())
+}
+
+
+pub fn checker_Checker_initialize(h: &Heap, mut self_: Id<checker::Checker>) -> Res<()> {
+let mut ambient_modules: List<Id<ast::Symbol>> = new_list::<Id<ast::Symbol>>(h);
+let mut augmentations: List<List<Id<ast::Node>>> = new_list::<List<Id<ast::Node>>>(h);
+for mut file in self_.read(h).files.walk(h) {
+let mut node = match file.read(h).node { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("SourceFile node is missing"))) };
+if (!binder::external_or_commonjs(h, file)?) {
+checker::checker_Checker_collect_script_globals(h, self_, match node.read(h).locals { Some(_value2) => _value2, None => ast::symbol_table(h)? }, ambient_modules)?;
+};
+for mut pattern in file.read(h).pattern_ambient_modules.walk(h) {
+self_.read(h).pattern_ambient_modules.push(h, pattern);
+}
+augmentations.push(h, file.read(h).module_augmentations);
+let mut exports = file.read(h).global_exports;
+if ((node.read(h).symbol).is_some() && (exports).is_some()) {
+checker::checker_Checker_add_missing_global_exports(h, self_, (exports).unwrap())?;
+}
+}
+checker::checker_merge_global_augmentations(h, self_, augmentations)?;
+checker::checker_Checker_initialize_global_types(h, self_)?;
+for mut symbol in ambient_modules.walk(h) {
+checker::checker_Checker_merge_global_symbol(h, self_, symbol)?;
+}
+checker::checker_merge_augmentation_patterns(h, self_)?;
+checker::checker_merge_external_augmentations(h, self_, augmentations)?;
+Ok(())
+}
+
+
+pub fn checker_Checker_initialize_global_types(h: &Heap, mut self_: Id<checker::Checker>) -> Res<()> {
+checker::checker_Checker_add_undefined_to_globals_or_error_on_redeclaration(h, self_)?;
+put!(h, checker::checker_Checker_symbol_entry(h, self_, self_.read(h).undefined_symbol)?, value_type, Some(self_.read(h).types.read(h).undefined_widening_type));
+put!(h, checker::checker_Checker_symbol_entry(h, self_, self_.read(h).arguments_symbol)?, value_type, Some(checker::checker_Checker_get_global_type(h, self_, h.bytes(b"IArguments"), 0i64, true)?));
+put!(h, checker::checker_Checker_symbol_entry(h, self_, self_.read(h).unknown_symbol)?, value_type, Some(self_.read(h).types.read(h).error_type));
+put!(h, checker::checker_Checker_symbol_entry(h, self_, self_.read(h).global_this_symbol)?, value_type, Some(checker::checker_TypeFactory_new_object_type(h, self_.read(h).factory, checker::object_bit(h, checker::ObjectFlag::Anonymous)?, Some(self_.read(h).global_this_symbol))?));
+let mut array_type = checker::checker_Checker_get_global_type(h, self_, h.bytes(b"Array"), 1i64, true)?;
+let mut object_type = checker::checker_Checker_get_global_type(h, self_, h.bytes(b"Object"), 0i64, true)?;
+let mut function_type = checker::checker_Checker_get_global_type(h, self_, h.bytes(b"Function"), 0i64, true)?;
+let mut callable_function_type = if self_.read(h).strict_bind_call_apply {
+checker::checker_Checker_get_global_type(h, self_, h.bytes(b"CallableFunction"), 0i64, true)?
+} else {
+function_type
+};
+let mut newable_function_type = if self_.read(h).strict_bind_call_apply {
+checker::checker_Checker_get_global_type(h, self_, h.bytes(b"NewableFunction"), 0i64, true)?
+} else {
+function_type
+};
+let mut string_type = checker::checker_Checker_get_global_type(h, self_, h.bytes(b"String"), 0i64, true)?;
+let mut number_type = checker::checker_Checker_get_global_type(h, self_, h.bytes(b"Number"), 0i64, true)?;
+let mut boolean_type = checker::checker_Checker_get_global_type(h, self_, h.bytes(b"Boolean"), 0i64, true)?;
+let mut regexp_type = checker::checker_Checker_get_global_type(h, self_, h.bytes(b"RegExp"), 0i64, true)?;
+let mut any_array_type = checker::checker_Checker_create_type_from_generic_global_type(h, self_, array_type, crate::list(h, vec![self_.read(h).types.read(h).any_type]))?;
+let mut auto_array_type = checker::checker_Checker_create_type_from_generic_global_type(h, self_, array_type, crate::list(h, vec![self_.read(h).types.read(h).auto_type]))?;
+if checker::same_type(h, Some(auto_array_type), Some(self_.read(h).types.read(h).empty_object_type))? {
+// autoArrayType is a marker, so it stays unique without a global Array.
+auto_array_type = checker::checker_Checker_new_anonymous_type(h, self_, None)?;
+};
+let mut readonly_array_type = checker::checker_Checker_get_global_type(h, self_, h.bytes(b"ReadonlyArray"), 1i64, false)?;
+if checker::same_type(h, Some(readonly_array_type), Some(self_.read(h).types.read(h).empty_generic_type))? {
+readonly_array_type = array_type;
+};
+let mut any_readonly_array_type = checker::checker_Checker_create_type_from_generic_global_type(h, self_, readonly_array_type, crate::list(h, vec![self_.read(h).types.read(h).any_type]))?;
+let mut this_type = checker::checker_Checker_get_global_type(h, self_, h.bytes(b"ThisType"), 1i64, false)?;
+put!(h, self_, global, Some(alloc(h, checker::GlobalTypes { array_type, object_type, function_type, callable_function_type, newable_function_type, string_type, number_type, boolean_type, regexp_type, any_array_type, auto_array_type, readonly_array_type, any_readonly_array_type, this_type })));
+put!(h, self_, type_services, Some(checker::new_checker_type_services(h, self_)?));
+Ok(())
+}
+
+
+pub fn checker_Checker_add_undefined_to_globals_or_error_on_redeclaration(h: &Heap, mut self_: Id<checker::Checker>) -> Res<()> {
+let mut name = self_.read(h).undefined_symbol.read(h).name;
+let mut target = ast::ast_SymbolTable_get(h, self_.read(h).globals, name)?;
+if (target).is_none() {
+ast::ast_SymbolTable_set(h, self_.read(h).globals, name, self_.read(h).undefined_symbol)?;
+return Ok(());
+unreachable!()
+};
+for mut declaration in match (target).unwrap().read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) }.walk(h) {
+if (!checker::is_type_declaration(h, declaration)?) {
+checker::checker_Checker_error(h, self_, Some(declaration), 2397i64, Some(crate::list(h, vec![pack(name)])))?;
+}
+}
+Ok(())
+}
+
+
+pub fn checker_Checker_global_diagnostics(h: &Heap, mut self_: Id<checker::Checker>) -> Res<Option<List<Id<diagnostics::Diagnostic>>>> {
+checker::checker_check_not_canceled(h, self_)?;
+checker::checker_produce_deferred_diagnostics(h, self_)?;
+Ok(diagnostics::diagnostics_Collection_global_diagnostics(h, self_.read(h).diagnostics)?)
+}
+
+
+pub fn checker_Checker_file_diagnostics(h: &Heap, mut self_: Id<checker::Checker>, mut file: Id<ast::SourceFile>, mut context: Option<Variant>) -> Res<Option<List<Id<diagnostics::Diagnostic>>>> {
+
+Ok(checker::checker_get_diagnostics(h, self_, file, self_.read(h).diagnostics, context)?)
+}
+
+
+pub fn checker_Checker_file_suggestion_diagnostics(h: &Heap, mut self_: Id<checker::Checker>, mut file: Id<ast::SourceFile>, mut context: Option<Variant>) -> Res<Option<List<Id<diagnostics::Diagnostic>>>> {
+
+Ok(checker::checker_get_diagnostics(h, self_, file, self_.read(h).suggestion_diagnostics, context)?)
+}
+
+
+pub fn checker_Checker_check_source_file(h: &Heap, mut self_: Id<checker::Checker>, mut file: Id<ast::SourceFile>, mut check_unused: bool, mut context: Option<Variant>) -> Res<()> {
+checker::checker_check_source_file(h, self_, file, check_unused, context)?;
+Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct PrimitiveTypeAlias {
+pub builtin: Bytes,
+pub symbol: Id<ast::Symbol>,
+}
+// Native primitiveTypeAliasSuggestions: process-wide TypeAlias|Transient symbols.
+pub fn primitive_type_alias_suggestions(h: &Heap) -> Res<List<Id<checker::PrimitiveTypeAlias>>> {
+let mut flags = (ast::symbol_bit(h, ast::SymbolFlag::TypeAlias)? | ast::symbol_bit(h, ast::SymbolFlag::Transient)?);
+let mut result: List<Id<checker::PrimitiveTypeAlias>> = new_list::<Id<checker::PrimitiveTypeAlias>>(h);
+for mut pair in crate::list(h, vec![crate::list(h, vec![h.text("string"), h.text("String")]), crate::list(h, vec![h.text("number"), h.text("Number")]), crate::list(h, vec![h.text("boolean"), h.text("Boolean")]), crate::list(h, vec![h.text("object"), h.text("Object")]), crate::list(h, vec![h.text("bigint"), h.text("BigInt")]), crate::list(h, vec![h.text("symbol"), h.text("Symbol")])]).walk(h) {
+result.push(h, alloc(h, checker::PrimitiveTypeAlias { builtin: pair.item(h, 1i64).to_utf8(h), symbol: ast::symbol(h, flags, pair.item(h, 0i64).to_utf8(h))? }));
+}
+Ok(result)
+}
+
+pub fn valid_utf8(h: &Heap, mut text: Bytes) -> Res<Bytes> {
+let mut result = h.bytes(b"");
+for mut point in text::code_points(h, text)?.walk(h) {
+result = result.concat(h, text::encode_rune(h, point)?);
+}
+Ok(result)
+}
+
+pub fn node_source_file(h: &Heap, mut node: Id<ast::Node>) -> Res<Id<ast::SourceFile>> {
+let mut file = match ast::source_file_of_node(h, node)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Node has no source file"))) };
+let mut data = file.read(h).data;
+Ok(match data {
+_case2 if is::<Id<ast::SourceFile>>(_case2) => unpack::<Id<ast::SourceFile>>(data),
+_case2 => return Err(Fault::new(Reason::UserPanic, h.text("SourceFile node has no file payload"))),
+})
+}
+
+// ast.IsTypeDeclaration
+pub fn is_type_declaration(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+let mut kind = node.read(h).kind;
+if ((((((kind == ast::Kind::TypeParameter) || (kind == ast::Kind::ClassDeclaration)) || (kind == ast::Kind::InterfaceDeclaration)) || (kind == ast::Kind::TypeAliasDeclaration)) || (kind == ast::Kind::JSTypeAliasDeclaration)) || (kind == ast::Kind::EnumDeclaration)) {
+return Ok(true);
+unreachable!()
+};
+let mut data = node.read(h).data;
+if (kind == ast::Kind::ImportClause) {
+return Ok(match data {
+_case1 if is::<Id<ast::ImportClause>>(_case1) => ((unpack::<Id<ast::ImportClause>>(data).read(h).phase == ast::Kind::TypeKeyword) && (unpack::<Id<ast::ImportClause>>(data).read(h).name).is_some()),
+_case1 => false,
+});
+unreachable!()
+};
+if ((kind == ast::Kind::ImportSpecifier) || (kind == ast::Kind::ExportSpecifier)) {
+let mut parent = match node.read(h).parent { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Specifier has no parent"))) };
+let mut owner = match parent.read(h).parent { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Specifier list has no parent"))) };
+let mut owner_data = owner.read(h).data;
+return Ok(match owner_data {
+_case4 if is::<Id<ast::ImportClause>>(_case4) => (unpack::<Id<ast::ImportClause>>(owner_data).read(h).phase == ast::Kind::TypeKeyword),
+_case4 if is::<Id<ast::ExportDeclaration>>(_case4) => unpack::<Id<ast::ExportDeclaration>>(owner_data).read(h).is_type_only,
+_case4 => false,
+});
+unreachable!()
+};
+Ok(false)
+}
+
+// NewChecker for a bound program. Every allocation below matches native order.
+pub fn new_checker(h: &Heap, mut files: List<Id<ast::SourceFile>>, mut options: Id<options::CompilerOptions>, mut characters: Id<scanner::CharacterTables>, mut program: Option<Variant>, mut tracing: Option<Id<runtime_profiling::TypeTracer>>) -> Res<Id<checker::Checker>> {
+let mut orders: List<Id<checker::SourceFileOrder>> = new_list::<Id<checker::SourceFileOrder>>(h);
+{
+let mut i = 0i64;
+while (i < files.length(h)) {
+{
+orders.push(h, alloc(h, checker::SourceFileOrder { file: files.item(h, i).read(h).node, index: i }));
+};
+i = (i + 1i64);
+}
+}
+let mut host = alloc(h, checker::CheckerHost { checker: None, node_identity_owner: alloc(h, ast::NodeIdentityOwner {  }), next_node_id: 0i64, node_identities: new_map::<Text, List<Id<checker::CheckerNodeIdentity>>>(h), symbol_identity_owner: alloc(h, ast::SymbolIdentityOwner {  }), next_symbol_id: 0i64, symbol_entries: new_list::<Id<checker::CheckerSymbolIdentity>>(h), symbol_identities: new_map::<Text, List<Id<checker::CheckerSymbolIdentity>>>(h), files: orders });
+let mut strict_null_checks = options::strict_option_value(h, options, options.read(h).strict_null_checks)?;
+let mut factory = checker::type_factory(h, (tracing).map(|it| pack(it)))?;
+let mut symbols = alloc(h, checker::SymbolFactory { symbol_count: 0i64 });
+let mut ordering = alloc(h, checker::TypeOrdering { identities: pack(host), indexed_files: Some(checker::source_file_order_index(h, orders)?), files: None });
+let mut globals = ast::symbol_table(h)?;
+let mut undefined_symbol = checker::checker_SymbolFactory_new_symbol(h, symbols, ast::symbol_bit(h, ast::SymbolFlag::Property)?, h.bytes(b"undefined"), 0i64)?;
+let mut arguments_symbol = checker::checker_SymbolFactory_new_symbol(h, symbols, ast::symbol_bit(h, ast::SymbolFlag::Property)?, h.bytes(b"arguments"), 0i64)?;
+let mut require_symbol = checker::checker_SymbolFactory_new_symbol(h, symbols, ast::symbol_bit(h, ast::SymbolFlag::Property)?, h.bytes(b"require"), 0i64)?;
+let mut unknown_symbol = checker::checker_SymbolFactory_new_symbol(h, symbols, ast::symbol_bit(h, ast::SymbolFlag::Property)?, h.bytes(b"unknown"), 0i64)?;
+let mut global_this_symbol = checker::checker_SymbolFactory_new_symbol(h, symbols, ast::symbol_bit(h, ast::SymbolFlag::Module)?, h.bytes(b"globalThis"), ast::check_bit(h, ast::CheckFlag::Readonly)?)?;
+put!(h, global_this_symbol, exports, Some(globals));
+ast::ast_SymbolTable_set(h, globals, global_this_symbol.read(h).name, global_this_symbol)?;
+let mut any = checker::type_bit(h, checker::TypeFlag::Any)?;
+let mut any_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, any, h.bytes(b"any"), 0i64)?;
+let mut auto_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, any, h.bytes(b"any"), checker::object_bit(h, checker::ObjectFlag::NonInferrableType)?)?;
+let mut wildcard_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, any, h.bytes(b"any"), 0i64)?;
+let mut blocked_string_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, any, h.bytes(b"any"), 0i64)?;
+let mut error_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, any, h.bytes(b"error"), 0i64)?;
+let mut unresolved_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, any, h.bytes(b"unresolved"), 0i64)?;
+let mut non_inferrable_any_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, any, h.bytes(b"any"), checker::object_bit(h, checker::ObjectFlag::ContainsWideningType)?)?;
+let mut intrinsic_marker_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, any, h.bytes(b"intrinsic"), 0i64)?;
+let mut unknown_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::Unknown)?, h.bytes(b"unknown"), 0i64)?;
+let mut undefined_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::Undefined)?, h.bytes(b"undefined"), 0i64)?;
+let mut undefined_widening_type = checker::widening_type(h, factory, strict_null_checks, undefined_type, h.bytes(b"undefined"))?;
+let mut missing_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::Undefined)?, h.bytes(b"undefined"), 0i64)?;
+let mut optional_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::Undefined)?, h.bytes(b"undefined"), 0i64)?;
+let mut null_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::Null)?, h.bytes(b"null"), 0i64)?;
+let mut null_widening_type = checker::widening_type(h, factory, strict_null_checks, null_type, h.bytes(b"null"))?;
+let mut string_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::String)?, h.bytes(b"string"), 0i64)?;
+let mut number_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::Number)?, h.bytes(b"number"), 0i64)?;
+let mut bigint_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::BigInt)?, h.bytes(b"bigint"), 0i64)?;
+let mut boolean_literal = checker::type_bit(h, checker::TypeFlag::BooleanLiteral)?;
+let mut regular_false_type = checker::checker_TypeFactory_new_literal_type(h, factory, boolean_literal, Some(pack(false)), None)?;
+let mut false_type = checker::checker_TypeFactory_new_literal_type(h, factory, boolean_literal, Some(pack(false)), Some(regular_false_type))?;
+checker::set_fresh_type(h, regular_false_type, false_type)?;
+checker::set_fresh_type(h, false_type, false_type)?;
+let mut regular_true_type = checker::checker_TypeFactory_new_literal_type(h, factory, boolean_literal, Some(pack(true)), None)?;
+let mut true_type = checker::checker_TypeFactory_new_literal_type(h, factory, boolean_literal, Some(pack(true)), Some(regular_true_type))?;
+checker::set_fresh_type(h, regular_true_type, true_type)?;
+checker::set_fresh_type(h, true_type, true_type)?;
+// The union cache needs neverType before native creates it. This uncounted
+// placeholder is replaced below; two-member unions never read it.
+let mut never_placeholder = alloc(h, checker::Type { factory, flags: checker::type_bit(h, checker::TypeFlag::Never)?, object_flags: 0i64, id: 0i64, symbol: None, alias: None, data: pack(alloc(h, checker::IntrinsicType { intrinsic_name: h.bytes(b"never") })) });
+let mut unions = alloc(h, checker::UnionTypeConstructor { cache: checker::union_type_cache(h, factory, ordering, never_placeholder)?, resolver: pack(host), strict_null_checks, any_type, unknown_type, wildcard_type, error_type, undefined_type, undefined_widening_type, missing_type, null_type, null_widening_type, union_of_union_types: new_map::<Text, Id<checker::Type>>(h) });
+let mut boolean_type = checker::checker_UnionTypeConstructor_get_union_type(h, unions, Some(crate::list(h, vec![regular_false_type, regular_true_type])), checker::UnionReduction::Literal, None, None)?;
+let mut es_symbol_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::ESSymbol)?, h.bytes(b"symbol"), 0i64)?;
+let mut void_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::Void)?, h.bytes(b"void"), 0i64)?;
+let mut never = checker::type_bit(h, checker::TypeFlag::Never)?;
+let mut never_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, never, h.bytes(b"never"), 0i64)?;
+put!(h, unions.read(h).cache, never_type, never_type);
+let mut silent_never_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, never, h.bytes(b"never"), checker::object_bit(h, checker::ObjectFlag::NonInferrableType)?)?;
+let mut implicit_never_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, never, h.bytes(b"never"), 0i64)?;
+let mut unreachable_never_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, never, h.bytes(b"never"), 0i64)?;
+let mut non_primitive_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, checker::type_bit(h, checker::TypeFlag::NonPrimitive)?, h.bytes(b"object"), 0i64)?;
+let mut string_or_number_type = checker::checker_UnionTypeConstructor_get_union_type(h, unions, Some(crate::list(h, vec![string_type, number_type])), checker::UnionReduction::Literal, None, None)?;
+let mut string_number_symbol_type = checker::checker_UnionTypeConstructor_get_union_type(h, unions, Some(crate::list(h, vec![string_type, number_type, es_symbol_type])), checker::UnionReduction::Literal, None, None)?;
+let mut number_or_bigint_type = checker::checker_UnionTypeConstructor_get_union_type(h, unions, Some(crate::list(h, vec![number_type, bigint_type])), checker::UnionReduction::Literal, None, None)?;
+let mut templates = alloc(h, checker::TemplateTypeConstructor { unions, generics: alloc(h, checker::GenericTypeQueries { mapped: pack(host), instantiator: pack(host) }), reporter: pack(host), string_type, types: new_map::<Text, Id<checker::Type>>(h) });
+let mut numeric_string_type = checker::checker_TemplateTypeConstructor_get_template_literal_type(h, templates, crate::list(h, vec![h.bytes(b""), h.bytes(b"")]), crate::list(h, vec![number_type]))?;
+let mut template_constraint_type = checker::checker_UnionTypeConstructor_get_union_type(h, unions, Some(crate::list(h, vec![string_type, number_type, boolean_type, bigint_type, null_type, undefined_type])), checker::UnionReduction::Literal, None, None)?;
+let mut unique_literal_type = checker::checker_TypeFactory_new_intrinsic_type(h, factory, never, h.bytes(b"never"), 0i64)?;
+let mut empty_object_type = checker::anonymous_type(h, factory, None)?;
+let mut empty_jsx_object_type = checker::anonymous_type(h, factory, None)?;
+let mut empty_fresh_jsx_object_type = checker::anonymous_type(h, factory, None)?;
+let mut empty_type_literal_type = checker::anonymous_type(h, factory, Some(checker::checker_SymbolFactory_new_symbol(h, symbols, ast::symbol_bit(h, ast::SymbolFlag::TypeLiteral)?, ast::internal_symbol_name(h, ast::InternalSymbolName::Type)?, 0i64)?))?;
+let mut unknown_empty_object_type = checker::anonymous_type(h, factory, None)?;
+let mut unknown_union_type = if strict_null_checks {
+checker::checker_UnionTypeConstructor_get_union_type(h, unions, Some(crate::list(h, vec![undefined_type, null_type, unknown_empty_object_type])), checker::UnionReduction::Literal, None, None)?
+} else {
+unknown_type
+};
+let mut empty_generic_type = checker::anonymous_type(h, factory, None)?;
+let mut empty_generic_data = match checker::checker_Type_as_object_type(h, empty_generic_type)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Anonymous type has no object payload"))) };
+put!(h, empty_generic_data, instantiations, Some(new_map::<Text, Id<checker::Type>>(h)));
+let mut any_function_type = checker::anonymous_type(h, factory, None)?;
+put!(h, any_function_type, object_flags, (any_function_type.read(h).object_flags | checker::object_bit(h, checker::ObjectFlag::NonInferrableType)?));
+let mut no_constraint_type = checker::anonymous_type(h, factory, None)?;
+let mut circular_constraint_type = checker::anonymous_type(h, factory, None)?;
+let mut resolving_default_type = checker::anonymous_type(h, factory, None)?;
+let mut marker_super_type = checker::checker_TypeFactory_new_type_parameter(h, factory, None)?;
+let mut marker_sub_type = checker::checker_TypeFactory_new_type_parameter(h, factory, None)?;
+checker::set_type_parameter_constraint(h, marker_sub_type, marker_super_type)?;
+let mut marker_other_type = checker::checker_TypeFactory_new_type_parameter(h, factory, None)?;
+let mut marker_super_type_for_check = checker::checker_TypeFactory_new_type_parameter(h, factory, None)?;
+let mut marker_sub_type_for_check = checker::checker_TypeFactory_new_type_parameter(h, factory, None)?;
+checker::set_type_parameter_constraint(h, marker_sub_type_for_check, marker_super_type_for_check)?;
+let mut no_type_predicate = alloc(h, checker::TypePredicate { kind: checker::TypePredicateKind::Identifier, parameter_index: 0i64, parameter_name: h.bytes(b"<<unresolved>>"), type_: Some(any_type) });
+let mut any_signature = checker::checker_TypeFactory_new_signature(h, factory, 0i64, None, None, None, None, Some(any_type), None, 0i64)?;
+let mut unknown_signature = checker::checker_TypeFactory_new_signature(h, factory, 0i64, None, None, None, None, Some(error_type), None, 0i64)?;
+let mut resolving_signature = checker::checker_TypeFactory_new_signature(h, factory, 0i64, None, None, None, None, Some(any_type), None, 0i64)?;
+let mut silent_never_signature = checker::checker_TypeFactory_new_signature(h, factory, 0i64, None, None, None, None, Some(silent_never_type), None, 0i64)?;
+let mut empty_string_type = checker::checker_TypeFactory_string_literal_type(h, factory, h.bytes(b""))?;
+let mut zero_type = checker::checker_TypeFactory_number_literal_type(h, factory, 0.0f64)?;
+let mut zero_bigint_type = checker::checker_TypeFactory_bigint_literal_type(h, factory, alloc(h, jsnum::PseudoBigInt { negative: false, base10_value: h.bytes(b"") }))?;
+// slices.Sorted(maps.Keys(typeofNEFacts))
+let mut typeof_names: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
+for mut name in crate::list(h, vec![h.text("bigint"), h.text("boolean"), h.text("function"), h.text("number"), h.text("object"), h.text("string"), h.text("symbol"), h.text("undefined")]).walk(h) {
+typeof_names.push(h, checker::checker_TypeFactory_string_literal_type(h, factory, name.to_utf8(h))?);
+}
+let mut typeof_type = checker::checker_UnionTypeConstructor_get_union_type(h, unions, Some(typeof_names), checker::UnionReduction::Literal, None, None)?;
+let mut types = alloc(h, checker::IntrinsicTypes { any_base_type_index_info: checker::new_index_info(h, Some(string_type), Some(any_type), false, None, None)?, any_type, auto_type, wildcard_type, blocked_string_type, error_type, unresolved_type, non_inferrable_any_type, intrinsic_marker_type, unknown_type, undefined_type, undefined_widening_type, missing_type, optional_type, null_type, null_widening_type, string_type, number_type, bigint_type, regular_false_type, false_type, regular_true_type, true_type, boolean_type, es_symbol_type, void_type, never_type, silent_never_type, implicit_never_type, unreachable_never_type, non_primitive_type, string_or_number_type, string_number_symbol_type, number_or_bigint_type, numeric_string_type, template_constraint_type, unique_literal_type, empty_object_type, empty_jsx_object_type, empty_fresh_jsx_object_type, empty_type_literal_type, unknown_empty_object_type, unknown_union_type, empty_generic_type, any_function_type, no_constraint_type, circular_constraint_type, resolving_default_type, marker_super_type, marker_sub_type, marker_other_type, marker_super_type_for_check, marker_sub_type_for_check, no_type_predicate, any_signature, unknown_signature, resolving_signature, silent_never_signature, empty_string_type, zero_type, zero_bigint_type, typeof_type });
+let mut checker = alloc(h, checker::Checker { tracing, effect_hooks: None, effect_links: None, host, program, symbol_accessibility: checker::checker_symbol_accessibility_state(h)?, node_builder: None, serialization_level: 0i64, variance_type_parameter: None, skip_direct_inference_nodes: new_map::<Text, bool>(h), reverse_mapped: checker::checker_reverse_mapped_state(h)?, alias_symbol_links: new_map::<Text, Id<checker::CheckerAliasSymbolLinks>>(h), referenced_alias_symbols: new_map::<Text, bool>(h), import_export_emit_links: new_map::<Text, Id<checker::CheckerImportExportEmitLinks>>(h), global_abstract_module_source_type: None, module_symbol_links: new_map::<Text, Id<checker::CheckerModuleSymbolLinks>>(h), files, options, language_version: options::emit_script_target(h, options)?, current_node: None, within_unreachable_code: false, reported_unreachable_nodes: new_map::<Text, bool>(h), flow_analysis_disabled: false, context: None, was_canceled: false, deferred_diagnostic_callbacks: new_list::<Variant>(h), renamed_binding_elements_in_types: new_list::<Id<ast::Node>>(h), expression_check_mode: 0i64, assertion_expression_types: new_map::<Text, Id<checker::Type>>(h), characters, strict_null_checks, strict_bind_call_apply: options::strict_option_value(h, options, options.read(h).strict_bind_call_apply)?, factory, symbols, ordering, unions, templates, references: alloc(h, checker::TypeReferenceConstructor { factory, empty_generic_type, unknown_type }), diagnostics: diagnostics::collection(h)?, suggestion_diagnostics: diagnostics::collection(h)?, globals, merged_symbols: new_map::<Text, Id<ast::Symbol>>(h), mapped_symbol_links: new_map::<Text, Id<checker::CheckerMappedMemberLinks>>(h), instantiated_signatures: new_map::<Text, Id<checker::Signature>>(h), explicit_generic_metadata: new_map::<Text, bool>(h), explicit_generic_annotation_memos: new_map::<Text, Map<Text, bool>>(h), members_and_exports_links: new_map::<Text, Id<checker::CheckerMembersAndExportsLinks>>(h), unique_es_symbol_types: new_map::<Text, Id<checker::Type>>(h), late_bound_symbols: new_map::<Text, Id<ast::Symbol>>(h), module_value_type_cache: new_map::<Text, Id<checker::Type>>(h), array_literal_type_cache: new_map::<Text, Id<checker::Type>>(h), literal_union_base_types: new_map::<Text, Id<checker::Type>>(h), export_type_links: new_map::<Text, Id<checker::CheckerModuleValueExportTypeLinks>>(h), pattern_ambient_modules: new_list::<Id<ast::PatternAmbientModule>>(h), pattern_ambient_module_augmentations: None, pattern_ambient_module_augmentation_targets: None, undefined_symbol, arguments_symbol, require_symbol, unknown_symbol, global_this_symbol, types, global: None, source_file_checks: new_list::<Id<checker::SourceFileCheckRecord>>(h), resolutions: alloc(h, checker::TypeResolutionStack { links: pack(host), entries: new_list::<Id<checker::TypeResolution>>(h), start: 0i64 }), node_types: new_map::<Text, Id<checker::Type>>(h), node_signatures: new_map::<Text, Id<checker::Signature>>(h), decorator_state: checker::checker_decorator_state(h)?, jsx: checker::checker_jsx_state(h)?, call_resolution_stack: new_list::<Id<ast::Node>>(h), is_inference_partially_blocked: false, apparent_argument_count: None, contextual_infos: new_list::<Id<checker::CheckerArgumentContextualInfo>>(h), contextual_type_patterns: new_map::<Text, Id<ast::Node>>(h), object_literal_name_links: new_map::<Text, Id<checker::CheckerObjectLiteralNameLinks>>(h), regular_object_literal_types: new_map::<Text, Id<checker::Type>>(h), context_free_types: new_map::<Text, Id<checker::Type>>(h), discriminated_contextual_types: new_map::<Text, Id<checker::Type>>(h), instantiation_expression_types: new_map::<Text, Id<checker::Type>>(h), nil_inference_context_infos: new_list::<Id<checker::CheckerArgumentNilInferenceInfo>>(h), global_promise_type: None, awaited_types: checker::checker_awaited_type_state(h)?, inference_widened_types: new_map::<Text, Id<checker::Type>>(h), undefined_properties: new_map::<Text, Id<ast::Symbol>>(h), flow_loops: checker::new_reference_loop_state(h)?, flow_reachability: checker::checker_flow_reachability(h)?, constructor_flow: checker::checker_constructor_flow_state(h)?, flow_condition_inline_level: 0i64, evolving_array_types: alloc(h, checker::TypeIdentityMap { entries: new_map::<Text, List<Id<checker::TypeIdentityEntry>>>(h) }), resolved_symbols: new_map::<Text, Id<ast::Symbol>>(h), symbol_reference_kinds: new_map::<Text, i64>(h), name_scope_changes: new_map::<Text, i64>(h), type_services: None, declared_type_parameters: new_map::<Text, Id<checker::Type>>(h), declared_enum_types: new_map::<Text, Id<checker::Type>>(h), enum_literal_types: new_map::<Text, Id<checker::Type>>(h), enum_nan_literal_types: new_map::<Text, Id<checker::Type>>(h), declared_class_interface_types: new_map::<Text, Id<checker::Type>>(h), class_declaration_check_flags: new_map::<Text, i64>(h), declaration_emit_visibility_marked: new_map::<Text, bool>(h), declared_type_aliases: new_map::<Text, Id<checker::CheckerTypeAliasLinks>>(h), declared_alias_types: new_map::<Text, Id<checker::Type>>(h), unresolved_symbols: new_map::<Text, Id<ast::Symbol>>(h), reference_error_types: new_map::<Text, Id<checker::Type>>(h), node_outer_type_parameters: new_map::<Text, List<Id<checker::Type>>>(h), node_check_flags: new_map::<Text, i64>(h), property_missing: checker::checker_property_missing_state(h)?, iteration_statements: checker::checker_iteration_statement_state(h)?, reported_ambient_statements: new_map::<Text, bool>(h), merged_exports_checked: new_map::<Text, bool>(h), function_or_constructor_checked: new_map::<Text, bool>(h), arguments_referenced: new_map::<Text, bool>(h), contextual_binding_patterns: new_list::<Id<ast::Node>>(h), marked_assignment_symbol_links: new_map::<Text, Id<checker::CheckerMarkedAssignmentLinks>>(h), lazy_global_types: new_map::<Text, Id<checker::Type>>(h), global_intrinsics: checker::checker_global_intrinsics_state(h)?, iteration_protocol: checker::checker_iteration_protocol_state(h)?, binding_elements: checker::checker_binding_element_state(h)?, enum_evaluation: checker::checker_enum_evaluation_state(h)?, global_symbol_constructor_type_symbol: None, global_symbol_constructor_type_symbol_resolved: false, assignable_relation: alloc(h, checker::Relation { results: None }), subtype_relation: alloc(h, checker::Relation { results: None }), strict_subtype_relation: alloc(h, checker::Relation { results: None }), structured_relations: checker::checker_structured_relation_state(h)?, subtype_reduction_cache: new_map::<Text, List<Id<checker::Type>>>(h), relations: alloc(h, checker::SimpleTypeRelations { strict_null_checks, wildcard_type: types.read(h).wildcard_type, objects: pack(host), enums: pack(host) }) });
+put!(h, host, checker, Some(checker));
+if (tracing).is_some() {
+put!(h, (tracing).unwrap(), checker, Some(checker));
+};
+checker::checker_Checker_initialize(h, checker)?;
+Ok(checker)
+}
+
+pub fn widening_type(h: &Heap, mut factory: Id<checker::TypeFactory>, mut strict_null_checks: bool, mut type_: Id<checker::Type>, mut name: Bytes) -> Res<Id<checker::Type>> {
+if strict_null_checks {
+return Ok(type_);
+unreachable!()
+};
+Ok(checker::checker_TypeFactory_new_intrinsic_type(h, factory, type_.read(h).flags, name, checker::object_bit(h, checker::ObjectFlag::ContainsWideningType)?)?)
+}
+
+pub fn anonymous_type(h: &Heap, mut factory: Id<checker::TypeFactory>, mut symbol: Option<Id<ast::Symbol>>) -> Res<Id<checker::Type>> {
+let mut type_ = checker::checker_TypeFactory_new_object_type(h, factory, checker::object_bit(h, checker::ObjectFlag::Anonymous)?, symbol)?;
+// setStructuredTypeMembers with no members leaves every member list empty.
+put!(h, type_, object_flags, (type_.read(h).object_flags | checker::object_bit(h, checker::ObjectFlag::MembersResolved)?));
+Ok(type_)
+}
+
+pub fn set_fresh_type(h: &Heap, mut type_: Id<checker::Type>, mut fresh: Id<checker::Type>) -> Res<()> {
+let mut data = type_.read(h).data;
+match data {
+_case1 if is::<Id<checker::LiteralType>>(_case1) => {
+put!(h, unpack::<Id<checker::LiteralType>>(data), fresh_type, Some(fresh));
+},
+_case1 => {
+return Err(Fault::new(Reason::UserPanic, h.text("Boolean literal has no literal payload")));
+unreachable!()
+},
+};
+Ok(())
+}
+
+pub fn set_type_parameter_constraint(h: &Heap, mut type_: Id<checker::Type>, mut constraint: Id<checker::Type>) -> Res<()> {
+let mut data = type_.read(h).data;
+match data {
+_case1 if is::<Id<checker::TypeParameter>>(_case1) => {
+put!(h, unpack::<Id<checker::TypeParameter>>(data), constraint, Some(constraint));
+},
+_case1 => {
+return Err(Fault::new(Reason::UserPanic, h.text("Marker type has no type parameter payload")));
+unreachable!()
+},
+};
+Ok(())
+}

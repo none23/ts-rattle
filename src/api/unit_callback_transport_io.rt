@@ -1,0 +1,171 @@
+// Ported from ns_api/callback_transport_io.baml
+use crate::*;
+
+// One private frame reader and serialized writer serve all callback/host tasks.
+#[derive(Clone, Copy)]
+pub struct CallbackPacket {
+pub op: Text,
+pub kind: i64,
+pub method: Text,
+pub method_hex: Text,
+pub payload_hex: Text,
+pub raw_json: Text,
+pub token: Text,
+pub receipt: Text,
+pub error: Option<Text>,
+}
+pub fn callback_packet(h: &Heap, mut op: Text) -> Res<Id<api::CallbackPacket>> {
+
+Ok(alloc(h, api::CallbackPacket { op, kind: 0i64, method: h.text(""), method_hex: h.text(""), payload_hex: h.text(""), raw_json: h.text(""), token: h.text(""), receipt: h.text(""), error: None }))
+}
+
+pub fn api_CallbackIO_read(h: &Heap, self_: Variant) -> Res<Option<Id<api::CallbackPacket>>> {
+match self_.tag {
+<api::CallbackPipes as Stored>::TAG => api::api_CallbackPipes_api_CallbackIO_read(h, unpack(self_)),
+<lsp_server::APISocketIO as Stored>::TAG => lsp_server::lsp_server_APISocketIO_api_CallbackIO_read(h, unpack(self_)),
+_ => unreachable!("invalid receiver for api.CallbackIO.read"),
+}
+}
+
+pub fn api_CallbackIO_write(h: &Heap, self_: Variant, value: Id<api::CallbackPacket>) -> Res<()> {
+match self_.tag {
+<api::CallbackPipes as Stored>::TAG => api::api_CallbackPipes_api_CallbackIO_write(h, unpack(self_), value),
+<lsp_server::APISocketIO as Stored>::TAG => lsp_server::lsp_server_APISocketIO_api_CallbackIO_write(h, unpack(self_), value),
+_ => unreachable!("invalid receiver for api.CallbackIO.write"),
+}
+}
+#[derive(Clone, Copy)]
+pub struct CallbackPipes {
+pub input: FileId,
+pub output: FileId,
+pub write_limit: Permit,
+}
+pub fn callback_pipes(h: &Heap, mut input: FileId, mut output: FileId) -> Res<Id<api::CallbackPipes>> {
+let mut write_limit = {
+let _scope2 = (|| -> Res<Jump<Id<api::CallbackPipes>, Permit>> {
+Ok(Jump::Next(semaphore(h, 1i64)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => return Err(Fault::new(Reason::UserPanic, h.text("Invalid private pipe writer capacity: ").plus(h, error.message))),
+_ => return Err(error),
+},
+}
+};
+Ok(alloc(h, api::CallbackPipes { input, output, write_limit }))
+}
+
+pub fn api_CallbackPipes_api_CallbackIO_read(h: &Heap, mut self_: Id<api::CallbackPipes>) -> Res<Option<Id<api::CallbackPacket>>> {
+
+Ok({
+let _scope2 = (|| -> Res<Jump<Option<Id<api::CallbackPacket>>, Option<Id<api::CallbackPacket>>>> {
+Ok(Jump::Next({
+let mut raw = api::read_frame(h, self_.read(h).input)?;
+if (raw).is_none() {
+return Ok(Jump::Return(None));
+unreachable!()
+};
+Some(decode::<Id<api::CallbackPacket>>(h, (raw).unwrap())?)
+}))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::Io => {
+return Err(Fault::new(Reason::InvalidArgument, error.message));
+unreachable!()
+},
+_case1 if _case1.reason == Reason::ParseError => {
+return Err(Fault::new(Reason::InvalidArgument, error.message));
+unreachable!()
+},
+_case1 if _case1.reason == Reason::DecodeError => {
+return Err(Fault::new(Reason::InvalidArgument, error.message));
+unreachable!()
+},
+_ => return Err(error),
+},
+}
+})
+}
+
+
+pub fn api_CallbackPipes_api_CallbackIO_write(h: &Heap, mut self_: Id<api::CallbackPipes>, mut value: Id<api::CallbackPacket>) -> Res<()> {
+let mut output = self_.read(h).output;
+let mut limit = self_.read(h).write_limit;
+// The future chain in CallbackTransport is published after spawn,
+// which itself can yield. The actual pipe owns whole-frame exclusion.
+// Release this gate after the flush, before any reply/ACK wait.
+let mut sent = spawn(h, Some(limit), move |h| -> Res<i64> { Ok({
+{
+let _scope2 = (|| -> Res<Jump<i64, i64>> {
+Ok(Jump::Next(0i64))
+})();
+{
+api::callback_pipe_write_frame(h, output, value)?;
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+sent.wait(h)?;
+Ok(())
+}
+
+pub fn callback_pipe_write_frame(h: &Heap, mut output: FileId, mut value: Id<api::CallbackPacket>) -> Res<()> {
+
+Ok({
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next({
+let mut bytes = encode(h, value)?.to_utf8(h);
+let mut count = bytes.length(h);
+if (count > 4294967295i64) {
+return Err(Fault::new(Reason::InvalidArgument, h.text("API private frame exceeds uint32 length")));
+unreachable!()
+};
+let mut header = h.bytes(b"\x00\x00\x00\x00");
+{
+let mut i = 0i64;
+while (i < 4i64) {
+{
+header.put_byte(h, i, (count % 256i64));
+count = (count / 256i64);
+};
+i = (i + 1i64);
+}
+}
+output.write(h, header.concat(h, bytes))?;
+output.flush(h)?;
+}))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::Io => {
+return Err(Fault::new(Reason::InvalidArgument, error.message));
+unreachable!()
+},
+_case1 if _case1.reason == Reason::SerializationError => {
+return Err(Fault::new(Reason::InvalidArgument, error.message));
+unreachable!()
+},
+_ => return Err(error),
+},
+}
+})
+}

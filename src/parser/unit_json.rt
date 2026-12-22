@@ -1,0 +1,166 @@
+// Ported from ns_parser/json.baml
+use crate::*;
+
+pub fn json_error(h: &Heap, mut p: Id<parser::Parser>, mut node: Id<ast::Node>, mut code: i64) -> Res<()> {
+let mut start = node.read(h).start;
+if ((node.read(h).start != node.read(h).end) || (node.read(h).kind == ast::Kind::EndOfFile)) {
+start = scanner::skip_trivia(h, p.read(h).scanner.read(h).source, start, None, (-1i64))?;
+};
+// JSON validation runs after parsing and does not affect parse-error node flags.
+put!(h, p, diagnostics, Some(diagnostics::append_diagnostic(h, p.read(h).diagnostics, diagnostics::diagnostic_for_code(h, None, text::text_range(h, start, node.read(h).end)?, code, None)?)?));
+Ok(())
+}
+
+pub fn double_quoted(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+let mut data = node.read(h).data;
+Ok(match data {
+_case1 if is::<Id<ast::Literal>>(_case1) => {
+((node.read(h).kind == ast::Kind::StringLiteral) && ((unpack::<Id<ast::Literal>>(data).read(h).token_flags & scanner::bit(h, scanner::Flag::SingleQuote)?) == 0i64))
+},
+_case1 => false,
+})
+}
+
+pub fn validate_json_property(h: &Heap, mut p: Id<parser::Parser>, mut element: Id<ast::Node>) -> Res<()> {
+let mut property = element.read(h).data;
+match property {
+_case1 if is::<Id<ast::PropertyAssignment>>(_case1) => {
+if (!parser::double_quoted(h, unpack::<Id<ast::PropertyAssignment>>(property).read(h).name)?) {
+parser::json_error(h, p, unpack::<Id<ast::PropertyAssignment>>(property).read(h).name, 1327i64)?;
+};
+parser::validate_json(h, p, unpack::<Id<ast::PropertyAssignment>>(property).read(h).initializer)?;
+},
+_case1 => {
+parser::json_error(h, p, element, 1136i64)?;
+},
+};
+Ok(())
+}
+
+pub fn validate_json(h: &Heap, mut p: Id<parser::Parser>, mut node: Id<ast::Node>) -> Res<()> {
+match node.read(h).kind {
+_case1 if (_case1 == ast::Kind::TrueKeyword) || (_case1 == ast::Kind::FalseKeyword) || (_case1 == ast::Kind::NullKeyword) || (_case1 == ast::Kind::NumericLiteral) => {
+return Ok(());
+unreachable!()
+},
+_case1 if (_case1 == ast::Kind::StringLiteral) => {
+if (!parser::double_quoted(h, node)?) {
+parser::json_error(h, p, node, 1327i64)?;
+};
+return Ok(());
+unreachable!()
+},
+_case1 => {
+
+},
+};
+let mut data = node.read(h).data;
+match data {
+_case2 if is::<Id<ast::UnaryExpression>>(_case2) => {
+if (((node.read(h).kind == ast::Kind::PrefixUnaryExpression) && (unpack::<Id<ast::UnaryExpression>>(data).read(h).operator == ast::Kind::MinusToken)) && (unpack::<Id<ast::UnaryExpression>>(data).read(h).operand.read(h).kind == ast::Kind::NumericLiteral)) {
+return Ok(());
+unreachable!()
+}
+},
+_case2 if is::<Id<ast::CollectionLiteral>>(_case2) => {
+for mut element in ast::node_list_nodes(h, unpack::<Id<ast::CollectionLiteral>>(data).read(h).elements)?.walk(h) {
+if (node.read(h).kind == ast::Kind::ArrayLiteralExpression) {
+parser::validate_json(h, p, element)?;
+} else {
+parser::validate_json_property(h, p, element)?;
+}
+}
+return Ok(());
+unreachable!()
+},
+_case2 => {
+
+},
+};
+parser::json_error(h, p, node, 1328i64)?;
+Ok(())
+}
+
+pub fn json_expression(h: &Heap, mut p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
+match p.read(h).token {
+_case1 if (_case1 == ast::Kind::OpenBracketToken) => {
+return Ok(parser::collection(h, p, false)?);
+unreachable!()
+},
+_case1 if (_case1 == ast::Kind::TrueKeyword) || (_case1 == ast::Kind::FalseKeyword) || (_case1 == ast::Kind::NullKeyword) => {
+return Ok(parser::token_node(h, p)?);
+unreachable!()
+},
+_case1 if (_case1 == ast::Kind::MinusToken) => {
+let mut saved = parser::parser_Parser_mark(h, p)?;
+let mut numeric = ((parser::parser_Parser_next(h, p, true)? == ast::Kind::NumericLiteral) && (parser::parser_Parser_next(h, p, true)? != ast::Kind::ColonToken));
+parser::parser_Parser_rewind(h, p, saved)?;
+if numeric {
+return Ok(parser::simple_unary(h, p)?);
+unreachable!()
+}
+},
+_case1 if (_case1 == ast::Kind::NumericLiteral) || (_case1 == ast::Kind::StringLiteral) => {
+let mut saved = parser::parser_Parser_mark(h, p)?;
+let mut value = (parser::parser_Parser_next(h, p, true)? != ast::Kind::ColonToken);
+parser::parser_Parser_rewind(h, p, saved)?;
+if value {
+return Ok(parser::literal(h, p)?);
+unreachable!()
+}
+},
+_case1 => {
+
+},
+};
+// Recover a missing opening brace when the first literal is a property name.
+Ok(parser::collection(h, p, true)?)
+}
+
+pub fn parse_json(h: &Heap, mut source: Bytes, mut tables: Id<scanner::CharacterTables>, mut case_tables: Id<text::CaseTables>, mut file_name: Bytes) -> Res<Id<ast::Node>> {
+let mut p = parser::create(h, source, 6i64, tables)?;
+parser::parser_Parser_next(h, p, true)?;
+let mut pos = parser::parser_Parser_node_pos(h, p)?;
+let mut statements = alloc(h, ast::NodeList { start: pos, end: pos, nodes: new_list::<Id<ast::Node>>(h), missing: false });
+let mut eof: Option<Id<ast::Node>> = None;
+if (p.read(h).token == ast::Kind::EndOfFile) {
+statements = alloc(h, ast::NodeList { start: pos, end: parser::parser_Parser_node_pos(h, p)?, nodes: new_list::<Id<ast::Node>>(h), missing: false });
+eof = Some(parser::token_node(h, p)?);
+} else {
+let mut expressions: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+while (p.read(h).token != ast::Kind::EndOfFile) {
+{
+let mut item = parser::json_expression(h, p)?;
+expressions.push(h, item);
+if ((expressions.length(h) == 1i64) && (p.read(h).token != ast::Kind::EndOfFile)) {
+parser::parser_Parser_current_error(h, p, 1012i64, new_list::<Variant>(h))?;
+}
+};
+
+}
+let mut value = expressions.item(h, 0i64);
+if (expressions.length(h) > 1i64) {
+value = parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::ArrayLiteralExpression, pack(alloc(h, ast::CollectionLiteral { elements: Some(alloc(h, ast::NodeList { start: pos, end: parser::parser_Parser_node_pos(h, p)?, nodes: expressions, missing: false })), multiline: false })), None)?, pos)?;
+};
+let mut statement = parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::ExpressionStatement, pack(alloc(h, ast::WrappedExpression { expression: value })), None)?, pos)?;
+statements = alloc(h, ast::NodeList { start: pos, end: parser::parser_Parser_node_pos(h, p)?, nodes: crate::list(h, vec![statement]), missing: false });
+eof = Some(parser::expected_token(h, p, ast::Kind::EndOfFile)?);
+};
+let mut file = ast::source_file_data(h, source, statements, (eof).unwrap(), alloc(h, ast::SourceFileParseOptions { file_name, path_key: h.bytes(b""), module_options: alloc(h, ast::ExternalModuleIndicatorOptions { jsx: false, force: false }) }))?;
+put!(h, file, script_kind, 6i64);
+put!(h, file, language_variant, 1i64);
+let mut node = parser::parser_Parser_finish(h, p, ast::ast_Factory_node(h, p.read(h).factory, ast::Kind::SourceFile, pack(file), None)?, pos)?;
+if (statements.read(h).nodes.length(h) > 0i64) {
+let mut statement = statements.read(h).nodes.item(h, 0i64).read(h).data;
+match statement {
+_case1 if is::<Id<ast::WrappedExpression>>(_case1) => {
+parser::validate_json(h, p, unpack::<Id<ast::WrappedExpression>>(statement).read(h).expression)?;
+},
+_case1 => {
+
+},
+};
+};
+parser::finish_source_file(h, p, node, file, case_tables, false)?;
+Ok(node)
+}

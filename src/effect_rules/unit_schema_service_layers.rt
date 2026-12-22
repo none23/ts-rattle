@@ -1,0 +1,138 @@
+// Ported from ns_effect_rules/schema_service_layers.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct LayerMergeAllWithDependenciesMatch {
+pub source_file: Id<ast::SourceFile>,
+pub location: Id<text::TextRange>,
+pub call_node: Id<ast::Node>,
+pub provider_arg: Id<ast::Node>,
+pub provider_index: i64,
+pub all_args: List<Id<ast::Node>>,
+pub provided_types: Bytes,
+}
+#[derive(Clone, Copy)]
+pub struct SchemaLayerInfo {
+pub arg: Id<ast::Node>,
+pub requirements_type: Id<checker::Type>,
+}
+#[derive(Clone, Copy)]
+pub struct SchemaProvidedType {
+pub type_: Id<checker::Type>,
+pub arg: Id<ast::Node>,
+}
+pub fn analyze_layer_merge_all_call(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut node: Id<ast::Node>) -> Res<List<Id<effect_rules::LayerMergeAllWithDependenciesMatch>>> {
+let mut result: List<Id<effect_rules::LayerMergeAllWithDependenciesMatch>> = new_list::<Id<effect_rules::LayerMergeAllWithDependenciesMatch>>(h);
+if ((node.read(h).kind != ast::Kind::CallExpression) || (!effect_typeparser::is_node_reference_to_effect_layer_module_api(h, tp, effect_rules::schema_callee(h, node)?, h.text("mergeAll").to_utf8(h))?)) {
+return Ok(result);
+unreachable!()
+};
+let mut args = ast::node_arguments(h, node)?;
+if (args.length(h) < 2i64) {
+return Ok(result);
+unreachable!()
+};
+let mut provided: List<Id<effect_rules::SchemaProvidedType>> = new_list::<Id<effect_rules::SchemaProvidedType>>(h);
+let mut layers = effect_rules::schema_merge_layers(h, tp, args, provided)?;
+let mut consumers = effect_rules::schema_layer_consumers(h, tp, layers, provided)?;
+{
+let mut i = 0i64;
+while (i < args.length(h)) {
+{
+let mut values = consumers.lookup(h, effect_typeparser::node_key(h, tp, args.item(h, i))?);
+if ((values).is_none() || ((values).unwrap().length(h) == 0i64)) {
+{ i = (i + 1i64); continue; };
+unreachable!()
+};
+let mut text = effect_rules::schema_provided_type_names(h, tp, (values).unwrap())?;
+result.push(h, alloc(h, effect_rules::LayerMergeAllWithDependenciesMatch { source_file: sf, location: effect_rules::rule_error_range(h, tp, sf, args.item(h, i))?, call_node: node, provider_arg: args.item(h, i), provider_index: i, all_args: args, provided_types: text }));
+};
+i = (i + 1i64);
+}
+}
+Ok(result)
+}
+
+pub fn schema_merge_layers(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut args: List<Id<ast::Node>>, mut provided: List<Id<effect_rules::SchemaProvidedType>>) -> Res<List<Id<effect_rules::SchemaLayerInfo>>> {
+let mut layers: List<Id<effect_rules::SchemaLayerInfo>> = new_list::<Id<effect_rules::SchemaLayerInfo>>(h);
+let mut provided_index: Map<Text, i64> = new_map::<Text, i64>(h);
+for mut arg in args.walk(h) {
+let mut layer = effect_typeparser::layer_type(h, tp, effect_typeparser::get_type_at_location(h, tp, Some(arg))?)?;
+if (layer).is_none() {
+continue;
+unreachable!()
+};
+for mut type_ in effect_typeparser::unroll_union_members(h, tp, Some((layer).unwrap().read(h).r_out))?.walk(h) {
+if (((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Never)?) != 0i64) || checker::is_type_assignable_to(h, tp.read(h).checker, type_, (layer).unwrap().read(h).r_in)?) {
+continue;
+unreachable!()
+};
+let mut key = crate::display(h, type_.read(h).id);
+let mut index = provided_index.lookup(h, key);
+if (index).is_none() {
+provided_index.insert(h, key, provided.length(h));
+provided.push(h, alloc(h, effect_rules::SchemaProvidedType { type_, arg }));
+} else {
+put!(h, provided.item(h, (index).unwrap()), arg, arg);
+}
+}
+layers.push(h, alloc(h, effect_rules::SchemaLayerInfo { arg, requirements_type: (layer).unwrap().read(h).r_in }));
+}
+Ok(layers)
+}
+
+pub fn schema_layer_consumers(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut layers: List<Id<effect_rules::SchemaLayerInfo>>, mut provided: List<Id<effect_rules::SchemaProvidedType>>) -> Res<Map<Text, List<Id<checker::Type>>>> {
+let mut consumers: Map<Text, List<Id<checker::Type>>> = new_map::<Text, List<Id<checker::Type>>>(h);
+for mut layer in layers.walk(h) {
+for mut provider in provided.walk(h) {
+if (ast::same_node(h, Some(layer.read(h).arg), Some(provider.read(h).arg))? || (!checker::is_type_assignable_to(h, tp.read(h).checker, provider.read(h).type_, layer.read(h).requirements_type)?)) {
+continue;
+unreachable!()
+};
+let mut key = effect_typeparser::node_key(h, tp, provider.read(h).arg)?;
+let mut values = consumers.lookup(h, key);
+if (values).is_none() {
+values = Some(new_list::<Id<checker::Type>>(h));
+consumers.insert(h, key, (values).unwrap());
+};
+(values).unwrap().push(h, provider.read(h).type_);
+}
+}
+Ok(consumers)
+}
+
+pub fn schema_provided_type_names(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut values: List<Id<checker::Type>>) -> Res<Bytes> {
+let mut text = h.text("").to_utf8(h);
+let mut seen: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut type_ in values.walk(h) {
+let mut name = checker::type_to_string(h, tp.read(h).checker, type_)?;
+if seen.has(h, name.to_hex(h)) {
+continue;
+unreachable!()
+};
+seen.insert(h, name.to_hex(h), true);
+if (text.length(h) > 0i64) {
+text = text.concat(h, h.text(", ").to_utf8(h));
+};
+text = text.concat(h, name);
+}
+Ok(text)
+}
+
+pub fn analyze_layer_merge_all_with_dependencies(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>) -> Res<List<Id<effect_rules::LayerMergeAllWithDependenciesMatch>>> {
+let mut result: List<Id<effect_rules::LayerMergeAllWithDependenciesMatch>> = new_list::<Id<effect_rules::LayerMergeAllWithDependenciesMatch>>(h);
+for mut node in effect_rules::schema_nodes(h, tp, sf)?.walk(h) {
+for mut item in effect_rules::analyze_layer_merge_all_call(h, tp, sf, node)?.walk(h) {
+result.push(h, item);
+}
+}
+Ok(result)
+}
+
+pub fn run_layer_merge_all_with_dependencies(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut result: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut item in effect_rules::analyze_layer_merge_all_with_dependencies(h, ctx.read(h).tp, ctx.read(h).source_file)?.walk(h) {
+result.push(h, effect_rules::schema_report_match(h, ctx, item.read(h).source_file, item.read(h).location, 377035i64, crate::list(h, vec![item.read(h).provided_types]))?);
+}
+Ok(result)
+}

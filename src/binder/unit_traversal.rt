@@ -1,0 +1,289 @@
+// Ported from ns_binder/traversal.baml
+use crate::*;
+
+pub fn add_to_container_chain(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+let mut last = b.read(h).last_container;
+if (last).is_some() {
+put!(h, (last).unwrap(), next_container, Some(node));
+};
+put!(h, b, last_container, Some(node));
+Ok(())
+}
+
+pub fn enter_container_scope(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>, mut flags: i64) -> Res<()> {
+if ((flags & ast::container_bit(h, ast::ContainerFlag::IsContainer)?) != 0i64) {
+put!(h, b, container, node);
+put!(h, b, block_scope_container, node);
+if ((flags & ast::container_bit(h, ast::ContainerFlag::HasLocals)?) != 0i64) {
+binder::add_to_container_chain(h, b, node)?;
+}
+} else { if ((flags & ast::container_bit(h, ast::ContainerFlag::IsBlockScopedContainer)?) != 0i64) {
+put!(h, b, block_scope_container, node);
+binder::add_to_container_chain(h, b, node)?;
+} };
+Ok(if ((flags & ast::container_bit(h, ast::ContainerFlag::IsThisContainer)?) != 0i64) {
+put!(h, b, this_container, Some(node));
+})
+}
+
+// Immediately invoked containers run in the enclosing flow.
+pub fn start_container_flow(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>, mut flags: i64) -> Res<bool> {
+let mut immediately_invoked = ((((((flags & ast::container_bit(h, ast::ContainerFlag::IsFunctionExpression)?) != 0i64) && (!ast::has_syntactic_modifier(h, node, ast::modifier_bit(h, ast::ModifierFlag::Async)?)?)) && (!binder::generator_function_expression(h, node)?)) && binder::immediately_invoked_function(h, node)?) || (node.read(h).kind == ast::Kind::ClassStaticBlockDeclaration));
+if (!immediately_invoked) {
+let mut start = binder::flow_node(h, ast::flow_bit(h, ast::FlowFlag::Start)?, None, None)?;
+put!(h, b, current_flow, Some(start));
+let mut carries_node = (ast::container_bit(h, ast::ContainerFlag::IsFunctionExpression)? | ast::container_bit(h, ast::ContainerFlag::IsObjectLiteralOrClassExpressionMethodOrAccessor)?);
+if ((flags & carries_node) != 0i64) {
+put!(h, start, data, Some(pack(node)));
+}
+};
+put!(h, b, current_return_target, if (immediately_invoked || (node.read(h).kind == ast::Kind::Constructor)) {
+Some(binder::flow_node(h, ast::flow_bit(h, ast::FlowFlag::BranchLabel)?, None, None)?)
+} else {
+None
+});
+put!(h, b, current_exception_target, None);
+put!(h, b, current_break_target, None);
+put!(h, b, current_continue_target, None);
+put!(h, b, active_label_list, None);
+put!(h, b, has_explicit_return, false);
+put!(h, b, seen_this_keyword, false);
+Ok(immediately_invoked)
+}
+
+pub fn record_function_returns(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>, mut flags: i64) -> Res<()> {
+if (((binder::current_flow(h, b)?.read(h).flags & ast::flow_bit(h, ast::FlowFlag::Unreachable)?) != 0i64) || ((flags & ast::container_bit(h, ast::ContainerFlag::IsFunctionLike)?) == 0i64)) {
+return Ok(());
+unreachable!()
+};
+let mut body = ast::node_body(h, node)?;
+if ((!ast::has_body_data(h, node)?) || ast::node_is_missing(h, body)?) {
+return Ok(());
+unreachable!()
+};
+put!(h, node, flags, (node.read(h).flags | ast::node_bit(h, ast::NodeFlag::HasImplicitReturn)?));
+if b.read(h).has_explicit_return {
+put!(h, node, flags, (node.read(h).flags | ast::node_bit(h, ast::NodeFlag::HasExplicitReturn)?));
+};
+put!(h, node, end_flow_node, b.read(h).current_flow);
+Ok(())
+}
+
+pub fn finish_container_flow(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>, mut flags: i64) -> Res<()> {
+put!(h, node, flags, (node.read(h).flags & (0xFFFFFFFFi64 ^ (ast::node_bit(h, ast::NodeFlag::ReachabilityAndEmitFlags)? | ast::node_bit(h, ast::NodeFlag::ContainsThis)?))));
+binder::record_function_returns(h, b, node, flags)?;
+if b.read(h).seen_this_keyword {
+put!(h, node, flags, (node.read(h).flags | ast::node_bit(h, ast::NodeFlag::ContainsThis)?));
+};
+if (node.read(h).kind == ast::Kind::SourceFile) {
+put!(h, node, flags, (node.read(h).flags | b.read(h).emit_flags));
+};
+let mut return_target = b.read(h).current_return_target;
+Ok(if (return_target).is_some() {
+binder::add_antecedent(h, (return_target).unwrap(), binder::current_flow(h, b)?)?;
+put!(h, b, current_flow, Some(binder::finish_flow_label(h, b, (return_target).unwrap())?));
+if ((node.read(h).kind == ast::Kind::Constructor) || (node.read(h).kind == ast::Kind::ClassStaticBlockDeclaration)) {
+binder::set_return_flow_node(h, node, binder::current_flow(h, b)?)?;
+}
+})
+}
+
+pub fn bind_container_module_declarations(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+if ((node.read(h).kind == ast::Kind::SourceFile) && ast::is_in_js_file(h, node)?) {
+for mut statement in ast::node_statements(h, node)?.walk(h) {
+if (statement.read(h).kind == ast::Kind::JSTypeAliasDeclaration) {
+binder::bind_block_scoped_declaration(h, b, statement, ast::symbol_bit(h, ast::SymbolFlag::TypeAlias)?, ast::symbol_bit(h, ast::SymbolFlag::TypeAliasExcludes)?)?;
+}
+}
+if (b.read(h).file.read(h).commonjs_module_indicator).is_some() {
+binder::declare_commonjs_variable(h, b, h.bytes(b"module"))?;
+binder::declare_commonjs_variable(h, b, h.bytes(b"exports"))?;
+}
+};
+Ok(if (((node.read(h).kind == ast::Kind::SourceFile) && binder::external_or_commonjs(h, b.read(h).file)?) || ast::is_ambient_module(h, Some(node))?) {
+binder::bind_commonjs_type_exports(h, binder::required_symbol(h, node)?)?;
+})
+}
+
+pub fn bind_container(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>, mut flags: i64) -> Res<()> {
+let mut saved_container = b.read(h).container;
+let mut saved_this_container = b.read(h).this_container;
+let mut saved_block_container = b.read(h).block_scope_container;
+binder::enter_container_scope(h, b, node, flags)?;
+if ((flags & ast::container_bit(h, ast::ContainerFlag::IsControlFlowContainer)?) != 0i64) {
+let mut saved_flow = b.read(h).current_flow;
+let mut saved_break = b.read(h).current_break_target;
+let mut saved_continue = b.read(h).current_continue_target;
+let mut saved_return = b.read(h).current_return_target;
+let mut saved_exception = b.read(h).current_exception_target;
+let mut saved_labels = b.read(h).active_label_list;
+let mut saved_explicit_return = b.read(h).has_explicit_return;
+let mut saved_this = b.read(h).seen_this_keyword;
+let mut immediately_invoked = binder::start_container_flow(h, b, node, flags)?;
+binder::bind_children(h, b, node)?;
+binder::finish_container_flow(h, b, node, flags)?;
+if (!immediately_invoked) {
+put!(h, b, current_flow, saved_flow);
+};
+put!(h, b, current_break_target, saved_break);
+put!(h, b, current_continue_target, saved_continue);
+put!(h, b, current_return_target, saved_return);
+put!(h, b, current_exception_target, saved_exception);
+put!(h, b, active_label_list, saved_labels);
+put!(h, b, has_explicit_return, saved_explicit_return);
+put!(h, b, seen_this_keyword, if ((flags & ast::container_bit(h, ast::ContainerFlag::PropagatesThisKeyword)?) != 0i64) {
+(saved_this || b.read(h).seen_this_keyword)
+} else {
+saved_this
+});
+} else { if ((flags & ast::container_bit(h, ast::ContainerFlag::IsInterface)?) != 0i64) {
+let mut saved_this = b.read(h).seen_this_keyword;
+put!(h, b, seen_this_keyword, false);
+binder::bind_children(h, b, node)?;
+if b.read(h).seen_this_keyword {
+put!(h, node, flags, (node.read(h).flags | ast::node_bit(h, ast::NodeFlag::ContainsThis)?));
+} else {
+put!(h, node, flags, (node.read(h).flags & (0xFFFFFFFFi64 ^ ast::node_bit(h, ast::NodeFlag::ContainsThis)?)));
+};
+put!(h, b, seen_this_keyword, saved_this);
+} else {
+binder::bind_children(h, b, node)?;
+} };
+binder::bind_container_module_declarations(h, b, node)?;
+put!(h, b, container, saved_container);
+put!(h, b, this_container, saved_this_container);
+put!(h, b, block_scope_container, saved_block_container);
+Ok(())
+}
+
+pub fn mark_unreachable_node(h: &Heap, mut node: Id<ast::Node>) -> Res<()> {
+binder::set_flow_node(h, node, None)?;
+Ok(if binder::potentially_executable_node(h, node)? {
+put!(h, node, flags, (node.read(h).flags | ast::node_bit(h, ast::NodeFlag::Unreachable)?));
+})
+}
+
+pub fn bind_children(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+let mut saved_pattern = b.read(h).in_assignment_pattern;
+put!(h, b, in_assignment_pattern, false);
+if ast::same_flow(h, b.read(h).current_flow, Some(b.read(h).unreachable_flow))? {
+binder::mark_unreachable_node(h, node)?;
+binder::bind_each_child(h, b, node)?;
+put!(h, b, in_assignment_pattern, saved_pattern);
+return Ok(());
+unreachable!()
+};
+if binder::statement_kind(h, node)? {
+binder::set_flow_node(h, node, b.read(h).current_flow)?;
+};
+match node.read(h).kind {
+_case1 if (_case1 == ast::Kind::WhileStatement) => {
+binder::bind_while(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::DoStatement) => {
+binder::bind_do(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ForStatement) => {
+binder::bind_for(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ForInStatement) || (_case1 == ast::Kind::ForOfStatement) => {
+binder::bind_for_in_or_of(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::IfStatement) => {
+binder::bind_if(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ReturnStatement) => {
+binder::bind_return(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ThrowStatement) => {
+binder::bind(h, b, ast::node_expression(h, node)?)?;
+put!(h, b, current_flow, Some(b.read(h).unreachable_flow));
+put!(h, b, has_flow_effects, true);
+},
+_case1 if (_case1 == ast::Kind::BreakStatement) || (_case1 == ast::Kind::ContinueStatement) => {
+binder::bind_break_or_continue(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::TryStatement) => {
+binder::bind_try(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::SwitchStatement) => {
+binder::bind_switch(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::CaseBlock) => {
+binder::bind_case_block(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::CaseClause) || (_case1 == ast::Kind::DefaultClause) => {
+binder::bind_case_clause(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ExpressionStatement) => {
+let mut expression = binder::required_expression(h, node)?;
+binder::bind(h, b, Some(expression))?;
+binder::maybe_bind_assertion_call(h, b, expression)?;
+},
+_case1 if (_case1 == ast::Kind::LabeledStatement) => {
+binder::bind_labeled(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::PrefixUnaryExpression) || (_case1 == ast::Kind::PostfixUnaryExpression) => {
+binder::bind_unary_flow(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::BinaryExpression) => {
+let mut data = node.read(h).data;
+let mut destructuring = match data {
+_case2 if is::<Id<ast::BinaryExpression>>(_case2) => binder::destructuring_assignment(h, unpack::<Id<ast::BinaryExpression>>(data))?,
+_case2 => false,
+};
+if destructuring {
+put!(h, b, in_assignment_pattern, saved_pattern);
+binder::bind_destructuring_flow(h, b, node)?;
+return Ok(());
+unreachable!()
+};
+binder::bind_binary_flow(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::DeleteExpression) => {
+binder::bind_each_child(h, b, node)?;
+let mut expression = binder::required_expression(h, node)?;
+if (expression.read(h).kind == ast::Kind::PropertyAccessExpression) {
+binder::bind_assignment_target_flow(h, b, expression)?;
+}
+},
+_case1 if (_case1 == ast::Kind::ConditionalExpression) => {
+binder::bind_conditional_flow(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::VariableDeclaration) => {
+binder::bind_variable_flow(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::PropertyAccessExpression) || (_case1 == ast::Kind::ElementAccessExpression) || (_case1 == ast::Kind::NonNullExpression) => {
+if binder::optional_chain(h, Some(node))? {
+binder::bind_optional_chain_flow(h, b, node)?;
+} else {
+binder::bind_each_child(h, b, node)?;
+}
+},
+_case1 if (_case1 == ast::Kind::CallExpression) => {
+binder::bind_call_flow(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::SourceFile) => {
+binder::bind_statements_functions_first(h, b, ast::node_statements(h, node)?)?;
+binder::bind(h, b, Some(b.read(h).file.read(h).eof))?;
+},
+_case1 if (_case1 == ast::Kind::Block) || (_case1 == ast::Kind::ModuleBlock) => {
+binder::bind_statements_functions_first(h, b, ast::node_statements(h, node)?)?;
+},
+_case1 if (_case1 == ast::Kind::BindingElement) => {
+binder::bind_binding_element_flow(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::Parameter) => {
+binder::bind_parameter_flow(h, b, node)?;
+},
+_case1 if (_case1 == ast::Kind::ObjectLiteralExpression) || (_case1 == ast::Kind::ArrayLiteralExpression) || (_case1 == ast::Kind::PropertyAssignment) || (_case1 == ast::Kind::SpreadElement) => {
+put!(h, b, in_assignment_pattern, saved_pattern);
+binder::bind_each_child(h, b, node)?;
+},
+_case1 => {
+binder::bind_each_child(h, b, node)?;
+},
+};
+put!(h, b, in_assignment_pattern, saved_pattern);
+Ok(())
+}

@@ -1,0 +1,373 @@
+// Ported from ns_api_cache/acquisition.baml
+use crate::*;
+
+// Native RefCountCache acquisitions remain strong through Program disposal.
+#[derive(Clone, Copy)]
+pub struct LoadingAcquisition {
+pub mapper_project: Option<Variant>,
+pub cache: Id<api_cache::Store>,
+pub entries: List<Id<api_cache::Entry>>,
+pub closed: bool,
+}
+#[derive(Clone, Copy)]
+pub struct ProgramAcquisition {
+pub mapper_project: Option<Variant>,
+pub state: Id<compiler::ProgramFileState>,
+pub entries: List<Id<api_cache::Entry>>,
+pub stages: i64,
+pub published: bool,
+}
+#[derive(Clone, Copy)]
+pub struct AcquisitionStage {
+pub owner: Id<api::Session>,
+pub programs: List<Id<api_cache::ProgramAcquisition>>,
+pub closed: bool,
+}
+#[derive(Clone, Copy)]
+pub struct RetiredLoading {
+pub entries: List<Id<api_cache::Entry>>,
+pub project: Option<Variant>,
+}
+#[derive(Clone, Copy)]
+pub struct RetiredPrograms {
+pub programs: List<Id<api_cache::ProgramAcquisition>>,
+}
+#[derive(Clone, Copy)]
+pub struct StageClosure {
+pub changed: bool,
+}
+pub fn loading_acquisition(h: &Heap, mut cache: Id<api_cache::Store>) -> Res<Id<api_cache::LoadingAcquisition>> {
+
+Ok(alloc(h, api_cache::LoadingAcquisition { mapper_project: None, cache, entries: new_list::<Id<api_cache::Entry>>(h), closed: false }))
+}
+
+pub fn record_acquisition(h: &Heap, mut loading: Id<api_cache::LoadingAcquisition>, mut claim: Id<api_cache::CacheClaim>) -> Res<()> {
+let mut limit = loading.read(h).cache.read(h).state_admission;
+let mut transferred = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+if (loading.read(h).closed || claim.read(h).closed) {
+return Err(Fault::new(Reason::UserPanic, h.text("source acquired after loading ownership closed")));
+unreachable!()
+};
+let mut entry = match claim.read(h).entry { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("loading transfer has no cache reference"))) };
+loading.read(h).entries.push(h, entry);
+put!(h, claim, entry, None);
+put!(h, claim, key_owner, None);
+put!(h, claim, closed, true);
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+transferred.wait(h)?;
+Ok(())
+}
+
+pub fn close_loading(h: &Heap, mut loading: Id<api_cache::LoadingAcquisition>) -> Res<()> {
+// Cleanup owns its detached list until physical disposal has completed.
+Ok({
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+let mut retired = alloc(h, api_cache::RetiredLoading { entries: new_list::<Id<api_cache::Entry>>(h), project: None });
+let mut limit = loading.read(h).cache.read(h).state_admission;
+let mut detached = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+if (!loading.read(h).closed) {
+put!(h, loading, closed, true);
+put!(h, retired, entries, loading.read(h).entries);
+put!(h, loading, entries, new_list::<Id<api_cache::Entry>>(h));
+put!(h, retired, project, loading.read(h).mapper_project);
+put!(h, loading, mapper_project, None);
+}
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+detached.wait(h)?;
+for mut entry in retired.read(h).entries.walk(h) {
+api_cache::api_cache_Store_deref(h, loading.read(h).cache, entry.read(h).key)?;
+}
+let mut project = retired.read(h).project;
+if (project).is_some() {
+contentmapper::contentmapper_Project_close(h, (project).unwrap())?;
+}
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+// Keep construction non-waiting. The caller installs cleanup before any hold.
+pub fn acquisition_stage(h: &Heap, mut owner: Id<api::Session>) -> Res<Id<api_cache::AcquisitionStage>> {
+
+Ok(alloc(h, api_cache::AcquisitionStage { owner, programs: new_list::<Id<api_cache::ProgramAcquisition>>(h), closed: false }))
+}
+
+pub fn find_program_acquisition_step(h: &Heap, mut programs: List<Id<api_cache::ProgramAcquisition>>, mut state: Id<compiler::ProgramFileState>) -> Res<Option<Id<api_cache::ProgramAcquisition>>> {
+for mut acquisition in programs.walk(h) {
+if (acquisition.read(h).state == state) {
+return Ok(Some(acquisition));
+unreachable!()
+}
+}
+Ok(None)
+}
+
+pub fn acquisition_hold(h: &Heap, mut stage: Id<api_cache::AcquisitionStage>, mut program: Id<api::Program>) -> Res<()> {
+let mut limit = stage.read(h).owner.read(h).parse_cache.read(h).state_admission;
+let mut held = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+if stage.read(h).closed {
+return Err(Fault::new(Reason::UserPanic, h.text("holding Program after acquisition stage closed")));
+unreachable!()
+};
+if (api_cache::find_program_acquisition_step(h, stage.read(h).programs, program.read(h).state)?).is_none() {
+let mut acquisition = match api_cache::find_program_acquisition_step(h, stage.read(h).owner.read(h).parse_cache.read(h).program_owners, program.read(h).state)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Program has no live parse-cache acquisition owner"))) };
+put!(h, acquisition, stages, (acquisition.read(h).stages + 1i64));
+stage.read(h).programs.push(h, acquisition);
+}
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+held.wait(h)?;
+Ok(())
+}
+
+pub fn finish_loading(h: &Heap, mut loading: Id<api_cache::LoadingAcquisition>, mut stage: Id<api_cache::AcquisitionStage>, mut state: Id<compiler::ProgramFileState>) -> Res<()> {
+let mut limit = loading.read(h).cache.read(h).state_admission;
+let mut transferred = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+if ((loading.read(h).closed || stage.read(h).closed) || (!(stage.read(h).owner.read(h).parse_cache == loading.read(h).cache))) {
+return Err(Fault::new(Reason::UserPanic, h.text("invalid loading acquisition transfer")));
+unreachable!()
+};
+for mut previous in loading.read(h).cache.read(h).program_owners.walk(h) {
+if (previous.read(h).state == state) {
+return Err(Fault::new(Reason::UserPanic, h.text("Program acquisition transferred twice")));
+unreachable!()
+}
+}
+let mut acquisition = alloc(h, api_cache::ProgramAcquisition { mapper_project: loading.read(h).mapper_project, state, entries: loading.read(h).entries, stages: 1i64, published: false });
+loading.read(h).cache.read(h).program_owners.push(h, acquisition);
+stage.read(h).programs.push(h, acquisition);
+put!(h, loading, closed, true);
+put!(h, loading, entries, new_list::<Id<api_cache::Entry>>(h));
+put!(h, loading, mapper_project, None);
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+transferred.wait(h)?;
+Ok(())
+}
+
+pub fn close_acquisition_stage(h: &Heap, mut stage: Id<api_cache::AcquisitionStage>) -> Res<()> {
+
+Ok({
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+let mut result = alloc(h, api_cache::StageClosure { changed: false });
+let mut limit = stage.read(h).owner.read(h).parse_cache.read(h).state_admission;
+let mut closed = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+put!(h, result, changed, api_cache::close_acquisition_stage_step(h, stage)?);
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+closed.wait(h)?;
+if result.read(h).changed {
+api::api_Session_collect_sources(h, stage.read(h).owner)?;
+}
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+// The Snapshot publication owner uses this same nonwaiting transition when a
+// candidate becomes public. Physical retirement always happens after admission.
+pub fn close_acquisition_stage_step(h: &Heap, mut stage: Id<api_cache::AcquisitionStage>) -> Res<bool> {
+if stage.read(h).closed {
+return Ok(false);
+unreachable!()
+};
+put!(h, stage, closed, true);
+let mut programs = stage.read(h).programs;
+put!(h, stage, programs, new_list::<Id<api_cache::ProgramAcquisition>>(h));
+for mut program in programs.walk(h) {
+put!(h, program, stages, (program.read(h).stages - 1i64));
+if (program.read(h).stages < 0i64) {
+return Err(Fault::new(Reason::UserPanic, h.text("Program stage reference count below zero")));
+unreachable!()
+}
+}
+Ok(true)
+}
+
+pub fn retire_unpublished_programs_step(h: &Heap, mut cache: Id<api_cache::Store>, mut snapshots: List<Id<api::Snapshot>>, mut retired: Id<api_cache::RetiredPrograms>) -> Res<()> {
+for mut acquisition in cache.read(h).program_owners.walk(h) {
+put!(h, acquisition, published, false);
+}
+for mut snapshot in snapshots.walk(h) {
+for mut program in snapshot.read(h).programs.walk(h) {
+let mut acquisition = match api_cache::find_program_acquisition_step(h, cache.read(h).program_owners, program.read(h).state)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("published Program has no parse-cache acquisition owner"))) };
+put!(h, acquisition, published, true);
+}
+}
+let mut retained: List<Id<api_cache::ProgramAcquisition>> = new_list::<Id<api_cache::ProgramAcquisition>>(h);
+for mut acquisition in cache.read(h).program_owners.walk(h) {
+if (acquisition.read(h).published || (acquisition.read(h).stages != 0i64)) {
+retained.push(h, acquisition);
+} else {
+retired.read(h).programs.push(h, acquisition);
+}
+}
+put!(h, cache, program_owners, retained);
+Ok(())
+}
+
+pub fn reconcile_program_acquisitions(h: &Heap, mut cache: Id<api_cache::Store>, mut snapshots: List<Id<api::Snapshot>>, mut owner: Option<Id<api::Session>>) -> Res<()> {
+
+Ok({
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+let mut retired = alloc(h, api_cache::RetiredPrograms { programs: new_list::<Id<api_cache::ProgramAcquisition>>(h) });
+let mut limit = cache.read(h).state_admission;
+let mut selected = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+// A pre-admission copy can miss a publication whose candidate
+// stage has already transferred. Read the current view here.
+let mut host = cache.read(h).session_host;
+if (host).is_some() {
+snapshots = api::session_snapshots_step(h, (host).unwrap())?;
+} else { if (owner).is_some() {
+snapshots = (owner).unwrap().read(h).snapshots;
+} };
+api_cache::retire_unpublished_programs_step(h, cache, snapshots, retired)?;
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+selected.wait(h)?;
+for mut acquisition in retired.read(h).programs.walk(h) {
+compiler::program_discard_checker_pool(h, acquisition.read(h).state)?;
+for mut entry in acquisition.read(h).entries.walk(h) {
+api_cache::api_cache_Store_deref(h, cache, entry.read(h).key)?;
+}
+let mut project = acquisition.read(h).mapper_project;
+put!(h, acquisition, mapper_project, None);
+if (project).is_some() {
+contentmapper::contentmapper_Project_close(h, (project).unwrap())?;
+}
+}
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn acquisition_owns_source(h: &Heap, mut cache: Id<api_cache::Store>, mut file: Id<ast::SourceFile>) -> Res<bool> {
+let mut result = alloc(h, api_cache::FileOwnership { live: false });
+let mut limit = cache.read(h).state_admission;
+let mut checked = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+put!(h, result, live, api_cache::acquisition_owns_source_step(h, cache, file)?);
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+checked.wait(h)?;
+Ok(result.read(h).live)
+}

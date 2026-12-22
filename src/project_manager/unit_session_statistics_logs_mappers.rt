@@ -1,0 +1,78 @@
+// Ported from ns_project_manager/session_statistics_logs_mappers.baml
+use crate::*;
+
+// project/session.go1447-1500. Only the real mapper host updates cumulative
+// operation counts and monotonic durations; adoption consumes their delta.
+pub fn session_has_mapper_timing(h: &Heap, mut value: Id<contentmapper_project::MapperTimings>) -> Res<bool> {
+
+Ok(((((value.read(h).spawn_time.read(h).count != 0i128) || (value.read(h).open_project.read(h).count != 0i128)) || (value.read(h).close_project.read(h).count != 0i128)) || (value.read(h).transform.read(h).count != 0i128)))
+}
+
+// NewSession takes the current cumulative baseline, so earlier host activity
+// cannot be charged to the first adoption by a newly created manager.
+pub fn session_mapper_timings_baseline(h: &Heap, mut owner: Id<api::Session>) -> Res<Option<Id<contentmapper_project::Timings>>> {
+let mut host = api::session_resource_owner(h, owner)?.read(h).mapper_host;
+if (host).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(contentmapper_project::contentmapper_project_Host_timings(h, (host).unwrap())?))
+}
+
+pub fn session_take_mapper_timings(h: &Heap, mut manager: Id<project_manager::Manager>) -> Res<Id<contentmapper_project::Timings>> {
+let mut host = api::session_resource_owner(h, manager.read(h).owner)?.read(h).mapper_host;
+if (host).is_none() {
+return Ok(alloc(h, contentmapper_project::Timings { mappers: new_map::<Text, Id<contentmapper_project::MapperTimings>>(h), request_wait: 0i128 }));
+unreachable!()
+};
+let mut current = contentmapper_project::contentmapper_project_Host_timings(h, (host).unwrap())?;
+let mut previous = match manager.read(h).mapper_log_timings { Some(_value1) => _value1, None => alloc(h, contentmapper_project::Timings { mappers: new_map::<Text, Id<contentmapper_project::MapperTimings>>(h), request_wait: 0i128 }) };
+let mut delta = contentmapper_project::timings_since(h, current, previous)?;
+put!(h, manager, mapper_log_timings, Some(current));
+Ok(delta)
+}
+
+pub fn session_log_mapper_timings(h: &Heap, mut logger: Variant, mut timings: Id<contentmapper_project::Timings>) -> Res<()> {
+let mut has_timing = (timings.read(h).request_wait != 0i128);
+for mut value in timings.read(h).mappers.values(h).walk(h) {
+if project_manager::session_has_mapper_timing(h, value)? {
+has_timing = true;
+break;
+unreachable!()
+}
+}
+if (!has_timing) {
+return Ok(());
+unreachable!()
+};
+project::project_Logger_log(h, logger, h.bytes(b"Content mapper timings since previous snapshot adoption:"))?;
+if (timings.read(h).request_wait != 0i128) {
+project::project_Logger_log(h, logger, h.bytes(b"  Request wait time: ").concat(h, lsp_protocol::envelope_duration(h, timings.read(h).request_wait)?))?;
+};
+let mut identities: List<Bytes> = new_list::<Bytes>(h);
+for mut key in timings.read(h).mappers.keys(h).walk(h) {
+identities.push(h, project_snapshotfs::key_bytes(h, key)?);
+}
+for mut identity in api_requestfs::sort_names(h, identities)?.walk(h) {
+let mut mapper = timings.read(h).mappers.lookup(h, identity.to_hex(h)).unwrap();
+if (!project_manager::session_has_mapper_timing(h, mapper)?) {
+continue;
+unreachable!()
+};
+project::project_Logger_log(h, logger, h.bytes(b"  ").concat(h, identity).concat(h, h.bytes(b":")))?;
+project_manager::session_log_mapper_operation(h, logger, h.bytes(b"Initializations"), mapper.read(h).spawn_time.read(h).count, (mapper.read(h).spawn_time.read(h).duration).wrapping_add(mapper.read(h).initialize.read(h).duration))?;
+project_manager::session_log_mapper_operation(h, logger, h.bytes(b"openProject requests"), mapper.read(h).open_project.read(h).count, mapper.read(h).open_project.read(h).duration)?;
+project_manager::session_log_mapper_operation(h, logger, h.bytes(b"closeProject requests"), mapper.read(h).close_project.read(h).count, mapper.read(h).close_project.read(h).duration)?;
+project_manager::session_log_mapper_operation(h, logger, h.bytes(b"Transforms"), mapper.read(h).transform.read(h).count, mapper.read(h).transform.read(h).duration)?;
+}
+Ok(())
+}
+
+pub fn session_log_mapper_operation(h: &Heap, mut logger: Variant, mut name: Bytes, mut count: i128, mut duration: i128) -> Res<()> {
+if (count == 0i128) {
+return Ok(());
+unreachable!()
+};
+project::project_Logger_log(h, logger, h.bytes(b"    ").concat(h, name).concat(h, h.bytes(b": ")).concat(h, crate::display(h, count).to_utf8(h)).concat(h, h.bytes(b" (")).concat(h, lsp_protocol::envelope_duration(h, duration)?).concat(h, h.bytes(b")")))?;
+Ok(())
+}

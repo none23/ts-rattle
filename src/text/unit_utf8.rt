@@ -1,0 +1,130 @@
+// Ported from ns_text/utf8.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct Rune {
+pub code_point: i64,
+pub width: i64,
+}
+// Go UTF-8 encoding replaces invalid scalar values, including surrogates.
+pub fn encode_rune(h: &Heap, mut point: i64) -> Res<Bytes> {
+if (((point < 0i64) || (point > 0x10FFFFi64)) || ((point >= 0xD800i64) && (point <= 0xDFFFi64))) {
+point = 0xFFFDi64;
+};
+let mut result: List<i64> = new_list::<i64>(h);
+if (point < 0x80i64) {
+result.push(h, point);
+} else { if (point < 0x800i64) {
+result.push(h, (0xC0i64 | (point).wrapping_shr(6i64 as u32)));
+result.push(h, (0x80i64 | (point & 63i64)));
+} else { if (point < 0x10000i64) {
+result.push(h, (0xE0i64 | (point).wrapping_shr(12i64 as u32)));
+result.push(h, (0x80i64 | ((point).wrapping_shr(6i64 as u32) & 63i64)));
+result.push(h, (0x80i64 | (point & 63i64)));
+} else {
+result.push(h, (0xF0i64 | (point).wrapping_shr(18i64 as u32)));
+result.push(h, (0x80i64 | ((point).wrapping_shr(12i64 as u32) & 63i64)));
+result.push(h, (0x80i64 | ((point).wrapping_shr(6i64 as u32) & 63i64)));
+result.push(h, (0x80i64 | (point & 63i64)));
+} } };
+Ok(bytes::pack(h, result)?)
+}
+
+// Go-compatible decoding of a raw source slice. EOF is distinct from U+FFFD.
+pub fn decode_rune(h: &Heap, mut source: Bytes, mut pos: i64, mut end: i64) -> Res<Id<text::Rune>> {
+if (pos >= end) {
+return Ok(alloc(h, text::Rune { code_point: (-1i64), width: 0i64 }));
+unreachable!()
+};
+let mut first = source.byte(h, pos);
+if (first < 0x80i64) {
+return Ok(alloc(h, text::Rune { code_point: first, width: 1i64 }));
+unreachable!()
+};
+let mut width = text::utf8_width(h, source, pos, end)?;
+if (width == 1i64) {
+return Ok(alloc(h, text::Rune { code_point: 0xFFFDi64, width: 1i64 }));
+unreachable!()
+};
+let mut value = (first & ((1i64).wrapping_shl((7i64 - width) as u32) - 1i64));
+{
+let mut offset = 1i64;
+while (offset < width) {
+{
+value = ((value).wrapping_shl(6i64 as u32) | (source.byte(h, (pos + offset)) & 0x3Fi64));
+};
+offset = (offset + 1i64);
+}
+}
+Ok(alloc(h, text::Rune { code_point: value, width }))
+}
+
+pub fn decode_last_rune(h: &Heap, mut source: Bytes, mut end: i64) -> Res<Id<text::Rune>> {
+if (end == 0i64) {
+return Ok(alloc(h, text::Rune { code_point: 0xFFFDi64, width: 0i64 }));
+unreachable!()
+};
+let mut start = (end - 1i64);
+while (((start > 0i64) && (start > (end - 4i64))) && ((source.byte(h, start) & 0xC0i64) == 0x80i64)) {
+{
+start = (start - 1i64);
+};
+
+}
+let mut rune = text::decode_rune(h, source, start, end)?;
+Ok(if ((start + rune.read(h).width) == end) {
+rune
+} else {
+alloc(h, text::Rune { code_point: 0xFFFDi64, width: 1i64 })
+})
+}
+
+// Go's []rune conversion: each invalid byte becomes U+FFFD.
+pub fn code_points(h: &Heap, mut text: Bytes) -> Res<List<i64>> {
+let mut result: List<i64> = new_list::<i64>(h);
+let mut i = 0i64;
+while (i < text.length(h)) {
+{
+let mut rune = text::decode_rune(h, text, i, text.length(h))?;
+result.push(h, rune.read(h).code_point);
+i = (i + rune.read(h).width);
+};
+
+}
+Ok(result)
+}
+
+// Unicode White_Space, as used by Go trimming. The scanner also accepts
+// U+200B and U+FEFF and treats line breaks separately.
+pub fn unicode_space(h: &Heap, mut point: i64) -> Res<bool> {
+return Ok(((((((((((((point >= 9i64) && (point <= 13i64)) || (point == 32i64)) || (point == 0x85i64)) || (point == 0xA0i64)) || (point == 0x1680i64)) || ((point >= 0x2000i64) && (point <= 0x200Ai64))) || (point == 0x2028i64)) || (point == 0x2029i64)) || (point == 0x202Fi64)) || (point == 0x205Fi64)) || (point == 0x3000i64)));
+unreachable!()
+}
+
+pub fn trim_space(h: &Heap, mut text: Bytes) -> Res<Bytes> {
+let mut start = 0i64;
+let mut end = text.length(h);
+while (start < end) {
+{
+let mut rune = text::decode_rune(h, text, start, end)?;
+if (!text::unicode_space(h, rune.read(h).code_point)?) {
+break;
+unreachable!()
+};
+start = (start + rune.read(h).width);
+};
+
+}
+while (end > start) {
+{
+let mut rune = text::decode_last_rune(h, text, end)?;
+if (!text::unicode_space(h, rune.read(h).code_point)?) {
+break;
+unreachable!()
+};
+end = (end - rune.read(h).width);
+};
+
+}
+Ok(text.slice(h, start, end))
+}

@@ -1,0 +1,139 @@
+// Ported from ns_compiler/files_parser.baml
+use crate::*;
+
+pub fn compiler_FileTaskLoader_load(h: &Heap, self_: Variant, task: Id<compiler::ParseTask>) -> Res<()> {
+match self_.tag {
+<compiler::FileLoader as Stored>::TAG => compiler::compiler_FileLoader_compiler_FileTaskLoader_load(h, unpack(self_), task),
+_ => unreachable!("invalid receiver for compiler.FileTaskLoader.load"),
+}
+}
+#[derive(Clone, Copy)]
+pub struct ParseTaskData {
+pub tasks: Map<Text, Id<compiler::ParseTask>>,
+pub lowest_depth: i128,
+pub started_sub_tasks: bool,
+pub package_id: Id<module::PackageId>,
+}
+#[derive(Clone, Copy)]
+pub struct QueuedParseTask {
+pub task: Id<compiler::ParseTask>,
+pub data: Id<compiler::ParseTaskData>,
+pub existed: bool,
+pub depth: i128,
+}
+
+pub fn compiler_QueuedParseTask_register_variant(h: &Heap, mut self_: Id<compiler::QueuedParseTask>) -> Res<bool> {
+let mut task = self_.read(h).task;
+let mut data = self_.read(h).data;
+let mut start_sub_tasks = false;
+if self_.read(h).existed {
+let mut existing = data.read(h).tasks.lookup(h, task.read(h).file_name.to_hex(h));
+if (existing).is_some() {
+put!(h, task, loaded_task, Some((existing).unwrap()));
+} else {
+data.read(h).tasks.insert(h, task.read(h).file_name.to_hex(h), task);
+start_sub_tasks = data.read(h).started_sub_tasks;
+}
+};
+if ((data.read(h).package_id.read(h).name.length(h) == 0i64) && (task.read(h).package_id.read(h).name.length(h) != 0i64)) {
+put!(h, data, package_id, task.read(h).package_id);
+};
+Ok(start_sub_tasks)
+}
+
+
+pub fn compiler_QueuedParseTask_load_variant(h: &Heap, mut self_: Id<compiler::QueuedParseTask>, mut loader: Variant, mut variant: Id<compiler::ParseTask>, mut start_sub_tasks: bool, mut lowered: bool) -> Res<bool> {
+if (!variant.read(h).loaded) {
+compiler::compiler_FileTaskLoader_load(h, loader, variant)?;
+if (variant.read(h).redirected_task).is_some() {
+start_sub_tasks = true;
+put!(h, self_.read(h).data, started_sub_tasks, true);
+}
+};
+if (start_sub_tasks && (lowered || (!variant.read(h).started_sub_tasks))) {
+put!(h, variant, started_sub_tasks, true);
+return Ok(true);
+unreachable!()
+};
+Ok(false)
+}
+
+#[derive(Clone, Copy)]
+pub struct FilesParser {
+pub task_data: Map<Text, Id<compiler::ParseTaskData>>,
+pub queue: List<Id<compiler::QueuedParseTask>>,
+pub max_depth: i128,
+}
+
+pub fn compiler_FilesParser_start(h: &Heap, mut self_: Id<compiler::FilesParser>, mut tasks: List<Id<compiler::ParseTask>>, mut depth: i128) -> Res<()> {
+for mut task in tasks.walk(h) {
+if (task.read(h).path.length(h) == 0i64) {
+return Err(Fault::new(Reason::UserPanic, h.text("parse task must have a path key: ").plus(h, path::path_message(h, task.read(h).file_name)?)));
+unreachable!()
+};
+let mut key = task.read(h).path.to_hex(h);
+let mut data = self_.read(h).task_data.lookup(h, key);
+let mut existed = (data).is_some();
+if (data).is_none() {
+data = Some(alloc(h, compiler::ParseTaskData { tasks: new_map::<Text, Id<compiler::ParseTask>>(h), lowest_depth: 9223372036854775807i128, started_sub_tasks: false, package_id: module::empty_package_id(h)? }));
+(data).unwrap().read(h).tasks.insert(h, task.read(h).file_name.to_hex(h), task);
+self_.read(h).task_data.insert(h, key, (data).unwrap());
+};
+self_.read(h).queue.push(h, alloc(h, compiler::QueuedParseTask { task, data: (data).unwrap(), existed, depth }));
+}
+Ok(())
+}
+
+
+pub fn compiler_FilesParser_parse(h: &Heap, mut self_: Id<compiler::FilesParser>, mut loader: Variant, mut tasks: List<Id<compiler::ParseTask>>) -> Res<()> {
+compiler::compiler_FilesParser_start(h, self_, tasks, 0i128)?;
+while (self_.read(h).queue.length(h) > 0i64) {
+{
+let mut work = self_.read(h).queue.item(h, (self_.read(h).queue.length(h) - 1i64));
+self_.read(h).queue.pop(h);
+compiler::compiler_FilesParser_parse_work(h, self_, loader, work, None)?;
+};
+
+}
+Ok(())
+}
+
+
+pub fn compiler_FilesParser_parse_work(h: &Heap, mut self_: Id<compiler::FilesParser>, mut loader: Variant, mut work: Id<compiler::QueuedParseTask>, mut parallel: Option<Id<compiler::ParallelFilesParser>>) -> Res<()> {
+let mut task = work.read(h).task;
+let mut data = work.read(h).data;
+let mut start_sub_tasks = compiler::compiler_QueuedParseTask_register_variant(h, work)?;
+let mut current_depth = (work.read(h).depth).wrapping_add((if task.read(h).increase_depth {
+1i64
+} else {
+0i64
+} as i128));
+let mut lowered = (current_depth < data.read(h).lowest_depth);
+if lowered {
+put!(h, data, lowest_depth, current_depth);
+start_sub_tasks = true;
+put!(h, data, started_sub_tasks, true);
+};
+if (task.read(h).elide_on_depth && (current_depth > self_.read(h).max_depth)) {
+return Ok(());
+unreachable!()
+};
+for mut name in data.read(h).tasks.keys(h).walk(h) {
+let mut variant = data.read(h).tasks.lookup(h, name).unwrap();
+if (!compiler::compiler_QueuedParseTask_load_variant(h, work, loader, variant, start_sub_tasks, lowered)?) {
+continue;
+unreachable!()
+};
+if (parallel).is_none() {
+compiler::compiler_FilesParser_start(h, self_, variant.read(h).sub_tasks, data.read(h).lowest_depth)?;
+} else {
+compiler::files_parser_parallel_start(h, (parallel).unwrap(), variant.read(h).sub_tasks, data.read(h).lowest_depth)?;
+}
+}
+Ok(())
+}
+
+pub fn files_parser(h: &Heap, mut max_depth: i128) -> Res<Id<compiler::FilesParser>> {
+
+Ok(alloc(h, compiler::FilesParser { task_data: new_map::<Text, Id<compiler::ParseTaskData>>(h), queue: new_list::<Id<compiler::QueuedParseTask>>(h), max_depth }))
+}

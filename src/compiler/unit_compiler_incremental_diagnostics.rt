@@ -1,0 +1,256 @@
+// Ported from ns_compiler/compiler_incremental_diagnostics.baml
+use crate::*;
+
+// Native snapshot diagnostic materialization and repopulation preserve clean
+// cache entries, source identity, nested messages and nil versus empty slices.
+#[derive(Clone, Copy)]
+pub struct CompilerIncrementalDiagnosticTask {
+pub source: Id<incremental::SnapshotDiagnostic>,
+pub target: Id<diagnostics::Diagnostic>,
+pub file: Option<Id<ast::SourceFile>>,
+}
+pub fn compiler_incremental_diagnostic(h: &Heap, mut program: Id<incremental::Program>, mut owner: Option<Id<ast::SourceFile>>, mut saved: Id<incremental::SnapshotDiagnostic>) -> Res<Id<diagnostics::Diagnostic>> {
+let mut file = if (saved.read(h).file.length(h) != 0i64) {
+incremental::incremental_Program_source_file(h, program, saved.read(h).file)?
+} else { if saved.read(h).no_file { None } else {
+owner
+} };
+let mut result = diagnostics::serialized_diagnostic(h, file, text::text_range(h, to_int(h, saved.read(h).pos)?, to_int(h, saved.read(h).end)?)?, saved.read(h).code, saved.read(h).category, saved.read(h).message_key, saved.read(h).message_args, if (saved.read(h).message_chain).is_none() {
+None
+} else {
+Some(new_list::<Id<diagnostics::Diagnostic>>(h))
+}, if (saved.read(h).related_information).is_none() {
+None
+} else {
+Some(new_list::<Id<diagnostics::Diagnostic>>(h))
+}, saved.read(h).reports_unnecessary, saved.read(h).reports_deprecated, saved.read(h).skipped_on_no_emit)?;
+let mut info = saved.read(h).repopulate_info;
+if (info).is_none() {
+put!(h, result, source, saved.read(h).source);
+put!(h, result, message_text, saved.read(h).message_text);
+return Ok(result);
+unreachable!()
+};
+if (file).is_none() {
+return Ok(result);
+unreachable!()
+};
+if ((info).unwrap().read(h).kind == 1i128) {
+return Ok(compiler::compiler_incremental_mode_diagnostic(h, incremental::incremental_Program_current(h, program)?, (file).unwrap(), result.read(h).location, result.read(h).chain)?);
+unreachable!()
+};
+if ((info).unwrap().read(h).kind != 2i128) {
+return Ok(result);
+unreachable!()
+};
+let mut package_name = (info).unwrap().read(h).package_name;
+if (package_name.length(h) == 0i64) {
+package_name = (info).unwrap().read(h).module_reference;
+};
+let mut details = checker::create_module_not_found_chain(h, compiler::checker_program(h, incremental::incremental_Program_current(h, program)?)?, (file).unwrap(), (info).unwrap().read(h).module_reference, (info).unwrap().read(h).mode, package_name)?;
+let mut message = match diagnostics::default_message(h, details.read(h).code)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing repopulated module diagnostic"))) };
+Ok(diagnostics::serialized_diagnostic(h, Some((file).unwrap()), result.read(h).location, details.read(h).code, message.read(h).category, message.read(h).key, Some(details.read(h).arguments), result.read(h).chain, None, false, false, false)?)
+}
+
+pub fn compiler_incremental_diagnostic_children(h: &Heap, mut program: Id<incremental::Program>, mut owner: Option<Id<ast::SourceFile>>, mut sources: Option<List<Id<incremental::SnapshotDiagnostic>>>, mut targets: Option<List<Id<diagnostics::Diagnostic>>>, mut stack: List<Id<compiler::CompilerIncrementalDiagnosticTask>>) -> Res<()> {
+if ((sources).is_none() || (targets).is_none()) {
+return Ok(());
+unreachable!()
+};
+for mut source in (sources).unwrap().walk(h) {
+let mut target = compiler::compiler_incremental_diagnostic(h, program, owner, source)?;
+(targets).unwrap().push(h, target);
+stack.push(h, alloc(h, compiler::CompilerIncrementalDiagnosticTask { source, target, file: target.read(h).file }));
+}
+Ok(())
+}
+
+pub fn compiler_incremental_materialize_diagnostic(h: &Heap, mut program: Id<incremental::Program>, mut owner: Option<Id<ast::SourceFile>>, mut saved: Id<incremental::SnapshotDiagnostic>) -> Res<Id<diagnostics::Diagnostic>> {
+let mut result = compiler::compiler_incremental_diagnostic(h, program, owner, saved)?;
+let mut stack = crate::list(h, vec![alloc(h, compiler::CompilerIncrementalDiagnosticTask { source: saved, target: result, file: result.read(h).file })]);
+while (stack.length(h) != 0i64) {
+{
+let mut task = match stack.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing saved diagnostic frame"))) };
+compiler::compiler_incremental_diagnostic_children(h, program, task.read(h).file, task.read(h).source.read(h).message_chain, task.read(h).target.read(h).chain, stack)?;
+compiler::compiler_incremental_diagnostic_children(h, program, task.read(h).file, task.read(h).source.read(h).related_information, task.read(h).target.read(h).related, stack)?;
+};
+
+}
+Ok(result)
+}
+
+pub fn compiler_incremental_cached_diagnostics(h: &Heap, mut program: Id<incremental::Program>, mut file: Id<ast::SourceFile>, mut cached: Id<incremental::SnapshotDiagnostics>) -> Res<Option<List<Id<diagnostics::Diagnostic>>>> {
+let mut existing = cached.read(h).diagnostics;
+if (existing).is_some() {
+return Ok(Some((existing).unwrap()));
+unreachable!()
+};
+let mut saved = cached.read(h).build_info_diagnostics;
+if (saved).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut result: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut diagnostic in (saved).unwrap().walk(h) {
+result.push(h, compiler::compiler_incremental_materialize_diagnostic(h, program, Some(file), diagnostic)?);
+}
+put!(h, cached, diagnostics, Some(result));
+Ok(Some(result))
+}
+
+pub fn compiler_incremental_repopulate_chain(h: &Heap, mut program: Id<incremental::Program>, mut file: Id<ast::SourceFile>, mut chain: Option<List<Id<diagnostics::Diagnostic>>>) -> Res<Option<List<Id<diagnostics::Diagnostic>>>> {
+if (match chain { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>(h) }.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut changed = false;
+let mut result: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut entry in match chain { Some(_value2) => _value2, None => new_list::<Id<diagnostics::Diagnostic>>(h) }.walk(h) {
+if (entry.read(h).repopulate_info).is_some() {
+let mut saved = incremental::snapshot_ast_diagnostics(h, crate::list(h, vec![entry]), file.read(h).path_key)?.item(h, 0i64);
+let mut pending = crate::list(h, vec![saved]);
+while (pending.length(h) != 0i64) {
+{
+let mut item = match pending.pop(h) { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing repopulate diagnostic frame"))) };
+put!(h, item, file, h.bytes(b""));
+put!(h, item, no_file, false);
+// Native astDiagToBuildInfoDiag copies message chains and external
+// data, but omits source identities, related information and flags.
+put!(h, item, related_information, None);
+put!(h, item, reports_unnecessary, false);
+put!(h, item, reports_deprecated, false);
+put!(h, item, skipped_on_no_emit, false);
+pending = pending.concat(h, match item.read(h).message_chain { Some(_value4) => _value4, None => new_list::<Id<incremental::SnapshotDiagnostic>>(h) });
+};
+
+}
+result.push(h, compiler::compiler_incremental_materialize_diagnostic(h, program, Some(file), saved)?);
+changed = true;
+} else {
+let mut nested = compiler::compiler_incremental_repopulate_chain(h, program, file, entry.read(h).chain)?;
+if (nested).is_none() {
+result.push(h, entry);
+} else {
+let mut clone = diagnostics::diagnostics_Diagnostic_clone(h, entry)?;
+put!(h, clone, chain, Some((nested).unwrap()));
+result.push(h, clone);
+changed = true;
+}
+}
+}
+Ok(if changed {
+Some(result)
+} else {
+None
+})
+}
+
+pub fn compiler_incremental_repopulate_diagnostics(h: &Heap, mut program: Id<incremental::Program>, mut file: Id<ast::SourceFile>, mut cached: Id<incremental::SnapshotDiagnostics>) -> Res<Id<incremental::SnapshotDiagnostics>> {
+let mut existing = cached.read(h).diagnostics;
+if (existing).is_none() {
+return Ok(cached);
+unreachable!()
+};
+let mut changed = false;
+let mut result: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut entry in (existing).unwrap().walk(h) {
+let mut chain = compiler::compiler_incremental_repopulate_chain(h, program, file, entry.read(h).chain)?;
+if (chain).is_none() {
+result.push(h, entry);
+} else {
+let mut clone = diagnostics::diagnostics_Diagnostic_clone(h, entry)?;
+put!(h, clone, chain, Some((chain).unwrap()));
+result.push(h, clone);
+changed = true;
+}
+}
+Ok(if changed {
+alloc(h, incremental::SnapshotDiagnostics { diagnostics: Some(result), build_info_diagnostics: None })
+} else {
+cached
+})
+}
+
+// Publish the batch only after the final cancellation check.
+pub fn compiler_incremental_check_files(h: &Heap, mut program: Id<incremental::Program>, mut state: Id<compiler::ProgramFileState>, mut files: List<Id<ast::SourceFile>>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<bool> {
+let mut checked: Map<Text, Id<incremental::SnapshotDiagnostics>> = new_map::<Text, Id<incremental::SnapshotDiagnostics>>(h);
+for mut source in files.walk(h) {
+if incremental::incremental_Program_cancelled(h, program)? {
+return Ok(false);
+unreachable!()
+};
+if program.read(h).snapshot.read(h).semantic_diagnostics.has(h, source.read(h).path_key.to_hex(h)) {
+continue;
+unreachable!()
+};
+let mut diagnostics: Option<List<Id<diagnostics::Diagnostic>>> = None;
+if (!compiler::compiler_ProgramFileState_skip_type_checking(h, state, source, false)?) {
+let mut checker_slot = compiler::program_checker_slot(h)?;
+{
+let _scope1 = (|| -> Res<Jump<bool, ()>> {
+let mut checker = compiler::program_acquire_checker(h, state, program.read(h).characters, compiler::program_checker_context(h, checker_request)?, checker_slot, Some(source))?;
+diagnostics = compiler::filter_and_sort_diagnostics(h, compiler::bind_and_check_diagnostics(h, checker, source, compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, state)?, true, program.read(h).cancellation)?)?;
+Ok(Jump::Next(()))
+})();
+{
+compiler::compiler_ProgramCheckerSlot_release(h, checker_slot)?;
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => break,
+Ok(Jump::Continue) => continue,
+Err(e) => return Err(e),
+}
+}
+};
+checked.insert(h, source.read(h).path_key.to_hex(h), alloc(h, incremental::SnapshotDiagnostics { diagnostics, build_info_diagnostics: None }));
+}
+if incremental::incremental_Program_cancelled(h, program)? {
+return Ok(false);
+unreachable!()
+};
+for mut key in checked.keys(h).walk(h) {
+program.read(h).snapshot.read(h).semantic_diagnostics.insert(h, key, checked.lookup(h, key).unwrap());
+}
+if (checked.length(h) != 0i64) {
+if ((program.read(h).snapshot.read(h).semantic_diagnostics.length(h) == incremental::incremental_Program_source_files(h, program)?.length(h)) && program.read(h).snapshot.read(h).check_pending) {
+put!(h, program.read(h).snapshot, check_pending, false);
+};
+put!(h, program.read(h).snapshot, build_info_emit_pending, true);
+};
+Ok(true)
+}
+
+pub fn incremental_semantic_diagnostics(h: &Heap, mut program: Id<incremental::Program>, mut file: Option<Id<ast::SourceFile>>, mut checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Res<Option<List<Id<diagnostics::Diagnostic>>>> {
+let mut state = incremental::incremental_Program_current(h, program)?;
+if ((program.read(h).snapshot.read(h).options.read(h).no_check == 2i64) || incremental::incremental_Program_cancelled(h, program)?) {
+return Ok(None);
+unreachable!()
+};
+incremental::collect_all_affected_files(h, program)?;
+if incremental::incremental_Program_cancelled(h, program)? {
+return Ok(None);
+unreachable!()
+};
+let mut files = if (file).is_none() {
+incremental::incremental_Program_source_files(h, program)?
+} else {
+crate::list(h, vec![(file).unwrap()])
+};
+if (!compiler::compiler_incremental_check_files(h, program, state, files, checker_request)?) {
+return Ok(None);
+unreachable!()
+};
+let mut result: Option<List<Id<diagnostics::Diagnostic>>> = None;
+for mut source in files.walk(h) {
+let mut cached = match program.read(h).snapshot.read(h).semantic_diagnostics.lookup(h, source.read(h).path_key.to_hex(h)) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Unchecked incremental source file"))) };
+for mut diagnostic in match compiler::filter_no_emit_semantic_diagnostics(h, compiler::compiler_incremental_cached_diagnostics(h, program, source, cached)?, program.read(h).snapshot.read(h).options)? { Some(_value2) => _value2, None => new_list::<Id<diagnostics::Diagnostic>>(h) }.walk(h) {
+result = Some(diagnostics::append_diagnostic(h, result, diagnostic)?);
+}
+for mut diagnostic in match compiler::compiler_ProgramFileState_include_diagnostics_for_file(h, state, source)? { Some(_value3) => _value3, None => new_list::<Id<diagnostics::Diagnostic>>(h) }.walk(h) {
+result = Some(diagnostics::append_diagnostic(h, result, diagnostic)?);
+}
+}
+Ok(result)
+}

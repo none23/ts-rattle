@@ -1,0 +1,290 @@
+// Ported from ns_api/build_methods.baml
+use crate::*;
+
+// Native api/session.go:1859-1987. One BuildState belongs to one Session;
+// BuildIDs is shared by all Sessions in a process, just like Native's atomic ID.
+#[derive(Clone, Copy)]
+pub struct BuildIDs {
+pub next: i64,
+pub admission: Permit,
+}
+pub fn build_ids(h: &Heap) -> Res<Id<api::BuildIDs>> {
+
+Ok(alloc(h, api::BuildIDs { next: 0i64, admission: api::callback_admission_limit(h)? }))
+}
+
+// Native's atomic Add returns the allocated value. Keep both the update and
+// that value inside the shared owner, independently of Session publication.
+pub fn allocate_build_id(h: &Heap, mut ids: Id<api::BuildIDs>) -> Res<i64> {
+let mut limit = ids.read(h).admission;
+let mut allocated = spawn(h, Some(limit), move |h| -> Res<i64> { Ok({
+put!(h, ids, next, (ids.read(h).next + 1i64));
+ids.read(h).next
+}) });
+Ok(allocated.wait(h)?)
+}
+
+#[derive(Clone, Copy)]
+pub struct BuildOrchestrator {
+pub id: i64,
+pub host: Id<build::BuildHost>,
+}
+#[derive(Clone, Copy)]
+pub struct BuildMutexLease {
+pub mutex: Variant,
+pub held: bool,
+}
+pub fn acquire_build_mutex(h: &Heap, mut lease: Id<api::BuildMutexLease>) -> Res<()> {
+// A canceled waiter must publish acquisition before the caller's already
+// registered cleanup runs. The existing VM defer mask covers this custody
+// transfer, including the real host mutex wait and its reply.
+Ok({
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+watch_manager::watch_manager_WatchMutex_lock(h, lease.read(h).mutex)?;
+put!(h, lease, held, true);
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn release_build_mutex(h: &Heap, mut lease: Id<api::BuildMutexLease>) -> Res<()> {
+
+Ok(if lease.read(h).held {
+put!(h, lease, held, false);
+watch_manager::watch_manager_WatchMutex_unlock(h, lease.read(h).mutex)?;
+})
+}
+
+pub fn api_ApiBuildWatch_wait(h: &Heap, self_: Variant, host: Id<build::BuildHost>) -> Res<()> {
+match self_.tag {
+<api::PlatformApiBuildWatch as Stored>::TAG => api::api_PlatformApiBuildWatch_api_ApiBuildWatch_wait(h, unpack(self_), host),
+_ => unreachable!("invalid receiver for api.ApiBuildWatch.wait"),
+}
+}
+#[derive(Clone, Copy)]
+pub struct BuildState {
+pub ids: Id<api::BuildIDs>,
+pub runtime: Variant,
+pub watch: Option<Variant>,
+pub entries: List<Id<api::BuildOrchestrator>>,
+}
+pub fn build_state(h: &Heap, mut ids: Id<api::BuildIDs>, mut runtime: Variant, mut watch: Option<Variant>) -> Res<Id<api::BuildState>> {
+
+Ok(alloc(h, api::BuildState { ids, runtime, watch, entries: new_list::<Id<api::BuildOrchestrator>>(h) }))
+}
+
+pub fn is_build_method(h: &Heap, mut method: Text) -> Res<bool> {
+
+Ok(crate::list(h, vec![h.text("createBuildOrchestrator"), h.text("disposeBuildOrchestrator"), h.text("build"), h.text("buildReferences"), h.text("cleanBuild"), h.text("cleanReferences")]).includes(h, method))
+}
+
+pub fn build_options_from_api(h: &Heap, mut raw: Id<options::OptionObject>) -> Res<Id<options::BuildOptions>> {
+let mut options = options::empty_build_options(h)?;
+for mut entry in raw.read(h).entries.walk(h) {
+if same_bytes(h, entry.read(h).key, h.bytes(b"builders")) {
+options::assign_build_option(h, options, crate::display(h, entry.read(h).key), entry.read(h).value)?;
+} else {
+// core.Tristate.UnmarshalJSON maps non-boolean JSON to Unknown.
+match entry.read(h).value {
+_case1 if matches!(_case1, Some(it) if is::<bool>(it)) => options::assign_build_option(h, options, crate::display(h, entry.read(h).key), Some(pack(unpack::<bool>((entry.read(h).value).unwrap()))))?,
+_case1 => {
+
+},
+}
+}
+}
+Ok(options)
+}
+
+pub fn compiler_options_from_api(h: &Heap, mut owner: Id<api::Session>, mut raw: Id<options::OptionObject>) -> Res<Id<options::CompilerOptions>> {
+let mut options = options::empty_compiler_options(h)?;
+let mut names = options::option_name_map(h, owner.read(h).context.read(h).catalog.read(h).compiler, owner.read(h).context.read(h).cases)?;
+for mut entry in raw.read(h).entries.walk(h) {
+let mut declaration = options::options_OptionNameMap_get(h, names, entry.read(h).key)?;
+if ((declaration).is_some() && !same_bytes(h, entry.read(h).key, (declaration).unwrap().read(h).name.to_utf8(h))) {
+continue;
+unreachable!()
+};
+if ((declaration).is_some() && ((declaration).unwrap().read(h).kind == h.text("boolean"))) {
+match entry.read(h).value {
+_case1 if matches!(_case1, Some(it) if is::<bool>(it)) => options::assign_compiler_option(h, options, crate::display(h, entry.read(h).key), Some(pack(unpack::<bool>((entry.read(h).value).unwrap()))))?,
+_case1 => {
+
+},
+}
+} else {
+options::assign_compiler_option(h, options, crate::display(h, entry.read(h).key), entry.read(h).value)?;
+}
+}
+Ok(options)
+}
+
+pub fn create_build_orchestrator(h: &Heap, mut owner: Id<api::Session>, mut state: Id<api::BuildState>, mut input: Id<options::OptionObject>) -> Res<Option<Variant>> {
+let mut current = api::text(h, options::options_OptionObject_value(h, input, h.bytes(b"cwd"))?)?;
+if (current.length(h) == 0i64) {
+current = vfs::vfs_ResolutionHost_current_directory(h, owner.read(h).context.read(h).host)?;
+};
+let mut filesystem = alloc(h, api::ApiBuildFileSystem { base: owner.read(h).context.read(h).host, current });
+let mut context = alloc(h, options::ConfigParseContext { effect_mode: Some(owner.read(h).effect_mode), host: pack(filesystem), characters: owner.read(h).context.read(h).characters, cases: owner.read(h).context.read(h).cases, catalog: owner.read(h).context.read(h).catalog, locales: owner.read(h).context.read(h).locales, cache: Some(pack(alloc(h, options::MemoryExtendedConfigCache { entries: new_map::<Text, Id<options::ExtendedConfigCacheEntry>>(h) }))) });
+let mut roots: List<Bytes> = new_list::<Bytes>(h);
+for mut root_name in api::items(h, options::options_OptionObject_value(h, input, h.bytes(b"rootNames"))?)?.walk(h) {
+roots.push(h, api::text(h, root_name)?);
+}
+let mut command = options::parse_build_command_line(h, roots, pack(alloc(h, vfs::ResolutionFileHost { host: pack(filesystem) })), current, context.read(h).catalog, context.read(h).cases, context.read(h).locales)?;
+let mut supplied_compiler = options::options_OptionObject_value(h, input, h.bytes(b"compilerOptions"))?;
+if (supplied_compiler).is_some() {
+put!(h, command, compiler_options, api::compiler_options_from_api(h, owner, api::object(h, Some((supplied_compiler).unwrap()))?)?);
+};
+let mut supplied_build = options::options_OptionObject_value(h, input, h.bytes(b"buildOptions"))?;
+if (supplied_build).is_some() {
+put!(h, command, build_options, api::build_options_from_api(h, api::object(h, Some((supplied_build).unwrap()))?)?);
+};
+// The API calls Orchestrator.Build directly, bypassing CLI parser-error
+// reporting. Keep parsed projects/options but do not introduce CLI errors.
+put!(h, command, errors, new_list::<Id<diagnostics::Diagnostic>>(h));
+let mut system = alloc(h, api::ApiBuildSystem { mapper_transport: api::session_resource_owner(h, owner)?.read(h).mapper_transport, mapper_host: None, cases: owner.read(h).context.read(h).cases, filesystem: owner.read(h).filesystem, runtime: state.read(h).runtime, started: build::build_BuildSystem_since_start(h, state.read(h).runtime)? });
+let mut host = build::new_build_host(h, command, context, owner.read(h).library, pack(system), h.bytes(b"7.1.0-dev"), None, None, false, Some(owner.read(h).effect_mode))?;
+let mut id = api::allocate_build_id(h, state.read(h).ids)?;
+let mut lease = alloc(h, api::BuildMutexLease { mutex: api::session_build_mutex(h, owner)?, held: false });
+Ok({
+let _scope1 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+api::acquire_build_mutex(h, lease)?;
+state.read(h).entries.push(h, alloc(h, api::BuildOrchestrator { id, host }));
+let mut response = api::record(h)?;
+options::options_OptionObject_set(h, response, h.bytes(b"buildOrchestratorID"), api::number(h, id)?)?;
+Ok(Jump::Next(Some(pack(response))))
+})();
+{
+api::release_build_mutex(h, lease)?;
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn build_entry(h: &Heap, mut state: Id<api::BuildState>, mut id: i128, mut method: Text, mut project: Bytes) -> Res<Id<api::BuildOrchestrator>> {
+for mut entry in state.read(h).entries.walk(h) {
+if ((0i128).wrapping_add((entry.read(h).id as i128)) == id) {
+return Ok(entry);
+unreachable!()
+}
+}
+let mut message = match method {
+_case1 if (_case1 == h.text("disposeBuildOrchestrator")) => h.text("build orchestrator not found while disposing"),
+_case1 if (_case1 == h.text("build")) => h.text("build orchestrator not found while building ").plus(h, crate::display(h, project)),
+_case1 if (_case1 == h.text("buildReferences")) => h.text("build orchestrator not found for building references for ").plus(h, crate::display(h, project)),
+_case1 if (_case1 == h.text("cleanBuild")) => h.text("build orchestrator not found while cleaning ").plus(h, crate::display(h, project)),
+_case1 if (_case1 == h.text("cleanReferences")) => h.text("build orchestrator not found while cleaning references for ").plus(h, crate::display(h, project)),
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Invalid build method"))),
+};
+// These handlers return plain errors, unlike ErrClientError resource APIs.
+return Err(Fault::new(Reason::InvalidArgument, message));
+unreachable!()
+}
+
+pub fn build_response(h: &Heap, mut result: Id<build::BuildResult>, mut clean: bool) -> Res<Id<options::OptionObject>> {
+let mut response = api::record(h)?;
+options::options_OptionObject_set(h, response, h.bytes(b"status"), api::number(h, result.read(h).exit_status)?)?;
+if (result.read(h).errors.length(h) != 0i64) {
+options::options_OptionObject_set(h, response, h.bytes(b"diagnostics"), api::diagnostic_responses(h, Some(result.read(h).errors))?)?;
+};
+// Only these three Statistics fields are exported by Native's Go struct.
+let mut statistics = api::record(h)?;
+options::options_OptionObject_set(h, statistics, h.bytes(b"Projects"), api::number(h, result.read(h).statistics.read(h).projects)?)?;
+options::options_OptionObject_set(h, statistics, h.bytes(b"ProjectsBuilt"), api::number(h, result.read(h).statistics.read(h).projects_built)?)?;
+options::options_OptionObject_set(h, statistics, h.bytes(b"TimestampUpdates"), api::number(h, result.read(h).statistics.read(h).timestamp_updates)?)?;
+options::options_OptionObject_set(h, response, h.bytes(b"statistics"), Some(pack(statistics)))?;
+if (clean && (result.read(h).files_to_delete.length(h) != 0i64)) {
+let mut files: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+for mut file in result.read(h).files_to_delete.walk(h) {
+files.push(h, Some(pack(file)));
+}
+options::options_OptionObject_set(h, response, h.bytes(b"filesDeleted"), Some(pack(api::array(h, files)?)))?;
+};
+Ok(response)
+}
+
+pub fn dispose_build_orchestrator(h: &Heap, mut state: Id<api::BuildState>, mut entry: Id<api::BuildOrchestrator>) -> Res<()> {
+let mut retained: List<Id<api::BuildOrchestrator>> = new_list::<Id<api::BuildOrchestrator>>(h);
+for mut other in state.read(h).entries.walk(h) {
+if (other.read(h).id != entry.read(h).id) {
+retained.push(h, other);
+}
+}
+put!(h, state, entries, retained);
+build::finish_build_session(h, entry.read(h).host)?;
+Ok(())
+}
+
+pub fn native_api_build(h: &Heap, mut owner: Id<api::Session>, mut state: Id<api::BuildState>, mut method: Text, mut input: Id<options::OptionObject>) -> Res<Option<Variant>> {
+if (method == h.text("createBuildOrchestrator")) {
+return Ok(api::create_build_orchestrator(h, owner, state, input)?);
+unreachable!()
+};
+let mut lease = alloc(h, api::BuildMutexLease { mutex: api::session_build_mutex(h, owner)?, held: false });
+Ok({
+let _scope2 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+api::acquire_build_mutex(h, lease)?;
+let mut project = api::text(h, options::options_OptionObject_value(h, input, h.bytes(b"project"))?)?;
+let mut entry = api::build_entry(h, state, api::parameter_handle(h, options::options_OptionObject_value(h, input, h.bytes(b"buildOrchestratorID"))?)?, method, project)?;
+if (method == h.text("disposeBuildOrchestrator")) {
+api::dispose_build_orchestrator(h, state, entry)?;
+return Ok(Jump::Return(Some(pack(true))));
+unreachable!()
+};
+let mut clean = ((method == h.text("cleanBuild")) || (method == h.text("cleanReferences")));
+let mut references = ((method == h.text("buildReferences")) || (method == h.text("cleanReferences")));
+let mut result = if clean {
+build::clean_build(h, entry.read(h).host, project, references)?
+} else {
+let mut watching = (build::host_graph(h, entry.read(h).host)?.read(h).command.read(h).compiler_options.read(h).watch == 2i64);
+let mut watch = state.read(h).watch;
+if (watching && (watch).is_none()) {
+api::unsupported(h, h.text("build watch host"))?;
+};
+let mut built = build::execute_build(h, entry.read(h).host, project, references, true)?;
+// Native start returns an invalid selection before entering Watch.
+if ((watching && (watch).is_some()) && (built.read(h).exit_status != 3i64)) {
+api::api_ApiBuildWatch_wait(h, (watch).unwrap(), entry.read(h).host)?;
+};
+built
+};
+if (result.read(h).unsupported).is_some() {
+api::unsupported(h, match result.read(h).unsupported { Some(_value1) => _value1, None => h.text("build service") })?;
+};
+Ok(Jump::Next(Some(pack(api::build_response(h, result, clean)?))))
+})();
+{
+api::release_build_mutex(h, lease)?;
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn dispose_build_state(h: &Heap, mut state: Id<api::BuildState>) -> Res<()> {
+for mut entry in state.read(h).entries.walk(h) {
+build::finish_build_session(h, entry.read(h).host)?;
+}
+put!(h, state, entries, new_list::<Id<api::BuildOrchestrator>>(h));
+Ok(())
+}

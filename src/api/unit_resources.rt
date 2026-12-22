@@ -1,0 +1,540 @@
+// Ported from ns_api/resources.baml
+use crate::*;
+
+// The Source owner caches Native-compatible indices, including list holes and JSDoc.
+pub fn node_table(h: &Heap, mut source: Id<api::Source>) -> Res<List<Option<Id<ast::Node>>>> {
+let mut existing = source.read(h).nodes;
+if (existing).is_some() {
+return Ok((existing).unwrap());
+unreachable!()
+};
+let mut nodes = api_encoder::build_node_index_table(h, source.read(h).file)?;
+put!(h, source, nodes, Some(nodes));
+Ok(nodes)
+}
+
+pub fn descriptor(h: &Heap, mut source: Id<api::Source>) -> Res<Id<options::OptionObject>> {
+let mut file = source.read(h).file;
+let mut result = api::record(h)?;
+let mut bits = (if file.read(h).module_options.read(h).jsx {
+1i64
+} else {
+0i64
+} | if file.read(h).module_options.read(h).force {
+2i64
+} else {
+0i64
+});
+options::options_OptionObject_set(h, result, h.bytes(b"fileName"), Some(pack(file.read(h).file_name)))?;
+options::options_OptionObject_set(h, result, h.bytes(b"path"), Some(pack(file.read(h).path_key)))?;
+let mut hash = alloc(h, hash::Hash128 { high: file.read(h).hash.read(h).high, low: file.read(h).hash.read(h).low });
+options::options_OptionObject_set(h, result, h.bytes(b"contentHash"), Some(pack(hash::hash_Hash128_bytes(h, hash)?.to_hex(h).to_utf8(h))))?;
+options::options_OptionObject_set(h, result, h.bytes(b"parseOptionsKey"), Some(pack(crate::display(h, bits).to_utf8(h))))?;
+options::options_OptionObject_set(h, result, h.bytes(b"scriptKind"), api::number(h, file.read(h).script_kind)?)?;
+options::options_OptionObject_set(h, result, h.bytes(b"nodeId"), Some(pack(crate::display(h, source.read(h).id).to_utf8(h))))?;
+Ok(result)
+}
+
+pub fn cached_source(h: &Heap, mut owner: Id<api::Session>, mut raw: Option<Variant>) -> Res<Id<api::Source>> {
+
+Ok(api::checked_cached_source(h, owner, raw)?)
+}
+
+#[derive(Clone, Copy)]
+pub struct SourceRegistration {
+pub source: Option<Id<api::Source>>,
+}
+pub fn source_get_or_create(h: &Heap, mut owner: Id<api::Session>, mut file: Id<ast::SourceFile>) -> Res<Id<api::Source>> {
+let mut resource = api::session_resource_owner(h, owner)?;
+let mut result = alloc(h, api::SourceRegistration { source: None });
+let mut limit = resource.read(h).parse_cache.read(h).state_admission;
+let mut registered = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+for mut source in resource.read(h).sources.walk(h) {
+if (source.read(h).file == file) {
+put!(h, result, source, Some(source));
+break;
+unreachable!()
+}
+}
+if (result.read(h).source).is_none() {
+put!(h, resource, next_source, (resource.read(h).next_source + 1i64));
+let mut source = alloc(h, api::Source { id: resource.read(h).next_source, file, nodes: api::location_cached_nodes(h, resource, file)?, symbols: new_list::<Id<api::SymbolEntry>>(h), projection_indexed: false });
+resource.read(h).sources.push(h, source);
+put!(h, result, source, Some(source));
+}
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+registered.wait(h)?;
+Ok(match result.read(h).source { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Source registration returned no identity"))) })
+}
+
+pub fn collect_source_registry(h: &Heap, mut owner: Id<api::Session>) -> Res<()> {
+let mut resource = api::session_resource_owner(h, owner)?;
+let mut limit = resource.read(h).parse_cache.read(h).state_admission;
+let mut collected = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+let mut retained: List<Id<api::Source>> = new_list::<Id<api::Source>>(h);
+for mut source in resource.read(h).sources.walk(h) {
+if api_cache::acquisition_owns_source_step(h, resource.read(h).parse_cache, source.read(h).file)? {
+retained.push(h, source);
+}
+}
+put!(h, resource, sources, retained);
+api::collect_location_sources_step(h, resource)?;
+if (!(resource == owner)) {
+api::collect_location_sources_step(h, owner)?;
+}
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+collected.wait(h)?;
+Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct LeaseRegistration {
+pub lease: Option<Id<api::Lease>>,
+}
+pub fn close_source_claim(h: &Heap, mut owner: Id<api::Session>, mut claim: Id<api_cache::CacheClaim>) -> Res<()> {
+
+Ok({
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+let mut entry = claim.read(h).entry;
+api_cache::api_cache_Store_close_claim(h, owner.read(h).parse_cache, claim)?;
+if ((entry).is_some() && ((entry).unwrap().read(h).references <= 0i64)) {
+api::collect_source_registry(h, owner)?;
+}
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn register_source_lease(h: &Heap, mut owner: Id<api::Session>, mut claim: Id<api_cache::CacheClaim>, mut source: Id<api::Source>) -> Res<Id<api::Lease>> {
+let mut result = alloc(h, api::LeaseRegistration { lease: None });
+let mut limit = owner.read(h).parse_cache.read(h).state_admission;
+let mut registered = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+if claim.read(h).closed {
+return Err(Fault::new(Reason::UserPanic, h.text("Source lease registration has a closed claim")));
+unreachable!()
+};
+let mut entry = match claim.read(h).entry { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Source lease registration has no cache reference"))) };
+let mut id = ((owner.read(h).next_lease).wrapping_add(1i128) & 18446744073709551615i128);
+put!(h, owner, next_lease, id);
+let mut lease = alloc(h, api::Lease { id, source, entry });
+owner.read(h).leases.push(h, lease);
+put!(h, result, lease, Some(lease));
+put!(h, claim, entry, None);
+put!(h, claim, key_owner, None);
+put!(h, claim, closed, true);
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+registered.wait(h)?;
+Ok(match result.read(h).lease { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Source lease registration returned no lease"))) })
+}
+
+pub fn retain_source(h: &Heap, mut owner: Id<api::Session>, mut input: Id<options::OptionObject>) -> Res<Option<Variant>> {
+let mut claim = api_cache::cache_claim(h)?;
+Ok({
+let _scope1 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+let mut entry = api::acquire_cached_source(h, owner, claim, options::options_OptionObject_value(h, input, h.bytes(b"file"))?)?;
+let mut lease = api::register_source_lease(h, owner, claim, api::api_Session_source(h, owner, entry.read(h).file)?)?;
+let mut result = api::record(h)?;
+options::options_OptionObject_set(h, result, h.bytes(b"lease"), Some(pack(lease.read(h).id)))?;
+Ok(Jump::Next(Some(pack(result))))
+})();
+{
+api::close_source_claim(h, owner, claim)?;
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn release_source(h: &Heap, mut owner: Id<api::Session>, mut id: i128) -> Res<bool> {
+if (id == 0i128) {
+api::client_error(h, h.text("empty source file lease"))?;
+};
+// Removal and its detached-reference cleanup must both finish on unwind.
+Ok({
+let _scope3 = (|| -> Res<Jump<bool, bool>> {
+Ok(Jump::Next(true))
+})();
+{
+let mut removed = alloc(h, api::LeaseRegistration { lease: None });
+let mut limit = owner.read(h).parse_cache.read(h).state_admission;
+let mut taken = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+let mut retained: List<Id<api::Lease>> = new_list::<Id<api::Lease>>(h);
+for mut lease in owner.read(h).leases.walk(h) {
+if (lease.read(h).id == id) {
+put!(h, removed, lease, Some(lease));
+} else {
+retained.push(h, lease);
+}
+}
+put!(h, owner, leases, retained);
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+taken.wait(h)?;
+let mut lease = removed.read(h).lease;
+if (lease).is_none() {
+api::client_error(h, h.text("source file lease ").plus(h, crate::display(h, id)).plus(h, h.text(" not found")))?;
+};
+api_cache::api_cache_Store_deref(h, owner.read(h).parse_cache, match lease { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Released lease missing"))) }.read(h).entry.read(h).key)?;
+api::collect_source_registry(h, owner)?;
+};
+match _scope3 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+#[derive(Clone, Copy)]
+pub struct SourceLeaseDrain {
+pub leases: List<Id<api::Lease>>,
+}
+pub fn close_source_leases(h: &Heap, mut owner: Id<api::Session>) -> Res<()> {
+
+Ok({
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+let mut removed = alloc(h, api::SourceLeaseDrain { leases: new_list::<Id<api::Lease>>(h) });
+let mut limit = owner.read(h).parse_cache.read(h).state_admission;
+let mut taken = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+put!(h, removed, leases, owner.read(h).leases);
+put!(h, owner, leases, new_list::<Id<api::Lease>>(h));
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+taken.wait(h)?;
+for mut lease in removed.read(h).leases.walk(h) {
+api_cache::api_cache_Store_deref(h, owner.read(h).parse_cache, lease.read(h).entry.read(h).key)?;
+}
+api::collect_source_registry(h, owner)?;
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn node_handle(h: &Heap, mut owner: Id<api::Session>, mut node: Id<ast::Node>) -> Res<Bytes> {
+let mut file = checker::node_source_file(h, node)?;
+let mut table = api::node_table(h, api::api_Session_source(h, owner, file)?)?;
+{
+let mut i = 1i64;
+while (i < table.length(h)) {
+{
+if ast::same_node(h, table.item(h, i), Some(node))? {
+return Ok(crate::display(h, i).plus(h, h.text(".")).plus(h, crate::display(h, ast::kind_value(h, node.read(h).kind)?)).plus(h, h.text(".")).to_utf8(h).concat(h, file.read(h).path_key));
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(h.text("0.").plus(h, crate::display(h, ast::kind_value(h, node.read(h).kind)?)).plus(h, h.text(".")).to_utf8(h).concat(h, file.read(h).path_key))
+}
+
+pub fn resolve_node(h: &Heap, mut owner: Id<api::Session>, mut program: Id<api::Program>, mut handle: Bytes) -> Res<Id<ast::Node>> {
+
+Ok(api::location_node_from_handle(h, owner, program, handle)?)
+}
+
+pub fn symbol_file(h: &Heap, mut owner: Id<api::Session>, mut symbol: Id<ast::Symbol>) -> Res<Option<Id<api::Source>>> {
+if ((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Transient)?) != 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut current = symbol;
+if (match current.read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) }.length(h) == 0i64) {
+if ((current.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Prototype)?) == 0i64) {
+return Err(Fault::new(Reason::UserPanic, h.text("File-bound symbol has no declarations")));
+unreachable!()
+};
+current = match current.read(h).parent { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Prototype has no declaring class"))) };
+};
+let mut declarations = match current.read(h).declarations { Some(_value3) => _value3, None => new_list::<Id<ast::Node>>(h) };
+if (declarations.length(h) == 0i64) {
+return Err(Fault::new(Reason::UserPanic, h.text("Prototype parent has no declarations")));
+unreachable!()
+};
+let mut file = checker::node_source_file(h, declarations.item(h, 0i64))?;
+if (file.read(h).content_mapper_info).is_some() {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(api::api_Session_source(h, owner, file)?))
+}
+
+pub fn symbol_entry(h: &Heap, mut owner: Id<api::Session>, mut snapshot: Option<Id<api::Snapshot>>, mut project: Text, mut symbol: Id<ast::Symbol>, mut register: bool) -> Res<Id<api::SymbolEntry>> {
+// Source registration can wait; resolve it before the short symbol step.
+let mut source = api::symbol_file(h, owner, symbol)?;
+let mut result = alloc(h, api::SymbolRegistration { entry: None });
+let mut limit = owner.read(h).parse_cache.read(h).state_admission;
+let mut registered = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+put!(h, result, entry, Some(api::symbol_entry_step(h, owner, source, snapshot, project, symbol, register)?));
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+registered.wait(h)?;
+Ok(match result.read(h).entry { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Symbol registration returned no entry"))) })
+}
+
+#[derive(Clone, Copy)]
+pub struct SymbolRegistration {
+pub entry: Option<Id<api::SymbolEntry>>,
+}
+pub fn symbol_entry_step(h: &Heap, mut owner: Id<api::Session>, mut source: Option<Id<api::Source>>, mut snapshot: Option<Id<api::Snapshot>>, mut project: Text, mut symbol: Id<ast::Symbol>, mut register: bool) -> Res<Id<api::SymbolEntry>> {
+let mut entries: List<Id<api::SymbolEntry>> = new_list::<Id<api::SymbolEntry>>(h);
+if (source).is_some() {
+entries = (source).unwrap().read(h).symbols;
+} else { if (snapshot).is_some() {
+entries = (snapshot).unwrap().read(h).symbol_identities;
+} else {
+api::client_error(h, h.text("symbol has no ordinary source file"))?;
+} };
+let mut id = symbol.read(h).api_id;
+if (id == 0i128) {
+id = api::session_reserve_symbol_step(h, owner)?;
+put!(h, symbol, api_id, id);
+};
+let mut existing = api::symbol_identity_entry(h, entries, symbol, id)?;
+let mut entry = match existing { Some(_value1) => _value1, None => alloc(h, api::SymbolEntry { id, symbol, project: h.text("") }) };
+let mut publish = (register && (entry.read(h).project.length(h) == 0i64));
+if publish {
+put!(h, entry, project, project);
+};
+if (existing).is_none() {
+entries.push(h, entry);
+};
+if ((publish && (source).is_none()) && (snapshot).is_some()) {
+(snapshot).unwrap().read(h).symbols.push(h, entry);
+};
+Ok(entry)
+}
+
+pub fn symbol_identity_entry(h: &Heap, mut entries: List<Id<api::SymbolEntry>>, mut symbol: Id<ast::Symbol>, mut id: i128) -> Res<Option<Id<api::SymbolEntry>>> {
+for mut entry in entries.walk(h) {
+if ((entry.read(h).symbol == symbol) && (entry.read(h).id == id)) {
+return Ok(Some(entry));
+unreachable!()
+}
+}
+Ok(None)
+}
+
+pub fn symbol_reference(h: &Heap, mut owner: Id<api::Session>, mut snapshot: Option<Id<api::Snapshot>>, mut project: Text, mut symbol: Id<ast::Symbol>, mut compact: bool) -> Res<Id<options::OptionObject>> {
+let mut entry = api::symbol_entry(h, owner, snapshot, project, symbol, (!compact))?;
+let mut source = api::symbol_file(h, owner, symbol)?;
+let mut result = api::record(h)?;
+options::options_OptionObject_set(h, result, h.bytes(b"id"), Some(pack(entry.read(h).id)))?;
+if compact {
+if (source).is_some() {
+options::options_OptionObject_set(h, result, h.bytes(b"file"), Some(pack(crate::display(h, (source).unwrap().read(h).id).to_utf8(h))))?;
+}
+} else { if (source).is_some() {
+options::options_OptionObject_set(h, result, h.bytes(b"kind"), api::number(h, 0i64)?)?;
+options::options_OptionObject_set(h, result, h.bytes(b"file"), Some(pack(api::descriptor(h, (source).unwrap())?)))?;
+} else {
+let mut retained = match snapshot { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Snapshot symbol requires its owner"))) };
+options::options_OptionObject_set(h, result, h.bytes(b"kind"), api::number(h, 1i64)?)?;
+options::options_OptionObject_set(h, result, h.bytes(b"snapshot"), api::number(h, retained.read(h).id)?)?;
+options::options_OptionObject_set(h, result, h.bytes(b"project"), Some(pack(entry.read(h).project.to_utf8(h))))?;
+} };
+Ok(result)
+}
+
+pub fn symbol_response(h: &Heap, mut owner: Id<api::Session>, mut snapshot: Option<Id<api::Snapshot>>, mut project: Text, mut symbol: Option<Id<ast::Symbol>>) -> Res<Option<Variant>> {
+if (symbol).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut result = api::record(h)?;
+options::options_OptionObject_set(h, result, h.bytes(b"reference"), Some(pack(api::symbol_reference(h, owner, snapshot, project, (symbol).unwrap(), false)?)))?;
+options::options_OptionObject_set(h, result, h.bytes(b"name"), Some(pack(ast::escape_symbol_name(h, (symbol).unwrap().read(h).name)?)))?;
+options::options_OptionObject_set(h, result, h.bytes(b"flags"), api::number(h, (symbol).unwrap().read(h).flags)?)?;
+options::options_OptionObject_set(h, result, h.bytes(b"checkFlags"), api::number(h, (symbol).unwrap().read(h).check_flags)?)?;
+let mut declarations: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+for mut declaration in match (symbol).unwrap().read(h).declarations { Some(_value1) => _value1, None => new_list::<Id<ast::Node>>(h) }.walk(h) {
+declarations.push(h, Some(pack(api::node_handle(h, owner, declaration)?)));
+}
+if (declarations.length(h) != 0i64) {
+options::options_OptionObject_set(h, result, h.bytes(b"declarations"), Some(pack(api::array(h, declarations)?)))?;
+};
+let mut value = (symbol).unwrap().read(h).value_declaration;
+if (value).is_some() {
+options::options_OptionObject_set(h, result, h.bytes(b"valueDeclaration"), Some(pack(api::node_handle(h, owner, (value).unwrap())?)))?;
+};
+let mut parent = (symbol).unwrap().read(h).parent;
+if (parent).is_some() {
+options::options_OptionObject_set(h, result, h.bytes(b"parent"), Some(pack(api::symbol_reference(h, owner, snapshot, project, (parent).unwrap(), true)?)))?;
+};
+let mut exported = (symbol).unwrap().read(h).export_symbol;
+if (exported).is_some() {
+options::options_OptionObject_set(h, result, h.bytes(b"exportSymbol"), Some(pack(api::symbol_reference(h, owner, snapshot, project, (exported).unwrap(), true)?)))?;
+};
+Ok(Some(pack(result)))
+}
+
+pub fn symbol_responses(h: &Heap, mut owner: Id<api::Session>, mut snapshot: Option<Id<api::Snapshot>>, mut project: Text, mut symbols: List<Id<ast::Symbol>>) -> Res<Id<options::OptionArray>> {
+let mut result: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+for mut symbol in symbols.walk(h) {
+result.push(h, api::symbol_response(h, owner, snapshot, project, Some(symbol))?);
+}
+Ok(api::array(h, result)?)
+}
+
+pub fn symbol_by_id(h: &Heap, mut entries: List<Id<api::SymbolEntry>>, mut id: i128) -> Res<Option<Id<ast::Symbol>>> {
+for mut entry in entries.walk(h) {
+if (entry.read(h).id == id) {
+return Ok(Some(entry.read(h).symbol));
+unreachable!()
+}
+}
+Ok(None)
+}
+
+pub fn file_symbol_descriptor(h: &Heap, mut input: Id<options::OptionObject>) -> Res<Option<Variant>> {
+let mut file = options::options_OptionObject_value(h, input, h.bytes(b"file"))?;
+if (((file).is_none() || (api::parameter_handle(h, options::options_OptionObject_value(h, input, h.bytes(b"snapshot"))?)? != 0i128)) || (api::text(h, options::options_OptionObject_value(h, input, h.bytes(b"project"))?)?.length(h) != 0i64)) {
+api::client_error(h, h.text("invalid file symbol reference"))?;
+};
+Ok(file)
+}
+
+pub fn check_symbol_snapshot(h: &Heap, mut input: Id<options::OptionObject>, mut snapshot: Id<api::Snapshot>) -> Res<()> {
+
+Ok(if ((api::parameter_handle(h, options::options_OptionObject_value(h, input, h.bytes(b"snapshot"))?)? != (0i128).wrapping_add((snapshot.read(h).id as i128))) || (options::options_OptionObject_value(h, input, h.bytes(b"file"))?).is_some()) {
+api::client_error(h, h.text("snapshot symbol reference does not match the requested checker"))?;
+})
+}
+
+pub fn resolve_symbol(h: &Heap, mut owner: Id<api::Session>, mut snapshot: Id<api::Snapshot>, mut program: Id<api::Program>, mut raw: Option<Variant>) -> Res<Id<ast::Symbol>> {
+let mut input = api::object(h, raw)?;
+let mut kind = api::integer(h, options::options_OptionObject_value(h, input, h.bytes(b"kind"))?)?;
+let mut id = api::parameter_handle(h, options::options_OptionObject_value(h, input, h.bytes(b"id"))?)?;
+if (kind == 1i64) {
+api::check_symbol_snapshot(h, input, snapshot)?;
+let mut symbol = api::symbol_by_id(h, snapshot.read(h).symbols, id)?;
+if (symbol).is_some() {
+return Ok((symbol).unwrap());
+unreachable!()
+};
+if (id == 0i128) {
+api::client_error(h, h.text("empty symbol handle"))?;
+};
+api::client_error(h, h.text("symbol handle ").plus(h, crate::display(h, id)).plus(h, h.text(" not found in snapshot registry")))?;
+} else { if (kind == 0i64) {
+let mut source = api::cached_source(h, owner, api::file_symbol_descriptor(h, input)?)?;
+if (!program.read(h).state.read(h).includes.read(h).files.read(h).files.identity_index(h, source.read(h).file).is_some()) {
+api::client_error(h, h.text("source file is not part of the requested program"))?;
+};
+let mut symbol = api::symbol_by_id(h, source.read(h).symbols, id)?;
+if (symbol).is_some() {
+return Ok((symbol).unwrap());
+unreachable!()
+};
+api::client_error(h, h.text("symbol handle ").plus(h, crate::display(h, id)).plus(h, h.text(" not found in source file")))?;
+} else {
+api::client_error(h, h.text("invalid symbol reference kind ").plus(h, crate::display(h, kind)))?;
+} };
+return Err(Fault::new(Reason::UserPanic, h.text("unreachable API symbol lookup")))
+}

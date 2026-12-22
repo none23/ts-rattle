@@ -1,0 +1,195 @@
+// Ported from ns_go_regex/limits.baml
+use crate::*;
+
+pub fn node_size(h: &Heap, mut node: Id<go_regex::RE>, mut children_size: i64) -> Res<i64> {
+let mut op = node.read(h).op;
+let mut size = match op {
+_case1 if (true) && (op == 3i64) => node.read(h).runes.length(h),
+_case1 if (true) && ((op == 13i64) || (op == 14i64)) => (children_size + 2i64),
+_case1 if (true) && ((op == 15i64) || (op == 16i64)) => (children_size + 1i64),
+_case1 if (true) && (op == 19i64) => (children_size + ((node.read(h).sub.length(h) - 1i64)).max(0i64)),
+_case1 if (true) && (op == 17i64) => {
+if (node.read(h).maximum >= 0i64) {
+(((node.read(h).maximum * children_size) + node.read(h).maximum) - node.read(h).minimum)
+} else { if (node.read(h).minimum == 0i64) {
+(2i64 + children_size)
+} else {
+(1i64 + (node.read(h).minimum * children_size))
+} }
+},
+_case1 => children_size,
+};
+Ok((size).max(1i64))
+}
+
+#[derive(Clone, Copy)]
+pub struct MeasureFrame {
+pub re: Id<go_regex::RE>,
+pub index: i64,
+pub value: i64,
+}
+
+pub fn go_regex_MeasureFrame_include_child(h: &Heap, mut self_: Id<go_regex::MeasureFrame>, mut child_value: i64, mut height: bool) -> Res<()> {
+put!(h, self_, value, if height {
+(self_.read(h).value).max((child_value + 1i64))
+} else {
+(self_.read(h).value + child_value)
+});
+Ok(())
+}
+
+
+pub fn go_regex_MeasureFrame_finish(h: &Heap, mut self_: Id<go_regex::MeasureFrame>, mut cache: Map<Text, i64>, mut height: bool) -> Res<i64> {
+let mut value = if height {
+self_.read(h).value
+} else {
+go_regex::node_size(h, self_.read(h).re, self_.read(h).value)?
+};
+cache.insert(h, crate::display(h, self_.read(h).re.read(h).id), value);
+Ok(value)
+}
+
+// Always recompute the root. Only children may use a cached measurement.
+// The heap stack keeps Go-valid nesting within the VM's call stack limit.
+pub fn measure(h: &Heap, mut p: Id<go_regex::Parser>, mut re: Id<go_regex::RE>, mut height: bool) -> Res<i64> {
+let mut cache = if height {
+p.read(h).heights
+} else {
+p.read(h).sizes
+};
+let mut initial = if height {
+1i64
+} else {
+0i64
+};
+let mut stack = crate::list(h, vec![alloc(h, go_regex::MeasureFrame { re, index: 0i64, value: initial })]);
+while (stack.length(h) > 0i64) {
+{
+let mut frame = stack.item(h, (stack.length(h) - 1i64));
+let mut node = frame.read(h).re;
+if (frame.read(h).index == node.read(h).sub.length(h)) {
+let mut value = go_regex::go_regex_MeasureFrame_finish(h, frame, cache, height)?;
+stack.pop(h);
+if (stack.length(h) == 0i64) {
+return Ok(value);
+unreachable!()
+};
+go_regex::go_regex_MeasureFrame_include_child(h, stack.item(h, (stack.length(h) - 1i64)), value, height)?;
+continue;
+unreachable!()
+};
+let mut child = node.read(h).sub.item(h, frame.read(h).index);
+put!(h, frame, index, (frame.read(h).index + 1i64));
+let mut cached = cache.lookup(h, crate::display(h, child.read(h).id));
+if (cached).is_none() {
+stack.push(h, alloc(h, go_regex::MeasureFrame { re: child, index: 0i64, value: initial }));
+} else {
+go_regex::go_regex_MeasureFrame_include_child(h, frame, (cached).unwrap(), height)?;
+}
+};
+
+}
+return Err(Fault::new(Reason::UserPanic, h.text("Regexp measure lost root")))
+}
+
+pub fn repeat_count(h: &Heap, mut re: Id<go_regex::RE>) -> Res<i64> {
+
+Ok(if (re.read(h).maximum < 0i64) {
+re.read(h).minimum
+} else {
+re.read(h).maximum
+})
+}
+
+// Before measuring sizes, estimate the worst expansion from counted repeats.
+pub fn update_repeats(h: &Heap, mut p: Id<go_regex::Parser>, mut re: Id<go_regex::RE>) -> Res<()> {
+if (p.read(h).repeats == 0i64) {
+put!(h, p, repeats, 1i64);
+};
+Ok(if (re.read(h).op == 17i64) {
+let mut count = (go_regex::repeat_count(h, re)?).max(1i64);
+put!(h, p, repeats, if (count > (3355443i64 / p.read(h).repeats)) {
+3355443i64
+} else {
+(p.read(h).repeats * count)
+});
+})
+}
+
+pub fn check_stack_limit(h: &Heap, mut p: Id<go_regex::Parser>, mut height: bool, mut limit: i64) -> Res<()> {
+for mut node in p.read(h).stack.walk(h) {
+if (go_regex::measure(h, p, node, height)? > limit) {
+put!(h, p, invalid, true);
+}
+}
+Ok(())
+}
+
+pub fn check_size(h: &Heap, mut p: Id<go_regex::Parser>, mut re: Id<go_regex::RE>) -> Res<()> {
+if (!p.read(h).tracking_size) {
+go_regex::update_repeats(h, p, re)?;
+if (p.read(h).allocated < (3355443i64 / p.read(h).repeats)) {
+return Ok(());
+unreachable!()
+};
+put!(h, p, tracking_size, true);
+go_regex::check_stack_limit(h, p, false, 3355443i64)?;
+};
+Ok(if (go_regex::measure(h, p, re, false)? > 3355443i64) {
+put!(h, p, invalid, true);
+})
+}
+
+pub fn check_limits(h: &Heap, mut p: Id<go_regex::Parser>, mut re: Id<go_regex::RE>) -> Res<()> {
+if (p.read(h).num_runes > 33554432i64) {
+put!(h, p, invalid, true);
+return Ok(());
+unreachable!()
+};
+go_regex::check_size(h, p, re)?;
+if (p.read(h).allocated < 1000i64) {
+return Ok(());
+unreachable!()
+};
+if (!p.read(h).tracking_height) {
+put!(h, p, tracking_height, true);
+go_regex::check_stack_limit(h, p, true, 1000i64)?;
+};
+Ok(if (go_regex::measure(h, p, re, true)? > 1000i64) {
+put!(h, p, invalid, true);
+})
+}
+
+#[derive(Clone, Copy)]
+pub struct RepeatFrame {
+pub re: Id<go_regex::RE>,
+pub budget: i64,
+}
+pub fn repeat_valid(h: &Heap, mut re: Id<go_regex::RE>) -> Res<bool> {
+let mut stack = crate::list(h, vec![alloc(h, go_regex::RepeatFrame { re, budget: 1000i64 })]);
+while (stack.length(h) != 0i64) {
+{
+let mut frame = match stack.pop(h) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing repetition frame"))) };
+let mut node = frame.read(h).re;
+let mut count = if (node.read(h).op == 17i64) {
+go_regex::repeat_count(h, node)?
+} else {
+1i64
+};
+if (count == 0i64) {
+continue;
+unreachable!()
+};
+if (count > frame.read(h).budget) {
+return Ok(false);
+unreachable!()
+};
+let mut budget = (frame.read(h).budget / (count).max(1i64));
+for mut child in node.read(h).sub.walk(h) {
+stack.push(h, alloc(h, go_regex::RepeatFrame { re: child, budget }));
+}
+};
+
+}
+Ok(true)
+}

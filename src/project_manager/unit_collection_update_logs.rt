@@ -1,0 +1,168 @@
+// Ported from ns_project_manager/collection_update_logs.baml
+use crate::*;
+
+// Native projectcollectionbuilder.go producers. Callers pass real branch values
+// and elapsed monotonic durations; the canonical builder remains the only model.
+pub fn collection_duration_log(h: &Heap, mut logs: Option<Id<project::LogTree>>, mut prefix: Bytes, mut elapsed: i128, mut suffix: Bytes) -> Res<()> {
+
+Ok(if (logs).is_some() {
+project::log_tree_log(h, Some((logs).unwrap()), prefix.concat(h, lsp_protocol::envelope_duration(h, elapsed)?).concat(h, suffix))?;
+})
+}
+
+pub fn collection_dirty_log(h: &Heap, mut logs: Option<Id<project::LogTree>>, mut id: Text, mut path: Bytes) -> Res<()> {
+if (logs).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut message = h.bytes(b"Marking project ").concat(h, id.to_utf8(h)).concat(h, h.bytes(b" as dirty"));
+if (path.length(h) != 0i64) {
+message = message.concat(h, h.bytes(b" due to changes in ")).concat(h, path);
+};
+project::log_tree_log(h, Some((logs).unwrap()), message)?;
+Ok(())
+}
+
+pub fn collection_delete_log(h: &Heap, mut logs: Option<Id<project::LogTree>>, mut project: Id<project_manager::Project>) -> Res<()> {
+if (project.read(h).kind == 0i64) {
+project::log_tree_log(h, logs, h.bytes(b"Deleting inferred project"))?;
+return Ok(());
+unreachable!()
+};
+let mut kind = h.bytes(b"Kind(").concat(h, crate::display(h, project.read(h).kind).to_utf8(h)).concat(h, h.bytes(b")"));
+if (project.read(h).kind == 1i64) {
+kind = h.bytes(b"Configured");
+} else { if (project.read(h).kind == 2i64) {
+kind = h.bytes(b"Synthetic");
+} };
+project::log_tree_log(h, logs, h.bytes(b"Deleting ").concat(h, kind).concat(h, h.bytes(b" project: ")).concat(h, project.read(h).id.to_utf8(h)))?;
+Ok(())
+}
+
+pub fn collection_config_result_log(h: &Heap, mut logs: Option<Id<project::LogTree>>, mut changes: Id<project_manager::ConfigChanges>) -> Res<()> {
+if (logs).is_none() {
+return Ok(());
+unreachable!()
+};
+if (changes.read(h).projects.length(h) != 0i64) {
+let mut names: List<Bytes> = new_list::<Bytes>(h);
+for mut id in changes.read(h).projects.keys(h).walk(h) {
+names.push(h, id.to_utf8(h));
+}
+project::log_tree_log(h, Some((logs).unwrap()), h.bytes(b"Config file change affected projects: ").concat(h, project_manager::log_list(h, names)?))?;
+};
+Ok(if (changes.read(h).files.length(h) != 0i64) {
+project::log_tree_log(h, Some((logs).unwrap()), h.bytes(b"Config file change affected config file lookups for ").concat(h, crate::display(h, changes.read(h).files.length(h)).to_utf8(h)).concat(h, h.bytes(b" files")))?;
+})
+}
+
+pub fn collection_search_result_log(h: &Heap, mut logs: Option<Id<project::LogTree>>, mut file: Bytes, mut project: Option<Id<project_manager::Project>>, mut elapsed: i128) -> Res<()> {
+if (logs).is_none() {
+return Ok(());
+unreachable!()
+};
+Ok(if (project).is_none() {
+project_manager::collection_duration_log(h, Some((logs).unwrap()), h.bytes(b"No default configured project found for ").concat(h, file).concat(h, h.bytes(b" (searched in ")), elapsed, h.bytes(b")"))?;
+} else {
+project_manager::collection_duration_log(h, Some((logs).unwrap()), h.bytes(b"Found default configured project for ").concat(h, file).concat(h, h.bytes(b": ")).concat(h, (project).unwrap().read(h).config_name).concat(h, h.bytes(b" (in ")), elapsed, h.bytes(b")"))?;
+})
+}
+
+pub fn collection_mark_changed(h: &Heap, mut builder: Id<project_manager::Builder>, mut project: Id<project_manager::Project>, mut paths: List<Bytes>, mut kind: i64) -> Res<()> {
+let mut program = project.read(h).program;
+if (program).is_none() {
+return Ok(());
+unreachable!()
+};
+Ok(if api_cache::mark_changed(h, (program).unwrap(), paths, kind, vfs::vfs_ResolutionHost_case_sensitivity(h, builder.read(h).filesystem.read(h).host)?)? {
+put!(h, project, dirty, true);
+project_manager::collection_dirty_log(h, builder.read(h).logs, project.read(h).id, (program).unwrap().read(h).dirty_file_path)?;
+})
+}
+
+// Native DidChangeUserPreferences compares the actual stored raw locale strings.
+// A changed locale dirties every existing project, even if already dirty.
+pub fn collection_locale_changed(h: &Heap, mut builder: Id<project_manager::Builder>, mut previous: Id<lsp_preferences::UserPreferences>, mut next: Id<lsp_preferences::UserPreferences>) -> Res<()> {
+if same_bytes(h, previous.read(h).locale, next.read(h).locale) {
+return Ok(());
+unreachable!()
+};
+for mut project in project_manager::project_manager_Collection_projects(h, builder.read(h).collection)?.walk(h) {
+project_manager::mark_full(h, project)?;
+project::log_tree_log(h, builder.read(h).logs, h.bytes(b"Marking project as dirty due to locale change: ").concat(h, project.read(h).id.to_utf8(h)))?;
+}
+Ok(())
+}
+
+pub fn collection_cache_invalidated(h: &Heap, mut logs: Option<Id<project::LogTree>>, mut reason: i64, mut elapsed: i128) -> Res<()> {
+let mut message: Bytes = h.bytes(b"npm install detected, invalidated node_modules cache in ");
+if (reason == 0i64) {
+message = h.bytes(b"InvalidateAll: invalidated file cache in ");
+} else { if (reason == 1i64) {
+message = h.bytes(b"Excessive watch changes detected, invalidated file cache in ");
+} };
+project_manager::collection_duration_log(h, logs, message, elapsed, h.bytes(b""))?;
+Ok(())
+}
+
+// Restore operation scope at this function's completion, including host awaits.
+pub fn collection_configured_at(h: &Heap, mut builder: Id<project_manager::Builder>, mut name: Bytes, mut create: bool, mut logs: Option<Id<project::LogTree>>) -> Res<Option<Id<project_manager::Project>>> {
+let mut previous = builder.read(h).logs;
+put!(h, builder, logs, logs);
+Ok({
+let _scope1 = (|| -> Res<Jump<Option<Id<project_manager::Project>>, Option<Id<project_manager::Project>>>> {
+Ok(Jump::Next(project_manager::project_manager_Builder_configured(h, builder, name, create)?))
+})();
+{
+put!(h, builder, logs, previous);
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn collection_update_at(h: &Heap, mut builder: Id<project_manager::Builder>, mut project: Id<project_manager::Project>, mut logs: Option<Id<project::LogTree>>) -> Res<bool> {
+let mut previous = builder.read(h).logs;
+put!(h, builder, logs, logs);
+Ok({
+let _scope1 = (|| -> Res<Jump<bool, bool>> {
+Ok(Jump::Next(project_manager::project_manager_Builder_update(h, builder, project)?))
+})();
+{
+put!(h, builder, logs, previous);
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+pub fn collection_preferences_at(h: &Heap, mut builder: Id<project_manager::Builder>, mut previous: Id<lsp_preferences::UserPreferences>, mut next: Id<lsp_preferences::UserPreferences>, mut logs: Option<Id<project::LogTree>>) -> Res<()> {
+let mut saved = builder.read(h).logs;
+put!(h, builder, logs, logs);
+Ok({
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+project_manager::collection_locale_changed(h, builder, previous, next)?;
+Ok(Jump::Next(()))
+})();
+{
+put!(h, builder, logs, saved);
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}

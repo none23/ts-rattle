@@ -1,0 +1,321 @@
+// Ported from ns_checker/checker_type_references.baml
+use crate::*;
+
+// Microsoft TypeScript, Apache-2.0; see third_party/.
+// checker.go getTypeFromTypeReference/resolveTypeReferenceName and immediate helpers
+// at fed0bf24149fb1ed36039212648bafdafc1ea10e. The shared continuation worker
+// preserves native child discovery order without a BAML VM frame per alias edge.
+pub fn checker_get_type_from_type_reference(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>) -> Res<Id<checker::Type>> {
+
+Ok(match checker::checker_host_resolve_type(h, checker, checker::checker_host_type_frame(h, checker::CheckerHostTypeStage::Reference, Some(node), None, None, false)?)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing type reference result"))) })
+}
+
+pub fn checker_type_reference_type(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>, mut symbol: Id<ast::Symbol>) -> Res<Id<checker::Type>> {
+let mut frame = checker::checker_host_type_frame(h, checker::CheckerHostTypeStage::ReferenceTarget, Some(node), Some(symbol), None, false)?;
+put!(h, frame, nodes, checker::checker_reference_argument_nodes(h, node)?);
+Ok(match checker::checker_host_resolve_type(h, checker, frame)? { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing reference target result"))) })
+}
+
+pub fn checker_type_reference_name(h: &Heap, mut node: Id<ast::Node>) -> Res<Option<Id<ast::Node>>> {
+let mut data = node.read(h).data;
+if (node.read(h).kind == ast::Kind::TypeReference) {
+return Ok(match data {
+_case1 if is::<Id<ast::TypeReference>>(_case1) => Some(unpack::<Id<ast::TypeReference>>(data).read(h).name),
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Missing type reference payload"))),
+});
+unreachable!()
+};
+if (node.read(h).kind == ast::Kind::ExpressionWithTypeArguments) {
+let mut expression = ast::node_expression(h, node)?;
+if ((expression).is_some() && ast::is_entity_name_expression(h, (expression).unwrap())?) {
+return Ok(Some((expression).unwrap()));
+unreachable!()
+}
+};
+Ok(None)
+}
+
+pub fn checker_resolve_type_reference_name(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>, mut meaning: i64, mut ignore_errors: bool) -> Res<Id<ast::Symbol>> {
+let mut name = checker::checker_type_reference_name(h, node)?;
+if (name).is_none() {
+return Ok(checker.read(h).unknown_symbol);
+unreachable!()
+};
+let mut symbol = checker::checker_resolve_entity_name(h, checker, (name).unwrap(), meaning, ignore_errors, false, None)?;
+if ((symbol).is_some() && (!ast::same_symbol(h, Some((symbol).unwrap()), Some(checker.read(h).unknown_symbol))?)) {
+return Ok((symbol).unwrap());
+unreachable!()
+};
+if ignore_errors {
+return Ok(checker.read(h).unknown_symbol);
+unreachable!()
+};
+Ok(checker::checker_unresolved_symbol_for_entity_name(h, checker, (name).unwrap())?)
+}
+
+pub fn checker_symbol_from_type_reference(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>) -> Res<Id<ast::Symbol>> {
+let mut key = checker::checker_CheckerHost_node_key(h, checker.read(h).host, node)?;
+let mut cached = checker.read(h).resolved_symbols.lookup(h, key);
+if (cached).is_some() {
+return Ok((cached).unwrap());
+unreachable!()
+};
+let mut symbol = checker::checker_resolve_type_reference_name(h, checker, node, ast::symbol_bit(h, ast::SymbolFlag::Type)?, false)?;
+checker.read(h).resolved_symbols.insert(h, key, symbol);
+Ok(symbol)
+}
+
+pub fn checker_unresolved_symbol_for_entity_name(h: &Heap, mut checker: Id<checker::Checker>, mut name: Id<ast::Node>) -> Res<Id<ast::Symbol>> {
+let mut identifier = name;
+let mut left: Option<Id<ast::Node>> = None;
+let mut data = name.read(h).data;
+match data {
+_case1 if is::<Id<ast::QualifiedName>>(_case1) => {
+identifier = unpack::<Id<ast::QualifiedName>>(data).read(h).right;
+left = Some(unpack::<Id<ast::QualifiedName>>(data).read(h).left);
+},
+_case1 if is::<Id<ast::AccessExpression>>(_case1) => {
+if (name.read(h).kind == ast::Kind::PropertyAccessExpression) {
+identifier = unpack::<Id<ast::AccessExpression>>(data).read(h).name;
+left = Some(unpack::<Id<ast::AccessExpression>>(data).read(h).expression);
+}
+},
+_case1 => {
+
+},
+};
+let mut text = ast::ast_Node_text(h, identifier)?;
+if (text.length(h) == 0i64) {
+return Ok(checker.read(h).unknown_symbol);
+unreachable!()
+};
+let mut parent = if (left).is_none() { None } else { Some({
+checker::checker_unresolved_symbol_for_entity_name(h, checker, (left).unwrap())?
+}) };
+let mut path = if (parent).is_none() {
+text
+} else {
+checker::checker_symbol_path(h, (parent).unwrap())?.concat(h, h.bytes(b".")).concat(h, text)
+};
+let mut key = path.to_hex(h);
+let mut cached = checker.read(h).unresolved_symbols.lookup(h, key);
+if (cached).is_some() {
+return Ok((cached).unwrap());
+unreachable!()
+};
+let mut result = checker::checker_SymbolFactory_new_symbol(h, checker.read(h).symbols, ast::symbol_bit(h, ast::SymbolFlag::TypeAlias)?, text, 0i64)?;
+put!(h, result, check_flags, ast::check_bit(h, ast::CheckFlag::Unresolved)?);
+put!(h, result, parent, parent);
+checker.read(h).unresolved_symbols.insert(h, key, result);
+put!(h, checker::checker_type_alias_links(h, checker, result)?, declared_type, Some(checker.read(h).types.read(h).unresolved_type));
+Ok(result)
+}
+
+pub fn checker_symbol_path(h: &Heap, mut symbol: Id<ast::Symbol>) -> Res<Bytes> {
+let mut parent = symbol.read(h).parent;
+if (parent).is_none() {
+return Ok(symbol.read(h).name);
+unreachable!()
+};
+return Ok(checker::checker_symbol_path(h, (parent).unwrap())?.concat(h, h.bytes(b".")).concat(h, symbol.read(h).name));
+unreachable!()
+}
+
+pub fn checker_min_type_argument_count(h: &Heap, mut parameters: List<Id<checker::Type>>) -> Res<i64> {
+let mut minimum = parameters.length(h);
+while ((minimum > 0i64) && checker::has_type_parameter_default(h, parameters.item(h, (minimum - 1i64)))?) {
+{
+minimum = (minimum - 1i64);
+};
+
+}
+Ok(minimum)
+}
+
+pub fn checker_default_from_type_parameter(h: &Heap, mut checker: Id<checker::Checker>, mut parameter: Id<checker::Type>) -> Res<Option<Id<checker::Type>>> {
+if ((parameter.read(h).flags & checker::type_bit(h, checker::TypeFlag::TypeParameter)?) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut frame = checker::checker_host_type_frame(h, checker::CheckerHostTypeStage::Default, None, None, Some(parameter), false)?;
+Ok(checker::checker_host_resolve_type(h, checker, frame)?)
+}
+
+pub fn checker_fill_missing_type_arguments(h: &Heap, mut checker: Id<checker::Checker>, mut arguments: Option<List<Id<checker::Type>>>, mut parameters: List<Id<checker::Type>>, mut minimum: i64, mut is_js: bool) -> Res<Option<List<Id<checker::Type>>>> {
+let mut frame = checker::checker_host_type_frame(h, checker::CheckerHostTypeStage::FillArguments, None, None, None, false)?;
+put!(h, frame, types, arguments);
+put!(h, frame, parameters, parameters);
+put!(h, frame, is_js, is_js);
+// The continuation returns its list on this same frame, not a surrogate Type.
+checker::checker_host_resolve_type(h, checker, frame)?;
+Ok(frame.read(h).types)
+}
+
+pub fn checker_check_no_type_arguments(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>, mut symbol: Option<Id<ast::Symbol>>) -> Res<bool> {
+if (checker::checker_reference_argument_nodes(h, node)?.length(h) == 0i64) {
+return Ok(true);
+unreachable!()
+};
+let mut name = if (symbol).is_none() {
+scanner::declaration_name_to_string(h, checker::checker_type_reference_name(h, node)?)?
+} else {
+checker::checker_merge_symbol_display_name(h, checker, (symbol).unwrap())?
+};
+checker::checker_Checker_error(h, checker, Some(node), 2315i64, Some(crate::list(h, vec![pack(name)])))?;
+Ok(false)
+}
+
+pub fn checker_is_resolved_by_type_alias(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+let mut parent = node.read(h).parent;
+if (parent).is_none() {
+return Ok(false);
+unreachable!()
+};
+Ok(match (parent).unwrap().read(h).kind {
+_case1 if (_case1 == ast::Kind::ParenthesizedType) || (_case1 == ast::Kind::NamedTupleMember) || (_case1 == ast::Kind::TypeReference) || (_case1 == ast::Kind::UnionType) || (_case1 == ast::Kind::IntersectionType) || (_case1 == ast::Kind::IndexedAccessType) || (_case1 == ast::Kind::ConditionalType) || (_case1 == ast::Kind::TypeOperator) || (_case1 == ast::Kind::ArrayType) || (_case1 == ast::Kind::TupleType) => checker::checker_is_resolved_by_type_alias(h, (parent).unwrap())?,
+_case1 if (_case1 == ast::Kind::TypeAliasDeclaration) || (_case1 == ast::Kind::JSTypeAliasDeclaration) => true,
+_case1 => false,
+})
+}
+
+pub fn checker_is_deferred_type_reference_node(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>, mut has_defaults: bool) -> Res<bool> {
+if (checker::checker_get_alias_symbol_for_type_node(h, checker, node)?).is_some() {
+return Ok(true);
+unreachable!()
+};
+if (!checker::checker_is_resolved_by_type_alias(h, node)?) {
+return Ok(false);
+unreachable!()
+};
+if ((node.read(h).kind == ast::Kind::TypeReference) && has_defaults) {
+return Ok(true);
+unreachable!()
+};
+if (node.read(h).kind == ast::Kind::ArrayType) {
+return Ok(checker::checker_may_resolve_type_alias(h, checker, checker::checker_reference_array_element(h, node)?)?);
+unreachable!()
+};
+let mut children = match node.read(h).kind {
+_case1 if (_case1 == ast::Kind::TypeReference) => checker::checker_reference_argument_nodes(h, node)?,
+_case1 if (_case1 == ast::Kind::TupleType) => checker::checker_reference_tuple_elements(h, node)?,
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Unhandled case in isDeferredTypeReferenceNode"))),
+};
+for mut child in children.walk(h) {
+if checker::checker_may_resolve_type_alias(h, checker, child)? {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+pub fn checker_may_resolve_type_alias(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>) -> Res<bool> {
+let mut data = node.read(h).data;
+let mut kind = node.read(h).kind;
+let mut nodes = match data {
+_case1 if (true) && (kind == ast::Kind::TypeReference) => {
+let mut symbol = checker::checker_resolve_type_reference_name(h, checker, node, ast::symbol_bit(h, ast::SymbolFlag::Type)?, false)?;
+return Ok(((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::TypeAlias)?) != 0i64));
+unreachable!()
+},
+_case1 if (true) && (kind == ast::Kind::TypeQuery) => {
+return Ok(true);
+unreachable!()
+},
+_case1 if (is::<Id<ast::TypeOperator>>(_case1)) && (kind == ast::Kind::TypeOperator) => {
+return Ok(((unpack::<Id<ast::TypeOperator>>(data).read(h).operator != ast::Kind::UniqueKeyword) && checker::checker_may_resolve_type_alias(h, checker, unpack::<Id<ast::TypeOperator>>(data).read(h).type_)?));
+unreachable!()
+},
+_case1 if (true) && (((kind == ast::Kind::ParenthesizedType) || (kind == ast::Kind::OptionalType)) || (kind == ast::Kind::NamedTupleMember)) => {
+return Ok(checker::checker_may_resolve_type_alias(h, checker, match ast::node_type(h, node)? { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Type wrapper has no type"))) })?);
+unreachable!()
+},
+_case1 if (true) && (kind == ast::Kind::RestType) => {
+let mut type_ = match ast::node_type(h, node)? { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Rest has no type"))) };
+return Ok(((type_.read(h).kind != ast::Kind::ArrayType) || checker::checker_may_resolve_type_alias(h, checker, checker::checker_reference_array_element(h, type_)?)?));
+unreachable!()
+},
+_case1 if (is::<Id<ast::IndexedType>>(_case1)) && (kind == ast::Kind::IndexedAccessType) => {
+return Ok((checker::checker_may_resolve_type_alias(h, checker, unpack::<Id<ast::IndexedType>>(data).read(h).object)? || checker::checker_may_resolve_type_alias(h, checker, unpack::<Id<ast::IndexedType>>(data).read(h).index)?));
+unreachable!()
+},
+_case1 if (is::<Id<ast::ConditionalType>>(_case1)) && (kind == ast::Kind::ConditionalType) => {
+return Ok((((checker::checker_may_resolve_type_alias(h, checker, unpack::<Id<ast::ConditionalType>>(data).read(h).check)? || checker::checker_may_resolve_type_alias(h, checker, unpack::<Id<ast::ConditionalType>>(data).read(h).extends_type)?) || checker::checker_may_resolve_type_alias(h, checker, unpack::<Id<ast::ConditionalType>>(data).read(h).when_true)?) || checker::checker_may_resolve_type_alias(h, checker, unpack::<Id<ast::ConditionalType>>(data).read(h).when_false)?));
+unreachable!()
+},
+_case1 if (true) && ((kind != ast::Kind::UnionType) && (kind != ast::Kind::IntersectionType)) => {
+return Ok(false);
+unreachable!()
+},
+_case1 if is::<Id<ast::TypeSequence>>(_case1) => ast::require_node_list(h, unpack::<Id<ast::TypeSequence>>(data).read(h).types)?.read(h).nodes,
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Sequence has no types"))),
+};
+for mut child in nodes.walk(h) {
+if checker::checker_may_resolve_type_alias(h, checker, child)? {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+pub fn checker_distributed_type_parameter(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>, mut type_: Id<checker::Type>) -> Res<Id<checker::Type>> {
+let mut data = type_.read(h).data;
+if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::TypeParameter)?) == 0i64) {
+return Ok(type_);
+unreachable!()
+};
+let mut parameter = match data {
+_case1 if is::<Id<checker::TypeParameter>>(_case1) => unpack::<Id<checker::TypeParameter>>(data),
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Parameter has no payload"))),
+};
+if parameter.read(h).is_distributed {
+return Ok(type_);
+unreachable!()
+};
+if (!checker::checker_is_distributive_check_parameter(h, checker, node, type_)?) {
+return Ok(type_);
+unreachable!()
+};
+if (parameter.read(h).distributed_type).is_none() {
+let mut distributed = checker::checker_TypeFactory_new_type_parameter(h, checker.read(h).factory, type_.read(h).symbol)?;
+let mut value = distributed.read(h).data;
+match value {
+_case2 if is::<Id<checker::TypeParameter>>(_case2) => {
+put!(h, unpack::<Id<checker::TypeParameter>>(value), is_distributed, true);
+put!(h, unpack::<Id<checker::TypeParameter>>(value), constraint, Some(type_));
+},
+_case2 => {
+
+},
+};
+put!(h, parameter, distributed_type, Some(distributed));
+};
+Ok(match parameter.read(h).distributed_type { Some(_value3) => _value3, None => return Err(Fault::new(Reason::UserPanic, h.text("Missing distributed parameter"))) })
+}
+
+pub fn checker_is_distributive_check_parameter(h: &Heap, mut checker: Id<checker::Checker>, mut node: Id<ast::Node>, mut type_: Id<checker::Type>) -> Res<bool> {
+let mut current = node.read(h).parent;
+while ((current).is_some() && (!ast::is_statement(h, (current).unwrap())?)) {
+{
+let mut ancestor = (current).unwrap();
+current = ancestor.read(h).parent;
+if (ancestor.read(h).kind != ast::Kind::ConditionalType) {
+continue;
+unreachable!()
+};
+let mut syntax = ancestor.read(h).data;
+let mut check = match syntax {
+_case1 if is::<Id<ast::ConditionalType>>(_case1) => unpack::<Id<ast::ConditionalType>>(syntax).read(h).check,
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Missing conditional payload"))),
+};
+let mut name = checker::checker_type_reference_name(h, check)?;
+if (((((check.read(h).kind == ast::Kind::TypeReference) && (name).is_some()) && ((name).unwrap().read(h).kind == ast::Kind::Identifier)) && (!checker::checker_reference_has_argument_list(h, check)?)) && ast::same_symbol(h, Some(checker::checker_symbol_from_type_reference(h, checker, check)?), type_.read(h).symbol)?) {
+return Ok(true);
+unreachable!()
+}
+};
+
+}
+Ok(false)
+}

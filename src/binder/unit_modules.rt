@@ -1,0 +1,286 @@
+// Ported from ns_binder/modules.baml
+use crate::*;
+
+pub fn has_export_declarations(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+let mut statements: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+if (node.read(h).kind == ast::Kind::SourceFile) {
+statements = ast::node_statements(h, node)?;
+} else { if (node.read(h).kind == ast::Kind::ModuleDeclaration) {
+let mut body = ast::node_body(h, node)?;
+if ((body).is_some() && ((body).unwrap().read(h).kind == ast::Kind::ModuleBlock)) {
+statements = ast::node_statements(h, (body).unwrap())?;
+}
+} };
+for mut statement in statements.walk(h) {
+if ((statement.read(h).kind == ast::Kind::ExportDeclaration) || (statement.read(h).kind == ast::Kind::ExportAssignment)) {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+pub fn set_export_context(h: &Heap, mut node: Id<ast::Node>) -> Res<()> {
+
+Ok(if (((node.read(h).flags & ast::node_bit(h, ast::NodeFlag::Ambient)?) != 0i64) && (!binder::has_export_declarations(h, node)?)) {
+put!(h, node, flags, (node.read(h).flags | ast::node_bit(h, ast::NodeFlag::ExportContext)?));
+} else {
+put!(h, node, flags, (node.read(h).flags & (0xFFFFFFFFi64 ^ ast::node_bit(h, ast::NodeFlag::ExportContext)?)));
+})
+}
+
+pub fn bind_source_as_external_module(h: &Heap, mut b: Id<binder::Binder>) -> Res<()> {
+let mut name = path::remove_file_extension(h, b.read(h).file.read(h).file_name)?;
+binder::bind_anonymous_declaration(h, b, b.read(h).file_node, ast::symbol_bit(h, ast::SymbolFlag::ValueModule)?, h.bytes(b"\"").concat(h, name).concat(h, h.bytes(b"\"")))?;
+Ok(())
+}
+
+pub fn bind_source_if_external_module(h: &Heap, mut b: Id<binder::Binder>) -> Res<()> {
+binder::set_export_context(h, b.read(h).file_node)?;
+Ok(if binder::external_or_commonjs(h, b.read(h).file)? {
+binder::bind_source_as_external_module(h, b)?;
+} else { if (b.read(h).file.read(h).script_kind == 6i64) {
+binder::bind_source_as_external_module(h, b)?;
+let mut original = binder::required_symbol(h, b.read(h).file_node)?;
+binder::declare_symbol(h, b, ast::symbol_exports(h, original)?, Some(original), b.read(h).file_node, ast::symbol_bit(h, ast::SymbolFlag::Property)?, ast::symbol_bit(h, ast::SymbolFlag::All)?, false, false)?;
+put!(h, b.read(h).file_node, symbol, Some(original));
+} })
+}
+
+pub fn set_commonjs_indicator(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<bool> {
+if ((b.read(h).file.read(h).external_module_indicator).is_some() && (!ast::same_node(h, b.read(h).file.read(h).external_module_indicator, Some(b.read(h).file_node))?)) {
+return Ok(false);
+unreachable!()
+};
+if (b.read(h).file.read(h).commonjs_module_indicator).is_none() {
+put!(h, b.read(h).file, commonjs_module_indicator, Some(node));
+if (b.read(h).file.read(h).external_module_indicator).is_none() {
+binder::bind_source_as_external_module(h, b)?;
+}
+};
+Ok(true)
+}
+
+pub fn declare_module_symbol(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<i64> {
+let mut state = ast::module_instance_state(h, node)?;
+let mut instantiated = (state != 1i64);
+binder::declare_in_container(h, b, node, if instantiated {
+ast::symbol_bit(h, ast::SymbolFlag::ValueModule)?
+} else {
+ast::symbol_bit(h, ast::SymbolFlag::NamespaceModule)?
+}, if instantiated {
+ast::symbol_bit(h, ast::SymbolFlag::ValueModuleExcludes)?
+} else {
+ast::symbol_bit(h, ast::SymbolFlag::NamespaceModuleExcludes)?
+})?;
+Ok(state)
+}
+
+pub fn module_augmentation_external(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+let mut parent = binder::required_parent(h, node)?;
+let mut data = parent.read(h).data;
+match data {
+_case1 if is::<Id<ast::SourceFile>>(_case1) => {
+return Ok((unpack::<Id<ast::SourceFile>>(data).read(h).external_module_indicator).is_some());
+unreachable!()
+},
+_case1 => {
+
+},
+};
+if (parent.read(h).kind == ast::Kind::ModuleBlock) {
+let mut grandparent = parent.read(h).parent;
+if ((grandparent).is_some() && ast::is_ambient_module(h, Some((grandparent).unwrap()))?) {
+let mut source = (grandparent).unwrap().read(h).parent;
+if (source).is_some() {
+let mut source_data = (source).unwrap().read(h).data;
+match source_data {
+_case2 if is::<Id<ast::SourceFile>>(_case2) => {
+return Ok((unpack::<Id<ast::SourceFile>>(source_data).read(h).external_module_indicator).is_none());
+unreachable!()
+},
+_case2 => {
+
+},
+};
+}
+}
+};
+Ok(false)
+}
+
+pub fn bind_ambient_module_pattern(h: &Heap, mut b: Id<binder::Binder>, mut data: Id<ast::ModuleDeclaration>, mut symbol: Id<ast::Symbol>) -> Res<()> {
+if (data.read(h).name.read(h).kind != ast::Kind::StringLiteral) {
+return Ok(());
+unreachable!()
+};
+let mut name = ast::ast_Node_text(h, data.read(h).name)?;
+let mut star = path::index_byte(h, name, 42i64, 0i64)?;
+Ok(if ((star >= 0i64) && (path::index_byte(h, name, 42i64, (star + 1i64))? >= 0i64)) {
+binder::error_on_first_token(h, b, data.read(h).name, 5061i64, crate::list(h, vec![pack(name)]))?;
+} else { if (star >= 0i64) {
+b.read(h).file.read(h).pattern_ambient_modules.push(h, alloc(h, ast::PatternAmbientModule { text: name, star_index: star, symbol }));
+} else { if (data.read(h).attributes).is_some() {
+binder::error_on_node(h, b, data.read(h).name, 1550i64, new_list::<Variant>(h))?;
+} } })
+}
+
+pub fn bind_ambient_module(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+if ast::has_syntactic_modifier(h, node, ast::modifier_bit(h, ast::ModifierFlag::Export)?)? {
+binder::error_on_first_token(h, b, node, 2668i64, new_list::<Variant>(h))?;
+};
+if binder::module_augmentation_external(h, node)? {
+binder::declare_module_symbol(h, b, node)?;
+return Ok(());
+unreachable!()
+};
+let mut symbol = binder::declare_in_container(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::ValueModule)?, ast::symbol_bit(h, ast::SymbolFlag::ValueModuleExcludes)?)?;
+let mut data = node.read(h).data;
+match data {
+_case1 if is::<Id<ast::ModuleDeclaration>>(_case1) => {
+binder::bind_ambient_module_pattern(h, b, unpack::<Id<ast::ModuleDeclaration>>(data), symbol)?;
+},
+_case1 => {
+
+},
+};
+Ok(())
+}
+
+pub fn bind_module_declaration(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+binder::set_export_context(h, node)?;
+if ast::is_ambient_module(h, Some(node))? {
+binder::bind_ambient_module(h, b, node)?;
+return Ok(());
+unreachable!()
+};
+let mut state = binder::declare_module_symbol(h, b, node)?;
+if (state == 1i64) {
+return Ok(());
+unreachable!()
+};
+let mut symbol = binder::required_symbol(h, node)?;
+let mut const_enum_only = ((((symbol.read(h).flags & ((ast::symbol_bit(h, ast::SymbolFlag::Function)? | ast::symbol_bit(h, ast::SymbolFlag::Class)?) | ast::symbol_bit(h, ast::SymbolFlag::RegularEnum)?)) == 0i64) && (state == 3i64)) && (!b.read(h).not_const_enum_only_modules.identity_index(h, symbol).is_some()));
+Ok(if const_enum_only {
+put!(h, symbol, flags, (symbol.read(h).flags | ast::symbol_bit(h, ast::SymbolFlag::ConstEnumOnlyModule)?));
+} else {
+binder::clear_const_enum_only_module(h, b, symbol)?;
+})
+}
+
+pub fn bind_namespace_export(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+if (ast::ast_Node_modifiers(h, node)?).is_some() {
+binder::error_on_node(h, b, node, 1184i64, new_list::<Variant>(h))?;
+};
+let mut parent = binder::required_parent(h, node)?;
+Ok(if (parent.read(h).kind != ast::Kind::SourceFile) {
+binder::error_on_node(h, b, node, 1316i64, new_list::<Variant>(h))?;
+} else { if (b.read(h).file.read(h).external_module_indicator).is_none() {
+binder::error_on_node(h, b, node, 1314i64, new_list::<Variant>(h))?;
+} else { if (!b.read(h).file.read(h).is_declaration_file) {
+binder::error_on_node(h, b, node, 1315i64, new_list::<Variant>(h))?;
+} else {
+let mut exports = b.read(h).file.read(h).global_exports;
+if (exports).is_none() {
+exports = Some(ast::symbol_table(h)?);
+put!(h, b.read(h).file, global_exports, exports);
+};
+binder::declare_symbol(h, b, (exports).unwrap(), b.read(h).file_node.read(h).symbol, node, ast::symbol_bit(h, ast::SymbolFlag::Alias)?, ast::symbol_bit(h, ast::SymbolFlag::AliasExcludes)?, false, false)?;
+} } })
+}
+
+pub fn bind_export_declaration(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+let mut symbol = b.read(h).container.read(h).symbol;
+if (symbol).is_none() {
+binder::bind_anonymous_declaration(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::ExportStar)?, binder::get_declaration_name(h, b, node)?)?;
+return Ok(());
+unreachable!()
+};
+let mut data = node.read(h).data;
+match data {
+_case1 if is::<Id<ast::ExportDeclaration>>(_case1) => {
+let mut clause = unpack::<Id<ast::ExportDeclaration>>(data).read(h).clause;
+if (clause).is_none() {
+binder::declare_symbol(h, b, ast::symbol_exports(h, (symbol).unwrap())?, Some((symbol).unwrap()), node, ast::symbol_bit(h, ast::SymbolFlag::ExportStar)?, 0i64, false, false)?;
+} else { if ((clause).unwrap().read(h).kind == ast::Kind::NamespaceExport) {
+binder::declare_symbol(h, b, ast::symbol_exports(h, (symbol).unwrap())?, Some((symbol).unwrap()), (clause).unwrap(), ast::symbol_bit(h, ast::SymbolFlag::Alias)?, ast::symbol_bit(h, ast::SymbolFlag::AliasExcludes)?, false, false)?;
+} }
+},
+_case1 => {
+
+},
+};
+Ok(())
+}
+
+pub fn expression_is_alias(h: &Heap, mut node: Id<ast::Node>) -> Res<bool> {
+
+Ok((ast::entity_expression(h, node, false)? || (node.read(h).kind == ast::Kind::ClassExpression)))
+}
+
+pub fn bind_export_assignment(h: &Heap, mut b: Id<binder::Binder>, mut node: Id<ast::Node>) -> Res<()> {
+let mut symbol = b.read(h).container.read(h).symbol;
+if (symbol).is_none() {
+binder::bind_anonymous_declaration(h, b, node, ast::symbol_bit(h, ast::SymbolFlag::Value)?, binder::get_declaration_name(h, b, node)?)?;
+return Ok(());
+unreachable!()
+};
+let mut data = node.read(h).data;
+match data {
+_case1 if is::<Id<ast::ExportAssignment>>(_case1) => {
+let mut flags = if binder::expression_is_alias(h, unpack::<Id<ast::ExportAssignment>>(data).read(h).expression)? {
+ast::symbol_bit(h, ast::SymbolFlag::Alias)?
+} else {
+ast::symbol_bit(h, ast::SymbolFlag::Property)?
+};
+let mut exported = binder::declare_symbol(h, b, ast::symbol_exports(h, (symbol).unwrap())?, Some((symbol).unwrap()), node, flags, ast::symbol_bit(h, ast::SymbolFlag::All)?, false, false)?;
+if unpack::<Id<ast::ExportAssignment>>(data).read(h).is_export_equals {
+binder::set_value_declaration(h, exported, node)?;
+}
+},
+_case1 => {
+
+},
+};
+Ok(())
+}
+
+pub fn declare_commonjs_variable(h: &Heap, mut b: Id<binder::Binder>, mut name: Bytes) -> Res<()> {
+let mut locals = ast::node_locals(h, b.read(h).file_node)?;
+if (ast::ast_SymbolTable_get(h, locals, name)?).is_some() {
+return Ok(());
+unreachable!()
+};
+let mut symbol = binder::new_symbol(h, b, (ast::symbol_bit(h, ast::SymbolFlag::FunctionScopedVariable)? | ast::symbol_bit(h, ast::SymbolFlag::ModuleExports)?), name)?;
+put!(h, symbol, declarations, Some(crate::list(h, vec![b.read(h).file_node])));
+put!(h, symbol, value_declaration, Some(b.read(h).file_node));
+if same_bytes(h, name, h.bytes(b"module")) {
+let mut exports = binder::new_symbol(h, b, (ast::symbol_bit(h, ast::SymbolFlag::ModuleExports)? | ast::symbol_bit(h, ast::SymbolFlag::Property)?), h.bytes(b"exports"))?;
+put!(h, exports, declarations, symbol.read(h).declarations);
+put!(h, exports, value_declaration, Some(b.read(h).file_node));
+put!(h, exports, parent, Some(symbol));
+ast::ast_SymbolTable_set(h, ast::symbol_members(h, symbol)?, exports.read(h).name, exports)?;
+};
+ast::ast_SymbolTable_set(h, locals, name, symbol)?;
+Ok(())
+}
+
+pub fn bind_commonjs_type_exports(h: &Heap, mut symbol: Id<ast::Symbol>) -> Res<()> {
+let mut exports = symbol.read(h).exports;
+if (exports).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut export_equals = ast::ast_SymbolTable_get(h, (exports).unwrap(), ast::internal_symbol_name(h, ast::InternalSymbolName::ExportEquals)?)?;
+if (export_equals).is_none() {
+return Ok(());
+unreachable!()
+};
+for mut member in (exports).unwrap().read(h).entries.values(h).walk(h) {
+if (!same_bytes(h, member.read(h).name, ast::internal_symbol_name(h, ast::InternalSymbolName::ExportEquals)?) && ((member.read(h).flags & (ast::symbol_bit(h, ast::SymbolFlag::Type)? | ast::symbol_bit(h, ast::SymbolFlag::Namespace)?)) != 0i64)) {
+ast::ast_SymbolTable_set(h, ast::symbol_exports(h, (export_equals).unwrap())?, member.read(h).name, member)?;
+put!(h, (export_equals).unwrap(), flags, ((export_equals).unwrap().read(h).flags | ast::symbol_bit(h, ast::SymbolFlag::NamespaceModule)?));
+}
+}
+Ok(())
+}

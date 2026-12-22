@@ -1,0 +1,168 @@
+// Ported from ns_lsp_server/stack_sanitizer.baml
+use crate::*;
+
+// internal/lsp/stack_sanitizer.go at fed0bf24149. This is deliberately the
+// Native sanitizer, including its Go marker and its empty result without one.
+pub fn request_failure_last_index(h: &Heap, mut text: Bytes, mut value: Bytes) -> Res<i64> {
+let mut result = (-1i64);
+let mut start = 0i64;
+while ((start + value.length(h)) <= text.length(h)) {
+{
+let mut found = path::index_sequence(h, text, value, start)?;
+if (found < 0i64) {
+break;
+unreachable!()
+};
+result = found;
+start = (found + 1i64);
+};
+
+}
+Ok(result)
+}
+
+pub fn write_sanitized_module_or_path(h: &Heap, mut line: Bytes) -> Res<Bytes> {
+line = printer::trim_comment_line(h, line, 0i64, line.length(h))?;
+let mut offset = path::index_sequence(h, line, h.bytes(b" +0x"), 0i64)?;
+if (offset >= 0i64) {
+line = line.slice(h, 0i64, offset);
+} else {
+let mut goroutine = lsp_server::request_failure_last_index(h, line, h.bytes(b" in goroutine "))?;
+if (goroutine >= 0i64) {
+line = line.slice(h, 0i64, goroutine);
+}
+};
+let mut parts = path::split_slashes(h, line)?;
+let mut result = h.bytes(b"");
+{
+let mut i = 0i64;
+while (i < parts.length(h)) {
+{
+if (i != 0i64) {
+result = result.concat(h, h.bytes(b"|>"));
+};
+let mut part = parts.item(h, i);
+if path::ends_with(h, part, h.bytes(b")"))? {
+let mut paren = path::last_index_byte(h, part, 40i64)?;
+if (paren < 0i64) {
+result = result.concat(h, h.bytes(b"???"));
+{ i = (i + 1i64); continue; };
+unreachable!()
+};
+result = result.concat(h, part.slice(h, 0i64, paren)).concat(h, h.bytes(b"()"));
+} else {
+result = result.concat(h, part);
+}
+};
+i = (i + 1i64);
+}
+}
+Ok(result)
+}
+
+pub fn stack_keyword_end(h: &Heap, mut text: Bytes, mut position: i64, mut keyword: Bytes, mut tables: Id<text::CaseTables>) -> Res<i64> {
+let mut end = position;
+{
+let mut i = 0i64;
+while (i < keyword.length(h)) {
+{
+if (end >= text.length(h)) {
+return Ok((-1i64));
+unreachable!()
+};
+let mut rune = text::decode_rune(h, text, end, text.length(h))?;
+if (!text::text_CaseTables_equal_fold(h, tables, crate::list(h, vec![keyword.byte(h, i)]), crate::list(h, vec![rune.read(h).code_point]))?) {
+return Ok((-1i64));
+unreachable!()
+};
+end = (end + rune.read(h).width);
+};
+i = (i + 1i64);
+}
+}
+if (end == text.length(h)) {
+return Ok((-1i64));
+unreachable!()
+};
+let mut point = text.byte(h, end);
+if ((((point == 40i64) || (point == 91i64)) || (point == 46i64)) || (point == 124i64)) {
+return Ok(end);
+unreachable!()
+};
+Ok((-1i64))
+}
+
+// Exact fixed-pattern replacement for Native's
+// (?i)(key|token|signature|sig|pwd)([(\[.|]) -> ${1}X_X${2}.
+// The existing Go simple-fold tables retain RE2's Kelvin/long-s matches and
+// the original captured spelling. This adds no general regular-expression API.
+pub fn defeat_generic_secret_regex(h: &Heap, mut text: Bytes, mut tables: Id<text::CaseTables>) -> Res<Bytes> {
+let mut result = h.bytes(b"");
+let mut copied = 0i64;
+let mut position = 0i64;
+while (position < text.length(h)) {
+{
+let mut matched = (-1i64);
+for mut keyword in crate::list(h, vec![h.bytes(b"key"), h.bytes(b"token"), h.bytes(b"signature"), h.bytes(b"sig"), h.bytes(b"pwd")]).walk(h) {
+matched = lsp_server::stack_keyword_end(h, text, position, keyword, tables)?;
+if (matched >= 0i64) {
+break;
+unreachable!()
+}
+}
+if (matched >= 0i64) {
+result = result.concat(h, text.slice(h, copied, matched)).concat(h, h.bytes(b"X_X"));
+position = (matched + 1i64);
+copied = matched;
+} else {
+position = (position + text::decode_rune(h, text, position, text.length(h))?.read(h).width);
+}
+};
+
+}
+Ok(result.concat(h, text.slice(h, copied, text.length(h))))
+}
+
+pub fn sanitize_stack_trace(h: &Heap, mut stack: Bytes, mut tables: Id<text::CaseTables>) -> Res<Bytes> {
+let mut start = path::index_sequence(h, stack, h.bytes(b"runtime/debug.Stack()"), 0i64)?;
+if (start < 0i64) {
+return Ok(h.bytes(b""));
+unreachable!()
+};
+let mut result: List<i64> = new_list::<i64>(h);
+let mut line_number = 0i64;
+// Go strings.Lines retains line endings and produces no empty trailing item.
+while (start < stack.length(h)) {
+{
+let mut newline = path::index_byte(h, stack, 10i64, start)?;
+let mut end = if (newline < 0i64) {
+stack.length(h)
+} else {
+(newline + 1i64)
+};
+let mut line = stack.slice(h, start, end);
+if (line_number != 0i64) {
+result.push(h, 10i64);
+};
+line_number = (line_number + 1i64);
+let mut prefix = 0i64;
+while ((prefix < line.length(h)) && ((line.byte(h, prefix) == 32i64) || (line.byte(h, prefix) == 9i64))) {
+{
+prefix = (prefix + 1i64);
+};
+
+}
+bytes::append(h, result, line.slice(h, 0i64, prefix))?;
+line = line.slice(h, prefix, line.length(h));
+let mut module = path::index_sequence(h, line, h.bytes(b"TypeScript/tsc/"), 0i64)?;
+if (module >= 0i64) {
+bytes::append(h, result, lsp_server::write_sanitized_module_or_path(h, line.slice(h, module, line.length(h)))?)?;
+} else {
+bytes::append(h, result, h.bytes(b"(REDACTED FRAME)"))?;
+};
+start = end;
+};
+
+}
+Ok(lsp_server::defeat_generic_secret_regex(h, bytes::pack(h, result)?, tables)?)
+}

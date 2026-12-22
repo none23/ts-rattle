@@ -1,0 +1,297 @@
+// Ported from ns_lsp_protocol/outgoing_writer.baml
+use crate::*;
+
+// internal/lsp/server.go lspWriter.Write/writeLoop: messages are marshaled only
+// after dequeue. A bad successful response appends its log and InternalError;
+// every other marshal/write error terminates the same writer.
+#[derive(Clone, Copy)]
+pub struct OutgoingEncoding {
+pub text: Bytes,
+pub error: Option<Text>,
+}
+pub fn outgoing_encode(h: &Heap, mut message: Id<options::OptionObject>) -> Res<Id<lsp_protocol::OutgoingEncoding>> {
+let mut encoded = {
+let _scope2 = (|| -> Res<Jump<Id<lsp_protocol::OutgoingEncoding>, Id<options::SerializedOptionValue>>> {
+Ok(Jump::Next(options::serialize_option_value(h, Some(pack(message)))?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::ParseError => {
+return Ok(alloc(h, lsp_protocol::OutgoingEncoding { text: h.bytes(b""), error: Some(h.text("failed to marshal message: ").plus(h, error.message)) }));
+unreachable!()
+},
+_ => return Err(error),
+},
+}
+};
+Ok(alloc(h, lsp_protocol::OutgoingEncoding { text: encoded.read(h).text, error: if encoded.read(h).failed {
+Some(h.text("failed to marshal message: ").plus(h, encoded.read(h).error))
+} else {
+None
+} }))
+}
+
+pub fn outgoing_transport_error(h: &Heap, mut error: Text) -> Res<Text> {
+
+Ok({
+let _scope2 = (|| -> Res<Jump<Text, Text>> {
+Ok(Jump::Next(lsp_protocol::envelope_transport_error(h, error)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(failure) => match failure {
+_case1 if _case1.reason == Reason::ParseError => failure.message,
+_case1 if _case1.reason == Reason::DecodeError => failure.message,
+_ => return Err(failure),
+},
+}
+})
+}
+
+pub fn outgoing_write_one(h: &Heap, mut server: Id<lsp_server::Server>, mut message: Id<options::OptionObject>) -> Res<()> {
+let mut encoded = lsp_protocol::outgoing_encode(h, message)?;
+let mut failure = encoded.read(h).error;
+if (failure).is_some() {
+let mut id = options::options_OptionObject_value(h, message, h.bytes(b"id"))?;
+if ((((options::options_OptionObject_get(h, message, h.bytes(b"method"))?).is_none() && (options::options_OptionObject_get(h, message, h.bytes(b"id"))?).is_some()) && (id).is_some()) && (options::options_OptionObject_value(h, message, h.bytes(b"error"))?).is_none()) {
+let mut identity = match (id).unwrap() {
+_case1 if is::<Bytes>(_case1) => crate::display(h, unpack::<Bytes>((id).unwrap())),
+_case1 if is::<i128>(_case1) => crate::display(h, unpack::<i128>((id).unwrap())),
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Invalid admitted LSP response ID"))),
+};
+// jsonrpc.ID.String uses the raw string ID, not JSON quoting.
+project::lsp_log_message(h, Some(alloc(h, project::LSPLogger { server })), 1i64, h.text("failed to marshal response for request ").plus(h, identity).plus(h, h.text(": ")).plus(h, (failure).unwrap()).to_utf8(h))?;
+lsp_protocol::outgoing_put(h, server.read(h).outgoing, lsp_server::error_message(h, Some((id).unwrap()), (-32603i64), (failure).unwrap().to_utf8(h))?)?;
+return Ok(());
+unreachable!()
+};
+return Err(Fault::new(Reason::InvalidArgument, h.text("failed to write message: ").plus(h, (failure).unwrap())));
+unreachable!()
+};
+let mut reply = watch_host::watch_host_IOFacts_call(h, server.read(h).transport, watch_host::request(h, h.text("lsp_write"), h.bytes(b""), encoded.read(h).text.to_hex(h), 0i64, 0i128)?)?;
+let mut write_error = reply.read(h).error;
+Ok(if (write_error).is_some() {
+return Err(Fault::new(Reason::InvalidArgument, h.text("failed to write message: ").plus(h, lsp_protocol::outgoing_transport_error(h, (write_error).unwrap())?)));
+unreachable!()
+})
+}
+
+pub fn outgoing_terminal(h: &Heap, mut server: Id<lsp_server::Server>, mut failure: Text) -> Res<()> {
+lsp_protocol::outgoing_cancel(h, server.read(h).outgoing, Some(failure))?;
+let mut facts = server.read(h).transport;
+Ok(match facts {
+_case1 if is::<Id<lsp_protocol::EnvelopeFacts>>(_case1) => {
+lsp_protocol::envelope_ended(h, unpack::<Id<lsp_protocol::EnvelopeFacts>>(facts).read(h).mailbox, Some(failure))?;
+},
+_case1 => {
+
+},
+})
+}
+
+pub fn outgoing_forward_events(h: &Heap, mut server: Id<lsp_server::Server>, mut reply: Id<watch_host::Reply>) -> Res<()> {
+if ((reply.read(h).events.length(h) == 0i64) && (reply.read(h).error).is_none()) {
+return Ok(());
+unreachable!()
+};
+let mut facts = server.read(h).transport;
+Ok(match facts {
+_case1 if is::<Id<lsp_protocol::EnvelopeFacts>>(_case1) => {
+lsp_protocol::envelope_publish(h, unpack::<Id<lsp_protocol::EnvelopeFacts>>(facts).read(h).mailbox, alloc(h, lsp_protocol::EnvelopeEvent { message: None, received: 0i128, watch: Some(reply) }))?;
+},
+_case1 => {
+watch_host::watch_host_Backend_receive(h, server.read(h).platform.read(h).backend, reply)?;
+},
+})
+}
+
+// The synchronous drain and background writer finish every dequeued item,
+// including a failed write, before publishing the terminal error.
+pub fn outgoing_write_taken(h: &Heap, mut server: Id<lsp_server::Server>, mut queue: Id<lsp_protocol::OutgoingQueue>, mut message: Id<options::OptionObject>) -> Res<Option<Text>> {
+let mut failure: Option<Text> = {
+let _scope2 = (|| -> Res<Jump<Option<Text>, Option<Text>>> {
+Ok(Jump::Next({
+lsp_protocol::outgoing_write_one(h, server, message)?;
+None
+}))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => Some(error.message),
+_ => return Err(error),
+},
+}
+};
+lsp_protocol::outgoing_complete(h, queue)?;
+if (failure).is_some() {
+lsp_protocol::outgoing_terminal(h, server, (failure).unwrap())?;
+};
+Ok(failure)
+}
+
+pub fn outgoing_writer_run(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<i64> {
+let mut queue = server.read(h).outgoing;
+let mut result = {
+let _scope2 = (|| -> Res<Jump<i64, i64>> {
+Ok(Jump::Next({
+while (!lsp_protocol::outgoing_context_cancelled(h, queue)?) {
+{
+let mut message = lsp_protocol::outgoing_take(h, queue)?;
+if (message).is_some() {
+if (lsp_protocol::outgoing_write_taken(h, server, queue, (message).unwrap())?).is_some() {
+break;
+unreachable!()
+};
+continue;
+unreachable!()
+};
+let mut ready = watch_host::watch_host_IOFacts_call(h, queue.read(h).transport, watch_host::request(h, h.text("wait"), h.bytes(b""), h.text(""), queue.read(h).ready, 0i128)?)?;
+watch_host::watch_host_IOFacts_call(h, queue.read(h).transport, watch_host::request(h, h.text("channel_take"), h.bytes(b""), h.text(""), queue.read(h).ready, 0i128)?)?;
+lsp_protocol::outgoing_forward_events(h, server, ready)?;
+if ready.read(h).cancelled {
+lsp_protocol::outgoing_terminal(h, server, h.text("context canceled"))?;
+break;
+unreachable!()
+}
+};
+
+}
+0i64
+}))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => {
+if (error.message != h.text("context canceled")) {
+lsp_protocol::outgoing_terminal(h, server, error.message)?;
+};
+0i64
+},
+_ => return Err(error),
+},
+}
+};
+Ok(result)
+}
+
+pub fn outgoing_start(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<()> {
+let mut queue = server.read(h).outgoing;
+if (!queue.read(h).active) {
+lsp_protocol::outgoing_activate(h, queue)?;
+};
+if (queue.read(h).cancelled || (queue.read(h).task).is_some()) {
+return Err(Fault::new(Reason::UserPanic, h.text("LSP outgoing writer was already started or stopped")));
+unreachable!()
+};
+put!(h, queue, task, Some(spawn(h, None, move |h| -> Res<i64> { Ok({
+lsp_protocol::outgoing_writer_run(h, server)?
+}) })));
+Ok(())
+}
+
+// Direct handler controls may activate the exact queue and explicitly drain the
+// writer without a physical reader. send itself always performs FIFO admission.
+pub fn outgoing_drain_inline(h: &Heap, mut server: Id<lsp_server::Server>, mut queue: Id<lsp_protocol::OutgoingQueue>) -> Res<()> {
+let mut message = lsp_protocol::outgoing_take(h, queue)?;
+if (message).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut error = lsp_protocol::outgoing_write_taken(h, server, queue, (message).unwrap())?;
+Ok(if (error).is_some() {
+return Err(Fault::new(Reason::InvalidArgument, (error).unwrap()));
+unreachable!()
+})
+}
+
+pub fn outgoing_drain(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<()> {
+let mut queue = server.read(h).outgoing;
+while true {
+{
+let mut failure = queue.read(h).failure;
+if (failure).is_some() {
+return Err(Fault::new(Reason::InvalidArgument, (failure).unwrap()));
+unreachable!()
+};
+if lsp_protocol::outgoing_context_cancelled(h, queue)? {
+return Err(Fault::new(Reason::InvalidArgument, h.text("context canceled")));
+unreachable!()
+};
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(h, queue.read(h).mutex)?;
+let mut empty = ((queue.read(h).items.length(h) == 0i64) && (!queue.read(h).busy));
+let mut task = queue.read(h).task;
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(h, queue.read(h).mutex)?;
+if empty {
+return Ok(());
+unreachable!()
+};
+if (task).is_none() {
+lsp_protocol::outgoing_drain_inline(h, server, queue)?;
+} else {
+let mut ready = watch_host::watch_host_IOFacts_call(h, queue.read(h).transport, watch_host::request(h, h.text("wait"), h.bytes(b""), h.text(""), queue.read(h).completed, 0i128)?)?;
+watch_host::watch_host_IOFacts_call(h, queue.read(h).transport, watch_host::request(h, h.text("channel_take"), h.bytes(b""), h.text(""), queue.read(h).completed, 0i128)?)?;
+lsp_protocol::outgoing_forward_events(h, server, ready)?;
+if ready.read(h).cancelled {
+lsp_protocol::outgoing_cancel(h, queue, None)?;
+}
+}
+};
+
+}
+Ok(())
+}
+
+pub fn outgoing_finish_queue(h: &Heap, mut queue: Id<lsp_protocol::OutgoingQueue>) -> Res<()> {
+if queue.read(h).disposed {
+return Ok(());
+unreachable!()
+};
+lsp_protocol::outgoing_cancel(h, queue, None)?;
+let mut task = queue.read(h).task;
+if (task).is_some() {
+{
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next({ (task).unwrap().wait(h)?; }))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => {
+
+},
+_ => return Err(error),
+},
+}
+};
+};
+put!(h, queue, items, new_list::<Option<Id<options::OptionObject>>>(h));
+put!(h, queue, task, None);
+put!(h, queue, disposed, true);
+watch_host::watch_host_IOFacts_call(h, queue.read(h).transport, watch_host::request(h, h.text("channel_free"), h.bytes(b""), h.text(""), queue.read(h).ready, 0i128)?)?;
+watch_host::watch_host_IOFacts_call(h, queue.read(h).transport, watch_host::request(h, h.text("channel_free"), h.bytes(b""), h.text(""), queue.read(h).completed, 0i128)?)?;
+watch_host::watch_host_IOFacts_call(h, queue.read(h).transport, watch_host::request(h, h.text("mutex_free"), h.bytes(b""), h.text(""), queue.read(h).mutex.read(h).id, 0i128)?)?;
+Ok(())
+}
+
+pub fn outgoing_finish(h: &Heap, mut server: Id<lsp_server::Server>) -> Res<()> {
+lsp_protocol::outgoing_finish_queue(h, server.read(h).outgoing)?;
+Ok(())
+}

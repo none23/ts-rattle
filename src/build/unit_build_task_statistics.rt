@@ -1,0 +1,227 @@
+// Ported from ns_build/build_task_statistics.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct BuildTableRow {
+pub name: Bytes,
+pub value: Bytes,
+}
+pub fn build_spaces(h: &Heap, mut count: i64) -> Res<Bytes> {
+let mut result: List<i64> = new_list::<i64>(h);
+{
+let mut i = 0i64;
+while (i < count) {
+{
+result.push(h, 32i64);
+};
+i = (i + 1i64);
+}
+}
+Ok(bytes::pack(h, result)?)
+}
+
+// Go Duration.Seconds followed by fmt's %.3f, including binary64 rounding.
+pub fn build_duration(h: &Heap, mut time: i128) -> Res<Bytes> {
+let mut value = (jsnum::from_string(h, crate::display(h, (time / 1000000000i128)).to_utf8(h))? + (jsnum::from_string(h, crate::display(h, (time % 1000000000i128)).to_utf8(h))? / 1000000000.0f64));
+let mut fraction = jsnum::binary_fraction(h, value)?;
+let mut numerator = jsnum::int64_from_float(h, ((fraction.read(h).fraction).abs() * 9007199254740992.0f64))?;
+let mut exponent = (fraction.read(h).exponent - 53i64);
+let mut denominator = 1i128;
+if (exponent >= 0i64) {
+numerator = (numerator).wrapping_shl((0i128).wrapping_add((exponent as i128)) as u32);
+} else {
+denominator = (denominator).wrapping_shl((0i128).wrapping_sub((exponent as i128)) as u32);
+};
+numerator = (numerator).wrapping_mul(1000i128);
+let mut rounded = (numerator / denominator);
+let mut remainder = (numerator % denominator);
+if (((remainder).wrapping_mul(2i128) > denominator) || (((remainder).wrapping_mul(2i128) == denominator) && ((rounded & 1i128) != 0i128))) {
+rounded = (rounded).wrapping_add(1i128);
+};
+let mut decimals = crate::display(h, (rounded % 1000i128)).to_utf8(h);
+while (decimals.length(h) < 3i64) {
+{
+decimals = h.bytes(b"0").concat(h, decimals);
+};
+
+}
+let mut sign: Text = if (value < 0.0f64) {
+h.text("-")
+} else {
+h.text("")
+};
+Ok(sign.to_utf8(h).concat(h, crate::display(h, (rounded / 1000i128)).to_utf8(h)).concat(h, h.bytes(b".")).concat(h, decimals).concat(h, h.bytes(b"s")))
+}
+
+pub fn statistics_from_program(h: &Heap, mut program: Id<incremental::Program>, mut times: Id<build::BuildCompileTimes>, mut memory: Option<Id<build::BuildMemoryStatistics>>) -> Res<Id<build::BuildStatistics>> {
+let mut statistics = build::new_statistics(h)?;
+put!(h, statistics, times, times);
+let mut files = incremental::incremental_Program_source_files(h, program)?;
+put!(h, statistics, files, (0i128).wrapping_add((files.length(h) as i128)));
+for mut file in files.walk(h) {
+put!(h, statistics, lines, (statistics.read(h).lines).wrapping_add((0i128).wrapping_add((text::count_ecma_lines(h, file.read(h).text)? as i128))));
+put!(h, statistics, identifiers, (statistics.read(h).identifiers).wrapping_add((0i128).wrapping_add((file.read(h).identifier_count as i128))));
+put!(h, statistics, symbols, (statistics.read(h).symbols).wrapping_add((0i128).wrapping_add((file.read(h).symbol_count as i128))));
+}
+let mut checker = incremental::incremental_Program_current(h, program)?.read(h).checker;
+// Do not create a checker just to obtain statistics.
+if (checker).is_some() {
+put!(h, statistics, symbols, (statistics.read(h).symbols).wrapping_add((0i128).wrapping_add(((checker).unwrap().read(h).symbols.read(h).symbol_count as i128))));
+put!(h, statistics, types, (0i128).wrapping_add(((checker).unwrap().read(h).factory.read(h).type_count as i128)));
+put!(h, statistics, instantiations, (0i128).wrapping_add((checker::checker_type_services(h, (checker).unwrap())?.read(h).instantiation.read(h).total_instantiation_count as i128)));
+};
+put!(h, statistics, symbols, (statistics.read(h).symbols & 4294967295i128));
+put!(h, statistics, types, (statistics.read(h).types & 4294967295i128));
+put!(h, statistics, instantiations, (statistics.read(h).instantiations & 4294967295i128));
+put!(h, statistics, memory, memory);
+Ok(statistics)
+}
+
+pub fn aggregate_statistics(h: &Heap, mut target: Id<build::BuildStatistics>, mut source: Id<build::BuildStatistics>) -> Res<()> {
+// A partial sum would misreport memory when a project has no allocator counters.
+let mut total = target.read(h).memory;
+let mut memory = source.read(h).memory;
+if (!target.read(h).aggregate) {
+put!(h, target, memory, memory);
+} else { if ((total).is_none() || (memory).is_none()) {
+put!(h, target, memory, None);
+} else {
+put!(h, target, memory, Some(alloc(h, build::BuildMemoryStatistics { allocated: (((total).unwrap().read(h).allocated).wrapping_add((memory).unwrap().read(h).allocated) & 18446744073709551615i128), mallocs: (((total).unwrap().read(h).mallocs).wrapping_add((memory).unwrap().read(h).mallocs) & 18446744073709551615i128) })));
+} };
+put!(h, target, aggregate, true);
+put!(h, target, files, (target.read(h).files).wrapping_add(source.read(h).files));
+put!(h, target, lines, (target.read(h).lines).wrapping_add(source.read(h).lines));
+put!(h, target, identifiers, (target.read(h).identifiers).wrapping_add(source.read(h).identifiers));
+put!(h, target, symbols, (target.read(h).symbols).wrapping_add(source.read(h).symbols));
+put!(h, target, types, (target.read(h).types).wrapping_add(source.read(h).types));
+put!(h, target, instantiations, (target.read(h).instantiations).wrapping_add(source.read(h).instantiations));
+put!(h, target.read(h).times, config, (target.read(h).times.read(h).config).wrapping_add(source.read(h).times.read(h).config));
+put!(h, target.read(h).times, build_info_read, (target.read(h).times.read(h).build_info_read).wrapping_add(source.read(h).times.read(h).build_info_read));
+put!(h, target.read(h).times, parse, (target.read(h).times.read(h).parse).wrapping_add(source.read(h).times.read(h).parse));
+put!(h, target.read(h).times, bind, (target.read(h).times.read(h).bind).wrapping_add(source.read(h).times.read(h).bind));
+put!(h, target.read(h).times, check, (target.read(h).times.read(h).check).wrapping_add(source.read(h).times.read(h).check));
+put!(h, target.read(h).times, emit, (target.read(h).times.read(h).emit).wrapping_add(source.read(h).times.read(h).emit));
+put!(h, target.read(h).times, changes_compute, (target.read(h).times.read(h).changes_compute).wrapping_add(source.read(h).times.read(h).changes_compute));
+Ok(())
+}
+
+pub fn write_build_statistics(h: &Heap, mut host: Id<build::BuildHost>, mut writer: Id<build::BuildTextWriter>, mut statistics: Id<build::BuildStatistics>) -> Res<()> {
+let mut testing = host.read(h).testing;
+if (testing).is_some() {
+build::build_BuildTesting_on_statistics(h, (testing).unwrap(), writer, true)?;
+};
+build::build_BuildTextWriter_write(h, writer, build::render_statistics(h, statistics)?)?;
+Ok(if (testing).is_some() {
+build::build_BuildTesting_on_statistics(h, (testing).unwrap(), writer, false)?;
+})
+}
+
+pub fn render_statistics(h: &Heap, mut statistics: Id<build::BuildStatistics>) -> Res<Bytes> {
+let mut rows: List<Id<build::BuildTableRow>> = new_list::<Id<build::BuildTableRow>>(h);
+let mut prefix = h.bytes(b"");
+if statistics.read(h).aggregate {
+prefix = h.bytes(b"Aggregate ");
+rows.push(h, alloc(h, build::BuildTableRow { name: h.bytes(b"Projects in scope"), value: crate::display(h, statistics.read(h).projects).to_utf8(h) }));
+rows.push(h, alloc(h, build::BuildTableRow { name: h.bytes(b"Projects built"), value: crate::display(h, statistics.read(h).projects_built).to_utf8(h) }));
+rows.push(h, alloc(h, build::BuildTableRow { name: h.bytes(b"Timestamps only updates"), value: crate::display(h, statistics.read(h).timestamp_updates).to_utf8(h) }));
+};
+let mut names = crate::list(h, vec![h.bytes(b"Files"), h.bytes(b"Lines"), h.bytes(b"Identifiers"), h.bytes(b"Symbols"), h.bytes(b"Types"), h.bytes(b"Instantiations")]);
+let mut values = crate::list(h, vec![crate::display(h, statistics.read(h).files).to_utf8(h), crate::display(h, statistics.read(h).lines).to_utf8(h), crate::display(h, statistics.read(h).identifiers).to_utf8(h), crate::display(h, statistics.read(h).symbols).to_utf8(h), crate::display(h, statistics.read(h).types).to_utf8(h), crate::display(h, statistics.read(h).instantiations).to_utf8(h)]);
+{
+let mut i = 0i64;
+while (i < names.length(h)) {
+{
+rows.push(h, alloc(h, build::BuildTableRow { name: prefix.concat(h, names.item(h, i)), value: values.item(h, i) }));
+};
+i = (i + 1i64);
+}
+}
+let mut memory = statistics.read(h).memory;
+rows.push(h, alloc(h, build::BuildTableRow { name: prefix.concat(h, h.bytes(b"Memory used")), value: if (memory).is_none() {
+h.bytes(b"n/a")
+} else {
+crate::display(h, ((memory).unwrap().read(h).allocated / 1024i128)).to_utf8(h).concat(h, h.bytes(b"K"))
+} }));
+rows.push(h, alloc(h, build::BuildTableRow { name: prefix.concat(h, h.bytes(b"Memory allocs")), value: if (memory).is_none() {
+h.bytes(b"n/a")
+} else {
+crate::display(h, (memory).unwrap().read(h).mallocs).to_utf8(h)
+} }));
+let mut times = statistics.read(h).times;
+let mut time_names = crate::list(h, vec![h.bytes(b"Config time"), h.bytes(b"BuildInfo read time"), h.bytes(b"Parse time"), h.bytes(b"Bind time"), h.bytes(b"Check time"), h.bytes(b"Emit time"), h.bytes(b"Changes compute time")]);
+let mut time_values = crate::list(h, vec![times.read(h).config, times.read(h).build_info_read, times.read(h).parse, times.read(h).bind, times.read(h).check, times.read(h).emit, times.read(h).changes_compute]);
+{
+let mut i = 0i64;
+while (i < time_names.length(h)) {
+{
+if ((i == 2i64) || (time_values.item(h, i) != 0i128)) {
+rows.push(h, alloc(h, build::BuildTableRow { name: prefix.concat(h, time_names.item(h, i)), value: build::build_duration(h, time_values.item(h, i))? }));
+}
+};
+i = (i + 1i64);
+}
+}
+build::append_mapper_statistics(h, rows, prefix, times)?;
+rows.push(h, alloc(h, build::BuildTableRow { name: prefix.concat(h, h.bytes(b"Total time")), value: build::build_duration(h, times.read(h).total)? }));
+Ok(build::render_statistics_table(h, rows)?)
+}
+
+pub fn append_mapper_statistics(h: &Heap, mut rows: List<Id<build::BuildTableRow>>, mut prefix: Bytes, mut times: Id<build::BuildCompileTimes>) -> Res<()> {
+if (times.read(h).mappers.read(h).request_wait != 0i128) {
+rows.push(h, alloc(h, build::BuildTableRow { name: prefix.concat(h, h.bytes(b"Content mapper request wait time")), value: build::build_duration(h, times.read(h).mappers.read(h).request_wait)? }));
+};
+let mut identities = times.read(h).mappers.read(h).mappers.keys(h);
+{
+let mut i = 1i64;
+while (i < identities.length(h)) {
+{
+let mut key = identities.item(h, i);
+let mut j = i;
+while ((j > 0i64) && (path::compare_bytes(h, identities.item(h, (j - 1i64)).to_utf8(h), key.to_utf8(h))? > 0i64)) {
+{
+identities.replace(h, j, identities.item(h, (j - 1i64)));
+j = (j - 1i64);
+};
+
+}
+identities.replace(h, j, key);
+};
+i = (i + 1i64);
+}
+}
+for mut identity in identities.walk(h) {
+let mut mapper = times.read(h).mappers.read(h).mappers.lookup(h, identity).unwrap();
+let mut base = prefix.concat(h, identity.to_utf8(h));
+if (mapper.read(h).process_spawn.read(h).count != 0i128) {
+rows.push(h, alloc(h, build::BuildTableRow { name: base.concat(h, h.bytes(b" initialization time")), value: build::build_duration(h, (mapper.read(h).process_spawn.read(h).duration).wrapping_add(mapper.read(h).initialize.read(h).duration))? }));
+};
+if (mapper.read(h).transform.read(h).count != 0i128) {
+rows.push(h, alloc(h, build::BuildTableRow { name: base.concat(h, h.bytes(b" transform time")), value: build::build_duration(h, mapper.read(h).transform.read(h).duration)? }));
+};
+if (mapper.read(h).open_project.read(h).count != 0i128) {
+rows.push(h, alloc(h, build::BuildTableRow { name: base.concat(h, h.bytes(b" openProject time")), value: build::build_duration(h, mapper.read(h).open_project.read(h).duration)? }));
+};
+if (mapper.read(h).close_project.read(h).count != 0i128) {
+rows.push(h, alloc(h, build::BuildTableRow { name: base.concat(h, h.bytes(b" closeProject time")), value: build::build_duration(h, mapper.read(h).close_project.read(h).duration)? }));
+}
+}
+Ok(())
+}
+
+pub fn render_statistics_table(h: &Heap, mut rows: List<Id<build::BuildTableRow>>) -> Res<Bytes> {
+let mut name_width = 0i64;
+let mut value_width = 0i64;
+for mut row in rows.walk(h) {
+if (row.read(h).name.length(h) > name_width) {
+name_width = row.read(h).name.length(h);
+};
+if (row.read(h).value.length(h) > value_width) {
+value_width = row.read(h).value.length(h);
+}
+}
+let mut text = h.bytes(b"");
+for mut row in rows.walk(h) {
+text = text.concat(h, row.read(h).name).concat(h, h.bytes(b":")).concat(h, build::build_spaces(h, ((name_width - row.read(h).name.length(h)) + 1i64))?).concat(h, build::build_spaces(h, (value_width - row.read(h).value.length(h)))?).concat(h, row.read(h).value).concat(h, h.bytes(b"\n"));
+}
+Ok(text)
+}

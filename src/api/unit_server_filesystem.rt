@@ -1,0 +1,333 @@
+// Ported from ns_api/server_filesystem.baml
+use crate::*;
+
+// Pinned api/callbackfs.go: callback policy remains BAML; the connection only
+// transports the actual request/response bytes. No filesystem defaults are faked.
+#[derive(Clone, Copy)]
+pub struct ServerFileSystem {
+pub base: Variant,
+pub services: Variant,
+pub callbacks: Variant,
+pub cases: Id<path::CaseSensitivity>,
+pub enabled: Map<Text, bool>,
+pub failures: Map<Text, bool>,
+pub realpath_identity: bool,
+pub fake_stat: bool,
+pub write_noop: bool,
+pub remove_noop: bool,
+}
+#[derive(Clone, Copy)]
+pub struct ServerCallbackResponse {
+pub kind: Bytes,
+pub value: Bytes,
+}
+pub fn server_callback_name(h: &Heap, mut name: Bytes) -> Res<bool> {
+
+Ok(crate::list(h, vec![h.bytes(b"readFile"), h.bytes(b"fileExists"), h.bytes(b"directoryExists"), h.bytes(b"getAccessibleEntries"), h.bytes(b"realpath"), h.bytes(b"stat"), h.bytes(b"writeFile"), h.bytes(b"removeFile")]).includes_bytes(h, name))
+}
+
+pub fn server_filesystem(h: &Heap, mut base: Variant, mut services: Variant, mut callbacks: Variant, mut cases: Id<path::CaseSensitivity>, mut names: List<Bytes>) -> Res<Id<api::ServerFileSystem>> {
+let mut result = alloc(h, api::ServerFileSystem { base, services, callbacks, cases, enabled: new_map::<Text, bool>(h), failures: new_map::<Text, bool>(h), realpath_identity: false, fake_stat: false, write_noop: false, remove_noop: false });
+for mut name in names.walk(h) {
+if path::ends_with(h, name, h.bytes(b":error"))? {
+let mut operation = name.slice(h, 0i64, (name.length(h) - 6i64));
+if (!api::server_callback_name(h, operation)?) {
+return Err(Fault::new(Reason::UserPanic, h.text("unknown callback name: ").plus(h, crate::display(h, operation))));
+unreachable!()
+};
+result.read(h).failures.insert(h, crate::display(h, operation), true);
+continue;
+unreachable!()
+};
+if same_bytes(h, name, h.bytes(b"realpath:identity")) {
+put!(h, result, realpath_identity, true);
+} else { if same_bytes(h, name, h.bytes(b"stat:fakeStat")) {
+put!(h, result, fake_stat, true);
+} else { if same_bytes(h, name, h.bytes(b"writeFile:noop")) {
+put!(h, result, write_noop, true);
+} else { if same_bytes(h, name, h.bytes(b"removeFile:noop")) {
+put!(h, result, remove_noop, true);
+} else {
+if (!api::server_callback_name(h, name)?) {
+return Err(Fault::new(Reason::UserPanic, h.text("unknown callback name: ").plus(h, crate::display(h, name))));
+unreachable!()
+};
+result.read(h).enabled.insert(h, crate::display(h, name), true);
+} } } }
+}
+Ok(result)
+}
+
+pub fn server_fs_failure(h: &Heap, mut fs: Id<api::ServerFileSystem>, mut name: Text) -> Res<()> {
+
+Ok(if fs.read(h).failures.has(h, name) {
+return Err(Fault::new(Reason::UserPanic, h.text("filesystem operation configured with serverFS.error: ").plus(h, name)));
+unreachable!()
+})
+}
+
+pub fn server_fs_decode(h: &Heap, mut go_type: Text, mut raw: Bytes) -> Res<Option<Variant>> {
+
+Ok({
+let _scope2 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+Ok(Jump::Next(api::parameter_unmarshal(h, go_type, raw)?.read(h).value))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => return Err(Fault::new(Reason::UserPanic, error.message)),
+_case1 if _case1.reason == Reason::ParseError => return Err(Fault::new(Reason::UserPanic, error.message)),
+_ => return Err(error),
+},
+}
+})
+}
+
+pub fn server_fs_callback(h: &Heap, mut fs: Id<api::ServerFileSystem>, mut name: Text, mut params: Option<Variant>) -> Res<Id<api::ServerCallbackResponse>> {
+let mut raw = api::api_ModuleCallbacks_call(h, fs.read(h).callbacks, name, params)?;
+let mut parsed = {
+let _scope2 = (|| -> Res<Jump<Id<api::ServerCallbackResponse>, Id<api::ParameterInput>>> {
+Ok(Jump::Next(api::parameter_unmarshal(h, h.text("api.callbackResponse"), raw)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => return Err(Fault::new(Reason::UserPanic, error.message)),
+_case1 if _case1.reason == Reason::ParseError => return Err(Fault::new(Reason::UserPanic, error.message)),
+_ => return Err(error),
+},
+}
+};
+let mut value = if (parsed.read(h).value).is_none() {
+api::record(h)?
+} else {
+api::server_fs_object(h, parsed.read(h).value)?
+};
+let mut kind = api::server_fs_string(h, options::options_OptionObject_value(h, value, h.bytes(b"kind"))?)?;
+if (kind.length(h) == 0i64) {
+return Err(Fault::new(Reason::UserPanic, h.text("filesystem callback response is missing a kind")));
+unreachable!()
+};
+if same_bytes(h, kind, h.bytes(b"error")) {
+return Err(Fault::new(Reason::UserPanic, h.text("filesystem callback returned serverFS.error: ").plus(h, name)));
+unreachable!()
+};
+let mut content = h.bytes(b"");
+let mut tree = parsed.read(h).raw;
+if (tree).is_some() {
+for mut property in (tree).unwrap().read(h).properties.walk(h) {
+if same_bytes(h, property.read(h).key, h.bytes(b"value")) {
+content = api::parameter_raw_span(h, parsed, property.read(h).value)?;
+}
+}
+};
+Ok(alloc(h, api::ServerCallbackResponse { kind, value: content }))
+}
+
+pub fn server_fs_read_callback(h: &Heap, mut fs: Id<api::ServerFileSystem>, mut name: Text, mut params: Option<Variant>) -> Res<Id<api::ServerCallbackResponse>> {
+
+Ok({
+let _scope2 = (|| -> Res<Jump<Id<api::ServerCallbackResponse>, Id<api::ServerCallbackResponse>>> {
+Ok(Jump::Next(api::server_fs_callback(h, fs, name, params)?))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => return Err(Fault::new(Reason::UserPanic, error.message)),
+_ => return Err(error),
+},
+}
+})
+}
+
+pub fn server_fs_invalid(h: &Heap, mut name: Text, mut response: Id<api::ServerCallbackResponse>) -> Res<()> {
+return Err(Fault::new(Reason::UserPanic, h.text("invalid ").plus(h, name).plus(h, h.text(" callback response kind: ")).plus(h, crate::display(h, response.read(h).kind))));
+unreachable!()
+}
+
+pub fn server_fs_entries(h: &Heap, mut raw: Bytes) -> Res<Id<vfs::DirectoryEntries>> {
+let mut decoded = api::server_fs_decode(h, h.text("api.callbackEntries"), raw)?;
+if (decoded).is_none() {
+return Err(Fault::new(Reason::UserPanic, h.text("runtime error: invalid memory address or nil pointer dereference")));
+unreachable!()
+};
+let mut value = api::server_fs_object(h, Some((decoded).unwrap()))?;
+let mut files: List<Bytes> = new_list::<Bytes>(h);
+let mut directories: List<Bytes> = new_list::<Bytes>(h);
+for mut file in api::server_fs_items(h, options::options_OptionObject_value(h, value, h.bytes(b"files"))?)?.walk(h) {
+files.push(h, api::server_fs_string(h, file)?);
+}
+for mut directory in api::server_fs_items(h, options::options_OptionObject_value(h, value, h.bytes(b"directories"))?)?.walk(h) {
+directories.push(h, api::server_fs_string(h, directory)?);
+}
+let mut links: Option<Map<Text, bool>> = None;
+let mut names = options::options_OptionObject_value(h, value, h.bytes(b"symlinks"))?;
+if (names).is_some() {
+let mut symlinks: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut name in api::server_fs_items(h, Some((names).unwrap()))?.walk(h) {
+symlinks.insert(h, api::server_fs_string(h, name)?.to_hex(h), true);
+}
+links = Some(symlinks);
+};
+Ok(alloc(h, vfs::DirectoryEntries { files, directories, symlinks: links }))
+}
+
+pub fn api_ServerFileSystem_vfs_ResolutionHost_current_directory(h: &Heap, mut self_: Id<api::ServerFileSystem>) -> Res<Bytes> {
+
+Ok(vfs::vfs_ResolutionHost_current_directory(h, self_.read(h).base)?)
+}
+
+
+pub fn api_ServerFileSystem_vfs_ResolutionHost_case_sensitivity(h: &Heap, mut self_: Id<api::ServerFileSystem>) -> Res<Id<path::CaseSensitivity>> {
+
+Ok(self_.read(h).cases)
+}
+
+
+pub fn api_ServerFileSystem_vfs_ResolutionHost_read_file(h: &Heap, mut self_: Id<api::ServerFileSystem>, mut path: Bytes) -> Res<Option<Bytes>> {
+api::server_fs_failure(h, self_, h.text("readFile"))?;
+if self_.read(h).enabled.has(h, h.text("readFile")) {
+let mut response = api::server_fs_read_callback(h, self_, h.text("readFile"), Some(pack(path)))?;
+if same_bytes(h, response.read(h).kind, h.bytes(b"value")) {
+return Ok(Some(api::server_fs_string(h, api::server_fs_decode(h, h.text("string"), response.read(h).value)?)?));
+unreachable!()
+};
+if same_bytes(h, response.read(h).kind, h.bytes(b"missing")) {
+return Ok(None);
+unreachable!()
+};
+if !same_bytes(h, response.read(h).kind, h.bytes(b"useOS")) {
+api::server_fs_invalid(h, h.text("readFile"), response)?;
+}
+};
+Ok(vfs::vfs_ResolutionHost_read_file(h, self_.read(h).base, path)?)
+}
+
+
+pub fn api_ServerFileSystem_vfs_ResolutionHost_file_exists(h: &Heap, mut self_: Id<api::ServerFileSystem>, mut path: Bytes) -> Res<bool> {
+
+Ok(api::server_fs_exists(h, self_, path, false)?)
+}
+
+
+pub fn api_ServerFileSystem_vfs_ResolutionHost_directory_exists(h: &Heap, mut self_: Id<api::ServerFileSystem>, mut path: Bytes) -> Res<bool> {
+
+Ok(api::server_fs_exists(h, self_, path, true)?)
+}
+
+
+pub fn api_ServerFileSystem_vfs_ResolutionHost_accessible_entries(h: &Heap, mut self_: Id<api::ServerFileSystem>, mut path: Bytes) -> Res<Id<vfs::DirectoryEntries>> {
+api::server_fs_failure(h, self_, h.text("getAccessibleEntries"))?;
+if self_.read(h).enabled.has(h, h.text("getAccessibleEntries")) {
+let mut response = api::server_fs_read_callback(h, self_, h.text("getAccessibleEntries"), Some(pack(path)))?;
+if same_bytes(h, response.read(h).kind, h.bytes(b"value")) {
+return Ok(api::server_fs_entries(h, response.read(h).value)?);
+unreachable!()
+};
+if !same_bytes(h, response.read(h).kind, h.bytes(b"useOS")) {
+api::server_fs_invalid(h, h.text("getAccessibleEntries"), response)?;
+}
+};
+Ok(vfs::vfs_ResolutionHost_accessible_entries(h, self_.read(h).base, path)?)
+}
+
+
+pub fn api_ServerFileSystem_vfs_ResolutionHost_real_path(h: &Heap, mut self_: Id<api::ServerFileSystem>, mut path: Bytes) -> Res<Bytes> {
+api::server_fs_failure(h, self_, h.text("realpath"))?;
+if self_.read(h).enabled.has(h, h.text("realpath")) {
+let mut response = api::server_fs_read_callback(h, self_, h.text("realpath"), Some(pack(path)))?;
+if same_bytes(h, response.read(h).kind, h.bytes(b"value")) {
+return Ok(path::resolve_rooted_path(h, path::directory_path(h, path)?, api::server_fs_string(h, api::server_fs_decode(h, h.text("string"), response.read(h).value)?)?)?);
+unreachable!()
+};
+if same_bytes(h, response.read(h).kind, h.bytes(b"identity")) {
+return Ok(path);
+unreachable!()
+};
+if !same_bytes(h, response.read(h).kind, h.bytes(b"useOS")) {
+api::server_fs_invalid(h, h.text("realpath"), response)?;
+}
+} else { if self_.read(h).realpath_identity {
+return Ok(path);
+unreachable!()
+} };
+Ok(vfs::vfs_ResolutionHost_real_path(h, self_.read(h).base, path)?)
+}
+
+pub fn server_fs_exists(h: &Heap, mut fs: Id<api::ServerFileSystem>, mut path: Bytes, mut directory: bool) -> Res<bool> {
+let mut name = if directory {
+h.text("directoryExists")
+} else {
+h.text("fileExists")
+};
+api::server_fs_failure(h, fs, name)?;
+if fs.read(h).enabled.has(h, name) {
+let mut response = api::server_fs_read_callback(h, fs, name, Some(pack(path)))?;
+if same_bytes(h, response.read(h).kind, h.bytes(b"value")) {
+return Ok(same_value(h, api::server_fs_decode(h, h.text("bool"), response.read(h).value)?, Some(pack(true))));
+unreachable!()
+};
+if !same_bytes(h, response.read(h).kind, h.bytes(b"useOS")) {
+api::server_fs_invalid(h, name, response)?;
+}
+};
+if directory {
+return Ok(vfs::vfs_ResolutionHost_directory_exists(h, fs.read(h).base, path)?);
+unreachable!()
+};
+Ok(vfs::vfs_ResolutionHost_file_exists(h, fs.read(h).base, path)?)
+}
+
+pub fn server_fs_object(h: &Heap, mut value: Option<Variant>) -> Res<Id<options::OptionObject>> {
+
+match value {
+_case1 if matches!(_case1, Some(it) if is::<Id<options::OptionObject>>(it)) => {
+return Ok(unpack::<Id<options::OptionObject>>((value).unwrap()));
+unreachable!()
+},
+_case1 if (_case1).is_none() => {
+return Ok(api::record(h)?);
+unreachable!()
+},
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Typed callback object invariant failed"))),
+}
+}
+
+pub fn server_fs_string(h: &Heap, mut value: Option<Variant>) -> Res<Bytes> {
+
+match value {
+_case1 if matches!(_case1, Some(it) if is::<Bytes>(it)) => {
+return Ok(unpack::<Bytes>((value).unwrap()));
+unreachable!()
+},
+_case1 if (_case1).is_none() => {
+return Ok(h.bytes(b""));
+unreachable!()
+},
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Typed callback string invariant failed"))),
+}
+}
+
+pub fn server_fs_items(h: &Heap, mut value: Option<Variant>) -> Res<List<Option<Variant>>> {
+
+match value {
+_case1 if matches!(_case1, Some(it) if is::<Id<options::OptionArray>>(it)) => {
+return Ok(match unpack::<Id<options::OptionArray>>((value).unwrap()).read(h).values { Some(_value2) => _value2, None => new_list::<Option<Variant>>(h) });
+unreachable!()
+},
+_case1 if (_case1).is_none() => {
+return Ok(new_list::<Option<Variant>>(h));
+unreachable!()
+},
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("Typed callback array invariant failed"))),
+}
+}

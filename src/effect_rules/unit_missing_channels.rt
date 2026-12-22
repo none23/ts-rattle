@@ -1,0 +1,251 @@
+// Ported from ns_effect_rules/missing_channels.baml
+use crate::*;
+
+#[derive(Clone, Copy)]
+pub struct MissingEffectErrorMatch {
+pub source_file: Id<ast::SourceFile>,
+pub location: Id<text::TextRange>,
+pub error_node: Id<ast::Node>,
+pub unhandled_errors: List<Id<checker::Type>>,
+pub expected_error_type: Id<checker::Type>,
+pub error_type_str: Bytes,
+}
+pub fn find_unhandled_channels(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut source: Id<checker::Type>, mut target: Id<checker::Type>) -> Res<List<Id<checker::Type>>> {
+let mut results: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
+for mut member in effect_typeparser::unroll_union_members(h, tp, Some(source))?.walk(h) {
+if (!checker::is_type_assignable_to(h, tp.read(h).checker, member, target)?) {
+results.push(h, member);
+}
+}
+Ok(results)
+}
+
+pub fn format_channel_types(h: &Heap, mut checker: Id<checker::Checker>, mut types: List<Id<checker::Type>>) -> Res<Bytes> {
+let mut result = h.bytes(b"");
+for mut type_ in types.walk(h) {
+if (result.length(h) > 0i64) {
+result = result.concat(h, h.bytes(b" | "));
+};
+result = result.concat(h, checker::type_to_string(h, checker, type_)?);
+}
+Ok(result)
+}
+
+pub fn analyze_missing_effect_error(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>) -> Res<List<Id<effect_rules::MissingEffectErrorMatch>>> {
+let mut results: List<Id<effect_rules::MissingEffectErrorMatch>> = new_list::<Id<effect_rules::MissingEffectErrorMatch>>(h);
+for mut relation in checker::checker_effect_relation_errors(h, tp.read(h).checker, sf)?.walk(h) {
+let mut source = effect_typeparser::effect_type(h, tp, Some(relation.read(h).source))?;
+let mut target = effect_typeparser::effect_type(h, tp, Some(relation.read(h).target))?;
+if (((source).is_none() || (target).is_none()) || (((source).unwrap().read(h).e.read(h).flags & checker::type_bit(h, checker::TypeFlag::Never)?) != 0i64)) {
+continue;
+unreachable!()
+};
+let mut unhandled = effect_rules::find_unhandled_channels(h, tp, (source).unwrap().read(h).e, (target).unwrap().read(h).e)?;
+if (unhandled.length(h) > 0i64) {
+results.push(h, alloc(h, effect_rules::MissingEffectErrorMatch { source_file: sf, location: effect_rules::rule_error_range(h, tp, sf, relation.read(h).error_node)?, error_node: relation.read(h).error_node, unhandled_errors: unhandled, expected_error_type: (target).unwrap().read(h).e, error_type_str: effect_rules::format_channel_types(h, tp.read(h).checker, unhandled)? }));
+}
+}
+Ok(results)
+}
+
+pub fn run_missing_effect_error(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut found in effect_rules::analyze_missing_effect_error(h, ctx.read(h).tp, ctx.read(h).source_file)?.walk(h) {
+results.push(h, effect_rules::new_diagnostic(h, ctx, found.read(h).source_file, found.read(h).location, 377003i64, new_list::<Id<diagnostics::Diagnostic>>(h), crate::list(h, vec![found.read(h).error_type_str]))?);
+}
+Ok(results)
+}
+
+#[derive(Clone, Copy)]
+pub struct ProvideLocation {
+pub layer_node: Option<Id<ast::Node>>,
+pub location: Id<text::TextRange>,
+}
+pub fn node_contains(h: &Heap, mut ancestor: Id<ast::Node>, mut target: Id<ast::Node>) -> Res<bool> {
+
+Ok(((ancestor.read(h).start <= target.read(h).start) && (target.read(h).end <= ancestor.read(h).end)))
+}
+
+pub fn provide_target_index(h: &Heap, mut flow: Id<effect_typeparser::PipingFlow>, mut error_node: Id<ast::Node>) -> Res<i64> {
+let mut target = ast::skip_parentheses(h, error_node)?;
+{
+let mut i = 0i64;
+while (i < flow.read(h).transformations.length(h)) {
+{
+let mut callee = ast::skip_parentheses(h, flow.read(h).transformations.item(h, i).read(h).callee)?;
+if (ast::same_node(h, Some(callee), Some(target))? || ((callee.read(h).start == target.read(h).start) && (target.read(h).end >= callee.read(h).end))) {
+return Ok(i);
+unreachable!()
+}
+};
+i = (i + 1i64);
+}
+}
+Ok((-1i64))
+}
+
+pub fn find_related_provide_location(h: &Heap, mut tp: Id<effect_typeparser::TypeParser>, mut sf: Id<ast::SourceFile>, mut error_node: Id<ast::Node>) -> Res<Id<effect_rules::ProvideLocation>> {
+for mut flow in effect_typeparser::piping_flows(h, tp, sf.read(h).node, true)?.walk(h) {
+if (!effect_rules::node_contains(h, flow.read(h).node, error_node)?) {
+continue;
+unreachable!()
+};
+let mut index = effect_rules::provide_target_index(h, flow, error_node)?;
+{
+let mut i = (index - 1i64);
+while (i >= 0i64) {
+{
+let mut transformation = flow.read(h).transformations.item(h, i);
+if (!effect_typeparser::is_node_reference_to_effect_module_api(h, tp, Some(transformation.read(h).callee), h.bytes(b"provide"))?) {
+{ i = (i - 1i64); continue; };
+unreachable!()
+};
+return Ok(alloc(h, effect_rules::ProvideLocation { layer_node: if (transformation.read(h).args.length(h) == 0i64) {
+None
+} else {
+Some(transformation.read(h).args.item(h, 0i64))
+}, location: effect_rules::rule_error_range(h, tp, sf, transformation.read(h).callee)? }));
+unreachable!()
+};
+i = (i - 1i64);
+}
+}
+}
+Ok(alloc(h, effect_rules::ProvideLocation { layer_node: None, location: text::text_range(h, 0i64, 0i64)? }))
+}
+
+pub fn channel_provides_type(h: &Heap, mut checker: Id<checker::Checker>, mut provided: List<Id<checker::Type>>, mut target: Id<checker::Type>) -> Res<bool> {
+for mut type_ in provided.walk(h) {
+if ((type_ == target) || (checker::is_type_assignable_to(h, checker, type_, target)? && checker::is_type_assignable_to(h, checker, target, type_)?)) {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+pub fn append_layer_provider_diagnostics(h: &Heap, mut ctx: Id<effect_rules::RuleContext>, mut outline: Id<effect_support::Graph>, mut missing: Id<checker::Type>, mut seen: Map<Text, bool>, mut results: List<Id<diagnostics::Diagnostic>>) -> Res<()> {
+let mut text = checker::type_to_string(h, ctx.read(h).tp.read(h).checker, missing)?;
+for mut entry in effect_support::graph_nodes(h, outline)?.walk(h) {
+let mut info = effect_support::outline_graph_node(h, outline, entry.read(h).index)?;
+let mut display = match info.read(h).display_node { Some(_value1) => Some(_value1), None => info.read(h).node };
+if ((display).is_none() || (!effect_rules::channel_provides_type(h, ctx.read(h).tp.read(h).checker, info.read(h).actual_provides, missing)?)) {
+continue;
+unreachable!()
+};
+let mut key = crate::display(h, text);
+if ((display).unwrap().read(h).start >= 0i64) {
+key = key.plus(h, h.text(":")).plus(h, crate::display(h, (display).unwrap().read(h).start));
+};
+if seen.has(h, key) {
+continue;
+unreachable!()
+};
+seen.insert(h, key, true);
+let mut sf = effect_rules::containing_source_file(h, ctx, (display).unwrap())?;
+results.push(h, effect_rules::new_diagnostic(h, ctx, sf, effect_rules::rule_error_range(h, ctx.read(h).tp, sf, (display).unwrap())?, 377060i64, new_list::<Id<diagnostics::Diagnostic>>(h), crate::list(h, vec![text]))?);
+}
+Ok(())
+}
+
+pub fn find_related_layer_provider_diagnostics(h: &Heap, mut ctx: Id<effect_rules::RuleContext>, mut layer_node: Id<ast::Node>, mut missing_types: List<Id<checker::Type>>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+if (missing_types.length(h) == 0i64) {
+return Ok(results);
+unreachable!()
+};
+let mut root_provides: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
+let mut type_ = effect_typeparser::get_type_at_location(h, ctx.read(h).tp, Some(layer_node))?;
+let mut layer = if (type_).is_none() { None } else {
+effect_typeparser::layer_type(h, ctx.read(h).tp, Some((type_).unwrap()))?
+};
+if (layer).is_some() {
+root_provides = effect_typeparser::unroll_union_members(h, ctx.read(h).tp, Some((layer).unwrap().read(h).r_out))?;
+};
+let mut options = effect_support::extract_layer_graph_options(h)?;
+put!(h, options, follow_symbols_depth, 2i64);
+let mut graph = effect_support::extract_layer_graph(h, ctx.read(h).tp, crate::list(h, vec![layer_node]), Some(ctx.read(h).source_file), options)?;
+let mut outline = effect_support::extract_outline_graph(h, ctx.read(h).tp, graph)?;
+let mut seen: Map<Text, bool> = new_map::<Text, bool>(h);
+for mut missing in missing_types.walk(h) {
+if effect_rules::channel_provides_type(h, ctx.read(h).tp.read(h).checker, root_provides, missing)? {
+continue;
+unreachable!()
+};
+effect_rules::append_layer_provider_diagnostics(h, ctx, outline, missing, seen, results)?;
+}
+Ok(results)
+}
+
+pub fn missing_effect_context_related_information(h: &Heap, mut ctx: Id<effect_rules::RuleContext>, mut error_node: Id<ast::Node>, mut missing_types: List<Id<checker::Type>>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut location = effect_rules::find_related_provide_location(h, ctx.read(h).tp, ctx.read(h).source_file, error_node)?;
+let mut layer = location.read(h).layer_node;
+if (layer).is_none() {
+return Ok(new_list::<Id<diagnostics::Diagnostic>>(h));
+unreachable!()
+};
+let mut related = effect_rules::find_related_layer_provider_diagnostics(h, ctx, (layer).unwrap(), missing_types)?;
+if (related.length(h) == 0i64) {
+return Ok(new_list::<Id<diagnostics::Diagnostic>>(h));
+unreachable!()
+};
+let mut result = crate::list(h, vec![effect_rules::new_diagnostic(h, ctx, ctx.read(h).source_file, location.read(h).location, 377059i64, new_list::<Id<diagnostics::Diagnostic>>(h), new_list::<Bytes>(h))?]);
+for mut diagnostic in related.walk(h) {
+result.push(h, diagnostic);
+}
+Ok(result)
+}
+
+pub fn run_missing_effect_context(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut relation in checker::checker_effect_relation_errors(h, ctx.read(h).tp.read(h).checker, ctx.read(h).source_file)?.walk(h) {
+let mut source = effect_typeparser::effect_type(h, ctx.read(h).tp, Some(relation.read(h).source))?;
+let mut target = effect_typeparser::effect_type(h, ctx.read(h).tp, Some(relation.read(h).target))?;
+if ((source).is_none() || (target).is_none()) {
+continue;
+unreachable!()
+};
+let mut unhandled = effect_rules::find_unhandled_channels(h, ctx.read(h).tp, (source).unwrap().read(h).r, (target).unwrap().read(h).r)?;
+if (unhandled.length(h) > 0i64) {
+results.push(h, effect_rules::new_diagnostic(h, ctx, ctx.read(h).source_file, effect_rules::get_error_range(h, ctx, relation.read(h).error_node)?, 377004i64, effect_rules::missing_effect_context_related_information(h, ctx, relation.read(h).error_node, unhandled)?, crate::list(h, vec![effect_rules::format_channel_types(h, ctx.read(h).tp.read(h).checker, unhandled)?]))?);
+}
+}
+Ok(results)
+}
+
+pub fn run_missing_layer_context(h: &Heap, mut ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+let mut results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+for mut relation in checker::checker_effect_relation_errors(h, ctx.read(h).tp.read(h).checker, ctx.read(h).source_file)?.walk(h) {
+let mut source = effect_typeparser::layer_type(h, ctx.read(h).tp, Some(relation.read(h).source))?;
+let mut target = effect_typeparser::layer_type(h, ctx.read(h).tp, Some(relation.read(h).target))?;
+if ((source).is_none() || (target).is_none()) {
+continue;
+unreachable!()
+};
+let mut types = effect_rules::find_unhandled_channels(h, ctx.read(h).tp, (source).unwrap().read(h).r_in, (target).unwrap().read(h).r_in)?;
+// Native sorts by the formatted UTF-8 name before joining.
+{
+let mut i = 1i64;
+while (i < types.length(h)) {
+{
+let mut item = types.item(h, i);
+let mut j = i;
+let mut text = checker::type_to_string(h, ctx.read(h).tp.read(h).checker, item)?;
+while ((j > 0i64) && (path::compare_bytes(h, text, checker::type_to_string(h, ctx.read(h).tp.read(h).checker, types.item(h, (j - 1i64)))?)? < 0i64)) {
+{
+types.replace(h, j, types.item(h, (j - 1i64)));
+j = (j - 1i64);
+};
+
+}
+types.replace(h, j, item);
+};
+i = (i + 1i64);
+}
+}
+if (types.length(h) > 0i64) {
+results.push(h, effect_rules::report_node(h, ctx, relation.read(h).error_node, 377034i64, crate::list(h, vec![effect_rules::format_channel_types(h, ctx.read(h).tp.read(h).checker, types)?]))?);
+}
+}
+Ok(results)
+}

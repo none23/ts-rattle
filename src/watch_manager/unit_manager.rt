@@ -1,0 +1,471 @@
+// Ported from ns_watch_manager/manager.baml
+use crate::*;
+
+// The watch mutex protects registrations and the complete compiler cycle.
+// The separate event mutex lets backend callbacks accumulate during that cycle.
+#[derive(Clone, Copy)]
+pub struct WatchManager {
+pub host: Variant,
+pub warn_writer: Variant,
+pub debug_log: Option<Variant>,
+pub watch_mutex: Variant,
+pub event_mutex: Variant,
+pub cycle_channel: Variant,
+pub cases: Id<path::CaseSensitivity>,
+pub backend_value: Option<Variant>,
+pub watched_dirs: Map<Text, Id<watch_manager::WatchedDirectory>>,
+pub changed_paths: Option<Map<Text, Id<watch_manager::WatchEvent>>>,
+pub changed_overflow: bool,
+}
+
+pub fn watch_manager_WatchManager_set_backend(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut backend: Option<Variant>) -> Res<()> {
+put!(h, self_, backend_value, backend);
+Ok(())
+}
+
+
+pub fn watch_manager_WatchManager_backend(h: &Heap, mut self_: Id<watch_manager::WatchManager>) -> Res<Option<Variant>> {
+
+Ok(self_.read(h).backend_value)
+}
+
+
+pub fn watch_manager_WatchManager_ensure_default_backend(h: &Heap, mut self_: Id<watch_manager::WatchManager>) -> Res<()> {
+
+Ok(if (self_.read(h).backend_value).is_none() {
+let mut value = watch_manager::watch_manager_WatchManagerHost_default_backend(h, self_.read(h).host)?;
+put!(h, self_, backend_value, Some(value.read(h).backend));
+let mut log = self_.read(h).debug_log;
+if (log).is_some() {
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), h.bytes(b"[watch] using ").concat(h, value.read(h).name).concat(h, h.bytes(b" backend\n")))?;
+}
+})
+}
+
+
+pub fn watch_manager_WatchManager_lock(h: &Heap, mut self_: Id<watch_manager::WatchManager>) -> Res<()> {
+watch_manager::watch_manager_WatchMutex_lock(h, self_.read(h).watch_mutex)?;
+Ok(())
+}
+
+
+pub fn watch_manager_WatchManager_unlock(h: &Heap, mut self_: Id<watch_manager::WatchManager>) -> Res<()> {
+watch_manager::watch_manager_WatchMutex_unlock(h, self_.read(h).watch_mutex)?;
+Ok(())
+}
+
+
+pub fn watch_manager_WatchManager_do_cycle_channel(h: &Heap, mut self_: Id<watch_manager::WatchManager>) -> Res<Variant> {
+
+Ok(self_.read(h).cycle_channel)
+}
+
+
+pub fn watch_manager_WatchManager_drain_events(h: &Heap, mut self_: Id<watch_manager::WatchManager>) -> Res<Id<watch_manager::WatchDrain>> {
+watch_manager::watch_manager_WatchMutex_lock(h, self_.read(h).event_mutex)?;
+Ok({
+let _scope1 = (|| -> Res<Jump<Id<watch_manager::WatchDrain>, Id<watch_manager::WatchDrain>>> {
+let mut result = alloc(h, watch_manager::WatchDrain { changed: self_.read(h).changed_paths, overflow: self_.read(h).changed_overflow });
+put!(h, self_, changed_paths, None);
+put!(h, self_, changed_overflow, false);
+Ok(Jump::Next(result))
+})();
+{
+watch_manager::watch_manager_WatchMutex_unlock(h, self_.read(h).event_mutex)?;
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+
+pub fn watch_manager_WatchManager_force_overflow(h: &Heap, mut self_: Id<watch_manager::WatchManager>) -> Res<()> {
+watch_manager::watch_manager_WatchMutex_lock(h, self_.read(h).event_mutex)?;
+Ok({
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+put!(h, self_, changed_overflow, true);
+Ok(Jump::Next(()))
+})();
+{
+watch_manager::watch_manager_WatchMutex_unlock(h, self_.read(h).event_mutex)?;
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+
+pub fn watch_manager_WatchManager_queue_events(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut events: List<Id<watch_manager::WatchEvent>>) -> Res<()> {
+watch_manager::watch_manager_WatchMutex_lock(h, self_.read(h).event_mutex)?;
+Ok({
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+let mut changed = match self_.read(h).changed_paths { Some(_value1) => _value1, None => new_map::<Text, Id<watch_manager::WatchEvent>>(h) };
+for mut event in events.walk(h) {
+// Event identity preserves the exact path even for case-insensitive watches.
+changed.insert(h, event.read(h).path.to_hex(h), alloc(h, watch_manager::WatchEvent { path: event.read(h).path, kind: event.read(h).kind }));
+}
+put!(h, self_, changed_paths, Some(changed));
+Ok(Jump::Next(()))
+})();
+{
+watch_manager::watch_manager_WatchMutex_unlock(h, self_.read(h).event_mutex)?;
+};
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+
+pub fn watch_manager_WatchManager_signal_do_cycle(h: &Heap, mut self_: Id<watch_manager::WatchManager>) -> Res<()> {
+watch_manager::watch_manager_WatchCycleChannel_try_send(h, self_.read(h).cycle_channel)?;
+Ok(())
+}
+
+
+pub fn watch_manager_WatchManager_log_watch_events(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut events: List<Id<watch_manager::WatchEvent>>) -> Res<()> {
+let mut log = self_.read(h).debug_log;
+if (log).is_none() {
+return Ok(());
+unreachable!()
+};
+let mut text = h.bytes(b"[watch] ").concat(h, crate::display(h, events.length(h)).to_utf8(h)).concat(h, h.bytes(b" event(s): "));
+{
+let mut i = 0i64;
+while (i < events.length(h)) {
+{
+if (i > 0i64) {
+text = text.concat(h, h.bytes(b", "));
+};
+if (i >= 5i64) {
+text = text.concat(h, h.bytes(b"... and ")).concat(h, crate::display(h, (events.length(h) - i)).to_utf8(h)).concat(h, h.bytes(b" more"));
+break;
+unreachable!()
+};
+text = text.concat(h, watch_manager::event_kind_text(h, events.item(h, i).read(h).kind)?).concat(h, h.bytes(b" ")).concat(h, events.item(h, i).read(h).path);
+};
+i = (i + 1i64);
+}
+}
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), text.concat(h, h.bytes(b"\n")))?;
+Ok(())
+}
+
+
+pub fn watch_manager_WatchManager_on_watch_events(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut events: List<Id<watch_manager::WatchEvent>>, mut error: Option<Id<watch_manager::WatchError>>) -> Res<()> {
+if (error).is_none() {
+if (events.length(h) == 0i64) {
+return Ok(());
+unreachable!()
+};
+watch_manager::watch_manager_WatchManager_log_watch_events(h, self_, events)?;
+watch_manager::watch_manager_WatchManager_queue_events(h, self_, events)?;
+} else { if ((error).unwrap().read(h).kind == watch_manager::WatchErrorKind::Overflow) {
+let mut log = self_.read(h).debug_log;
+if (log).is_some() {
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), h.bytes(b"[watch] event overflow, triggering rebuild\n"))?;
+};
+watch_manager::watch_manager_WatchManager_force_overflow(h, self_)?;
+} else {
+watch_manager::watch_manager_WatchWriter_write(h, self_.read(h).warn_writer, h.bytes(b"Warning: File watch error: ").concat(h, (error).unwrap().read(h).message).concat(h, h.bytes(b"\n")))?;
+return Ok(());
+unreachable!()
+} };
+watch_manager::watch_manager_WatchManager_signal_do_cycle(h, self_)?;
+Ok(())
+}
+
+
+pub fn watch_manager_WatchManager_detach_terminated(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut key: Text, mut identity: Id<watch_manager::WatchedDirectory>) -> Res<Option<Variant>> {
+watch_manager::watch_manager_WatchMutex_lock(h, self_.read(h).watch_mutex)?;
+Ok({
+let _scope1 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
+// A callback for a replaced watch must leave its successor installed.
+let mut current = self_.read(h).watched_dirs.lookup(h, key);
+if ((current).is_none() || (!(identity == (current).unwrap()))) {
+return Ok(Jump::Return(None));
+unreachable!()
+};
+self_.read(h).watched_dirs.delete(h, key);
+Ok(Jump::Next((current).unwrap().read(h).closer))
+})();
+{
+watch_manager::watch_manager_WatchMutex_unlock(h, self_.read(h).watch_mutex)?;
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+
+pub fn watch_manager_WatchManager_handle_watch_terminated(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut key: Text, mut identity: Id<watch_manager::WatchedDirectory>) -> Res<()> {
+let mut log = self_.read(h).debug_log;
+if (log).is_some() {
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), h.bytes(b"[watch] watch terminated: ").concat(h, identity.read(h).dir).concat(h, h.bytes(b"\n")))?;
+};
+let mut stale = watch_manager::watch_manager_WatchManager_detach_terminated(h, self_, key, identity)?;
+if (stale).is_some() {
+watch_manager::watch_manager_WatchCloser_close(h, (stale).unwrap())?;
+};
+watch_manager::watch_manager_WatchManager_force_overflow(h, self_)?;
+watch_manager::watch_manager_WatchManager_signal_do_cycle(h, self_)?;
+Ok(())
+}
+
+
+pub fn watch_manager_WatchManager_detach_all(h: &Heap, mut self_: Id<watch_manager::WatchManager>) -> Res<List<Variant>> {
+watch_manager::watch_manager_WatchMutex_lock(h, self_.read(h).watch_mutex)?;
+Ok({
+let _scope3 = (|| -> Res<Jump<List<Variant>, List<Variant>>> {
+let mut closers: List<Variant> = new_list::<Variant>(h);
+for mut key in self_.read(h).watched_dirs.keys(h).walk(h) {
+let mut watch = match self_.read(h).watched_dirs.lookup(h, key) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Watch disappeared under its mutex"))) };
+closers.push(h, match watch.read(h).closer { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Installed watch has no closer"))) });
+self_.read(h).watched_dirs.delete(h, key);
+}
+Ok(Jump::Next(closers))
+})();
+{
+watch_manager::watch_manager_WatchMutex_unlock(h, self_.read(h).watch_mutex)?;
+};
+match _scope3 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+
+pub fn watch_manager_WatchManager_close_all_watches(h: &Heap, mut self_: Id<watch_manager::WatchManager>) -> Res<()> {
+// Backend shutdown can deliver callbacks that need the watch mutex.
+for mut closer in watch_manager::watch_manager_WatchManager_detach_all(h, self_)?.walk(h) {
+watch_manager::watch_manager_WatchCloser_close(h, closer)?;
+}
+Ok(())
+}
+
+
+pub fn watch_manager_WatchManager_create_dir_watch_request(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut update: Id<watch_manager::DirectoryWatchUpdate>, mut entry: Id<watch_manager::WatchedDirectory>) -> Res<Id<watch_manager::WatchDirectoryRequest>> {
+
+Ok(alloc(h, watch_manager::WatchDirectoryRequest { dir: update.read(h).dir, recursive: entry.read(h).recursive, ignore: Some(pack(alloc(h, watch_manager::ManagerWatchIgnore {  }))), callback: pack(alloc(h, watch_manager::ManagerWatchCallback { manager: self_, key: update.read(h).key, identity: entry })) }))
+}
+
+
+pub fn watch_manager_WatchManager_add_resolved_watch_dir(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut resolved: Id<watch_manager::DirWatchSet>, mut directory: Id<watch_manager::WatchDirectory>) -> Res<()> {
+let mut dir = directory.read(h).dir;
+let mut log = self_.read(h).debug_log;
+if (!path::is_rooted_disk_path(h, dir)?) {
+if (log).is_some() {
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), h.bytes(b"[watch] not a disk path: ").concat(h, dir).concat(h, h.bytes(b"\n")))?;
+};
+return Ok(());
+unreachable!()
+};
+let mut watch_dir = dir;
+while (!watch_manager::watch_manager_WatchManagerHost_directory_exists(h, self_.read(h).host, watch_dir)?) {
+{
+let mut parent = path::directory_path(h, watch_dir)?;
+if same_bytes(h, parent, watch_dir) {
+break;
+unreachable!()
+};
+watch_dir = parent;
+};
+
+}
+let mut ancestor = !same_bytes(h, watch_dir, dir);
+if ((!watch_manager::watch_manager_WatchManagerHost_directory_exists(h, self_.read(h).host, watch_dir)?) || (ancestor && (!watch_manager::can_watch_directory(h, watch_dir)?))) {
+if (log).is_some() {
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), h.bytes(b"[watch] no watchable ancestor for ").concat(h, dir).concat(h, h.bytes(b"\n")))?;
+};
+return Ok(());
+unreachable!()
+};
+if (ancestor && (log).is_some()) {
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), h.bytes(b"[watch] resolved ").concat(h, dir).concat(h, h.bytes(b" to ancestor ")).concat(h, watch_dir).concat(h, h.bytes(b"\n")))?;
+};
+// Only watch an ancestor for the missing child to appear.
+watch_manager::watch_manager_DirWatchSet_set(h, resolved, watch_dir, ((!ancestor) && directory.read(h).recursive))?;
+Ok(())
+}
+
+
+pub fn watch_manager_WatchManager_resolve_desired_dirs(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut desired: List<Id<watch_manager::WatchDirectory>>) -> Res<List<Id<watch_manager::WatchDirectory>>> {
+let mut resolved = watch_manager::new_dir_watch_set(h, self_.read(h).cases)?;
+for mut directory in desired.walk(h) {
+watch_manager::watch_manager_WatchManager_add_resolved_watch_dir(h, self_, resolved, directory)?;
+}
+Ok(watch_manager::watch_manager_DirWatchSet_dirs(h, resolved)?)
+}
+
+
+pub fn watch_manager_WatchManager_log_watch_change(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut watch: Id<watch_manager::WatchedDirectory>, mut update: Option<Id<watch_manager::DirectoryWatchUpdate>>) -> Res<()> {
+let mut log = self_.read(h).debug_log;
+if (log).is_none() {
+return Ok(());
+unreachable!()
+};
+Ok(if (update).is_none() {
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), h.bytes(b"[watch] closing stale dir watch: ").concat(h, watch.read(h).dir).concat(h, h.bytes(b"\n")))?;
+} else {
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), h.bytes(b"[watch] recreating dir watch ").concat(h, watch.read(h).dir).concat(h, h.bytes(b" (recursive ")).concat(h, crate::display(h, watch.read(h).recursive).to_utf8(h)).concat(h, h.bytes(b"\xe2\x86\x92")).concat(h, crate::display(h, (update).unwrap().read(h).recursive).to_utf8(h)).concat(h, h.bytes(b")\n")))?;
+})
+}
+
+
+pub fn watch_manager_WatchManager_watch_additions(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut desired: Id<watch_manager::DirWatchSet>) -> Res<List<Id<watch_manager::DirectoryWatchUpdate>>> {
+let mut additions: List<Id<watch_manager::DirectoryWatchUpdate>> = new_list::<Id<watch_manager::DirectoryWatchUpdate>>(h);
+let mut log = self_.read(h).debug_log;
+for mut update in desired.read(h).entries.values(h).walk(h) {
+if self_.read(h).watched_dirs.has(h, update.read(h).key) {
+continue;
+unreachable!()
+};
+if (log).is_some() {
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), h.bytes(b"[watch] watching directory ").concat(h, update.read(h).dir).concat(h, h.bytes(b" (recursive=")).concat(h, crate::display(h, update.read(h).recursive).to_utf8(h)).concat(h, h.bytes(b")\n")))?;
+};
+additions.push(h, update);
+}
+Ok(additions)
+}
+
+
+pub fn watch_manager_WatchManager_reconcile_watches(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut desired: List<Id<watch_manager::WatchDirectory>>) -> Res<Option<Id<watch_manager::WatchError>>> {
+if (self_.read(h).backend_value).is_none() {
+return Ok(None);
+unreachable!()
+};
+let mut requested = watch_manager::new_dir_watch_set(h, self_.read(h).cases)?;
+for mut directory in desired.walk(h) {
+watch_manager::watch_manager_DirWatchSet_set(h, requested, directory.read(h).dir, directory.read(h).recursive)?;
+}
+// New watches go to the backend before recursive mode replacements.
+let mut updates = watch_manager::watch_manager_WatchManager_watch_additions(h, self_, requested)?;
+for mut key in self_.read(h).watched_dirs.keys(h).walk(h) {
+let mut watch = match self_.read(h).watched_dirs.lookup(h, key) { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Watch disappeared under its mutex"))) };
+let mut update = requested.read(h).entries.lookup(h, key);
+if ((update).is_some() && (watch.read(h).recursive == (update).unwrap().read(h).recursive)) {
+continue;
+unreachable!()
+};
+watch_manager::watch_manager_WatchManager_log_watch_change(h, self_, watch, update)?;
+watch_manager::watch_manager_WatchCloser_close(h, match watch.read(h).closer { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Installed watch has no closer"))) })?;
+self_.read(h).watched_dirs.delete(h, key);
+if (update).is_some() {
+updates.push(h, (update).unwrap());
+}
+}
+Ok(watch_manager::watch_manager_WatchManager_create_dir_watches(h, self_, updates)?)
+}
+
+
+pub fn watch_manager_WatchManager_create_dir_watches(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut updates: List<Id<watch_manager::DirectoryWatchUpdate>>) -> Res<Option<Id<watch_manager::WatchError>>> {
+if (updates.length(h) == 0i64) {
+return Ok(None);
+unreachable!()
+};
+let mut requests: List<Id<watch_manager::WatchDirectoryRequest>> = new_list::<Id<watch_manager::WatchDirectoryRequest>>(h);
+let mut entries: List<Id<watch_manager::WatchedDirectory>> = new_list::<Id<watch_manager::WatchedDirectory>>(h);
+for mut update in updates.walk(h) {
+let mut entry = alloc(h, watch_manager::WatchedDirectory { dir: update.read(h).dir, closer: None, recursive: update.read(h).recursive });
+entries.push(h, entry);
+requests.push(h, watch_manager::watch_manager_WatchManager_create_dir_watch_request(h, self_, update, entry)?);
+}
+let mut result = watch_manager::watch_manager_WatchBackend_watch_directories(h, match self_.read(h).backend_value { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Watch backend is not installed"))) }, requests)?;
+if (result.read(h).error).is_none() {
+if (result.read(h).closers.length(h) != updates.length(h)) {
+return Err(Fault::new(Reason::UserPanic, h.text("Watch backend must return one closer per request")));
+unreachable!()
+};
+{
+let mut i = 0i64;
+while (i < updates.length(h)) {
+{
+put!(h, entries.item(h, i), closer, Some(result.read(h).closers.item(h, i)));
+self_.read(h).watched_dirs.insert(h, updates.item(h, i).read(h).key, entries.item(h, i));
+};
+i = (i + 1i64);
+}
+}
+return Ok(None);
+unreachable!()
+};
+let mut log = self_.read(h).debug_log;
+let mut error = match result.read(h).error { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Watch error disappeared"))) };
+if (log).is_some() {
+for mut update in updates.walk(h) {
+watch_manager::watch_manager_WatchWriter_write(h, (log).unwrap(), h.bytes(b"[watch] failed to watch directory ").concat(h, update.read(h).dir).concat(h, h.bytes(b": ")).concat(h, error.read(h).message).concat(h, h.bytes(b"\n")))?;
+}
+};
+Ok(Some(error))
+}
+
+
+pub fn watch_manager_WatchManager_is_path_under_watch(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut path: Bytes) -> Res<bool> {
+for mut watch in self_.read(h).watched_dirs.values(h).walk(h) {
+if path::contains_path(h, watch.read(h).dir, path, self_.read(h).cases)? {
+return Ok(true);
+unreachable!()
+}
+}
+Ok(false)
+}
+
+
+pub fn watch_manager_WatchManager_run_loop(h: &Heap, mut self_: Id<watch_manager::WatchManager>, mut cancellation: Variant, mut cycle: Variant) -> Res<()> {
+while true {
+{
+let mut wake = watch_manager::watch_manager_WatchCycleChannel_receive(h, self_.read(h).cycle_channel, cancellation)?;
+if (wake == watch_manager::WatchWake::Cancelled) {
+watch_manager::watch_manager_WatchManager_close_all_watches(h, self_)?;
+return Ok(());
+unreachable!()
+};
+watch_manager::watch_manager_WatchCycle_run(h, cycle)?;
+};
+
+}
+Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct ManagerWatchCallback {
+pub manager: Id<watch_manager::WatchManager>,
+pub key: Text,
+pub identity: Id<watch_manager::WatchedDirectory>,
+}
+pub fn watch_manager_ManagerWatchCallback_watch_manager_WatchCallback_on_events(h: &Heap, mut self_: Id<watch_manager::ManagerWatchCallback>, mut events: List<Id<watch_manager::WatchEvent>>, mut error: Option<Id<watch_manager::WatchError>>) -> Res<()> {
+
+Ok(if ((error).is_some() && ((error).unwrap().read(h).kind == watch_manager::WatchErrorKind::Terminated)) {
+watch_manager::watch_manager_WatchManager_handle_watch_terminated(h, self_.read(h).manager, self_.read(h).key, self_.read(h).identity)?;
+} else {
+watch_manager::watch_manager_WatchManager_on_watch_events(h, self_.read(h).manager, events, error)?;
+})
+}
+
+pub fn new_watch_manager(h: &Heap, mut host: Variant, mut warn_writer: Variant, mut cases: Id<path::CaseSensitivity>) -> Res<Id<watch_manager::WatchManager>> {
+
+Ok(alloc(h, watch_manager::WatchManager { host, warn_writer, debug_log: None, watch_mutex: watch_manager::watch_manager_WatchManagerHost_new_mutex(h, host)?, event_mutex: watch_manager::watch_manager_WatchManagerHost_new_mutex(h, host)?, cycle_channel: watch_manager::watch_manager_WatchManagerHost_new_cycle_channel(h, host)?, cases, backend_value: None, watched_dirs: new_map::<Text, Id<watch_manager::WatchedDirectory>>(h), changed_paths: None, changed_overflow: false }))
+}

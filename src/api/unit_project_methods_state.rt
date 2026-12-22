@@ -1,0 +1,364 @@
+// Ported from ns_api/project_methods_state.baml
+use crate::*;
+
+// Native api/session.go snapshotData, reconcileSnapshotOpens and connected API
+// ownership. Actual Programs/cache entries remain owned solely by Session.snapshots.
+#[derive(Clone, Copy)]
+pub struct ProjectSnapshotData {
+pub warm_changes: Id<project_documents::ChangeSummary>,
+pub snapshot: Id<project_manager::Snapshot>,
+pub references: i64,
+pub open_projects: Map<Text, bool>,
+pub open_files: Map<Text, bool>,
+pub filesystem: Id<api_requestfs::FileSystem>,
+pub manager: Option<Id<project_manager::Manager>>,
+}
+#[derive(Clone, Copy)]
+pub struct ProjectState {
+pub snapshots: Map<Text, Id<api::ProjectSnapshotData>>,
+pub editor: Option<Id<project_manager::Editor>>,
+pub open_projects: Map<Text, bool>,
+pub open_files: Map<Text, bool>,
+pub created: Map<Text, bool>,
+}
+pub fn project_state(h: &Heap, mut owner: Id<api::Session>) -> Res<Id<api::ProjectState>> {
+let mut result = alloc(h, api::ProjectStateResult { state: None });
+let mut limit = owner.read(h).parse_cache.read(h).state_admission;
+let mut initialized = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+put!(h, result, state, Some(api::project_state_step(h, owner)?));
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+initialized.wait(h)?;
+Ok(match result.read(h).state { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Project state initialization returned no value"))) })
+}
+
+#[derive(Clone, Copy)]
+pub struct ProjectStateResult {
+pub state: Option<Id<api::ProjectState>>,
+}
+pub fn project_state_step(h: &Heap, mut owner: Id<api::Session>) -> Res<Id<api::ProjectState>> {
+let mut state = owner.read(h).project_state;
+if (state).is_none() {
+state = Some(alloc(h, api::ProjectState { snapshots: new_map::<Text, Id<api::ProjectSnapshotData>>(h), editor: None, open_projects: new_map::<Text, bool>(h), open_files: new_map::<Text, bool>(h), created: new_map::<Text, bool>(h) }));
+put!(h, owner, project_state, state);
+};
+Ok((state).unwrap())
+}
+
+pub fn attach_project_editor(h: &Heap, mut owner: Id<api::Session>, mut editor: Id<project_manager::Editor>) -> Res<()> {
+// This composition uses the actual Session/cache owner, not a mirrored host.
+if (!(api::session_resource_owner(h, owner)? == api::session_resource_owner(h, editor.read(h).projects.read(h).owner)?)) {
+return Err(Fault::new(Reason::UserPanic, h.text("Editor and API must share their canonical Session resource owner")));
+unreachable!()
+};
+put!(h, api::project_state(h, owner)?, editor, Some(editor));
+Ok(())
+}
+
+pub fn project_snapshot_data(h: &Heap, mut owner: Id<api::Session>, mut resource: Id<api::Snapshot>) -> Res<Id<api::ProjectSnapshotData>> {
+let mut result = alloc(h, api::ProjectSnapshotResult { data: None });
+let mut limit = owner.read(h).parse_cache.read(h).state_admission;
+let mut captured = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+put!(h, result, data, Some(api::project_snapshot_data_step(h, owner, resource)?));
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+captured.wait(h)?;
+Ok(match result.read(h).data { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Project snapshot metadata returned no value"))) })
+}
+
+#[derive(Clone, Copy)]
+pub struct ProjectSnapshotResult {
+pub data: Option<Id<api::ProjectSnapshotData>>,
+}
+pub fn project_snapshot_data_step(h: &Heap, mut owner: Id<api::Session>, mut resource: Id<api::Snapshot>) -> Res<Id<api::ProjectSnapshotData>> {
+let mut existing = api::project_state_step(h, owner)?.read(h).snapshots.lookup(h, crate::display(h, resource.read(h).id));
+if (existing).is_some() {
+return Ok((existing).unwrap());
+unreachable!()
+};
+// An ordinary query captured the immutable collection before public release.
+// Reuse it without republishing the handle or acquiring a cache reference.
+for mut query in owner.read(h).parse_cache.read(h).query_roots.walk(h) {
+if (!(query.read(h).owner == owner)) {
+continue;
+unreachable!()
+};
+for mut captured in query.read(h).snapshots.walk(h) {
+if ((captured.read(h).snapshot == resource) && (captured.read(h).data).is_some()) {
+return Ok(match captured.read(h).data { Some(_value1) => _value1, None => return Err(Fault::new(Reason::UserPanic, h.text("Captured snapshot data disappeared"))) });
+unreachable!()
+}
+}
+}
+let mut context = project_manager::context_for(h, owner, resource.read(h).host)?;
+let mut collection = project_manager::empty_collection(h, project_manager::empty_registry(h, context, h.bytes(b""), false, Some(project_manager::session_extended_config_cache(h, owner)?), 0i128, None)?)?;
+// Old ordinary API-cache snapshots contain only synthetic projects. Preserve
+// their actual Program/cache identities when deriving a configured snapshot.
+for mut program in resource.read(h).programs.walk(h) {
+if path::starts_with(h, program.read(h).id.to_utf8(h), h.bytes(b"/dev/null/synthetic/"))? {
+collection.read(h).synthetic.insert(h, program.read(h).id, api::synthetic_project(h, program, 0i64)?);
+}
+}
+Ok(alloc(h, api::ProjectSnapshotData { warm_changes: project_documents::change_summary(h)?, snapshot: alloc(h, project_manager::Snapshot { builder_logs: None, parent_generation: 0i64, inferred_mappers: None, inferred_extensions: new_list::<Bytes>(h), auto_imports: None, user_preferences: lsp_preferences::default_preferences(h)?, hidden: false, snapshot_fs: None, generation: 0i64, acquisitions: None, resource, collection, clients: 0i64, current: false, created: new_list::<Option<Variant>>(h), overlays: new_map::<Text, Id<project_documents::FileHandle>>(h) }), references: 1i64, open_projects: new_map::<Text, bool>(h), open_files: new_map::<Text, bool>(h), filesystem: resource.read(h).filesystem, manager: None }))
+}
+
+// Derived-snapshot operations retain the API handle while callbacks can reenter
+// release. Ordinary Checker reads hold the object without adding this reference.
+pub fn project_retain_snapshot(h: &Heap, mut owner: Id<api::Session>, mut id: i128) -> Res<Id<api::ProjectSnapshotData>> {
+let mut result = alloc(h, api::RetainedProjectSnapshot { data: None, closed: false });
+let mut transferred = false;
+Ok({
+let _scope7 = (|| -> Res<Jump<Id<api::ProjectSnapshotData>, Id<api::ProjectSnapshotData>>> {
+let mut limit = owner.read(h).parse_cache.read(h).state_admission;
+let mut retained = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope1 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+if (!result.read(h).closed) {
+let mut resource = api::session_snapshot_step(h, owner, id)?;
+let mut data = api::project_snapshot_data_step(h, owner, resource)?;
+put!(h, data, references, (data.read(h).references + 1i64));
+api::project_state_step(h, owner)?.read(h).snapshots.insert(h, crate::display(h, resource.read(h).id), data);
+put!(h, result, data, Some(data));
+}
+};
+match _scope1 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+retained.wait(h)?;
+transferred = true;
+Ok(Jump::Next(match result.read(h).data { Some(_value2) => _value2, None => return Err(Fault::new(Reason::UserPanic, h.text("Project retain returned no value"))) }))
+})();
+{
+if (!transferred) {
+let mut mutation = api::snapshot_mutation(h)?;
+{
+let _scope6 = (|| -> Res<Jump<Id<api::ProjectSnapshotData>, ()>> {
+let mut limit = owner.read(h).parse_cache.read(h).state_admission;
+let mut closed = spawn(h, Some(limit), move |h| -> Res<()> { Ok({
+{
+let _scope5 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next(()))
+})();
+{
+put!(h, result, closed, true);
+let mut data = result.read(h).data;
+put!(h, result, data, None);
+if (data).is_some() {
+{
+let _scope4 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next({
+api::session_release_snapshot_step(h, owner, (0i128).wrapping_add(((data).unwrap().read(h).snapshot.read(h).resource.read(h).id as i128)), mutation)?;
+}))
+})();
+match _scope4 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case3 if _case3.reason == Reason::InvalidArgument => {
+
+},
+_ => return Err(error),
+},
+}
+};
+}
+};
+match _scope5 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}) });
+closed.wait(h)?;
+Ok(Jump::Next(()))
+})();
+{
+api::finish_snapshot_mutation(h, owner, mutation)?;
+};
+match _scope6 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+}
+}
+};
+match _scope7 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(e) => return Err(e),
+}
+})
+}
+
+#[derive(Clone, Copy)]
+pub struct RetainedProjectSnapshot {
+pub data: Option<Id<api::ProjectSnapshotData>>,
+pub closed: bool,
+}
+pub fn project_operation_release(h: &Heap, mut owner: Id<api::Session>, mut id: i64) -> Res<()> {
+// Native deliberately ignores the deferred release error if a client has
+// already over-released the handle during a nested callback.
+{
+let _scope2 = (|| -> Res<Jump<(), ()>> {
+Ok(Jump::Next({
+api::api_Session_release(h, owner, id)?;
+}))
+})();
+match _scope2 {
+Ok(Jump::Next(v)) => v,
+Ok(Jump::Return(v)) => return Ok(v),
+Ok(Jump::Break) => unreachable!(),
+Ok(Jump::Continue) => unreachable!(),
+Err(error) => match error {
+_case1 if _case1.reason == Reason::InvalidArgument => {
+
+},
+_ => return Err(error),
+},
+}
+};
+Ok(())
+}
+
+pub fn synthetic_project(h: &Heap, mut program: Id<api::Program>, mut generation: i64) -> Res<Id<project_manager::Project>> {
+
+Ok(alloc(h, project_manager::Project { ata: None, mapper_watched_files: None, id: program.read(h).id, kind: 2i64, directory: program.read(h).config.read(h).base_directory, config_name: h.bytes(b""), command: Some(program.read(h).config), program: Some(program), dirty: program.read(h).dirty, potential_references: new_map::<Text, bool>(h), update_kind: 0i64, last_update: generation }))
+}
+
+#[derive(Clone, Copy)]
+pub struct ProjectOpens {
+pub projects: Map<Text, bool>,
+pub files: Map<Text, bool>,
+}
+pub fn reconcile_project_opens(h: &Heap, mut changes: Id<project_manager::APIChanges>, mut projects: Map<Text, bool>, mut files: Map<Text, bool>, mut cases: Id<path::CaseSensitivity>) -> Res<Id<api::ProjectOpens>> {
+let mut state = alloc(h, api::ProjectOpens { projects: project_manager::clone_set(h, projects)?, files: project_manager::clone_set(h, files)? });
+let mut close_projects: List<Bytes> = new_list::<Bytes>(h);
+let mut open_projects: List<Bytes> = new_list::<Bytes>(h);
+let mut close_files: List<Bytes> = new_list::<Bytes>(h);
+let mut open_files: List<Bytes> = new_list::<Bytes>(h);
+for mut name in changes.read(h).close_projects.walk(h) {
+let mut key = path::path_key(h, name, cases)?.to_hex(h);
+if state.read(h).projects.has(h, key) {
+state.read(h).projects.delete(h, key);
+close_projects.push(h, name);
+}
+}
+for mut name in changes.read(h).open_projects.walk(h) {
+let mut key = path::path_key(h, name, cases)?.to_hex(h);
+if (!state.read(h).projects.has(h, key)) {
+state.read(h).projects.insert(h, key, true);
+open_projects.push(h, name);
+}
+}
+for mut name in changes.read(h).close_files.walk(h) {
+let mut key = path::path_key(h, name, cases)?.to_hex(h);
+if state.read(h).files.has(h, key) {
+state.read(h).files.delete(h, key);
+close_files.push(h, name);
+}
+}
+for mut name in changes.read(h).open_files.walk(h) {
+let mut key = path::path_key(h, name, cases)?.to_hex(h);
+if (!state.read(h).files.has(h, key)) {
+state.read(h).files.insert(h, key, true);
+open_files.push(h, name);
+}
+}
+put!(h, changes, close_projects, close_projects);
+put!(h, changes, open_projects, open_projects);
+put!(h, changes, close_files, close_files);
+put!(h, changes, open_files, open_files);
+Ok(state)
+}
+
+pub fn project_release_step(h: &Heap, mut owner: Id<api::Session>, mut id: i64, mut mutation: Id<api::SnapshotMutation>) -> Res<bool> {
+let mut state = owner.read(h).project_state;
+if (state).is_none() {
+return Ok(false);
+unreachable!()
+};
+let mut data = (state).unwrap().read(h).snapshots.lookup(h, crate::display(h, id));
+if (data).is_none() {
+return Ok(false);
+unreachable!()
+};
+put!(h, (data).unwrap(), references, ((data).unwrap().read(h).references - 1i64));
+if ((data).unwrap().read(h).references > 0i64) {
+return Ok(true);
+unreachable!()
+};
+(state).unwrap().read(h).snapshots.delete(h, crate::display(h, id));
+let mut manager = (data).unwrap().read(h).manager;
+if (manager).is_some() {
+project_manager::manager_release_step(h, (manager).unwrap(), (data).unwrap().read(h).snapshot, mutation)?;
+api::session_drop_client_snapshot_step(h, owner, id, mutation)?;
+} else {
+api::session_drop_snapshot_step(h, owner, id)?;
+put!(h, mutation, changed, true);
+mutation.read(h).registries.push(h, (data).unwrap().read(h).snapshot.read(h).collection.read(h).registry);
+};
+Ok(true)
+}
+
+pub fn project_snapshot_visible(h: &Heap, mut owner: Id<api::Session>, mut id: i64) -> Res<bool> {
+let mut state = owner.read(h).project_state;
+if ((state).is_none() || (state).unwrap().read(h).snapshots.has(h, crate::display(h, id))) {
+return Ok(true);
+unreachable!()
+};
+let mut editor = (state).unwrap().read(h).editor;
+if (editor).is_some() {
+for mut snapshot in (editor).unwrap().read(h).projects.read(h).snapshots.walk(h) {
+if (snapshot.read(h).resource.read(h).id == id) {
+return Ok(false);
+unreachable!()
+}
+}
+};
+Ok(true)
+}

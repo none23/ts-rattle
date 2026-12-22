@@ -1,0 +1,112 @@
+// Ported from ns_ast/clone.baml
+use crate::*;
+
+// Clones retain locations and flags; only the reparse root receives Reparsed.
+pub fn clone_optional(h: &Heap, mut factory: Id<ast::Factory>, mut node: Option<Id<ast::Node>>, mut mode: Option<Id<ast::CloneMode>>) -> Res<Option<Id<ast::Node>>> {
+if (node).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(ast::clone_subtree(h, factory, (node).unwrap(), mode, true)?))
+}
+
+pub fn clone_nodes(h: &Heap, mut factory: Id<ast::Factory>, mut nodes: List<Id<ast::Node>>, mut mode: Option<Id<ast::CloneMode>>, mut expand_syntax_lists: bool) -> Res<List<Id<ast::Node>>> {
+// Native SameMap/VisitSlice preserves an empty slice; list cloning still
+// makes a fresh NodeList around that same slice. No-mode behavior is unchanged.
+if ((mode).is_some() && (nodes.length(h) == 0i64)) {
+return Ok(nodes);
+unreachable!()
+};
+let mut result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+for mut node in nodes.walk(h) {
+let mut cloned = ast::clone_subtree(h, factory, node, mode, ((mode).is_none() || (!expand_syntax_lists)))?;
+if (((mode).is_some() && expand_syntax_lists) && (cloned.read(h).kind == ast::Kind::SyntaxList)) {
+ast::append_syntax_list(h, result, cloned)?;
+} else {
+result.push(h, cloned);
+}
+}
+Ok(result)
+}
+
+pub fn append_syntax_list(h: &Heap, mut result: List<Id<ast::Node>>, mut list: Id<ast::Node>) -> Res<()> {
+let mut data = list.read(h).data;
+match data {
+_case1 if is::<Id<ast::SyntaxList>>(_case1) => {
+for mut child in unpack::<Id<ast::SyntaxList>>(data).read(h).children.walk(h) {
+result.push(h, child);
+}
+},
+_case1 => return Err(Fault::new(Reason::UserPanic, h.text("SyntaxList has no payload"))),
+};
+Ok(())
+}
+
+pub fn clone_list(h: &Heap, mut factory: Id<ast::Factory>, mut list: Id<ast::NodeList>, mut mode: Option<Id<ast::CloneMode>>) -> Res<Id<ast::NodeList>> {
+let mut result = alloc(h, ast::NodeList { start: list.read(h).start, end: list.read(h).end, nodes: ast::clone_nodes(h, factory, list.read(h).nodes, mode, true)?, missing: list.read(h).missing });
+if ((mode).is_some() && (mode).unwrap().read(h).synthetic_location) {
+put!(h, result, start, (-1i64));
+put!(h, result, end, (-1i64));
+if ast::ast_NodeList_has_trailing_comma(h, list)? {
+let mut last = result.read(h).nodes.item(h, (result.read(h).nodes.length(h) - 1i64));
+put!(h, last, start, (-2i64));
+put!(h, last, end, (-2i64));
+}
+};
+Ok(result)
+}
+
+pub fn clone_optional_list(h: &Heap, mut factory: Id<ast::Factory>, mut list: Option<Id<ast::NodeList>>, mut mode: Option<Id<ast::CloneMode>>) -> Res<Option<Id<ast::NodeList>>> {
+if (list).is_none() {
+return Ok(None);
+unreachable!()
+};
+Ok(Some(ast::clone_list(h, factory, (list).unwrap(), mode)?))
+}
+
+pub fn clone_reparse(h: &Heap, mut factory: Id<ast::Factory>, mut node: Id<ast::Node>) -> Res<Id<ast::Node>> {
+let mut result = ast::clone_subtree(h, factory, node, None, true)?;
+ast::set_parent_in_children(h, result)?;
+put!(h, result, flags, (result.read(h).flags | ast::node_bit(h, ast::NodeFlag::Reparsed)?));
+Ok(result)
+}
+
+pub fn clone_source_file_data(h: &Heap, mut factory: Id<ast::Factory>, mut file: Id<ast::SourceFile>, mut mode: Option<Id<ast::CloneMode>>, mut child_visit: Option<Id<ast::ChildVisit>>) -> Res<Id<ast::SourceFile>> {
+let mut statements = file.read(h).statements;
+let mut eof = file.read(h).eof;
+if (child_visit).is_some() {
+statements = ast::visit_required_children(h, (child_visit).unwrap(), statements)?;
+eof = ast::visit_required_child(h, (child_visit).unwrap(), eof)?;
+} else { if ((mode).is_none() || (!(mode).unwrap().read(h).shallow)) {
+statements = ast::clone_list(h, factory, file.read(h).statements, mode)?;
+eof = ast::clone_subtree(h, factory, file.read(h).eof, mode, true)?;
+} };
+let mut result = ast::source_file_data(h, file.read(h).text, statements, eof, alloc(h, ast::SourceFileParseOptions { file_name: file.read(h).file_name, path_key: file.read(h).path_key, module_options: file.read(h).module_options }))?;
+put!(h, result, language_variant, file.read(h).language_variant);
+put!(h, result, script_kind, file.read(h).script_kind);
+put!(h, result, is_declaration_file, file.read(h).is_declaration_file);
+put!(h, result, uses_uri_style_node_core_modules, file.read(h).uses_uri_style_node_core_modules);
+put!(h, result, imports, file.read(h).imports);
+put!(h, result, module_augmentations, file.read(h).module_augmentations);
+put!(h, result, ambient_module_names, file.read(h).ambient_module_names);
+put!(h, result, comment_directives, file.read(h).comment_directives);
+put!(h, result, pragmas, file.read(h).pragmas);
+put!(h, result, referenced_files, file.read(h).referenced_files);
+put!(h, result, type_references, file.read(h).type_references);
+put!(h, result, lib_references, file.read(h).lib_references);
+put!(h, result, commonjs_module_indicator, file.read(h).commonjs_module_indicator);
+put!(h, result, external_module_indicator, file.read(h).external_module_indicator);
+let mut mapper_info = file.read(h).content_mapper_info;
+if (mapper_info).is_some() {
+ast::set_content_mapper_info(h, result, (mapper_info).unwrap())?;
+};
+Ok(result)
+}
+
+pub fn set_parent_in_children(h: &Heap, mut node: Id<ast::Node>) -> Res<()> {
+for mut child in ast::ast_Node_children(h, node)?.walk(h) {
+put!(h, child, parent, Some(node));
+ast::set_parent_in_children(h, child)?;
+}
+Ok(())
+}
