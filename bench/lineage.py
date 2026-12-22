@@ -99,6 +99,34 @@ def paired(old, new):
     )
 
 
+def module_hashes(folder):
+    sources = json.loads((folder / "port/sources.json").read_text())
+    # Four identity operations are inlined. All other sources get a module.
+    del sources["ns_identity/reference.baml"]
+    modules = {}
+    for path in (folder / "src").glob("*/unit_*.rt"):
+        data = path.read_bytes()
+        source = data.split(b"\n", 1)[0].decode().removeprefix("// Ported from ")
+        modules[source] = sources.pop(source), sha256(data).digest()
+    if sources:
+        raise ValueError(f"Untranslated source files in {folder}: {sorted(sources)}")
+    return modules
+
+
+def regeneration(before, after):
+    old, new = map(module_hashes, (before, after))
+    common = old.keys() & new.keys()
+    same_source = {name for name in common if old[name][0] == new[name][0]}
+    same_output = {name for name in common if old[name][1] == new[name][1]}
+    return dict(
+        shared_paths=len(common),
+        unchanged_source=len(same_source),
+        unchanged_both=len(same_source & same_output),
+        changed_output_only=sorted(same_source - same_output),
+        changed_source_only=sorted(same_output - same_source),
+    )
+
+
 def windows(paths):
     # A multiset keeps duplicate runs from matching one window more than once.
     found = Counter()
@@ -162,6 +190,7 @@ def translated_sources():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--before", type=Path, default=ROOT / "target/before")
     parser.add_argument("--rust", type=Path, default=ROOT / ".tools/base-ts-rust")
     parser.add_argument("--dialect", type=Path, default=ROOT / ".tools/theo-dialect")
     parser.add_argument("--native", type=Path, default=ROOT / ".tools/theo")
@@ -174,12 +203,13 @@ if __name__ == "__main__":
     )
     dialect = port_windows(args.dialect, "rs")
     native = port_windows(args.native, "rt")
-    before, old = baml(ROOT / "target/before")
+    before, old = baml(args.before)
     after, new = baml(ROOT)
     results = dict(
         before=before,
         after=after,
         paired=paired(old, new),
+        regeneration=regeneration(args.before, ROOT),
         rust_to_dialect=retained(rust, dialect),
         rust_to_native=retained(rust, native),
         dialect_to_native=retained(dialect, native),
