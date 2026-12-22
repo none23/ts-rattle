@@ -1515,6 +1515,32 @@ class Lower:
         stem = fn_name(sig) if not self.spec else self.port.generics[sig.key, self.spec][1]
         decl = "pub fn " + stem + "(" + ", ".join(names) + ") -> Res<" + self.rt(self.result) + ">"
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
+        if sig.key == "checker.CheckerHost.matches_pattern":
+            # A union can test millions of pairs. Run the exact necessary
+            # condition from template_matching.baml before allocating frames.
+            lines.insert(1, """
+                // Test the fixed text first, before building a relation for every pair.
+                let source = type_.read(h);
+                let target = pattern.read(h);
+                if source.flags & checker::type_bit(h, checker::TypeFlag::StringLiteral)? != 0
+                    && target.flags & checker::type_bit(h, checker::TypeFlag::TemplateLiteral)? != 0
+                    && is::<Id<checker::LiteralType>>(source.data)
+                    && is::<Id<checker::TemplateLiteralType>>(target.data)
+                {
+                    let value = unpack::<Id<checker::LiteralType>>(source.data).read(h).value;
+                    let parts = unpack::<Id<checker::TemplateLiteralType>>(target.data).read(h).texts;
+                    if let (Some(text), Some(parts)) = (value, parts) {
+                        let n = parts.length(h);
+                        if is::<Bytes>(text) && n > 0
+                            && !unpack::<Bytes>(text).fits_template(h, parts.item(h, 0), parts.item(h, n - 1))
+                        {
+                            // Keep the original initialization check even on early rejection.
+                            checker::checker_type_services(h, checker)?;
+                            return Ok(false);
+                        }
+                    }
+                }
+            """)
         body = "\n".join(lines)
         tail = success(val.code) if val.ty != "never" else val.code
         return f"{decl} {{\n{body}\n{tail}\n}}\n"
