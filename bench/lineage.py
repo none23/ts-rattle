@@ -13,24 +13,38 @@ sys.path.insert(0, str(ROOT / "port"))
 from syntax import parse
 
 
-def branches(node):
+def branches(node, syntax):
     if not isinstance(node, (tuple, list)):
         return 0
     total = 0
     if isinstance(node, tuple):
-        if node[0] in ("if", "loop", "for"):
+        kind = node[0]
+        if kind in ("if", "loop", "for") and len(node) >= 4:
             total = 1
-        elif node[0] in ("match", "catch"):
-            total = max(0, len(node[2 if node[0] == "match" else 3]) - 1)
-        elif node[0] == "binary" and node[1] in ("&&", "||", "??"):
+        elif kind in ("match", "catch") and len(node) >= 3:
+            arms = node[2 if kind == "match" else 3]
+            guards = sum(guard is not None for _, guard, _ in arms)
+            syntax["arm_guards"] += guards
+            total = max(0, len(arms) - 1) + guards
+        elif kind == "binary" and node[1] in ("&&", "||", "??"):
             total = 1
-    return total + sum(branches(element) for element in node)
+        elif kind == "field" and len(node) == 4 and node[3]:
+            # A single ?. can guard several fields. Charge each guarded field.
+            syntax["guarded_fields"] += 1
+            total = 1
+        elif kind == "let" and len(node) == 5 and node[4] is not None:
+            syntax["let_else"] += 1
+            total = 1
+        elif kind == "new" and len(node) == 3:
+            syntax["record_spreads"] += sum(name is None for name, _ in node[2])
+    return total + sum(branches(element, syntax) for element in node)
 
 
 def baml(folder):
     manifest = json.loads((folder / "port/sources.json").read_text())
     functions = {}
-    counts = Counter(files=len(manifest))
+    counts = Counter(files=len(manifest), const=0)
+    syntax = Counter(guarded_fields=0, let_else=0, arm_guards=0, record_spreads=0)
     for name, expected in manifest.items():
         data = (folder / ".tools/source/baml_src" / name).read_bytes()
         if sha256(data).hexdigest() != expected:
@@ -49,8 +63,10 @@ def baml(folder):
                     if key in functions:
                         raise ValueError(f"Ambiguous function {key}")
                     body = sha256(json.dumps(fn.body).encode()).digest()
-                    functions[key] = branches(fn.body), body
-    return dict(**counts, **distribution(functions.values())), functions
+                    syntax["generic_functions"] += bool(fn.generic)
+                    syntax["with_callback"] += any("->" in ty for _, ty, _ in fn.params)
+                    functions[key] = branches(fn.body, syntax), body
+    return dict(**counts, syntax=syntax, **distribution(functions.values())), functions
 
 
 def distribution(values):
