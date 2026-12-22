@@ -6,7 +6,10 @@ from hashlib import blake2b, sha256
 import json
 import math
 from pathlib import Path
+import subprocess
 import sys
+import tarfile
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "port"))
@@ -121,6 +124,42 @@ def retained(old, new):
     return dict(source_windows=old.total(), target_windows=new.total(), matched=(old & new).total())
 
 
+def translated_sources():
+    # Use the same five-line comparison on the two Rattle paths. Pin both
+    # endpoints so later work on the compiler doesn't move these numbers.
+    dialect = "f0178c65a63bf75e57137dc0c3b3eb3c2ddb24eb"
+    plain = "1477befca0fe1acda6570890b6e5ba1b1167cd39"
+    manifest = json.loads((ROOT / "port/sources.json").read_text())
+    original = windows(ROOT / ".tools/source/baml_src" / name for name in manifest)
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshots = []
+        for commit in (dialect, plain):
+            dest = Path(tmp) / commit
+            with subprocess.Popen(
+                ["git", "-C", ROOT, "archive", commit, "src", "port/sources.json"],
+                stdout=subprocess.PIPE,
+            ) as proc:
+                with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+                    archive.extractall(dest, filter="data")
+                if proc.wait() or json.loads((dest / "port/sources.json").read_text()) != manifest:
+                    raise ValueError(f"Missing or mismatched BAML sources at {commit}")
+            snapshots.append(dest / "src")
+        old, new = snapshots
+        units = {p.relative_to(old) for p in old.glob("*/unit_*.rt")}
+        if not units or units != {p.relative_to(new) for p in new.glob("*/unit_*.rt")}:
+            raise ValueError("The two stages translated different compiler modules")
+        first, last = (windows(folder.rglob("*.rt")) for folder in snapshots)
+        return dict(
+            dialect=dialect,
+            plain=plain,
+            units=len(units),
+            unchanged_units=sum((old / p).read_bytes() == (new / p).read_bytes() for p in units),
+            baml_to_dialect=retained(original, first),
+            baml_to_plain=retained(original, last),
+            dialect_to_plain=retained(first, last),
+        )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rust", type=Path, default=ROOT / ".tools/base-ts-rust")
@@ -144,5 +183,6 @@ if __name__ == "__main__":
         rust_to_dialect=retained(rust, dialect),
         rust_to_native=retained(rust, native),
         dialect_to_native=retained(dialect, native),
+        translated=translated_sources(),
     )
     print(json.dumps(results, indent=2))

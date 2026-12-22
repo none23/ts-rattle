@@ -4,11 +4,27 @@
 
 ## What carried across
 
-Rattle accepts a Rust dialect. In [Theo's initial Rattle tree](https://github.com/pingdotgg/ts-rattle/tree/8b3c3541572c84c2cc52c5ad210a009c75c7e3d9), **94.0%** of the five-line sequences measured in [his Rust tree](https://github.com/pingdotgg/ts-rust/tree/c816e7c52171bf8da40db6a4e0e3febcfe086288) still occur. Even the [later plain Rattle version](https://github.com/pingdotgg/ts-rattle/tree/7816fdbcce30d89ebb68157f62fccedd50874434) retains **79.6%**. These are [overlapping windows](README.md#measurements-outside-the-timer) of nonblank source with line comments removed. They measure text reuse. They tell us little about the time spent making the remaining code work.
+Rattle accepts a Rust dialect. Both ports used that dialect first, then moved to plain Rattle. [We measured](results/lineage.json) how much of each starting tree survived each step by looking for [five consecutive lines](README.md#measurements-outside-the-timer) of the earlier code in the later tree.
+
+| Earlier tree → later tree | Theo, starting from Rust | This port, starting from BAML |
+| --- | ---: | ---: |
+| Original → Rust dialect | 94.0% | 0.5% |
+| Rust dialect → plain Rattle | 85.5% | 95.9% |
+| Original → plain Rattle | 79.6% | 0.5% |
+
+The large advantage for Rust is at the start. Theo could compile much of [his Rust code](https://github.com/pingdotgg/ts-rust/tree/c816e7c52171bf8da40db6a4e0e3febcfe086288) in [Rattle's Rust dialect](https://github.com/pingdotgg/ts-rattle/tree/8b3c3541572c84c2cc52c5ad210a009c75c7e3d9) directly. Translating BAML changes even a simple function signature and field access. Its 1,526 matching runs include multiline lists of arguments, such as `checker`, `left`, `operator_token`, `right`, `left_type`. These percentages measure textual similarity. They can't tell us how many hours either port took.
+
+The second step was much more local for us. Between [our dialect build](https://github.com/none23/ts-rattle/tree/f0178c65a63bf75e57137dc0c3b3eb3c2ddb24eb) and [plain Rattle](https://github.com/none23/ts-rattle/tree/1477befca0fe1acda6570890b6e5ba1b1167cd39), 862 of 1,739 translated source modules stayed byte-identical. We regenerated the other 877 from shared rules. Even there, most lines were unchanged. Both builds use the same BAML snapshot. [Theo's later tree](https://github.com/pingdotgg/ts-rattle/tree/7816fdbcce30d89ebb68157f62fccedd50874434) also includes other development. The second row measures all of that change.
 
 For the BAML source the reusable part was the compiler's structure. We could keep its parser, work stacks, caches, interfaces and ordered diagnostic checks. One [translator](../port) handles all 1,740 production files and the older snapshot. It also translates the original internal test functions and two observers used to run Microsoft's build and watch scenarios.
 
 The cost was implementing behavior the BAML VM supplied. For example, two mutable records can have equal fields while still denoting distinct syntax nodes. [Typed handles](../src/runtime.rt) keep identity stable when a pool grows. [Generated comparisons](../src/equality.rt) can also follow record contents. This design works under both Rattle and rustc. It retains temporary records for the life of the process.
+
+### Moving from the Rust dialect to plain Rattle
+
+The runtime became useful once we needed explicit checks. All BAML list reads already went through [one implementation](../src/runtime/collections.rt). Adding checked negative indexing there covered the compiler. [One arithmetic rule](../port/emit.py#L830) handles integer overflow, intentional wrapping and shifts. JavaScript needs NaN for expressions such as `0 / 0`. [The floating-point helpers](../src/runtime/floats.rt) use Rattle's `MaybeNan`. We compare the folded values in JavaScript and declarations against Go, including invalid roots, negative shifts and signed zero.
+
+One cost appeared only when generating machine code. Our 3,102 storage pools are grouped by type. Deriving `Drop` added a constraint for every associated cell type and exceeded Rattle's limit for a single function. A small program that only constructed and released the two heaps reproduced it. [Deriving from the existing bounds](../port/generate.py#L178) let both heaps compile without changing the layout. This problem followed from our choice of storage for the port.
 
 The original Python transport also carried over, including a [race in mapper cleanup](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/scripts/ts_baml_mapper_process.py#L151-L160). An editor request could succeed while a worker lost a final diagnostic. In a test with 561 lines of stderr followed by a reply, the port lost diagnostics in 7 of 24 runs. [Waiting for the readers before closing their pipes](../host/mapper.py#L182-L190) fixed all 24. [Live editor comparisons](../README.md#editor-behavior) now check for worker errors too.
 
@@ -18,7 +34,7 @@ BAML launches an API writer and then saves its handle. A native thread can answe
 
 [Forcing that order](../tests/writer.py) before a timer existed caused a 45-second timeout. We made the worker wait for the parent to release its existing semaphore. All 30 sessions with forced timing then passed. The normal release completed 120 sessions on one CPU and 120 with seven logical CPUs available. Each made 23 real API calls. The longest request after initialization took 76 ms or less across both sets. These were stress checks under load.
 
-This is where the refactor helped most directly. The new source separates the code that sends a response from the code that schedules it. That made it easier to see what the two tasks expected of one another. [The translation rule](../port/emit.py#L1526) works on both snapshots because they share the same receipt registration function.
+This is where the refactor helped most directly. The new source separates the code that sends a response from the code that schedules it. That made it easier to see what the two tasks expected of one another. [The translation rule](../port/emit.py#L1535) works on both snapshots because they share the same receipt registration function.
 
 ## What the refactor bought us
 
@@ -40,7 +56,7 @@ Both snapshots target the same Microsoft revision. The following builds all use 
 
 The full check includes the frontend. An entry is one value appended to a typed pool. Slot size includes the header of a vector and excludes its separately allocated buffer. [Recorded counts](results/pools.json) include all pool differences for each module swap and sites with more than 10,000 allocations in the two modules. [Reproduction steps](README.md#isolate-two-changes-to-the-baml-source) describe how to get the complete per-type and per-line reports.
 
-- The [parser](../src/parser/unit_references.rt#L340) selects a spelling for each byte it examines. A byte other than `i` or `r` produces an empty byte buffer. The old scan used a numeric miss. Restoring it removes **1,049,003 buffers** in both modes. All other pool counts stay fixed.
+- The [parser](../src/parser/unit_references.rt#L341) selects a spelling for each byte it examines. A byte other than `i` or `r` produces an empty byte buffer. The old scan used a numeric miss. Restoring it removes **1,049,003 buffers** in both modes. All other pool counts stay fixed.
 - The [checker](../src/checker/unit_recursion_identity.rt#L208) puts the initial type on a work list before it knows whether there is an intersection to traverse. The old helper handled simple types directly. Work lists created at this site went from 15,345 to 1,528,770. Restoring the old helper removes **1,513,425 type lists** in the full check. All other pool counts stay fixed.
 
 Together the changes add **2,562,428 entries**. With both old modules, the rest of the newer snapshot saves **1,071,001 entries** relative to the older snapshot. That explains the observed net increase of 1,491,427. The intervening history includes functional changes too. Only the module swaps isolate these particular edits.
@@ -65,6 +81,6 @@ In a [separate watch test](README.md#memory-across-watch-edits) we alternated be
 | Theo's initial Rattle port, Rattle | 8.2 |
 | Theo's plain Rattle port | 8.1 |
 
-Changing the BAML snapshot barely moved this result. Changing the way we store a single table did. Each checker used to decode three integer arrays and a byte buffer from generated Unicode data. The arrays alone occupied about 8.8 MB more after 50 edits. [Sharing the data per heap](../src/text/unit_js_case.rt#L101) while allocating a fresh table record for each checker cut median growth **31%**. This change is in the main compiler.
+Changing the BAML snapshot barely moved this result. Changing the way we store a single table did. Each checker used to decode three integer arrays and a byte buffer from generated Unicode data. The arrays alone occupied about 8.8 MB more after 50 edits. [Sharing the data per heap](../src/text/unit_js_case.rt#L106) while allocating a fresh table record for each checker cut median growth **31%**. This change is in the main compiler.
 
 This is still a limitation of our port. Its arenas keep other temporary records, strings and buffers until exit. A longer session, a bigger project or a different set of edits can change both the size and rate of growth. [All 51 readings per run](results/watch.jsonl) are available in KiB.
