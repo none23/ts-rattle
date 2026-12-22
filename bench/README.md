@@ -24,6 +24,9 @@ Start with the [build and reference setup](../README.md). Run from the repositor
 python3 -B bench/prepare.py
 python3 -B port/source.py ../ts-baml
 python3 -B bench/before.py
+target/before/scripts/build-rust --release
+python3 -B bench/pack.py --before
+python3 -B bench/pack.py
 
 git clone --revision=c816e7c52171bf8da40db6a4e0e3febcfe086288 https://github.com/pingdotgg/ts-rust .tools/base-ts-rust
 git clone --revision=8b3c3541572c84c2cc52c5ad210a009c75c7e3d9 https://github.com/pingdotgg/ts-rattle .tools/theo-dialect
@@ -44,11 +47,16 @@ python3 -B bench/run.py \
   --host before=target/before/target/ts-rattle \
   --host after=target/ts-rattle \
   --shared shared=target/ts-rattle \
+  --host before-rust=target/before/target/ts-rust \
+  --host before-baml=target/before/target/ts-baml \
+  --host baml=target/ts-baml \
   --host rustc=target/ts-rust \
   --rounds 5 --warmup 1 --output target/samples.jsonl
 ```
 
 Each participant is optional. `--native` invokes a standalone CLI. `--host` selects the program behind our [launcher](../ts-rattle), including its Python startup and OS transport in the measurement. `bench/before.py --rust` makes a rustc build of the older BAML source. The local Rust builds are backend controls. Theo's published benchmark uses its own build and projects.
+
+[pack.py](pack.py) stages the same files the translator reads, verifying every file against that snapshot's manifest. It packs the nine entry points with the VM pinned in each snapshot's `baml.toml`. Both use `0.26.1-nightly.20261201.a`. The default CLI location comes from the sibling BAML checkout's `scripts/setup-baml.py`. Use `--cli` to specify another path. Invoking the packed binary directly keeps the optional generated Go checker out of the VM timings.
 
 The `shared` comparison uses the **same binary** as `after`. [The driver](../src/driver.rt) has to select storage before parsing command options. If it sees a possible watch request, it uses synchronized storage so worker threads can access the same data. The runner passes `--watch false` to select that path without starting a watcher. Both commands run a single batch on the same CPU and must return the same ordered input fingerprint. The difference includes startup and processing the extra option. It estimates the cost of using synchronized storage throughout a batch. It does not measure parallel performance.
 
@@ -69,6 +77,13 @@ export const probe: ProjectClonePhase = "queued";
 ```
 
 The phase type is inferred from Effect's schema. The full check must return exit code 2 and the exact TS2322 diagnostic from the pinned Go compiler, including all four valid phases. With `--noCheck` the same assignment must produce no diagnostic and exit successfully. Both modes must list the same 395 paths and pass a separate content hash for the altered project. The runner prints a JSON record per passing compiler and leaves the timed project and results alone.
+
+### Verify project output
+
+Run `python3 -B bench/check_emit.py` after preparing the project and the Go reference. This test works in a temporary copy. It compares both process streams, exit status, output paths and file hashes against Go. The [recorded results](results/contracts-emit.jsonl) cover two kinds of build.
+
+- With `--rootDir src --sourceMap`, both compilers wrote 79 JavaScript files and their 79 maps with no errors.
+- With declarations, both kinds of map and the project's original root settings, five inferred types are too large to serialize (TS7056) and the project needs an explicit root directory (TS5011). Both compilers exited with status 1 and still wrote the same 308 files. This checks which files survive a failed build.
 
 ## Measurements outside the timer
 
