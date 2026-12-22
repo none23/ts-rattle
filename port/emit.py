@@ -133,6 +133,12 @@ def terminates(block):
 class Port:
     def __init__(self, catalog):
         self.c = catalog
+        # A key is always a stream of bytes. The source masks every write or
+        # copies from a byte slice. Keep its mutable storage byte-sized too.
+        fields = self.c.classes["checker.CacheKeyBuilder"]
+        if fields["data"] != "int[]":
+            raise ValueError("Unexpected cache-key representation")
+        fields["data"] = "uint8array"
         self.stores = set()
         self.intrinsics = Counter()
         self.unhandled = Counter()
@@ -456,6 +462,8 @@ class Lower:
         if mode == "list":
             items = args[0]
             ty = bare(hint) if hint else ""
+            if ty == "uint8array" and not items:
+                return Expr(ty, 'h.bytes(b"")')
             want = element(ty) if ty.endswith("[]") else None
             values = [self.make(it, want) for it in items]
             if not want and values:
@@ -685,7 +693,11 @@ class Lower:
             supplied = positioned[i] if i < len(positioned) else by_name.get(key)
             want = concretize(ty)
             if supplied:
-                items.append(self.value(supplied, want))
+                value = self.make(supplied, want)
+                if sig.key == "bytes.pack" and value.ty == "uint8array":
+                    # pack creates a snapshot, independent of later writes.
+                    return Expr("uint8array", f"{value.code}.suffix(h, 0)")
+                items.append(self.cast(value, want).code)
             elif default is not None:
                 ns = self.ns
                 self.ns = sig.ns
