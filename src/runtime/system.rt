@@ -24,14 +24,39 @@ impl Heap {
             None => false,
         }
     }
+    // The VM masks cancellation during a defer block. A worker still needs
+    // to publish an acquired checker lease and run its registered cleanup.
+    pub fn deferred(&self) -> Option<Heap> {
+        if let (Storage::Shared(pools), Some(_)) = (&self.inner, &self.cancel) {
+            Some(Heap {
+                inner: Storage::Shared(pools.clone()),
+                cancel: None,
+            })
+        } else {
+            None
+        }
+    }
+    pub fn after_defer<T>(&self, result: Res<T>) -> Res<T> {
+        if result.is_ok() && self.cancelled() {
+            Err(self.error(Reason::Cancelled, "cancelled"))
+        } else {
+            result
+        }
+    }
     fn io_error(&self, e: std::io::Error) -> Fault {
         self.error(Reason::Io, &e.to_string())
     }
 }
 
-pub fn sleep(h: &Heap, ns: Big) {
+pub fn sleep(h: &Heap, ns: Big) -> Res<()> {
     let mut left = ns.0;
-    while left > 0 && !h.cancelled() {
+    loop {
+        if h.cancelled() {
+            return Err(h.error(Reason::Cancelled, "cancelled"));
+        }
+        if left <= 0 {
+            return Ok(());
+        }
         let delay = left.min(20000000);
         thread::sleep(Duration::from_nanos(delay as u64));
         left -= delay;

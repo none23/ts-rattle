@@ -1023,8 +1023,8 @@ class Lower:
                 self.control.pop()
                 self.restore(state)
                 self.forget_assignments((stmts[i + 1 :], tail))
-                finish = self.value(s[1], "void")
-                value = self.protected(rest, finish, None)
+                finish = self.block(s[1], "void", deferred=True)
+                value = self.protected(rest, self.cast(finish, "void").code, None)
                 return lines, value
             line = self.statement(s)
             if s[0] in ("eval", "let", "assign"):
@@ -1060,6 +1060,7 @@ class Lower:
         out.append(inner + "\n})();")
         if finish:
             out.append(finish + ";")
+            task = f"h.after_defer({task})"
         out.append(f"match {task} {{")
         out.append(
             "Ok(Jump::Next(_)) => unreachable!()," if result == "never" else "Ok(Jump::Next(v)) => v,"
@@ -1075,10 +1076,12 @@ class Lower:
         out.append("}")
         return Expr(result, "{\n" + "\n".join(out) + "\n}")
 
-    def block(self, x, hint):
+    def block(self, x, hint, deferred=False):
         state = self.save()
         lines, value = self.statements(x[1], x[2], hint)
         self.restore(state)
+        if deferred:
+            lines[:0] = ["let _cleanup = h.deferred();", "let h = _cleanup.as_ref().unwrap_or(h);"]
         if value.ty != "void" or value.code != "()":
             lines.append(value.code)
         return Expr(value.ty, "{\n" + "\n".join(lines) + "\n}")
@@ -1289,7 +1292,7 @@ class Lower:
             if name == "baml.time.Duration.from_nanoseconds":
                 return Expr("baml.time.Duration", values("bigint"))
             if name == "baml.sys.sleep":
-                return native("void", "sleep")
+                return native("void", "sleep", fail=True)
             if name == "baml.sys.current_dir":
                 return native("string", "current_dir", fail=True)
             if name in ("baml.env.get", "baml.env.get_or_panic"):
