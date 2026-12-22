@@ -141,10 +141,18 @@ class Port:
         self.accessed = set()
         self.used_ifaces = set()
         self.packed_enums = set()
+        self.compared = set()
 
     @cache
     def dynamic(self, ty):
         return ty in self.c.faces or ty == "unknown" or ("|" in ty and len(list(split(ty))) > 1)
+
+    def structural(self, ty):
+        t = bare(ty)
+        if t in self.c.classes or t.endswith("[]") or t.startswith("map<") or self.dynamic(t):
+            self.compared.add(t)
+            return True
+        return False
 
     @cache
     def rt(self, ty):
@@ -702,8 +710,8 @@ class Lower:
             return Expr("bool", ("" if equal else "!") + f"same_big(h, {av}, {bv})")
         if bare(ty) == "uint8array":
             return Expr("bool", ("" if equal else "!") + f"same_bytes(h, {av}, {bv})")
-        if self.port.dynamic(bare(ty)):
-            return Expr("bool", ("" if equal else "!") + f"same_value(h, {av}, {bv})")
+        if self.port.structural(ty):
+            return Expr("bool", ("" if equal else "!") + f"equivalent(h, {av}, {bv})")
         return Expr("bool", f"({av} {'==' if equal else '!='} {bv})")
 
     def binary(self, op, a, b, hint):
@@ -1272,6 +1280,8 @@ class Lower:
                 return Expr(result.ty, result.code + ".flatten()") if item.endswith("?") else result
             if name == "includes" and item == "uint8array":
                 return native("bool", "includes_bytes", item)
+            if name == "includes" and (item == "bigint" or self.port.structural(item)):
+                return native("bool", "includes_value", item)
             if name in ("includes", "index_of"):
                 return native("bool" if name == "includes" else "int?", name, item)
             if name == "sort_by":
@@ -1358,7 +1368,7 @@ class Lower:
                     "flush": "void",
                     "close": "void",
                     "kill": "void",
-                    "read": "uint8array",
+                    "read": "uint8array?",
                     "bytes": "uint8array",
                     "lines": "baml.sys.ReadPipeLines",
                     "next": "string|baml.iter.Done",

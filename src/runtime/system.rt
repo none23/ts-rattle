@@ -42,7 +42,7 @@ pub struct Gate {
     available: Mutex<i64>,
     wake: Condvar,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Permit(usize);
 pub fn semaphore(h: &Heap, capacity: i64) -> Res<Permit> {
     if capacity <= 0 {
@@ -232,19 +232,32 @@ impl FileId {
             Ok(h.buffer(data))
         })
     }
-    pub fn read(self, h: &Heap, n: i64) -> Res<Bytes> {
+    // Both FIFO clients ask for the remainder of a length-prefixed frame.
+    // Coalesce short pipe reads here so they do not each retain a frame-sized
+    // buffer in the compiler's arena. EOF remains distinct from an empty read.
+    pub fn read(self, h: &Heap, n: i64) -> Res<Option<Bytes>> {
         self.access(h, |f| {
-            if h.cancel.is_some() {
-                while unsafe { ts_wait_input(f.as_raw_fd()) } == 0 {
-                    if h.cancelled() {
-                        return Err(h.error(Reason::Cancelled, "cancelled"));
+            let mut data = vec![0; n.max(0).min(8 * 1024 * 1024) as usize];
+            let mut used = 0;
+            while used < data.len() {
+                if h.cancel.is_some() {
+                    while unsafe { ts_wait_input(f.as_raw_fd()) } == 0 {
+                        if h.cancelled() {
+                            return Err(h.error(Reason::Cancelled, "cancelled"));
+                        }
                     }
                 }
+                let count = f.read(&mut data[used..]).map_err(|e| h.io_error(e))?;
+                if count == 0 {
+                    break;
+                }
+                used += count;
             }
-            let mut data = vec![0; n.max(0).min(1024 * 1024) as usize];
-            let used = f.read(&mut data).map_err(|e| h.io_error(e))?;
+            if used == 0 && n > 0 {
+                return Ok(None);
+            }
             data.truncate(used);
-            Ok(h.buffer(data))
+            Ok(Some(h.buffer(data)))
         })
     }
     pub fn write(self, h: &Heap, bytes: Bytes) -> Res<()> {

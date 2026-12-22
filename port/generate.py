@@ -8,7 +8,21 @@ import re
 import sys
 import subprocess
 
-from emit import Expr, Lower, Port, ROOT, bare, element, fn_name, path, parts, pretty, rust, translate
+from emit import (
+    Expr,
+    Lower,
+    Port,
+    ROOT,
+    bare,
+    element,
+    fn_name,
+    path,
+    parts,
+    pretty,
+    rust,
+    split,
+    translate,
+)
 
 SRC = ROOT / "src"
 GENERATED = []
@@ -141,6 +155,7 @@ pub use runtime::*;
 mod heap;
 pub use heap::Pools;
 mod entry;
+mod equality;
 mod driver;
 
 fn main() { driver::run(); }
@@ -199,6 +214,65 @@ def stores(p):
         init.append(f"group_{i}: Group{i}::new(),")
     write("heap.rt", "\n".join(code + top + ["}"] + init + ["}", "}", "}"]))
     print(len(buckets), "typed storage pools")
+
+
+def equality(p):
+    """Follow only data reachable from a structural comparison."""
+    seen = set()
+    dynamic = set()
+    out = ["use crate::*;"]
+
+    def visit(ty):
+        t = bare(ty)
+        if t in seen or t in ("null", "bigint", "uint8array"):
+            return
+        seen.add(t)
+        if p.dynamic(t):
+            for item in split(t):
+                if item in p.c.classes:
+                    dynamic.add(item)
+                visit(item)
+        elif t.endswith("[]"):
+            visit(element(t))
+        elif t.startswith("map<"):
+            visit(parts(t)[1])
+        else:
+            lines = [
+                f"impl Equivalent for {p.rt(t)} {{",
+                "fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {",
+            ]
+            if t in p.c.classes:
+                lines += [
+                    "if self == other || !seen.insert((<Self as Pack>::KIND, self.index(), other.index())) { return true; }",
+                    "let a = self.read(h);",
+                    "let b = other.read(h);",
+                ]
+                for key, field in p.c.classes[t].items():
+                    visit(field)
+                    lines.append(
+                        f"if !a.{rust(key)}.equivalent(h, b.{rust(key)}, seen) {{ return false; }}"
+                    )
+                lines.append("true")
+            else:
+                lines.append("self == other")
+            out.extend(lines + ["}", "}"])
+
+    for t in sorted(p.compared):
+        visit(t)
+    out.extend(
+        [
+            "impl Equivalent for Variant {",
+            "fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {",
+            "if self.tag != other.tag { return false; }",
+            "match self.tag {",
+        ]
+    )
+    for t in ["uint8array", "bigint", "float", *sorted(dynamic)]:
+        out.append(
+            f"<{p.rt(t)} as Pack>::KIND => unpack::<{p.rt(t)}>(self).equivalent(h, unpack(other), seen),"
+        )
+    out.extend(["_ => self == other,", "}", "}", "}"])
+    write("equality.rt", "\n".join(out))
 
 
 def records(p, types, read):
@@ -302,6 +376,7 @@ def main():
         sys.exit(1)
     modules = compiler(p)
     entry(p)
+    equality(p)
     stores(p)
     if not args.no_format:
         for start in range(0, len(GENERATED), 100):

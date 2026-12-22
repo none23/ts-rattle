@@ -42,6 +42,10 @@ declare function h(tag: string, props: unknown, ...children: unknown[]): unknown
 declare global { namespace JSX { interface IntrinsicElements { label: { title: string } } } }
 export const el = <label title="α">💡 {big}</label>;
 export const select = <T,>(o: { v?: T }, fallback: T) => o?.v ?? fallback;
+// Equivalent template literal types can have distinct lists of text fragments.
+type Labels = { left: "L", right: "R" };
+declare const label: <K extends keyof Labels>(name: `${K}`) => Labels[K];
+const again: <U extends keyof Labels>(name: `${U}`) => Labels[U] = label;
 """)
     (d / "tsconfig.json").write_text(
         config(
