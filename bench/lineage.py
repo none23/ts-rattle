@@ -38,6 +38,8 @@ def baml(folder):
         counts["lines"] += len(data.splitlines())
         for item in parse(name, data.decode()):
             counts[item.kind] += 1
+            if item.kind == "class" and item.name.endswith("Frame"):
+                counts["frame_classes"] += 1
             counts["methods"] += len(item.methods)
             for fn in [item.data] if item.kind == "function" else item.methods:
                 if fn.body is not None:
@@ -50,7 +52,7 @@ def baml(folder):
         p95=sizes[math.ceil(0.95 * len(sizes)) - 1],
         p99=sizes[math.ceil(0.99 * len(sizes)) - 1],
         largest=max(sizes),
-        above_25=sum(n > 25 for n in sizes)
+        above_25=sum(n > 25 for n in sizes),
     )
 
 
@@ -66,28 +68,38 @@ def windows(paths):
     return found
 
 
-def retained(rust, rattle):
-    old = windows(
-        [*rust.glob("crates/ts_goport/src/**/*.rs"), *rust.glob("crates/ts_goport/parts/*/src/**/*.rs")]
+def port_windows(root, extension):
+    areas = ("goport*", "ts_goport", "tsgo")
+    return windows(
+        path for area in areas for path in root.glob(f"crates/{area}/src/**/*.{extension}")
     )
-    new = windows(
-        [
-            *rattle.glob("crates/goport*/src/**/*.rs"),
-            *rattle.glob("crates/ts_goport/src/**/*.rs"),
-            *rattle.glob("crates/tsgo/src/**/*.rs"),
-        ]
-    )
+
+
+def retained(old, new):
     if not old or not new:
-        raise ValueError("Expected populated Rust and rusty-rattle trees")
+        raise ValueError("Expected populated compiler sources in both trees")
     return dict(source_windows=old.total(), target_windows=new.total(), matched=(old & new).total())
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rust", type=Path, default=ROOT / ".tools/base-ts-rust")
-    parser.add_argument("--dialect", type=Path, default=ROOT / ".tools/base-ts-rattle")
+    parser.add_argument("--dialect", type=Path, default=ROOT / ".tools/theo-dialect")
+    parser.add_argument("--native", type=Path, default=ROOT / ".tools/theo")
     args = parser.parse_args()
+    rust = windows(
+        [
+            *args.rust.glob("crates/ts_goport/src/**/*.rs"),
+            *args.rust.glob("crates/ts_goport/parts/*/src/**/*.rs"),
+        ]
+    )
+    dialect = port_windows(args.dialect, "rs")
+    native = port_windows(args.native, "rt")
     results = dict(
-        before=baml(ROOT / "target/before"), after=baml(ROOT), rust=retained(args.rust, args.dialect)
+        before=baml(ROOT / "target/before"),
+        after=baml(ROOT),
+        rust_to_dialect=retained(rust, dialect),
+        rust_to_native=retained(rust, native),
+        dialect_to_native=retained(dialect, native),
     )
     print(json.dumps(results, indent=2))

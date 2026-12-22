@@ -16,7 +16,8 @@ python3 -B bench/before.py
 git clone --revision=c816e7c52171bf8da40db6a4e0e3febcfe086288 https://github.com/pingdotgg/ts-rust .tools/base-ts-rust
 git clone --revision=8b3c3541572c84c2cc52c5ad210a009c75c7e3d9 https://github.com/pingdotgg/ts-rattle .tools/theo-dialect
 git clone --revision=7816fdbcce30d89ebb68157f62fccedd50874434 https://github.com/pingdotgg/ts-rattle .tools/theo
-python3 -B bench/lineage.py --dialect .tools/theo-dialect
+python3 -B bench/lineage.py >target/lineage.json
+diff bench/results/lineage.json target/lineage.json
 
 cargo build --release --locked --manifest-path .tools/base-ts-rust/Cargo.toml \
   --target-dir "$PWD/target/ts-rust-release" -p ts_goport --bin tsgo
@@ -46,5 +47,6 @@ The runner pins processes to one logical CPU with `--singleThreaded` and `GOMAXP
 
 ## Measurements outside the timer
 
-- [lineage.py](lineage.py) counts branch points in each concrete BAML function body. It counts conditions, loops, logical short circuits, null coalescing and alternatives after the first arm of a match or catch. Percentiles use nearest rank. It also compares multisets of five consecutive trimmed source lines in the two public Rust-based trees, ignoring blank and line-comment-only lines. Moving a function between files keeps its internal matches. A reused window is evidence of code reuse, not a measure of author hours.
+- [lineage.py](lineage.py) counts branch points in each concrete BAML function body. It counts conditions, loops, logical short circuits, null coalescing and alternatives after the first arm of a match or catch. Percentiles use nearest rank. Frame counts cover class names ending in `Frame` in both checkouts.
+- The [source comparison](results/lineage.json) counts overlapping runs of five trimmed lines in each public compiler, omitting blank and line-comment-only lines. Moving a function between files keeps its internal matches. Repeated runs match at most as many times as they occur in both trees. For Rust it includes `crates/ts_goport/src` and the `parts/*/src` trees. For both of Theo's Rattle builds it uses the `src` trees in `crates/goport*`, `crates/ts_goport` and `crates/tsgo`. It omits separate test and support crates. This measures text retained after porting. It cannot establish how many hours the work took.
 - [pools.py](pools.py) instruments a **copy** of a build. A batch starts with empty typed pools, appends records and retains them until exit. The length of a pool counts entries created. The frame group uses names ending in `Frame`. These counts exclude the interner, spare capacity, nested buffers and the host. They differ from both malloc counts and peak memory. Run `python3 -B bench/pools.py after --rust` and `python3 -B bench/pools.py before --source target/before --rust` to write per-type counts under `target/pools-{after,before}`. Pick a fresh name on a repeat run.
