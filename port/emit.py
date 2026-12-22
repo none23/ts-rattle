@@ -188,6 +188,10 @@ class Port:
             t = self.rt(parts(ty)[0])
             self.stores.add(f"Task<{t}>")
             return f"Job<{t}>"
+        if ty == "baml.errors.StackTrace":
+            return "List<Text>"
+        if ty == "baml.errors.StackFrame":
+            return "Text"
         if ty.startswith(("baml.errors.", "baml.panics.", "baml.json.", "baml.regex.Error")):
             return "Fault"
         if "->" in ty:
@@ -511,6 +515,12 @@ class Lower:
         method = self.method(r.ty, key)
         if method:
             return self.fn_value(method, r)
+        if r.ty == "baml.errors.Context" and key == "stack_trace":
+            return Expr("baml.errors.StackTrace", f"{r.code}.trace(h)")
+        if r.ty == "baml.errors.StackTrace" and key == "frames":
+            return Expr("baml.errors.StackFrame[]", r.code)
+        if r.ty == "baml.errors.StackFrame" and key == "function_name":
+            return Expr("string", r.code)
         if r.ty.startswith(("baml.errors.", "baml.json.", "baml.panics.", "baml.regex.Error")):
             return Expr("string", f"{r.code}.message")
         if r.ty.startswith("baml."):
@@ -589,8 +599,18 @@ class Lower:
         elif callee[0] == "field":
             _, obj, name, safe = callee
             if obj == ("id", "assert") and name == "equal":
-                eq = self.equality(self.make(args[0][1]), self.make(args[1][1]), True)
-                return Expr("void", f"assert!({eq.code})")
+                a, b = args[0][1], args[1][1]
+                if a[0] in ("list", "map") and b[0] not in ("list", "map"):
+                    rhs = self.make(b)
+                    lhs = self.make(a, rhs.ty)
+                else:
+                    lhs = self.make(a)
+                    rhs = self.make(b, lhs.ty if b[0] in ("list", "map") else None)
+                eq = self.equality(lhs, rhs, True)
+                return Expr(
+                    "void",
+                    f'if !({eq.code}) {{ return Err(h.error(Reason::AssertionFailed, "{self.sig.key}")) }}',
+                )
             if (
                 obj[0] == "id"
                 and obj[1] not in self.env
@@ -1209,7 +1229,7 @@ class Lower:
         if not r:
             if name == "baml.sys.panic":
                 return Expr(
-                    "never", "return Err(Fault::new(Reason::UserPanic, " + values("string") + "))"
+                    "never", f"return Err(h.panic_at({json.dumps(self.sig.key)}, {values('string')}))"
                 )
             if name in ("float.nan", "float.inf"):
                 return Expr("float", "f64::NAN" if name == "float.nan" else "f64::INFINITY")
@@ -1270,6 +1290,8 @@ class Lower:
         if name in ("collect", "upcast"):
             return r
         if name == "to_string":
+            if t == "baml.errors.StackTrace":
+                return Expr("string", f'{r.code}.join(h, h.text("\\n"))')
             if t == "string":
                 return r
             return Expr("string", f"crate::display(h, {r.code})")
