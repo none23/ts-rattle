@@ -16,7 +16,7 @@ pub fn trim_number(h: &Heap, input: Bytes) -> Res<Bytes> {
             if (!jsnum::string_whitespace(h, rune.code_point)?) {
                 break;
             };
-            start = (start + rune.width);
+            start = (start).checked_add(rune.width).unwrap();
         };
     }
     while (end > start) {
@@ -25,7 +25,7 @@ pub fn trim_number(h: &Heap, input: Bytes) -> Res<Bytes> {
             if (!jsnum::string_whitespace(h, rune.code_point)?) {
                 break;
             };
-            end = (end - rune.width);
+            end = (end).checked_sub(rune.width).unwrap();
         };
     }
     Ok(input.slice(h, start, end))
@@ -42,7 +42,7 @@ pub fn literal_radix(h: &Heap, marker: i64) -> Res<i64> {
 
 pub fn skip_number_sign(h: &Heap, text: Bytes, offset: i64) -> Res<i64> {
     if ((offset < text.length(h)) && ((text.byte(h, offset) == 43i64) || (text.byte(h, offset) == 45i64))) {
-        return Ok((offset + 1i64));
+        return Ok((offset).checked_add(1i64).unwrap());
     };
     Ok(offset)
 }
@@ -51,7 +51,7 @@ pub fn decimal_digits_end(h: &Heap, text: Bytes, start: i64) -> Res<i64> {
     let mut end = start;
     while ((end < text.length(h)) && scanner::digit(h, text.byte(h, end))?) {
         {
-            end = (end + 1i64);
+            end = (end).checked_add(1i64).unwrap();
         };
     }
     Ok(end)
@@ -60,11 +60,11 @@ pub fn decimal_digits_end(h: &Heap, text: Bytes, start: i64) -> Res<i64> {
 pub fn valid_decimal(h: &Heap, text: Bytes) -> Res<bool> {
     let start = jsnum::skip_number_sign(h, text, 0i64)?;
     let mut end = jsnum::decimal_digits_end(h, text, start)?;
-    let mut digits = (end - start);
+    let mut digits = (end).checked_sub(start).unwrap();
     if ((end < text.length(h)) && (text.byte(h, end) == 46i64)) {
-        let fraction = (end + 1i64);
+        let fraction = (end).checked_add(1i64).unwrap();
         end = jsnum::decimal_digits_end(h, text, fraction)?;
-        digits = (digits + (end - fraction));
+        digits = (digits).checked_add((end).checked_sub(fraction).unwrap()).unwrap();
     };
     if (digits == 0i64) {
         return Ok(false);
@@ -75,7 +75,7 @@ pub fn valid_decimal(h: &Heap, text: Bytes) -> Res<bool> {
     if ((text.byte(h, end) != 69i64) && (text.byte(h, end) != 101i64)) {
         return Ok(false);
     };
-    let exponent = jsnum::skip_number_sign(h, text, (end + 1i64))?;
+    let exponent = jsnum::skip_number_sign(h, text, (end).checked_add(1i64).unwrap())?;
     Ok(((exponent < text.length(h)) && (jsnum::decimal_digits_end(h, text, exponent)? == text.length(h))))
 }
 
@@ -88,7 +88,7 @@ pub fn from_string(h: &Heap, input: Bytes) -> Res<f64> {
         return Ok(f64::INFINITY);
     };
     if same_bytes(h, text, h.bytes(b"-Infinity")) {
-        return Ok((-f64::INFINITY));
+        return Ok(float_neg(f64::INFINITY));
     };
     let mut base = 10i64;
     if ((text.length(h) > 2i64) && (text.byte(h, 0i64) == 48i64)) {
@@ -104,7 +104,7 @@ pub fn from_string(h: &Heap, input: Bytes) -> Res<f64> {
                         return Ok(f64::NAN);
                     }
                 };
-                i = (i + 1i64);
+                i = (i).checked_add(1i64).unwrap();
             }
         }
         text = crate::display(
@@ -134,14 +134,14 @@ pub fn to_int32(h: &Heap, value: f64) -> Res<i64> {
     if ((value).is_nan() || (value).is_infinite()) {
         return Ok(0i64);
     };
-    let mut bits = ((value).trunc() % 4294967296.0f64);
+    let mut bits = float_rem((value).trunc(), 4294967296.0f64);
     if (bits < 0.0f64) {
-        bits = (bits + 4294967296.0f64);
+        bits = float_add(bits, 4294967296.0f64);
     };
     if (bits >= 2147483648.0f64) {
-        bits = (bits - 4294967296.0f64);
+        bits = float_sub(bits, 4294967296.0f64);
     };
-    Ok((bits as i64))
+    Ok(float_to_int(bits))
 }
 
 pub fn to_uint32(h: &Heap, value: f64) -> Res<i64> {
@@ -149,36 +149,58 @@ pub fn to_uint32(h: &Heap, value: f64) -> Res<i64> {
 }
 
 pub fn signed_right_shift(h: &Heap, left: f64, right: f64) -> Res<f64> {
-    Ok((((jsnum::to_int32(h, left)?).wrapping_shr((jsnum::to_uint32(h, right)? & 31i64) as u32) as f64) * 1.0f64))
+    Ok(float_mul(
+        float_from_int((jsnum::to_int32(h, left)?).wrapping_shr(((jsnum::to_uint32(h, right)? & 31i64) & 63) as u32)),
+        1.0f64,
+    ))
 }
 
 pub fn unsigned_right_shift(h: &Heap, left: f64, right: f64) -> Res<f64> {
-    Ok((((jsnum::to_uint32(h, left)?).wrapping_shr((jsnum::to_uint32(h, right)? & 31i64) as u32) as f64) * 1.0f64))
+    Ok(float_mul(
+        float_from_int((jsnum::to_uint32(h, left)?).wrapping_shr(((jsnum::to_uint32(h, right)? & 31i64) & 63) as u32)),
+        1.0f64,
+    ))
 }
 
 pub fn left_shift(h: &Heap, left: f64, right: f64) -> Res<f64> {
     let mut bits =
-        ((jsnum::to_int32(h, left)?).wrapping_shl((jsnum::to_uint32(h, right)? & 31i64) as u32) & 0xFFFFFFFFi64);
+        ((jsnum::to_int32(h, left)?).wrapping_shl(((jsnum::to_uint32(h, right)? & 31i64) & 63) as u32) & 0xFFFFFFFFi64);
     if (bits >= 0x80000000i64) {
-        bits = (bits - 0x100000000i64);
+        bits = (bits).checked_sub(0x100000000i64).unwrap();
     };
-    Ok(((bits as f64) * 1.0f64))
+    Ok(float_mul(float_from_int(bits), 1.0f64))
 }
 
 pub fn bitwise_not(h: &Heap, value: f64) -> Res<f64> {
-    Ok(((((-1i64) - jsnum::to_int32(h, value)?) as f64) * 1.0f64))
+    Ok(float_mul(
+        float_from_int(
+            ((1i64).checked_neg().unwrap())
+                .checked_sub(jsnum::to_int32(h, value)?)
+                .unwrap(),
+        ),
+        1.0f64,
+    ))
 }
 
 pub fn bitwise_or(h: &Heap, left: f64, right: f64) -> Res<f64> {
-    Ok((((jsnum::to_int32(h, left)? | jsnum::to_int32(h, right)?) as f64) * 1.0f64))
+    Ok(float_mul(
+        float_from_int((jsnum::to_int32(h, left)? | jsnum::to_int32(h, right)?)),
+        1.0f64,
+    ))
 }
 
 pub fn bitwise_and(h: &Heap, left: f64, right: f64) -> Res<f64> {
-    Ok((((jsnum::to_int32(h, left)? & jsnum::to_int32(h, right)?) as f64) * 1.0f64))
+    Ok(float_mul(
+        float_from_int((jsnum::to_int32(h, left)? & jsnum::to_int32(h, right)?)),
+        1.0f64,
+    ))
 }
 
 pub fn bitwise_xor(h: &Heap, left: f64, right: f64) -> Res<f64> {
-    Ok((((jsnum::to_int32(h, left)? ^ jsnum::to_int32(h, right)?) as f64) * 1.0f64))
+    Ok(float_mul(
+        float_from_int((jsnum::to_int32(h, left)? ^ jsnum::to_int32(h, right)?)),
+        1.0f64,
+    ))
 }
 
 pub fn remainder(h: &Heap, left: f64, right: f64) -> Res<f64> {
@@ -188,7 +210,7 @@ pub fn remainder(h: &Heap, left: f64, right: f64) -> Res<f64> {
     if ((right).is_infinite() || (left == 0.0f64)) {
         return Ok(left);
     };
-    Ok((left % right))
+    Ok(float_rem(left, right))
 }
 
 // BAML treats NaN as equal to itself; numeric equality must retain IEEE behavior.
@@ -199,13 +221,17 @@ pub fn equal(h: &Heap, left: f64, right: f64) -> Res<bool> {
 // Go's generic cmp.Compare sorts NaN below finite values and infinities.
 pub fn compare(h: &Heap, left: f64, right: f64) -> Res<i64> {
     if (left).is_nan() {
-        return Ok(if (right).is_nan() { 0i64 } else { (-1i64) });
+        return Ok(if (right).is_nan() {
+            0i64
+        } else {
+            (1i64).checked_neg().unwrap()
+        });
     };
     if (right).is_nan() {
         return Ok(1i64);
     };
     Ok(if (left < right) {
-        (-1i64)
+        (1i64).checked_neg().unwrap()
     } else if (left > right) {
         1i64
     } else {
