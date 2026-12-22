@@ -95,7 +95,7 @@ def snapshots(client):
             "createPrograms": [
                 {"rootFiles": ["x.ts"], "compilerOptions": {"strict": True, "noLib": True}}
             ],
-            "fileSystem": {"kind": "full", "files": {"/api/x.ts": "let x: number = 'text';\n"}},
+            "fileSystem": {"kind": "full", "files": {"/api/x.ts": "export const x: number = 'text';\n"}},
         },
     )
     project = snapshot["operation"]["createdPrograms"][0]
@@ -107,19 +107,43 @@ def snapshots(client):
         )
         return [diagnostic["code"] for diagnostic in result]
 
+    def exported(view, expected):
+        context = {"snapshot": view["snapshot"], "project": project}
+        module = client.call(
+            "getSymbolOfSourceFile", {**context, "file": {"uri": "file:///api/x.ts"}}
+        )["reference"]
+        file = module["file"]
+        assert file["fileName"] == "/api/x.ts" and len(file["contentHash"]) == 32
+        [symbol] = client.call("getExportsOfModule", {**context, "symbol": module})
+        assert symbol["name"] == "x"
+        typed = client.call("getTypeOfSymbol", {**context, "symbol": symbol["reference"]})
+        assert client.call("typeToString", {**context, "type": typed["id"]}) == expected
+        return file, symbol
+
     assert codes(snapshot) == [2322]
+    file, symbol = exported(snapshot, "number")
+    # A lease keeps the old declaration alive after both snapshots are released.
+    lease = client.call("retainSourceFile", {"file": file})["lease"]
     updated = client.call(
         "updateSnapshot",
         {
             "snapshot": snapshot["snapshot"],
             "changes": {
-                "fileSystem": {"kind": "layer", "files": {"/api/x.ts": "let x: number = 1;\n"}},
+                "fileSystem": {"kind": "layer", "files": {"/api/x.ts": "export const x: string = 'text';\n"}},
                 "ensurePrograms": True,
             },
         },
     )
     assert codes(updated) == [] and codes(snapshot) == [2322]
-    print(f"{type(client).__name__} API preserved diagnostics across snapshot edits", flush=True)
+    new_file, _ = exported(updated, "string")
+    assert new_file["contentHash"] != file["contentHash"]
+    assert exported(snapshot, "number") == (file, symbol)
+    for view in (updated, snapshot):
+        assert client.call("release", {"snapshot": view["snapshot"]}) is True
+    declaration = int(symbol["declarations"][0].split(".", 1)[0])
+    assert client.call("getSymbolOfDeclaration", {"file": file, "index": declaration}) == symbol
+    assert client.call("releaseSourceFile", {"lease": lease}) is True
+    print(f"{type(client).__name__} API preserved diagnostics and leased symbols across edits", flush=True)
 
 
 def sync(work):
