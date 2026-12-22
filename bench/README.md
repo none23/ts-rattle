@@ -257,6 +257,55 @@ done
 
 Rattle [only records caller locations for an unconfined crate](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/driver/src/passes/locations.rt#L4-L7). For tracing, we give the instrumented copy an [`.rs` root](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/dialect/README.md#rs-files) that still calls the plain Rattle modules. The complete per-type entry counts and sizes matched the plain-root builds for both snapshots and both modes. The release and timing binaries have no instrumentation.
 
+### Keep the helpers and change when they allocate
+
+[This patch](defer.patch) changes two files in a private copy of the BAML sources and their two expected hashes. It skips the empty buffer on a miss and creates the type list only for an intersection. Both implementations use the same traversal order. Start with the toolchain and sibling repository used above.
+
+```sh
+d=target/deferred
+baml=$(realpath ../ts-baml)
+mkdir "$d" "$d/target"
+git archive HEAD -- src/runtime src/runtime.rt src/driver.rt src/host.c \
+  port scripts UPSTREAM.json bench/pack.py bench/before.py | tar -xf - -C "$d"
+python3 -B "$d/port/source.py" "$baml"
+git apply --directory="$d" bench/defer.patch
+python3 -B "$d/bench/pack.py" --repo "$baml"
+python3 -B "$d/port/generate.py"
+"$d/scripts/build" --release
+bin="$d/target/ts-rattle"
+python3 -B bench/pools.py deferred --source "$d"
+python3 -B bench/run.py --host deferred="$bin" --probe
+python3 -B bench/check_emit.py --compiler "$bin"
+python3 -B bench/instructions.py deferred "$bin" --transport host --cpu 4
+```
+
+The pack step checks the edited sources with the BAML toolchain. The Rattle build reads the edited sources through the same translator as the release. Compare the two source trees with `diff -qr src "$d/src"`. Only the two modules named in [the results](results/deferred.json) should differ.
+
+To reproduce the focused checks, run the [native harness setup](../README.md#verification) first. The selection includes paths matching the saved expression, in corpus file order. The VM subset uses ten named cases that exercise both edits.
+
+```sh
+ulimit -s 131072
+GOMAXPROCS=1 python3 -B - <<'PY'
+import json, re, subprocess, sys
+from pathlib import Path
+
+trial = Path("target/deferred")
+record = json.loads(Path("bench/results/deferred.json").read_text())
+names = json.loads(Path(".tools/source/tests/compiler-suite/corpus.json").read_text())["cases"]
+pattern = re.compile(record["emit_cases"]["case_name_pattern"], re.I)
+for binary, out, cases, code in [
+    ("ts-rattle", "cases", list(filter(pattern.search, names)), 2),
+    ("ts-baml", "vm", record["vm_emit"]["selection_paths"], 0),
+]:
+    args = [sys.executable, "-B", "tests/corpus.py", trial / "target" / binary,
+            "--lane", "emit", "--timeout", "600", "--output", trial / out]
+    result = subprocess.run(args + [arg for case in cases for arg in ("--case", case)])
+    assert result.returncode == code
+PY
+```
+
+Status 2 for Rattle records four known harness rejections. Check the separate exact, difference and rejection counts in `summary.json`.
+
 ### Memory across watch edits
 
 [watch.py](watch.py) opens a fresh watched project with one source and three explicit library files. It alternates between a type error and a valid assignment for 50 edits. Each sample waits for the correct TS2322 count and completion message. On Linux it sums `Pss_Anon` and `SwapPss` in KiB over the process tree, including the launcher. This measures anonymous memory and any swapped pages at the end of each cycle. It excludes resident file mappings such as code.

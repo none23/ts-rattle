@@ -175,7 +175,15 @@ The module scan shows the same advantage for Rust. [The original](https://github
 
 These examples explain a fraction of the cost. In the refactored port, the full check stored 6,173,039 explicit frame records occupying 389.7 MiB, about a quarter of its typed pool space. The older port used 393.3 MiB for frames. This larger cost is shared by the two BAML versions and depends on how our runtime represents them.
 
-For a maintained port I would keep the split into named helpers, use a numeric or optional result for a scan miss, and defer building the work list until an intersection actually needs it. The main build keeps the refactored source behavior so these costs remain visible.
+### Can we keep the refactor and avoid those allocations?
+
+**Yes.** In a [copy of the BAML source](README.md#keep-the-helpers-and-change-when-they-allocate), we used `null` for a scan miss and checked a simple type directly before creating a work list. Intersections still use the iterative helper. The [patch](defer.patch) adds 21 lines of BAML and removes 12. It needed no changes to the translator. Regeneration changed exactly two Rattle modules.
+
+On the 395-file project, the edited port used **2,562,428 fewer entries** than the release, saving **58.65 MiB** of pool slots. All per-type counts and sizes matched the build that restored both old modules. The full check executed 62.30 billion instructions, 0.95% fewer than the release.
+
+The edited port matched Go on the inference probe, both project emits and [696 focused variants](results/deferred.json). The harness rejected four cases with obsolete settings, just as it did for the release. The BAML VM also matched all 11 variants we selected from that set. The full corpus comparison above uses the unedited compiler.
+
+This is the practical advantage of BAML as a continuing source of changes. We could fix both allocation patterns in the language where they arose and keep the smaller helpers in Rattle. The release remains a translation of the unedited snapshot.
 
 ## What happens in watch mode
 
