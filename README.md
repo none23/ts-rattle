@@ -53,6 +53,7 @@ All three rows agreed variant by variant with the earlier Rust-dialect builds an
 python3 -B tests/services.py
 python3 -B tests/prepare.py
 python3 -B tests/cli.py
+python3 -B tests/api.py
 python3 -B tests/editor.py
 ulimit -s 131072
 python3 -B tests/corpus.py target/ts-rattle --limit 100
@@ -111,6 +112,12 @@ python3 -B tests/effect.py --output target/effect-default
 The completion check reports differences in raw item order separately. Four consecutive runs of Go produced different orders. It compares every item, including duplicates, edits and `sortText`. One source fixture expects JSDoc tags in a comment after a statement on the same line. Go returns null there. We keep that request and add the leading-comment form, where both servers offer `param`.
 
 Both servers get EOF after replying to shutdown. The Go reference can report `context canceled` on an explicit exit. Eight [lifecycle checks](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/tests/cli-smoke/lsp_lifecycle.py) separately verify the port's exit codes, including exits before initialization, during a pending configuration request and without shutdown.
+
+### Native API
+
+[The public client test](tests/api.py) captures 47 compiler queries and three syntax-error requests from Go. It replays the same requests on the synchronous and asynchronous transports. All 50 responses matched on both, including binary source trees, optional properties, diagnostic chains and missing-file errors. The [original BAML test client](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/tests/compiler-api/native_api_replay.py) maps opaque identifiers between sessions.
+
+Another 22 pipelined requests test simultaneous acquisition, independent leases, duplicate release and stale descriptors. The client compares syntax-tree bytes after removing the node and lease identifiers. Each process must exit successfully with empty stderr.
 
 ### Asynchronous API
 
