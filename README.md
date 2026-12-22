@@ -60,7 +60,11 @@ python3 -B tests/corpus.py target/controls/target/ts-rattle --lane types \
   --output target/types --limit 100
 ```
 
-The runner checks each ordered list of expected labels, including every required invocation. Use `--suite NAME` to select suites. For rustc, build with `target/controls/scripts/build-rust --release` and pass `--compiler target/controls/target/ts-rust` to `test`. The test setup restores a missing hover fixture and an omitted field in a printer fixture from the original working checkout. Neither repair changes the pinned compiler or expected results.
+The runner checks each ordered list of expected labels, including every required invocation. Use `--suite NAME` to select suites. For rustc, build with `target/controls/scripts/build-rust --release` and pass `--compiler target/controls/target/ts-rust` to `test`. The test setup restores a missing hover fixture and an omitted field in a printer fixture from the original working checkout. Both fixes are confined to test inputs.
+
+The acquisition fixture releases an old snapshot while a new Program owns its file. On native threads the releasing callback can win the race against the loader. A [test-only wait](tests/cases/acquisition_order.baml) lets the loader acquire the file first. For the two-Program cases it waits for the first factory to close. All original assertions and expected labels still run. Production workers have no such wait.
+
+To reproduce the scheduling difference, use `prepare --original-order`, regenerate, rebuild and run `test --suite native_api_acquisition`. That version can fail on the order of callbacks. Run the usual `prepare` and rebuild to restore the synchronized fixture.
 
 ## Regenerate
 

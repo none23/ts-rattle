@@ -19,7 +19,17 @@ TOOLS = DEST / ".tools"
 CASES = TOOLS / "source"
 
 
-def prepare(repo):
+def order_acquisition_callbacks():
+    file = API / "ns_native_api_acquisition/assertions.baml"
+    source = file.read_text()
+    marker = '        require(method == "cache/paused", "real module callback");'
+    if source.count(marker) != 1:
+        raise ValueError("Unknown acquisition fixture")
+    helper = (ROOT / "tests/cases/acquisition_order.baml").read_text()
+    file.write_text(source.replace(marker, "        await_candidate(self, raw);\n" + marker) + "\n" + helper)
+
+
+def prepare(repo, original_order):
     extract(
         repo,
         REVISION,
@@ -40,6 +50,8 @@ def prepare(repo):
             "PrinterEmitContext { snippet_elements: {}, emit_helpers:",
         )
     )
+    if not original_order:
+        order_acquisition_callbacks()
     api = runpy.run_path(str(API / "run.py"))
     names = api["EXPRESSION_NAMES"]
     calls = {name: api["namespace_invocations"](name) for name in names}
@@ -185,9 +197,12 @@ def main():
     parser.add_argument("--baml", type=Path, default=ROOT.parent / "ts-baml")
     parser.add_argument("--compiler", type=Path, default=DEST / "target/ts-rattle")
     parser.add_argument("--suite", action="append", default=[])
+    parser.add_argument(
+        "--original-order", action="store_true", help="Prepare the unsynchronized API acquisition fixture"
+    )
     args = parser.parse_args()
     if args.action == "prepare":
-        prepare(args.baml.resolve())
+        prepare(args.baml.resolve(), args.original_order)
     elif args.action == "generate":
         generate()
     else:
