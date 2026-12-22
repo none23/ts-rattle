@@ -26,10 +26,14 @@ def sample(binary, mode, transport, report=None):
         TS_BAML_RECORDING="off",
     )
     cli = Path(binary)
-    if transport == "host":
+    if transport in ("host", "shared"):
         env["TS_RATTLE_BIN"] = str(cli)
         cli = ROOT / "ts-rattle"
     args = [cli, "--singleThreaded", "--pretty", "false", "-p", "tsconfig.matched.json", "--listFiles"]
+    # The driver reserves thread-safe pools before it parses a possible watch
+    # command. Explicit false still performs one ordinary batch compilation.
+    if transport == "shared":
+        args.extend(["--watch", "false"])
     if mode == "frontend":
         args.append("--noCheck")
     start = time.perf_counter()
@@ -65,6 +69,10 @@ def main():
         "--host", action="append", default=[], metavar="NAME=BINARY", help="Use this repo's OS transport"
     )
     parser.add_argument(
+        "--shared", action="append", default=[], metavar="NAME=BINARY",
+        help="Use the same port with synchronized storage for one batch",
+    )
+    parser.add_argument(
         "--native", action="append", default=[], metavar="NAME=BINARY", help="Use a standalone CLI"
     )
     parser.add_argument("--rounds", type=int, default=5)
@@ -73,12 +81,12 @@ def main():
     parser.add_argument("--mode", choices=("frontend", "check", "both"), default="both")
     parser.add_argument("--output", type=Path, default=ROOT / "target/samples.jsonl")
     args = parser.parse_args()
-    if not (args.host or args.native) or args.rounds < 1 or args.warmup < 0:
+    if not (args.host or args.shared or args.native) or args.rounds < 1 or args.warmup < 0:
         parser.error("Specify at least one compiler and one timed round")
     os.sched_setaffinity(0, {args.cpu})
     modes = ["frontend", "check"] if args.mode == "both" else [args.mode]
     compilers = {}
-    for transport in ("host", "native"):
+    for transport in ("host", "shared", "native"):
         for spec in getattr(args, transport):
             name, path = spec.split("=", 1)
             if name in compilers:

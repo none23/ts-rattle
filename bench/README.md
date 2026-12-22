@@ -39,11 +39,14 @@ python3 -B bench/run.py \
   --native theo=.tools/theo/build/ts-rattle \
   --host before=target/before/target/ts-rattle \
   --host after=target/ts-rattle \
+  --shared shared=target/ts-rattle \
   --host rustc=target/ts-rust \
   --rounds 5 --warmup 1 --output target/samples.jsonl
 ```
 
 Each participant is optional. `--native` invokes a standalone CLI. `--host` selects the program behind our [launcher](../ts-rattle), including its Python startup and OS transport in the measurement. `bench/before.py --rust` makes a rustc build of the older BAML source. The local Rust builds are backend controls. Theo's published benchmark uses its own build and projects.
+
+The `shared` comparison uses the **same binary** as `after`. [The driver](../src/driver.rt) has to select storage before parsing command options. If it sees a possible watch request, it uses synchronized storage so worker threads can access the same data. The runner passes `--watch false` to select that path without starting a watcher. Both commands run a single batch on the same CPU and must return the same ordered input fingerprint. The difference includes startup and processing the extra option. It estimates the cost of using synchronized storage throughout a batch. It does not measure parallel performance.
 
 ## Workload
 
