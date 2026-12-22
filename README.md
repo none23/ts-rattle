@@ -49,6 +49,27 @@ The CLI test compares output paths and bytes, diagnostics, source maps, incremen
 
 For long runs, repeat an interrupted command with `--resume` and the same output directory. The runner checks hashes of the compiler, native harness, mapper and case selection, then replays only the unfinished case. Logs from older versions lack an end marker, so their last case runs once more. `run.json` holds the run identity and `results.jsonl` records every variant and harness rejection. A completed run also writes `summary.json` with the results hash and separate counts for exact matches, skips, differences and rejected cases.
 
+One harness result needs context. In `importSource18.ts` with checking disabled, emission discovers a missing global type. The Go [test harness](https://github.com/microsoft/TypeScript/blob/fed0bf24149fb1ed36039212648bafdafc1ea10e/tsc/internal/testutil/harnessutil/harnessutil.go#L666-L693) runs two programs and wraps TS2318 in a diagnostic about their different error counts. The BAML harness runs one program and reports TS2318 directly. The packed BAML build, Rattle and rustc produced identical records. This counts as a corpus difference. [The public CLI check](tests/cli.py) separately requires the same JavaScript and no diagnostic under `--noCheck`, then matching TS2318 output and exit status with `--noEmit`.
+
+### Effect projects
+
+[The Effect comparison](tests/effect.py) runs the Rust compiler pinned by the BAML project and this port on independent copies of each fixture. It compares exit status, stdout and stderr after path and color normalization, and file changes by digest. It also checks the historical Go-generated expectations separately.
+
+Use the [Rust 7.1 checkout and release build](bench/README.md#reproduce) and run `tests/prepare.py` first. Two of the focused cases need Effect 4.0.0 in addition to the two module packs in the Rust checkout.
+
+```sh
+mkdir target/effect-exact
+(cd target/effect-exact && npm install --ignore-scripts --no-audit --no-fund --save-exact effect@4.0.0)
+python3 -B .tools/source/tests/compiler-suite/effect_cases.py prepare \
+  --reference-root .tools/ts-rust71 --output target/effect-prepared \
+  --focused-modules target/effect-exact/node_modules
+ulimit -s 131072
+python3 -B tests/effect.py --single-threaded --output target/effect-single
+python3 -B tests/effect.py --output target/effect-default
+```
+
+[Recorded results](tests/results/effect.json) cover 517 generated projects, 199 Effect 3 projects, 343 Effect 4 projects and 19 focused cases. All 1,078 matched with `--singleThreaded`. The default run exits 1 for one difference. In `go_unit/typeparser_api_stability_1247`, a 17,000-element tuple exposes an experimental type. Both compilers warn in the original declaration. The BAML port also warns on the re-export. Rust reports that third warning with one checker and omits it with its default settings. Both packed BAML snapshots produce the extra warning. The historical expectation omits it in both runs.
+
 ### Editor behavior
 
 [The editor test](tests/editor.py) runs Microsoft Go and this port over stdio in the same project directory. It compares 105 responses from the BAML fixtures, including hover, completion and resolution, document and workspace symbols, semantic tokens, inlay hints, automatic tag closing and unknown file types. The display tests use the upstream mapper processes with Vue files and both UTF-8 and UTF-16 positions. The test checks stderr after shutdown so a worker exception cannot pass silently.

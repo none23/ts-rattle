@@ -88,6 +88,29 @@ def removed_options(compiler, d):
     yield output
 
 
+def import_source(compiler, d):
+    # importSource18.ts exposes a difference between the two test harnesses.
+    # Compare the public CLI before and after turning on type checking.
+    (d / "index.ts").write_text('import source a from "./a.wasm";\na;\nimport.source("./a.wasm");\n')
+    args = (
+        "index.ts",
+        "--target",
+        "esnext",
+        "--module",
+        "esnext",
+        "--lib",
+        "es2020",
+        "--pretty",
+        "false",
+    )
+    output = invoke(compiler, d, *args, "--noCheck")
+    assert output == (b"", b"") and (d / "index.js").stat().st_size
+    yield output
+    error = invoke(compiler, d, *args, "--noEmit", code=2)
+    assert b"TS2318" in error[0] and b"AbstractModuleSource" in error[0]
+    yield error
+
+
 def project(compiler, d):
     (d / "lib").mkdir()
     (d / "app").mkdir()
@@ -166,7 +189,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as root:
         directory = Path(root) / "test"
-        for case in (emit, project, removed_options):
+        for case in (emit, project, removed_options, import_source):
             expected = check(directory, args.oracle.resolve(), case)
             got = check(directory, args.compiler.resolve(), case)
             for n, (a, b) in enumerate(zip(expected, got, strict=True)):
