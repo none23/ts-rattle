@@ -76,6 +76,55 @@ Adding short helpers can lower a percentile. The absolute count over 200 lines a
 
 The new source also introduced language features that the older compiler didn't exercise, including guarded arms and function-valued parameters. Implementing one shared decoder in BAML meant generating eleven concrete methods with our current lowering. A different translator could retain a generic method.
 
+## How the compilers ran on the same project
+
+The refactored port checked [T3 contracts and Effect](README.md#workload) in **9.86 seconds**. The earlier port took **9.96 seconds**. The refactored build was slower in four of six rounds, ranging from 5.3% faster to 6.8% slower. That small difference in medians gives us no reliable speed win. Peak memory was more consistent. It went up by 2.3% to 2.4% in every pair.
+
+All 22 configurations saw the same 395 files in the same order and passed an [inference check](results/probes.jsonl) and [two output comparisons](README.md#verify-project-output). The frontend column uses `--noCheck`. A full check includes that frontend work. The table gives medians of six fresh processes, after one warmup, on logical CPU 4 of an Intel Core i7-12700H running Linux. The first two time columns measure elapsed time. The last two measure [CPU time and peak RSS](README.md#count-the-compilers-worker) for a full check.
+
+| Implementation | Frontend s | Check s | Check CPU s | Check MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier BAML → plain Rattle | 1.870 | 9.956 | 9.886 | 2,601.1 |
+| Refactored BAML → plain Rattle | 1.835 | 9.859 | 9.760 | 2,660.9 |
+| Refactored BAML in its VM | 18.161 | 127.371 | 126.101 | 5,813.7 |
+| Microsoft Go 7.1 | 0.271 | 1.811 | 1.782 | 439.7 |
+| Rust at the same TypeScript 7.1 revision | 0.158 | 0.829 | 0.818 | 283.5 |
+| Theo’s Rust input, TypeScript 7.2 | 0.077 | 0.320 | 0.298 | 139.8 |
+| Theo’s plain Rattle port, TypeScript 7.2 | 0.055 | 0.230 | 0.226 | 136.0 |
+
+The original VM took **12.9 times** as long as our port. It took **43 times** as long as Theo's Rattle port. The [raw measurements](results/samples.jsonl) support those ratios on this workload. The two ports differ in upstream revision, how they represent TypeScript values, their OS interfaces and build options. Our numbers include the Python host. Theo's CLI is standalone.
+
+Three controls narrow the explanation.
+
+- **The difference already exists under rustc.** Our compiler built with rustc checked the project in 10.05 seconds. The Rust port at the same Microsoft revision took 0.83 seconds. Changing our backend alone left most of the gap in place.
+- **Thread safety costs time in our representation.** Selecting synchronized storage for a single batch with the same Rattle executable took 20.66 seconds, about twice the usual time. Both ports can run threaded sessions. This control only changes storage in our own batch compiler.
+- **The profile helps Theo's build.** Without its optimization profile and code layout, his plain Rattle build took 0.31 seconds. It still finished about 32 times faster than ours. His release also does work such as preparing library data at build time.
+
+<details>
+<summary>Other 15 configurations with the same measurement settings</summary>
+
+| Implementation | Frontend s | Check s | Check CPU s | Check MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier BAML in its VM | 18.230 | 125.987 | 124.031 | 5,949.9 |
+| Earlier BAML → plain Rattle via rustc | 2.221 | 11.063 | 10.965 | 2,858.6 |
+| Refactored BAML → plain Rattle via rustc | 2.061 | 10.046 | 9.918 | 2,936.6 |
+| Earlier BAML → Rust dialect | 1.895 | 10.121 | 10.041 | 2,604.2 |
+| Refactored BAML → Rust dialect | 1.780 | 9.985 | 9.876 | 2,659.3 |
+| Earlier BAML → Rust dialect via rustc | 2.084 | 10.557 | 10.198 | 2,860.1 |
+| Refactored BAML → Rust dialect via rustc | 2.115 | 10.828 | 10.721 | 2,932.7 |
+| Earlier parser module restored | 1.862 | 10.157 | 10.056 | 2,635.1 |
+| Earlier checker module restored | 1.809 | 9.893 | 9.534 | 2,601.5 |
+| Both earlier modules restored | 1.899 | 10.500 | 10.414 | 2,577.4 |
+| Refactored port with synchronized storage | 4.287 | 20.660 | 20.532 | 2,665.1 |
+| Theo’s initial Rattle port via rustc | 0.079 | 0.324 | 0.303 | 136.7 |
+| Theo’s initial Rattle port | 0.062 | 0.253 | 0.245 | 136.3 |
+| Theo’s initial port without profile or layout | 0.067 | 0.311 | 0.299 | 136.3 |
+| Theo’s plain port without profile or layout | 0.068 | 0.309 | 0.296 | 135.8 |
+
+The rustc controls use the [adapted runtime](../scripts/build-rust) with the same translated compiler modules. The three experiments with restored modules are described below. The [reproduction guide](README.md#reproduce) maps each build to a name in the raw records.
+
+</details>
+
 ## Which changes cost memory
 
 Both snapshots target the same Microsoft revision. The following builds all use our Rattle backend and the same [395-file project](README.md#reproduce). For the last three rows we copied one or two complete earlier modules into the **refactored** compiler. No other Rattle source changed. The project still produced the same [clean and partial output](results/contracts-emit.jsonl), and each build rejected the same invalid schema assignment.
