@@ -27,7 +27,7 @@ def compare(args, suite, case, content, request, adapter):
             dict(
                 version=1,
                 case=case,
-                lane="emit",
+                lane=args.lane,
                 upstream_commit=suite["upstream_commit"],
                 source_hex=content.hex(),
             )
@@ -51,7 +51,7 @@ def compare(args, suite, case, content, request, adapter):
                 args.compiler,
                 fixture,
                 prepared["libraries"],
-                "emit",
+                args.lane,
                 packed=True,
                 published_runtime=True,
                 mapper_driver=args.oracle / "mapper-driver",
@@ -79,6 +79,12 @@ def compare(args, suite, case, content, request, adapter):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
+    parser.add_argument(
+        "--lane",
+        choices=("emit", "emit-no-check", "types"),
+        default="emit",
+        help="The types lane requires the separate compiler built by tests/controls.py",
+    )
     parser.add_argument("--adapters", type=Path, default=ROOT / ".tools/source/tests/compiler-suite")
     parser.add_argument("--oracle", type=Path, default=ROOT / "target/oracle")
     parser.add_argument(
@@ -92,6 +98,8 @@ def main():
     parser.add_argument("--case", action="append", help="Exact case path within the pinned corpus")
     parser.add_argument("--timeout", type=int, default=90, help="Seconds per compiler variant")
     args = parser.parse_args()
+    if args.limit < 0 or args.offset < 0 or args.timeout < 1:
+        parser.error("Negative case ranges and nonpositive timeouts are invalid")
     args.compiler = args.compiler.resolve(strict=True)
     args.oracle = args.oracle.resolve()
     sys.path.insert(0, str(args.adapters.resolve()))
@@ -126,7 +134,7 @@ def main():
                 ]
             )
             for result in compare(args, suite, case, data, Path(tmp) / "request.json", baml_adapter):
-                print(json.dumps(result), file=out, flush=True)
+                print(json.dumps(dict(result, lane=args.lane)), file=out, flush=True)
                 if "oracle_error" in result:
                     oracle_errors += 1
                     print(result, flush=True)

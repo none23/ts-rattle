@@ -137,7 +137,9 @@ def compiler(p):
         if not parts:
             continue
         folder = rust(ns)
-        name = "unit_" + Path(file).stem
+        name = "unit_" + re.sub("[^a-zA-Z0-9_]", "_", Path(file).stem)
+        if name in modules[folder]:
+            raise ValueError(f"Ambiguous module name for {file}")
         modules[folder].append(name)
         write(
             folder + "/" + name + ".rt", f"// Ported from {file}\nuse crate::*;\n\n" + "\n".join(parts)
@@ -296,6 +298,17 @@ def records(p, types, read):
             p.rt(ty)
             for item in parts(ty):
                 visit(item)
+        elif ty in p.c.enums and not read:
+            out.extend(
+                [
+                    f"impl ToJson for {path(ty)} {{",
+                    "fn to_json(self, h: &Heap) -> Json {",
+                    "let name = match self {",
+                ]
+            )
+            for item in p.c.enums[ty]:
+                out.append(f'Self::{rust(item)} => "{item}",')
+            out.extend(["};", "Json::String(name.to_string())", "}", "}"])
         elif ty in p.c.classes:
             fields = p.c.classes[ty]
             if read:
@@ -342,10 +355,11 @@ def records(p, types, read):
     return "\n".join(out)
 
 
-def entry(p):
+def entry(p, extra):
     dispatch = ["pub fn run(h: &Heap, entry: &str, input: &Json) -> Res<Json> {", "match entry {"]
-    for key in ENTRIES:
-        sig = p.c.functions["cli." + key]
+    for entry in [*("cli." + key for key in ENTRIES), *extra]:
+        sig = p.c.functions[entry]
+        key = sig.name
         call = ["h"]
         dispatch.append(f'"{key}" => {{')
         lower = Lower(p, sig)
@@ -356,7 +370,7 @@ def entry(p):
                 read = f'if input.has("{name}") {{ {read} }} else {{ {lower.value(default,t)} }}'
             dispatch.append(f"let {rust(name)}: {p.rt(t)} = {read};")
             call.append(rust(name))
-        dispatch.extend([f"Ok(cli::{key}({', '.join(call)})?.to_json(h))", "},"])
+        dispatch.extend([f"Ok({path(entry)}({', '.join(call)})?.to_json(h))", "},"])
         p.json_out.add(sig.result)
     dispatch.extend(['_ => Err(h.error(Reason::InvalidArgument,"unknown compiler entry")),', "}", "}"])
     write(
@@ -373,13 +387,16 @@ def entry(p):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-format", action="store_true", help="Skip rustfmt for development builds")
+    parser.add_argument(
+        "--entry", action="append", default=[], help="Additional qualified test entry point"
+    )
     args = parser.parse_args()
     p = translate()
     if p.unhandled:
         print((ROOT / "target/issues.txt").read_text()[:3000])
         sys.exit(1)
     modules = compiler(p)
-    entry(p)
+    entry(p, args.entry)
     equality(p)
     stores(p)
     if not args.no_format:

@@ -1,0 +1,69 @@
+// Fixture setup only. These operations are absent from the production compiler.
+use crate::*;
+
+pub fn env_get(h: &Heap, key: Text) -> Res<Option<Text>> {
+    Ok(std::env::var(key.string(h)).ok().map(|s| h.text(&s)))
+}
+
+pub fn env_get_or_panic(h: &Heap, key: Text) -> Res<Text> {
+    env_get(h, key)?.ok_or_else(|| Fault::new(Reason::UserPanic, key))
+}
+
+pub fn current_dir(h: &Heap) -> Res<Text> {
+    let path = std::env::current_dir().map_err(|e| h.error(Reason::Io, &e.to_string()))?;
+    Ok(h.text(&path.to_string_lossy()))
+}
+
+#[derive(Clone, Copy)]
+pub struct CommandOutput {
+    pub stdout: Bytes,
+    pub exit_code: i64,
+}
+
+pub fn command_output(h: &Heap, name: Text, args: List<Text>) -> Res<CommandOutput> {
+    if name == h.text("/bin/rm") {
+        let directory = args.at(h, 2).unwrap_or_else(|| h.text("")).string(h);
+        let valid = directory
+            .strip_prefix("/tmp/pattern-ambient-")
+            .or_else(|| directory.strip_prefix(&format!("{}/reexported-symlinks-", current_dir(h).ok()?.string(h))));
+        if args.length(h) != 3
+            || args.at(h, 1) != Some(h.text("--"))
+            || !valid.is_some_and(|suffix| suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric()))
+        {
+            return Err(h.error(Reason::InvalidArgument, "unexpected fixture directory"));
+        }
+    }
+    let child = subprocess(h, name, args, h.text(""), h.text("pipe"))?;
+    let data = child.stdout.unwrap().bytes(h);
+    child.close(h)?;
+    let status = child.wait(h)?;
+    Ok(CommandOutput {
+        stdout: data?,
+        exit_code: status.exit_code,
+    })
+}
+
+fn setup(h: &Heap, tool: &str, args: Vec<Text>) -> Res<()> {
+    let result = command_output(h, h.text(tool), list(h, args))?;
+    if result.exit_code == 0 {
+        Ok(())
+    } else {
+        Err(h.error(Reason::Io, tool))
+    }
+}
+
+pub fn fs_write(h: &Heap, path: Text, value: Text) -> Res<()> {
+    std::fs::write(path.string(h), value.string(h).as_bytes()).map_err(|e| h.error(Reason::Io, &e.to_string()))
+}
+
+pub fn fs_mkdir(h: &Heap, path: Text) -> Res<()> {
+    setup(h, "/bin/mkdir", vec![h.text("-p"), h.text("--"), path])
+}
+
+pub fn fs_symlink(h: &Heap, src: Text, dest: Text) -> Res<()> {
+    setup(h, "/bin/ln", vec![h.text("-s"), h.text("--"), src, dest])
+}
+
+pub fn fs_remove_dir_all(h: &Heap, path: Text) -> Res<()> {
+    setup(h, "/bin/rm", vec![h.text("-r"), h.text("--"), path])
+}

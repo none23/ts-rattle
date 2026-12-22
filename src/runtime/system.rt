@@ -318,44 +318,61 @@ impl Pack for EndOfInput {
 
 unsafe extern "C" {
     fn ts_wait_input(fd: i32) -> i32;
-    fn ts_mapper_start(executable: *const u8, directory: *const u8, pipes: *mut i32) -> i32;
-    fn ts_mapper_finish(pid: i32, kill: i32) -> i32;
+    fn ts_child_start(args: *const *const u8, pipes: *mut i32) -> i32;
+    fn ts_child_finish(pid: i32, kill: i32) -> i32;
 }
 
-pub fn subprocess(h: &Heap, driver: Text, args: List<Text>, _input: Text, _output: Text) -> Res<ProcessId> {
-    let mut file = driver.string(h);
-    let mut dir = args.item(h, 1).string(h);
-    if file.contains('\0') || dir.contains('\0') || args.item(h, 0) != h.text("serve") {
-        return Err(h.error(Reason::InvalidArgument, "invalid mapper command"));
+pub fn subprocess(h: &Heap, driver: Text, args: List<Text>, input: Text, output: Text) -> Res<ProcessId> {
+    let mut words = vec![driver.string(h)];
+    for arg in args.walk(h) {
+        words.push(arg.string(h));
     }
-    file.push('\0');
-    dir.push('\0');
+    for word in &mut words {
+        if word.contains('\0') {
+            return Err(h.error(Reason::InvalidArgument, "nul in child argument"));
+        }
+        word.push('\0');
+    }
+    let mut argv = Vec::new();
+    for word in &words {
+        argv.push(word.as_ptr());
+    }
+    argv.push(std::ptr::null());
     let mut pipes = [-1i32, -1i32];
-    // The helper does not retain either nul-terminated buffer and writes
-    // exactly two descriptors on success. File owns each descriptor once.
-    let pid = unsafe { ts_mapper_start(file.as_ptr(), dir.as_ptr(), pipes.as_mut_ptr()) };
+    // The helper borrows the nul-terminated strings only until spawn returns.
+    // File takes ownership of each of the two descriptors exactly once.
+    let pid = unsafe { ts_child_start(argv.as_ptr(), pipes.as_mut_ptr()) };
     if pid <= 0 {
-        return Err(h.error(Reason::Io, "could not start mapper"));
+        return Err(h.error(Reason::Io, "could not start child process"));
     }
-    let stdin = FileId::attach(h, unsafe { File::from_raw_fd(pipes[0]) });
-    let stdout = FileId::attach(h, unsafe { File::from_raw_fd(pipes[1]) });
+    let writer = unsafe { File::from_raw_fd(pipes[0]) };
+    let reader = unsafe { File::from_raw_fd(pipes[1]) };
+    let pipe = h.text("pipe");
     Ok(ProcessId {
         pid,
-        stdin: Some(stdin),
-        stdout: Some(stdout),
+        stdin: if input == pipe {
+            Some(FileId::attach(h, writer))
+        } else {
+            None
+        },
+        stdout: if output == pipe {
+            Some(FileId::attach(h, reader))
+        } else {
+            None
+        },
     })
 }
 
 impl ProcessId {
     pub fn wait(self, h: &Heap) -> Res<ProcessStatus> {
-        let code = unsafe { ts_mapper_finish(self.pid, 0) };
+        let code = unsafe { ts_child_finish(self.pid, 0) };
         if code < 0 {
             return Err(h.error(Reason::Io, "mapper wait failed"));
         }
         Ok(ProcessStatus { exit_code: code as i64 })
     }
     pub fn kill(self, h: &Heap) -> Res<()> {
-        if unsafe { ts_mapper_finish(self.pid, 1) } < 0 {
+        if unsafe { ts_child_finish(self.pid, 1) } < 0 {
             return Err(h.error(Reason::Io, "mapper kill failed"));
         }
         Ok(())

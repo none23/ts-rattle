@@ -1,5 +1,5 @@
-// The Rattle stdlib has no child-process API. Only the optional content
-// mapper fixture uses a subprocess. Its arguments never pass through a shell.
+// Child processes for the mapper transport and compiler API fixtures.
+// Pass their original argument vector directly, without a shell.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -17,7 +17,7 @@ int ts_wait_input(int fd) {
     return result < 0 && errno == EINTR ? 0 : result;
 }
 
-int ts_mapper_start(char *driver, char *directory, int pipes[2]) {
+int ts_child_start(char *const args[], int pipes[2]) {
     int in[2], out[2];
     if (pipe2(in, O_CLOEXEC)) return -1;
     if (pipe2(out, O_CLOEXEC)) {
@@ -28,10 +28,9 @@ int ts_mapper_start(char *driver, char *directory, int pipes[2]) {
     posix_spawn_file_actions_t actions;
     pid_t pid = -1;
     if (!posix_spawn_file_actions_init(&actions)) {
-        char *args[] = { driver, "serve", directory, NULL };
         if (!posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO)
             && !posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO)) {
-            if (posix_spawnp(&pid, driver, &actions, NULL, args, environ)) pid = -1;
+            if (posix_spawnp(&pid, args[0], &actions, NULL, args, environ)) pid = -1;
         }
         posix_spawn_file_actions_destroy(&actions);
     }
@@ -47,7 +46,7 @@ int ts_mapper_start(char *driver, char *directory, int pipes[2]) {
     return pid;
 }
 
-int ts_mapper_finish(int pid, int terminate) {
+int ts_child_finish(int pid, int terminate) {
     if (pid <= 0) return -1;
     if (terminate) kill(pid, SIGKILL);
     int status;

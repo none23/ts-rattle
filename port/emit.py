@@ -25,7 +25,7 @@ KEYWORDS = set("""
 as break const continue crate else enum extern false fn for if impl in let loop match mod move mut
 pub ref return self Self static struct super trait true type unsafe use where while async await dyn
 abstract become box do final macro override priv typeof unsized virtual yield try gen union
-ghost pin throws requires ensures spec forall default
+ghost pin throws requires ensures spec forall default h
 """.split())
 
 
@@ -218,6 +218,7 @@ class Port:
             "baml.sys.WritePipe": "PipeId",
             "baml.sys.ReadPipe": "PipeId",
             "baml.sys.Status": "ProcessStatus",
+            "baml.sys.Output": "CommandOutput",
             "baml.iter.Done": "EndOfInput",
             "baml.ops.Ordering": "std::cmp::Ordering",
             "baml.regex.Regex": "Regex",
@@ -472,7 +473,11 @@ class Lower:
             if not ty.startswith("map<"):
                 if not args[0] and ty in ("", "void"):
                     return UNIT
-                raise ValueError("map without type " + pretty(ty))
+                if not args[0]:
+                    raise ValueError("map without type " + pretty(ty))
+                keys, vals = zip(*args[0])
+                key_ty, item_ty = (union(*(self.make(x).ty for x in group)) for group in (keys, vals))
+                ty = f"map<{key_ty},{item_ty}>"
             k, v = parts(ty)
             self.rt(ty)
             code = f"new_map::<{self.rt(k)}, {self.rt(v)}>(h)"
@@ -521,6 +526,8 @@ class Lower:
             return Expr("baml.errors.StackFrame[]", r.code)
         if r.ty == "baml.errors.StackFrame" and key == "function_name":
             return Expr("string", r.code)
+        if r.ty == "baml.sys.Output" and key == "stdout":
+            return Expr("uint8array", r.code + ".stdout")
         if r.ty.startswith(("baml.errors.", "baml.json.", "baml.panics.", "baml.regex.Error")):
             return Expr("string", f"{r.code}.message")
         if r.ty.startswith("baml."):
@@ -731,6 +738,12 @@ class Lower:
             return Expr("bool", "{ let _ = " + other.code + "; " + str(not equal).lower() + " }")
         if bare(a.ty) == bare(b.ty):
             ty = union(a.ty, b.ty)
+        elif bare(a.ty).endswith("[]") and bare(b.ty).endswith("[]"):
+            # A byte list and a list of string-or-byte values can be equal.
+            # Widen the elements before comparing the lists by value.
+            ty = seq(union(element(bare(a.ty)), element(bare(b.ty))))
+            if a.ty.endswith("?") or b.ty.endswith("?"):
+                ty = optional(ty)
         elif {bare(a.ty), bare(b.ty)} <= {"int", "bigint", "float"}:
             ty = "float" if "float" in (bare(a.ty), bare(b.ty)) else "bigint"
             if a.ty.endswith("?") or b.ty.endswith("?"):
@@ -1207,6 +1220,7 @@ class Lower:
 
     def builtin(self, name, r, args, targs, hint):
         t = r.ty if r else ""
+        named = {k: x for k, x in args if k}
         args = [x for _, x in args]
         base = (
             t
@@ -1257,11 +1271,32 @@ class Lower:
                 return native("baml.sync.Semaphore", "semaphore", "int", fail=True)
             if name == "baml.time.Instant.now":
                 return Expr("baml.time.Instant", "Tick::now()")
+            if name == "baml.time.Duration.from_milliseconds":
+                return Expr("baml.time.Duration", f"Big(({values('int')} as i128) * 1000000)")
             if name == "baml.time.Duration.from_nanoseconds":
                 return Expr("baml.time.Duration", values("bigint"))
             if name == "baml.sys.sleep":
                 return native("void", "sleep")
+            if name == "baml.sys.current_dir":
+                return native("string", "current_dir", fail=True)
+            if name in ("baml.env.get", "baml.env.get_or_panic"):
+                return native(
+                    "string?" if name.endswith(".get") else "string",
+                    "env_" + name.rsplit(".", 1)[1],
+                    "string",
+                    fail=True,
+                )
+            if name in ("baml.sys.run", "baml.sys.exec"):
+                args = args[:2]
+                return native("baml.sys.Output", "command_output", "string", "string[]", fail=True)
             if name == "baml.sys.subprocess":
+                if named:
+                    args = [
+                        args[0],
+                        named.get("args", args[1]),
+                        named.get("stdin", ("literal", '""')),
+                        named.get("stdout", ("literal", '""')),
+                    ]
                 return native(
                     "baml.sys.Subprocess",
                     "subprocess",
@@ -1277,7 +1312,19 @@ class Lower:
                 return native("void", "await_one")
             if name.startswith("baml.fs."):
                 method = name.split(".")[-1]
+                if method == "mkdir":
+                    if (
+                        len(args) != 2
+                        or args[1][0] != "new"
+                        or dict(args[1][2]).get("recursive") != ("literal", "true")
+                    ):
+                        raise ValueError("expected recursive directory creation")
+                    args = args[:1]
                 result = {
+                    "mkdir": "void",
+                    "write": "void",
+                    "symlink": "void",
+                    "remove_dir_all": "void",
                     "open": "baml.fs.File",
                     "read": "string",
                     "read_dir": "baml.fs.DirEntry[]",
@@ -1343,6 +1390,8 @@ class Lower:
             if name == "set":
                 return native("void", "insert", key, val)
         if t == "uint8array":
+            if name == "push":
+                return native("void", "push_byte", "int", fail=True)
             if name in ("to_hex", "to_array"):
                 return native("string" if name == "to_hex" else "int[]", name)
             if name in ("includes", "index_of", "at"):

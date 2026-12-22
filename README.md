@@ -35,12 +35,30 @@ The executable includes the scanner, parser, binder, type checker, emitters, bui
 python3 -B tests/services.py
 python3 -B tests/prepare.py
 python3 -B tests/cli.py
+ulimit -s 131072
 python3 -B tests/corpus.py target/ts-rattle --limit 100
 ```
 
 `tests/services.py` exercises both native API transports, an editor session and a watch edit. The other tests use the pinned Go compiler as an independent oracle. `tests/prepare.py` uses the sibling `../ts-baml` Git checkout and its cached Go 1.27.1 and Microsoft TypeScript Git tree. Override these paths with `--baml`, `--go` and `--reference`. Supply the same `--reference` to the corpus runner if needed. Only committed source at the recorded revisions is read. The harness is built separately from the unmodified CLI.
 
 The CLI test compares output paths and bytes, diagnostics, source maps, incremental builds, edits and clean. The corpus runner compares native test fixtures in SHA-256 order by case name. `--limit 0` selects the full corpus. It records per-variant results and diff artifacts under `target/corpus`. An oracle error means the native harness could not supply a comparison. Exit status is 1 for mismatches and 2 for oracle errors alone.
+
+### Internal tests and inferred types
+
+The original BAML fixtures live in a separate build under `target/controls`. This adds a dispatcher for 325 suites and a test-only walker for the native type and symbol baselines. Run the reference setup above first.
+
+```sh
+python3 -B tests/controls.py prepare
+python3 -B tests/controls.py generate
+export RATTLE="$PWD/.tools/rattle-src/rattle/build/rattle"  # or your existing compiler
+target/controls/scripts/build --release
+ulimit -s 131072
+python3 -B tests/controls.py test
+python3 -B tests/corpus.py target/controls/target/ts-rattle --lane types \
+  --output target/types --limit 100
+```
+
+The runner checks each ordered list of expected labels, including every required invocation. Use `--suite NAME` to select suites. For rustc, build with `target/controls/scripts/build-rust --release` and pass `--compiler target/controls/target/ts-rust` to `test`. The test setup restores a missing hover fixture and an omitted field in a printer fixture from the original working checkout. Neither repair changes the pinned compiler or expected results.
 
 ## Regenerate
 
