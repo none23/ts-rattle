@@ -111,6 +111,24 @@ The two `-nopgo` builds turn off both the profile and the profile-based code lay
 
 The `shared` comparison uses the **same binary** as `after`. [The driver](../src/driver.rt) has to select storage before parsing command options. If it sees a possible watch request, it uses synchronized storage so worker threads can access the same data. The runner passes `--watch false` to select that path without starting a watcher. Both commands run a single batch on the same CPU and must return the same ordered input fingerprint. The difference includes startup and processing the extra option. It estimates the cost of using synchronized storage throughout a batch. It does not measure parallel performance.
 
+### Check the earlier compiler against Microsoft
+
+Use the [native harness](../README.md#verification) and the ordinary `target/before` build above. The first two tests exercise the earlier production compiler. The third needs a separate build with an observer for inferred types and symbols. Start with an unused `target/before-types` directory name.
+
+```sh
+ulimit -s 131072
+export GOMAXPROCS=1
+python3 -B bench/before.py --types
+python3 -B tests/corpus.py target/before/target/ts-rattle --lane emit \
+  --limit 0 --timeout 600 --output target/prior-emit
+python3 -B tests/corpus.py target/before/target/ts-rattle --lane emit-no-check \
+  --limit 0 --timeout 600 --output target/prior-no-check
+python3 -B tests/corpus.py target/before-types/target/ts-rattle --lane types \
+  --limit 0 --timeout 600 --output target/prior-types
+```
+
+The old observer still [calls a removed printer helper](https://github.com/none23/ts-baml/blob/04d0f4229375b6191a22f3da93fa3d39163a7ea6/tests/compiler-suite/ns_compiler_baselines/render.baml#L25). [The test build](before.py) takes all 1,741 production files, the capture code and the AST walker from the earlier revision. It uses the [repaired test renderer](https://github.com/none23/ts-baml/commit/1605bc70f5d655c5c1ddac3a9887791b47a3a63f), retaining the original whitespace check because the earlier compiler lacks `text.trim_space`. The renderer lays out type and symbol baselines. The compiler under test supplies the semantic results. Both snapshots use the same native reference, case selection and adapter.
+
 ## Workload
 
 [prepare.py](prepare.py) verifies two archive hashes and extracts the production TypeScript sources for [T3 Code contracts](https://github.com/pingdotgg/t3code/tree/18d1c4db96696dea89f83a209ff5675a773ad5ea/packages/contracts) and Effect 4.1.3. No install scripts run. This is a new fixture. The old BAML timing used a different 455-file project.
