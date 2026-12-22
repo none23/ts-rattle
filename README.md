@@ -57,6 +57,10 @@ The completion check reports differences in raw item order separately. Four cons
 
 Both servers get EOF after replying to shutdown. The Go reference can report `context canceled` on an explicit exit. Eight [lifecycle checks](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/tests/cli-smoke/lsp_lifecycle.py) separately verify the port's exit codes, including exits before initialization, during a pending configuration request and without shutdown.
 
+### Asynchronous API
+
+`python3 -B tests/writer.py` builds a temporary copy of the port with two delays in `createSnapshot`. The first gives the worker time to send its response before its parent records the worker handle. The second keeps the receipt active as the client requests diagnostics. This reproduces a scheduling window that once left the client waiting indefinitely. The release build has neither delay. Both builds use the existing [write semaphore](src/api/unit_callback_transport.rt#L77) to ensure the writer is visible before it can register its receipt.
+
 ### Internal tests and inferred types
 
 The original BAML fixtures live in a separate build under `target/controls`. This adds a dispatcher for 325 suites and a test-only walker for the native type and symbol baselines. Run the reference setup above first.

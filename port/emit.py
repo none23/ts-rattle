@@ -1523,6 +1523,17 @@ class Lower:
         stem = fn_name(sig) if not self.spec else self.port.generics[sig.key, self.spec][1]
         decl = "pub fn " + stem + "(" + ", ".join(names) + ") -> Res<" + self.rt(self.result) + ">"
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
+        if sig.key == "api.CallbackTransport.register":
+            # The write admission covers both spawning the task and storing its handle.
+            # A native worker can start before its parent stores that handle.
+            lines.insert(0, """
+                // A client write receipt must belong to the published writer.
+                // Otherwise the reader can await the previous writer and block
+                // on the pipe with a request still in the deferred queue.
+                if kind == 2 && matches!(&h.inner, Storage::Shared(_)) {
+                    drop(self_.read(h).write_admission.enter(h));
+                }
+            """)
         if sig.key in ("parser.resolve_jsdoc", "ast.eager_jsdoc"):
             # BAML can finish this code without yielding. Native threads can
             # race between the lookup and publication of a lazy comment.

@@ -12,6 +12,14 @@ The cost was implementing behavior the BAML VM supplied. For example, two mutabl
 
 The original Python transport also carried over, including a [race in mapper cleanup](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/scripts/ts_baml_mapper_process.py#L151-L160). An editor request could succeed while a worker lost a final diagnostic. In a test with 561 lines of stderr followed by a reply, the port lost diagnostics in 7 of 24 runs. [Waiting for the readers before closing their pipes](../host/mapper.py#L182-L190) fixed all 24. [Live editor comparisons](../README.md#editor-behavior) now check for worker errors too.
 
+### A difference in scheduling
+
+BAML launches an API writer and then saves its handle. A native thread can answer before its parent gets to that second step. The reader can then wait for the previous writer and block on input while the next request sits in its queue. In four of 30 translated sessions, a checker cleanup timer happened to wake the reader about 30 seconds later. This occurred with both BAML snapshots under Rattle and with the refactored code under rustc. Five runs of the packed BAML program and ten of Go had no such pause. The sample is too small to estimate how often this happens.
+
+[Forcing that order](../tests/writer.py) before a timer existed caused a 45-second timeout. We made the worker wait for the parent to release its existing semaphore. All 30 sessions with forced timing then passed. The normal release completed 120 sessions on one CPU and 120 with seven logical CPUs available. Each made 23 real API calls. The longest request after initialization took 76 ms or less across both sets. These were stress checks under load.
+
+This is where the refactor helped most directly. The new source separates the code that sends a response from the code that schedules it. That made it easier to see what the two tasks expected of one another. [The translation rule](../port/emit.py#L1526) works on both snapshots because they share the same receipt registration function.
+
 ## What the refactor bought us
 
 The newer code is easier to audit locally. In [13,109 functions with matching names and owners](results/lineage.json), the 95th percentile of branch points fell from 24 to 12. The total across the program fell only 5.5%. Some work moved into the 4,267 new functions. For example, [option validation](../src/compiler/unit_option_validation.rt#L4) now reads as a guard and eleven ordered calls. The [source comparison](README.md#what-the-refactor-changed) explains how we counted branches, moves and renames.
