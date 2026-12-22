@@ -86,6 +86,47 @@ def project(compiler, d):
     assert not list(d.rglob("*.tsbuildinfo")) and not list(d.rglob("*.js"))
 
 
+def effect(compiler, d):
+    # The pinned Go compiler has no Effect extension. Exercise the BAML
+    # project's positive globalDate fixture against one reused build-info file.
+    (d / "src").mkdir(parents=True)
+    source = d / "src/index.ts"
+    date = "export const date = new Date();\n"
+    source.write_text(date)
+
+    def configure(severity):
+        plugin = dict(name="@effect/language-service", diagnosticSeverity=dict(globalDate=severity))
+        (d / "tsconfig.json").write_text(
+            config(
+                ["src/index.ts"],
+                module="preserve",
+                rootDir="src",
+                incremental=True,
+                tsBuildInfoFile="out/effect.tsbuildinfo",
+                plugins=[plugin],
+            )
+        )
+
+    def compile_step(code):
+        out, err = invoke(compiler, d, "--pretty", "false", "-p", ".", code=code)
+        assert not err, err
+        assert (d / "out/effect.tsbuildinfo").is_file()
+        return out
+
+    configure("warning")
+    diagnostic = compile_step(2)
+    assert diagnostic.startswith(b"src/index.ts(1,21): warning TS377068: ") and b"globalDate" in diagnostic
+    configure("off")
+    assert compile_step(0) == b""
+    configure("warning")
+    assert compile_step(2) == diagnostic
+    suppressed = "// @effect-diagnostics-next-line globalDate:off\n" + date
+    source.write_text(suppressed)
+    assert compile_step(0) == b""
+    source.write_text(suppressed + "export const later = new Date();\n")
+    assert compile_step(2) == diagnostic.replace(b"(1,21)", b"(3,22)")
+
+
 def check(work, compiler, scenario):
     work.mkdir()
     results = list(scenario(compiler, work))
@@ -119,6 +160,8 @@ def main():
                             f"{case.__name__}, step {n}, {name}\n{''.join(diff)[:1200]}"
                         )
             print(f"{case.__name__} matched", flush=True)
+        effect(args.compiler.resolve(), directory)
+        print("Effect incremental diagnostics passed", flush=True)
 
 
 if __name__ == "__main__":
