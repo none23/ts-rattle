@@ -22,15 +22,19 @@ PROBE_FINGERPRINT = "c3b401c96edf18049951c586422671f099497451523ded1973455ed98e6
 PROBE_DIAGNOSTIC = """src/projectClone.ts(113,14): error TS2322: Type '"queued"' is not assignable to type '"cancelled" | "done" | "failed" | "running"'."""
 
 
+def enable_process_flag(flag):
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    if prctl(flag, 1, 0, 0, 0) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 def use_base_pages():
     # Otherwise a compiler can switch page size between rounds according to
     # how fragmented free RAM happens to be. This is local to our process tree.
-    prctl = ctypes.CDLL(None, use_errno=True).prctl
-    prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
     PR_SET_THP_DISABLE = 41
-    if prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code))
+    enable_process_flag(PR_SET_THP_DISABLE)
     return os.sysconf("SC_PAGE_SIZE")
 
 
@@ -55,9 +59,26 @@ def sample(binary, mode, transport, report=None, *, probe=None):
         args.extend(["--watch", "false"])
     if mode == "frontend":
         args.append("--noCheck")
+    # Rust 7.1 can exit after its worker writes the result but before the
+    # worker exits. Adopt it so getrusage includes the actual compilation.
+    timed = report is None and probe is None
+    if timed:
+        PR_SET_CHILD_SUBREAPER = 36
+        enable_process_flag(PR_SET_CHILD_SUBREAPER)
     start = time.perf_counter()
     response = subprocess.run(args, cwd=work, env=env, capture_output=True, timeout=1200)
     wall = time.perf_counter() - start
+    # Later compilers intentionally release their address space in a child.
+    # Keep CLI latency distinct from the cost of waiting for that cleanup.
+    adopted = 0
+    if timed:
+        while True:
+            try:
+                os.waitpid(-1, 0)
+            except ChildProcessError:
+                break
+            adopted += 1
+    tree_wall = time.perf_counter() - start
     use = resource.getrusage(resource.RUSAGE_CHILDREN)
     if report is not None:
         if any(not row.startswith(b"POOL\t") for row in response.stderr.splitlines()):
@@ -81,8 +102,10 @@ def sample(binary, mode, transport, report=None, *, probe=None):
     return dict(
         mode=mode,
         wall_s=round(wall, 6),
+        tree_wall_s=round(tree_wall, 6),
         cpu_s=round(use.ru_utime + use.ru_stime, 6),
         max_rss_kib=use.ru_maxrss,
+        adopted=adopted,
         files=len(files),
         fingerprint=fingerprint.hexdigest(),
     )
@@ -117,7 +140,7 @@ def schedule(args, compilers, modes, page_bytes):
             for mode in modes if n % 2 == 0 else reversed(modes):
                 yield dict(
                     name=name, mode=mode, transport=transport, sha256=digest,
-                    cpu=args.cpu, round=n, page_bytes=page_bytes,
+                    cpu=args.cpu, round=n, page_bytes=page_bytes, subreaper=True,
                 )
 
 
@@ -129,8 +152,10 @@ def recorded(path, plan):
     if len(rows) > len(plan):
         raise ValueError("More measurements than scheduled")
     for row, task in zip(rows, plan):
-        if row["fingerprint"] != FINGERPRINT or any(row[k] != v for k, v in task.items()):
+        if row["fingerprint"] != FINGERPRINT or any(row.get(k) != v for k, v in task.items()):
             raise ValueError("Recorded compiler, CPU, input or schedule differs")
+        if row.get("tree_wall_s", 0) < row["wall_s"] or row.get("adopted", -1) < 0:
+            raise ValueError("Missing process tree accounting")
     return rows
 
 

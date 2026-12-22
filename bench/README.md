@@ -135,11 +135,28 @@ The old observer still [calls a removed printer helper](https://github.com/none2
 
 The fixture inherits T3's strict options, `noEmit` and `skipLibCheck`, omits tests and the editor plugin, and provides the same 99 [declaration libraries](libraries.txt) as explicit inputs with `noLib`. This prevents either version from substituting its bundled libraries. Every invocation must exit successfully, write no diagnostics and return the same ordered 395 paths and content hashes from `--listFiles`. The digest uses project-relative paths. [run.py](run.py) rejects even a one-file difference. The independent correctness tests exercise error cases and emit separately.
 
-The runner pins processes to one logical CPU with `--singleThreaded` and `GOMAXPROCS=1`. Each measurement uses a fresh process, warm OS file caches and no persistent build info. The frontend run adds `--noCheck`. The check run includes the frontend. Each pair of measured rounds uses a reproducibly shuffled compiler order and then its reverse, including the order of the two modes. JSON Lines records wall seconds, process CPU seconds, peak RSS in KiB, executable hash, input fingerprint and round. Negative rounds are warmups.
+The runner pins processes to one logical CPU with `--singleThreaded` and `GOMAXPROCS=1`. Each measurement uses a fresh process, warm OS file caches and no persistent build info. The frontend run adds `--noCheck`. The check run includes the frontend. Each pair of measured rounds uses a reproducibly shuffled compiler order and then its reverse, including the order of the two modes. The JSON Lines records include the executable hash, input fingerprint and round. Negative rounds are warmups.
 
 Use an unused output path. To continue an interrupted run, first make sure the previous process has stopped. Repeat the command with `--resume`. The runner checks the saved rows against the requested schedule, binary hashes, CPU, input and transport before appending any missing samples.
 
 The timing and watch runners request ordinary 4 KiB pages for every compiler. [Theo's allocator](https://github.com/pingdotgg/ts-rattle/blob/7816fdbcce30d89ebb68157f62fccedd50874434/crates/goport_cell/src/thp.rt#L64-L103) can switch page size as available memory changes. In an initial watch run the same `theo-dialect-rust` executable started at 17.4 MiB in one session and 4.1 MiB in the next. Holding page size fixed removed that variation. The [Linux setting](https://man7.org/linux/man-pages/man2/PR_SET_THP_DISABLE.2const.html) applies to the measurement process and its children. Normal use of the compiler keeps system defaults.
+
+### Count the compiler's worker
+
+With 4 KiB pages, [the Rust 7.1 launcher](https://github.com/pingdotgg/ts-rust/blob/780dc512d64f40afebffa6a7028207649fb7ed1c/crates/ts_goport/src/bin/tsgo.rs#L226-L258) can return while the worker is still exiting. An initial measurement credited just 0.003 CPU seconds to a check that took over a second. We discarded that run. Each isolated timing process now acts as a [Linux child subreaper](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html). It waits for any surviving descendants before reading their resource use.
+
+- `wall_s` measures the time until the command returns and closes its output streams. `tree_wall_s` includes waiting for any remaining children. The difference matters for [builds that release memory in a child](https://github.com/pingdotgg/ts-rattle/blob/7816fdbcce30d89ebb68157f62fccedd50874434/crates/goport_cell/src/exit.rt#L14-L30). `adopted` counts the children collected in this last step.
+- [Linux resource accounting](https://man7.org/linux/man-pages/man2/getrusage.2.html) reports user and system CPU time across the waited processes (`cpu_s`) and the largest individual resident memory peak in KiB (`max_rss_kib`). The latter omits memory simultaneously held by other processes in the tree.
+
+To check the measurement, run the following with `GOPORT_LAUNCH=1` and again with `GOPORT_LAUNCH=0`. With the worker forced on and off, the Rust 7.1 check used 286.9 and 286.7 MiB respectively in this control.
+
+```sh
+for launch in 1 0; do
+  GOPORT_LAUNCH="$launch" python3 -B bench/run.py \
+    --native rust71=target/ts-rust71/release/tsgo --cpu 4 --rounds 1 --warmup 0 \
+    --output "target/launch-$launch.jsonl"
+done
+```
 
 ### Verify inference
 
