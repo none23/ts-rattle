@@ -5,7 +5,8 @@ source files and options, never a reference compiler's outputs.
 """
 
 import argparse
-from hashlib import sha256
+from contextlib import redirect_stderr
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -34,17 +35,23 @@ def compare(args, suite, case, content, request, adapter):
         )
     )
     oracle = args.oracle / "harness.test"
-    try:
-        prepared = adapter.harness(request, oracle, prepare=True)
-        expected = adapter.harness(request, oracle)["variants"]
-    except adapter.AdapterError as exc:
-        # A few old directive tests are rejected by the pinned Go harness itself.
-        yield dict(case=case, oracle_error=str(exc))
-        return
+    # The adapter prints the native test's diagnostic on stderr and raises
+    # with only an exit status. Keep the reason next to the affected case.
+    with tempfile.TemporaryFile(mode="w+") as log:
+        try:
+            with redirect_stderr(log):
+                prepared = adapter.harness(request, oracle, prepare=True)
+                expected = adapter.harness(request, oracle)["variants"]
+        except adapter.AdapterError as exc:
+            log.seek(0)
+            yield dict(case=case, oracle_error=str(exc), diagnostic=log.read(1000).strip())
+            return
     if not expected or len(expected) != len(prepared["fixtures"]):
         raise ValueError("Mismatched number of native fixtures and results")
     for fixture, reference in zip(prepared["fixtures"], expected, strict=True):
         row = dict(case=case, variant=fixture["name"])
+        if args.lane == "types":
+            row["skipped"] = reference["result"]["skipped"]
         signal.alarm(args.timeout)
         try:
             got = adapter.compile_variant(
@@ -76,6 +83,45 @@ def compare(args, suite, case, content, request, adapter):
         yield row
 
 
+def fingerprint(path):
+    with path.open("rb") as fp:
+        return file_digest(fp, "sha256").hexdigest()
+
+
+def run_info(args, suite, cases):
+    return dict(
+        compiler=fingerprint(args.compiler),
+        oracle=fingerprint(args.oracle / "harness.test"),
+        mapper=fingerprint(args.oracle / "mapper-driver"),
+        upstream=suite["upstream_commit"],
+        lane=args.lane,
+        cases=len(cases),
+        selection=sha256("\n".join(cases).encode()).hexdigest(),
+    )
+
+
+def previous(path, cases):
+    # A kill may interrupt a line or a multi-variant case. Replay that
+    # entire last case, keeping the completed prefix byte for byte.
+    with path.open("rb+") as fp:
+        rows = []
+        start = offset = 0
+        names = []
+        while line := fp.readline():
+            if not line.endswith(b"\n"):
+                break
+            row = json.loads(line)
+            if not names or row["case"] != names[-1]:
+                start = len(rows)
+                offset = fp.tell() - len(line)
+                names.append(row["case"])
+            rows.append(row)
+        if names != cases[: len(names)]:
+            raise ValueError("Results are out of order")
+        fp.truncate(offset)
+    return rows[:start], max(0, len(names) - 1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -95,6 +141,7 @@ def main():
         "--limit", type=int, default=100, help="Number of cases, or zero for the full corpus"
     )
     parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--resume", action="store_true", help="Continue a matching interrupted run")
     parser.add_argument("--case", action="append", help="Exact case path within the pinned corpus")
     parser.add_argument("--timeout", type=int, default=90, help="Seconds per compiler variant")
     args = parser.parse_args()
@@ -121,9 +168,25 @@ def main():
         parser.error("Empty selection")
     signal.signal(signal.SIGALRM, alarm)
     args.output.mkdir(parents=True, exist_ok=True)
-    matches = total = oracle_errors = 0
-    with tempfile.TemporaryDirectory() as tmp, (args.output / "results.jsonl").open("w") as out:
-        for i, case in enumerate(cases, 1):
+    if len(set(cases)) != len(cases):
+        parser.error("Duplicate case")
+    info = run_info(args, suite, cases)
+    record = args.output / "run.json"
+    results = args.output / "results.jsonl"
+    if args.resume:
+        if not record.exists() or info != json.loads(record.read_text()):
+            parser.error("Cannot resume with different binaries, lane or case selection")
+        rows, done = previous(results, cases)
+    else:
+        rows, done = [], 0
+        results.write_text("")
+        record.write_text(json.dumps(info, indent=2) + "\n")
+    matches = sum(row.get("match", False) for row in rows)
+    total = sum("match" in row for row in rows)
+    skipped = sum(row.get("skipped", False) for row in rows)
+    oracle_errors = len(rows) - total
+    with tempfile.TemporaryDirectory() as tmp, results.open("a") as out:
+        for i, case in enumerate(cases[done:], done + 1):
             data = subprocess.check_output(
                 [
                     "git",
@@ -141,10 +204,13 @@ def main():
                     continue
                 total += 1
                 matches += result["match"]
+                skipped += result.get("skipped", False)
                 if not result["match"]:
                     print(result, flush=True)
             if i % 25 == 0 or i == len(cases):
                 print(f"{i}/{len(cases)} cases, {matches}/{total} exact variants", flush=True)
+    if skipped:
+        print(f"{skipped} variants explicitly skip type and symbol baselines", flush=True)
     if oracle_errors:
         print(f"Native harness could not prepare or compile {oracle_errors} cases", flush=True)
     return 1 if matches != total else 2 if oracle_errors else 0
