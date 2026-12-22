@@ -62,6 +62,7 @@ def category(name):
 def summarize(report):
     counts = {}
     groups = {}
+    slot_bytes = {}
     for row in report.read_text().splitlines():
         marker, name, n, size = row.split("\t")
         if marker != "POOL" or name in counts:
@@ -69,10 +70,21 @@ def summarize(report):
         counts[name] = dict(count=int(n), item_bytes=int(size))
         kind = category(name)
         groups[kind] = groups.get(kind, 0) + int(n)
+        slot_bytes[kind] = slot_bytes.get(kind, 0) + int(n) * int(size)
     if not counts:
         raise ValueError("No allocations reported")
     print(groups, sum(groups.values()), flush=True)
-    return dict(totals=groups, types=counts)
+    return dict(totals=groups, slot_bytes=slot_bytes, types=counts)
+
+
+def measure(exe, dest):
+    # Use independent processes so the checker cannot affect frontend counts.
+    for mode in ("frontend", "check"):
+        report = dest / f"{mode}.tsv"
+        sample(exe, mode, "host", report)
+        print(mode, end=" ")
+        results = summarize(report)
+        (dest / f"{mode}.json").write_text(json.dumps(results, indent=2) + "\n")
 
 
 def main():
@@ -91,10 +103,7 @@ def main():
     script = "build-rust" if args.rust else "build"
     subprocess.run([dest / "scripts" / script, "--release"], env=env, cwd=dest, check=True)
     exe = dest / "target" / ("ts-rust" if args.rust else "ts-rattle")
-    # Keep the input check and discard the instrumented build's timings.
-    sample(exe, "check", "host", dest / "pools.tsv")
-    results = summarize(dest / "pools.tsv")
-    (dest / "counts.json").write_text(json.dumps(results, indent=2) + "\n")
+    measure(exe, dest)
 
 
 if __name__ == "__main__":
