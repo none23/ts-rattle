@@ -38,6 +38,13 @@ def path(sym):
 
 
 def string_literal(word):
+    # A few localized diagnostics contain invisible characters that Rattle
+    # disallows literally in .rt files. Keep the same bytes at runtime.
+    word = re.sub(
+        r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069]",
+        lambda match: "\\u{" + format(ord(match[0]), "x") + "}",
+        word,
+    )
     # Unicode escapes in BAML use the JSON spelling.
     return re.sub(r"(?<!\\)\\u([a-fA-F0-9]{4})", r"\\u{\1}", word)
 
@@ -469,8 +476,7 @@ class Lower:
                 temp = self.fresh("map")
                 lines = [f"let {temp} = {code};"]
                 for key, val in args[0]:
-                    key = key if key.startswith('"') else json.dumps(key)
-                    lines.append(f"{temp}.insert(h, {literal(key).code}, {self.value(val,v)});")
+                    lines.append(f"{temp}.insert(h, {self.value(key,k)}, {self.value(val,v)});")
                 code = "{ " + " ".join(lines) + " " + temp + " }"
             return Expr(ty, code)
         if mode == "if":

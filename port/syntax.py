@@ -188,6 +188,11 @@ class Parser:
             line = self.lines[self.pos]
             methods = []
             kind = self.word
+            if self.eat("test"):
+                # The BAML packer exposes run_control, never standalone test declarations.
+                self.take()
+                self.block()
+                continue
             if kind == "function":
                 data = self.function()
                 name = data.name
@@ -279,8 +284,17 @@ class Parser:
                     break
             left = ("list", values)
         elif tok == "{":
-            if self.words[self.pos + 1] == "}" or self.words[self.pos + 2] == ":":
-                left = ("map", self.fields())
+            if self.map_start():
+                self.take()
+                entries = []
+                while not self.eat("}"):
+                    key = self.expr()
+                    self.take(":")
+                    entries.append((key, self.expr()))
+                    if not self.eat(","):
+                        self.take("}")
+                        break
+                left = ("map", entries)
             else:
                 left = self.block()
         elif tok[0].isdigit() or tok.startswith(('"', 'b"')) or tok in ("true", "false", "null"):
@@ -354,11 +368,29 @@ class Parser:
     def generic_call(self, left):
         if left[0] not in ("id", "field"):
             return False
-        for i in range(self.pos + 1, min(len(self.words) - 1, self.pos + 24)):
+        depth = 1
+        for i in range(self.pos + 1, len(self.words) - 1):
             tok = self.words[i]
-            if tok == ">":
-                return self.words[i + 1] == "("
-            if tok not in (".", "[", "]", "?", "|", ",") and not tok.isidentifier():
+            if tok == "<":
+                depth += 1
+            elif tok in (">", ">>"):
+                depth -= len(tok)
+                if depth <= 0:
+                    return depth == 0 and self.words[i + 1] == "("
+            elif tok not in (".", "[", "]", "?", "|", ",") and not tok.isidentifier():
+                return False
+        return False
+
+    def map_start(self):
+        # A key can be any expression, including a call or a concatenation.
+        # Stop at a block, statement or binding before looking at nested fields.
+        if self.words[self.pos + 1] == "}":
+            return True
+        for i in range(self.pos + 1, len(self.words)):
+            tok = self.words[i]
+            if tok == ":":
+                return True
+            if tok in (";", "{", "}", "let", "return", "throw", "=", "if", "match", "for", "while"):
                 return False
         return False
 
