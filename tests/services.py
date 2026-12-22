@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from host import protocol
+
 COMPILER = (
     Path(sys.argv[1]).resolve()
     if len(sys.argv) > 1
@@ -72,21 +75,65 @@ class Rpc:
             return reply["result"]
 
 
+class Sync:
+    def __init__(self, proc):
+        self.proc = proc
+
+    def call(self, method, params):
+        signal.alarm(45)
+        protocol.write_tuple(self.proc.stdin, 1, method, json.dumps(params).encode())
+        kind, name, body = protocol.read_tuple(self.proc.stdout)
+        signal.alarm(0)
+        assert kind == 4 and name == method, (name, kind, body[:500])
+        return json.loads(body)
+
+
+def snapshots(client):
+    snapshot = client.call(
+        "createSnapshot",
+        {
+            "createPrograms": [
+                {"rootFiles": ["x.ts"], "compilerOptions": {"strict": True, "noLib": True}}
+            ],
+            "fileSystem": {"kind": "full", "files": {"/api/x.ts": "let x: number = 'text';\n"}},
+        },
+    )
+    project = snapshot["operation"]["createdPrograms"][0]
+
+    def codes(view):
+        result = client.call(
+            "getSemanticDiagnostics",
+            {"snapshot": view["snapshot"], "project": project, "files": ["x.ts"]},
+        )
+        return [diagnostic["code"] for diagnostic in result]
+
+    assert codes(snapshot) == [2322]
+    updated = client.call(
+        "updateSnapshot",
+        {
+            "snapshot": snapshot["snapshot"],
+            "changes": {
+                "fileSystem": {"kind": "layer", "files": {"/api/x.ts": "let x: number = 1;\n"}},
+                "ensurePrograms": True,
+            },
+        },
+    )
+    assert codes(updated) == [] and codes(snapshot) == [2322]
+    print(f"{type(client).__name__} API preserved diagnostics across snapshot edits", flush=True)
+
+
+def sync(work):
+    with running(work, "--api", "--cwd", "/api") as proc:
+        snapshots(Sync(proc))
+
+
 def api(work):
     with running(work, "--api", "--async", "--cwd", "/api") as proc:
         client = Rpc(proc)
         init = client.call("initialize", {})
         assert init["currentDirectory"] == "/api", init
         print("API initialized", flush=True)
-        snapshot = client.call(
-            "createSnapshot",
-            {
-                "createPrograms": [{"rootFiles": ["x.ts"], "compilerOptions": {"noLib": True}}],
-                "fileSystem": {"kind": "full", "files": {"/api/x.ts": "let x: number = 'text';\n"}},
-            },
-        )
-        assert snapshot["snapshot"] and snapshot["operation"]["createdPrograms"], snapshot
-        print("API created a compiler snapshot", flush=True)
+        snapshots(client)
 
 
 def lsp(work):
@@ -109,8 +156,57 @@ def lsp(work):
         )
         assert "42" in json.dumps(hover), hover
         print("LSP returned an inferred literal type", flush=True)
+        client.send(
+            method="textDocument/didChange",
+            params={
+                "textDocument": {**doc, "version": 2},
+                "contentChanges": [{"text": "const value = { alpha: 1, beta: 2 };\nvalue.\n"}],
+            },
+        )
+        completed = client.call(
+            "textDocument/completion", {"textDocument": doc, "position": {"line": 1, "character": 6}}
+        )
+        items = completed["items"] if isinstance(completed, dict) else completed
+        assert {"alpha", "beta"}.issubset({item["label"] for item in items}), items
+        print("LSP completed both properties after an edit", flush=True)
         client.call("shutdown")
         client.send(method="exit")
+
+
+def watch(work):
+    (work / "tsconfig.json").write_text(
+        json.dumps(
+            {
+                "compilerOptions": {
+                    "strict": True,
+                    "lib": ["es5"],
+                    "skipLibCheck": True,
+                    "noEmit": True,
+                },
+                "files": ["x.ts"],
+            }
+        )
+    )
+    (work / "x.ts").write_text("let answer: number = 'bad';\n")
+    with running(work, "--watch", "--pretty", "false", "--preserveWatchOutput") as proc:
+
+        def wait_for(message):
+            signal.alarm(75)
+            lines = []
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise EOFError(f"watch exited before {message!r} after {lines}")
+                lines.append(line)
+                if message in line:
+                    signal.alarm(0)
+                    return b"".join(lines)
+
+        assert b"TS2322" in wait_for(b"Found 1 error.")
+        (work / "x.ts").write_text("let answer: number = 42;\n")
+        assert b"TS2322" not in wait_for(b"Found 0 errors.")
+        print("Watch detected a corrected type error", flush=True)
+        proc.send_signal(signal.SIGINT)
 
 
 if __name__ == "__main__":
@@ -119,6 +215,6 @@ if __name__ == "__main__":
         work = Path(tmp)
         (work / "tsconfig.json").write_text('{"compilerOptions":{"noLib":true},"files":["x.ts"]}')
         (work / "x.ts").write_text("const value = 42;\nvalue;\n")
-        for test in (api, lsp):
+        for test in (api, sync, lsp, watch):
             if len(sys.argv) < 3 or sys.argv[2] == test.__name__:
                 test(work)
