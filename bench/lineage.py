@@ -152,13 +152,31 @@ def retained(old, new):
     return dict(source_windows=old.total(), target_windows=new.total(), matched=(old & new).total())
 
 
+def unique_retention(original, dialect, plain):
+    # Restrict each denominator to runs seen exactly once in that component.
+    # One occurrence anywhere in the corresponding target component suffices.
+    source, first, last = map(windows, (original, dialect, plain))
+    unique = {key for key, n in source.items() if n == 1}
+    unique_first = {key for key, n in first.items() if n == 1}
+    if not unique or not unique_first or not last:
+        raise ValueError("Missing component sources")
+    return dict(
+        original=len(unique),
+        original_in_dialect=len(unique.intersection(first)),
+        original_in_plain=len(unique.intersection(last)),
+        dialect=len(unique_first),
+        dialect_in_plain=len(unique_first.intersection(last)),
+    )
+
+
 def translated_sources():
     # Use the same five-line comparison on the two Rattle paths. Pin both
     # endpoints so later work on the compiler doesn't move these numbers.
     dialect = "f0178c65a63bf75e57137dc0c3b3eb3c2ddb24eb"
     plain = "1477befca0fe1acda6570890b6e5ba1b1167cd39"
     manifest = json.loads((ROOT / "port/sources.json").read_text())
-    original = windows(ROOT / ".tools/source/baml_src" / name for name in manifest)
+    sources = [ROOT / ".tools/source/baml_src" / name for name in manifest]
+    original = windows(sources)
     with tempfile.TemporaryDirectory() as tmp:
         snapshots = []
         for commit in (dialect, plain):
@@ -185,6 +203,14 @@ def translated_sources():
             baml_to_dialect=retained(original, first),
             baml_to_plain=retained(original, last),
             dialect_to_plain=retained(first, last),
+            baml_unique={
+                component: unique_retention(
+                    (path for path in sources if path.parent.name == "ns_" + component),
+                    (old / component).rglob("*.rt"),
+                    (new / component).rglob("*.rt"),
+                )
+                for component in ("checker", "parser")
+            },
         )
 
 
@@ -214,5 +240,13 @@ if __name__ == "__main__":
         rust_to_native=retained(rust, native),
         dialect_to_native=retained(dialect, native),
         translated=translated_sources(),
+        rust_unique={
+            folder.name: unique_retention(
+                (args.rust / "crates/ts_goport/src" / folder).rglob("*.rs"),
+                (args.dialect / "crates/goport_core/src" / folder).rglob("*.rs"),
+                (args.native / "crates/goport_core/src" / folder).rglob("*.rt"),
+            )
+            for folder in (Path("checker"), Path("frontend/parser"))
+        },
     )
     print(json.dumps(results, indent=2))
