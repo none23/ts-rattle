@@ -180,10 +180,12 @@ class Process:
             if self.process.poll() is None:
                 self.process.kill()
             self.process.wait()
-            for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
-                stream.close()
+            self.process.stdin.close()
+            # Drain buffered replies and diagnostics before closing the read ends.
             self.reader.join(timeout=5)
             self.stderr_reader.join(timeout=5)
+            self.process.stdout.close()
+            self.process.stderr.close()
             if self.reader.is_alive() or self.stderr_reader.is_alive():
                 raise RuntimeError("content mapper pipe reader did not close")
 

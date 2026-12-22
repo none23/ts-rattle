@@ -10,6 +10,8 @@ For the BAML source the reusable part was the compiler's structure. We could kee
 
 The cost was implementing behavior the BAML VM supplied. For example, two mutable records can have equal fields while still denoting distinct syntax nodes. [Typed handles](../src/runtime.rt) keep identity stable when a pool grows. [Generated comparisons](../src/equality.rt) can also follow record contents. This design works under both Rattle and rustc. It retains temporary records for the life of the process.
 
+The original Python transport also carried over, including a [race in mapper cleanup](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/scripts/ts_baml_mapper_process.py#L151-L160). An editor request could succeed while a worker lost a final diagnostic. In a test with 561 lines of stderr followed by a reply, the port lost diagnostics in 7 of 24 runs. [Waiting for the readers before closing their pipes](../host/mapper.py#L182-L190) fixed all 24. [Live editor comparisons](../README.md#editor-behavior) now check for worker errors too.
+
 ## What the refactor bought us
 
 The newer code is easier to audit locally. In [13,109 functions with matching names and owners](results/lineage.json), the 95th percentile of branch points fell from 24 to 12. The total across the program fell only 5.5%. Some work moved into the 4,267 new functions. For example, [option validation](../src/compiler/unit_option_validation.rt#L4) now reads as a guard and eleven ordered calls. The [source comparison](README.md#what-the-refactor-changed) explains how we counted branches, moves and renames.

@@ -74,7 +74,21 @@ def main():
         parser.error("Supply --go /path/to/go or install the sibling ts-baml project's Go toolchain")
     go = go.resolve()
     print(subprocess.check_output([go, "version"], text=True).strip(), flush=True)
-    extract(args.baml, REVISION, SOURCE, "UPSTREAM.json", "tests/compiler-suite")
+    extract(
+        args.baml,
+        REVISION,
+        SOURCE,
+        "UPSTREAM.json",
+        "tests/compiler-suite",
+        "tests/cli-smoke/lsp_lifecycle.py",
+        "tests/compiler-api/ns_lsp_server/native.py",
+        "tests/compiler-api/ns_lsp_hover/native.py",
+        "tests/compiler-api/ns_lsp_hover/fixture.ts",
+        *(
+            f"tests/compiler-api/ns_lsp_{name}/cases.json"
+            for name in ("display", "auto_insert", "unknown_script_fallback", "completion")
+        ),
+    )
     suite = SOURCE / "tests/compiler-suite"
     if json.loads((suite / "corpus.json").read_text())["upstream_commit"] != TS["commit"]:
         raise ValueError("Wrong TypeScript pin in corpus")

@@ -12,11 +12,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from host import protocol
 
-COMPILER = (
-    Path(sys.argv[1]).resolve()
-    if len(sys.argv) > 1
-    else Path(__file__).resolve().parents[1] / "ts-rattle"
-)
+COMPILER = Path(__file__).resolve().parents[1] / "ts-rattle"
 
 
 def timeout(*_):
@@ -24,18 +20,23 @@ def timeout(*_):
 
 
 @contextmanager
-def running(workdir, *flags):
-    with subprocess.Popen(
-        [COMPILER, *flags],
+def running(workdir, *flags, compiler=None):
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+        [compiler or COMPILER, *flags],
         cwd=workdir,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
+        stderr=errors,
         start_new_session=True,
     ) as p:
         try:
             yield p
             p.stdin.close()
-            assert p.wait(timeout=10) == 0, p.returncode
+            status = p.wait(timeout=10)
+            # A pipe worker can fail during teardown while the server exits cleanly.
+            errors.seek(0)
+            stderr = errors.read()
+            assert status == 0 and not stderr, (status, stderr)
         finally:
             if p.poll() is None:
                 os.killpg(p.pid, signal.SIGKILL)
@@ -52,6 +53,11 @@ class Rpc:
         self.p.stdin.flush()
 
     def call(self, method, params=None):
+        reply = self.response(method, params)
+        assert "result" in reply, reply
+        return reply["result"]
+
+    def response(self, method, params=None):
         self.id += 1
         self.send(id=self.id, method=method, **({} if params is None else {"params": params}))
         signal.alarm(45)
@@ -70,9 +76,9 @@ class Rpc:
                 if "id" in reply:
                     self.send(id=reply["id"], result=None)
                 continue
-            assert reply["id"] == self.id and "result" in reply, reply
+            assert reply["id"] == self.id, reply
             signal.alarm(0)
-            return reply["result"]
+            return reply
 
 
 class Sync:
@@ -237,6 +243,8 @@ def watch(work):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        COMPILER = Path(sys.argv[1]).resolve()
     signal.signal(signal.SIGALRM, timeout)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)

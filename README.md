@@ -38,6 +38,7 @@ To move the build to another x86-64 Linux machine, run `scripts/package` with th
 python3 -B tests/services.py
 python3 -B tests/prepare.py
 python3 -B tests/cli.py
+python3 -B tests/editor.py
 ulimit -s 131072
 python3 -B tests/corpus.py target/ts-rattle --limit 100
 ```
@@ -47,6 +48,14 @@ python3 -B tests/corpus.py target/ts-rattle --limit 100
 The CLI test compares output paths and bytes, diagnostics, source maps, incremental builds, edits and clean. It separately checks the Effect extension by changing warning severity, suppressing one diagnostic and introducing a new one with the same build-info file. The pinned Go compiler has no Effect extension. The corpus runner compares native test fixtures in SHA-256 order by case name. `--limit 0` selects the full corpus. It records per-variant results and diff artifacts under `target/corpus`. An oracle error means the native harness could not supply a comparison. The CLI test separately compares all eight rejected settings in a real project file. Those diagnostics do not count as passes for rejected corpus cases. Exit status is 1 for mismatches and 2 for oracle errors alone. The types lane records explicit upstream skips separately. A match on a skipped variant only confirms that the skip agrees.
 
 For long runs, repeat an interrupted command with `--resume` and the same output directory. The runner checks hashes of the compiler, native harness, mapper and case selection, then replays only the unfinished case. Logs from older versions lack an end marker, so their last case runs once more. `run.json` holds the run identity and `results.jsonl` records every variant and harness rejection. A completed run also writes `summary.json` with the results hash and separate counts for exact matches, skips, differences and rejected cases.
+
+### Editor behavior
+
+[The editor test](tests/editor.py) runs Microsoft Go and this port over stdio in the same project directory. It compares 105 responses from the BAML fixtures, including hover, completion and resolution, document and workspace symbols, semantic tokens, inlay hints, automatic tag closing and unknown file types. The display tests use the upstream mapper processes with Vue files and both UTF-8 and UTF-16 positions. The test checks stderr after shutdown so a worker exception cannot pass silently.
+
+The completion check reports differences in raw item order separately. Four consecutive runs of Go produced different orders. It compares every item, including duplicates, edits and `sortText`. One source fixture expects JSDoc tags in a comment after a statement on the same line. Go returns null there. We keep that request and add the leading-comment form, where both servers offer `param`.
+
+Both servers get EOF after replying to shutdown. The Go reference can report `context canceled` on an explicit exit. Eight [lifecycle checks](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/tests/cli-smoke/lsp_lifecycle.py) separately verify the port's exit codes, including exits before initialization, during a pending configuration request and without shutdown.
 
 ### Internal tests and inferred types
 
