@@ -1,8 +1,9 @@
 use crate::*;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::lang::rust::sync::{Condvar, Mutex};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,7 +37,7 @@ impl Heap {
             None
         }
     }
-    pub fn after_defer<T>(&self, result: Res<T>) -> Res<T> {
+    pub fn after_defer<T: Drop>(&self, result: Res<T>) -> Res<T> {
         if result.is_ok() && self.cancelled() {
             Err(self.error(Reason::Cancelled, "cancelled"))
         } else {
@@ -63,6 +64,7 @@ pub fn sleep(h: &Heap, ns: Big) -> Res<()> {
     }
 }
 
+#[derive(Drop)]
 pub struct Gate {
     available: Mutex<i64>,
     wake: Condvar,
@@ -105,12 +107,14 @@ pub fn semaphore(h: &Heap, capacity: i64) -> Res<Permit> {
     Ok(Permit(id))
 }
 
+#[derive(Drop)]
 struct ResultSlot<T> {
     value: Mutex<Option<Res<T>>>,
     ready: Condvar,
     cancel: Arc<Mutex<bool>>,
 }
 
+#[derive(Drop)]
 pub struct Task<T>(Arc<ResultSlot<T>>);
 pub type Job<T> = Id<Task<T>>;
 
@@ -148,7 +152,7 @@ where
     }
 }
 
-pub fn spawn<T: Copy + Send + 'static, F: FnOnce(&Heap) -> Res<T> + Send + 'static>(
+pub fn spawn<T: Copy + Send + 'static, F: FnOnce(&Heap) -> Res<T> + Drop + Send + 'static>(
     h: &Heap,
     limit: Option<Permit>,
     f: F,
@@ -267,7 +271,7 @@ impl FileId {
         files.push(Arc::new(Mutex::new(Some(file))));
         Self(index)
     }
-    fn access<T, F: FnOnce(&mut File) -> Res<T>>(self, h: &Heap, f: F) -> Res<T> {
+    fn access<T, F: FnOnce(&mut File) -> Res<T> + Drop>(self, h: &Heap, f: F) -> Res<T> {
         let file = h.files().access().get(self.0).unwrap().clone();
         let mut locked = file.lock().unwrap();
         match &mut *locked {

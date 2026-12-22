@@ -1,10 +1,30 @@
 #!/usr/bin/env python3
-"""Compile the identical source with rustc as a control for the Rattle experiment."""
+"""Compile the Rattle sources with rustc as an experimental control."""
 
 from pathlib import Path
 import os
 import subprocess
 import sys
+
+
+def rust_control(source):
+    # Rust types already permit dropping. Keep explicit destructors intact.
+    text = source.read_text()
+    text = text.replace("#[unconfined]\n", "").replace("#[derive(Drop)]\n", "")
+    text = text.replace("#[derive_where(Drop)]\n", "")
+    text = text.replace("#[derive(Clone, Drop)]", "#[derive(Clone)]")
+    text = text.replace(": Drop", ": Sized").replace(" + Drop", "")
+    text = text.replace("trait FromJson {", "trait FromJson: Sized {")
+    text = text.replace("std::lang::rust::", "std::")
+    if source.name == "floats.rt":
+        # Rust's f64 operators already allow NaN and its casts saturate.
+        text = text.replace("use std::num::MaybeNan;\n", "")
+        text = text.replace("use std::num::casts::FloatCast;\n", "")
+        text = text.replace("MaybeNan::<f64>::new", "")
+        text = text.replace("FloatCast::<MaybeNan<f64>>::cast(value)", "(value as f64)")
+        text = text.replace("FloatCast::<i64>::cast(value)", "value as i64")
+    return text
+
 
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
@@ -13,17 +33,11 @@ out.mkdir(parents=True, exist_ok=True)
 for source in Path("src").rglob("*.rt"):
     dest = out / source.relative_to("src").with_suffix(".rs")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if source.name == "main.rt":
-        dest.write_text(source.read_text().removeprefix("#![dialect(Rust)]"))
-    elif source.name == "floats.rt":
-        text = source.read_text().removeprefix("#![dialect(Rattle)]\n")
-        # Rust's f64 operators already allow NaN and its casts saturate.
-        text = text.replace("use std::num::MaybeNan;\n", "")
-        text = text.replace("use std::num::casts::FloatCast;\n", "")
-        text = text.replace("MaybeNan::<f64>::new", "")
-        text = text.replace("FloatCast::<MaybeNan<f64>>::cast(value)", "(value as f64)")
-        text = text.replace("FloatCast::<i64>::cast(value)", "value as i64")
-        dest.write_text(text)
+    if source.name in ("main.rt", "heap.rt", "runtime.rt") or source.parent.name == "runtime":
+        # Earlier controls symlinked these files into src.
+        if dest.is_symlink():
+            dest.unlink()
+        dest.write_text(rust_control(source))
     elif not dest.is_symlink():
         dest.symlink_to(source.resolve())
 subprocess.run(["cc", "-std=c11", "-O2", "-c", "src/host.c", "-o", "target/host.o"], check=True)

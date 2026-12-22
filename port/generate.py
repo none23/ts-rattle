@@ -150,8 +150,7 @@ def compiler(p):
         write(ns + ".rt", "\n".join(f"mod {i};\npub use self::{i}::*;" for i in items))
     write(
         "main.rt",
-        """#![dialect(Rust)]
-#[macro_use]
+        """#[macro_use]
 mod runtime;
 pub use runtime::*;
 mod heap;
@@ -160,6 +159,7 @@ mod entry;
 mod equality;
 mod driver;
 
+#[unconfined]
 fn main() { driver::run(); }
 
 """ + "\n".join(f"pub mod {ns};" for ns in modules),
@@ -175,7 +175,9 @@ def stores(p):
         + ["Big"]
     )
     code = ["use crate::*;"]
-    top = ["pub struct Pools<S: Backing> {"]
+    # Backing already requires droppable cells. Deriving another bound for
+    # each cell overflows Rattle's per-function limit in the heap destructor.
+    top = ["#[derive_where(Drop)]", "pub struct Pools<S: Backing> {"]
     init = ["impl<S: Backing> Pools<S> {", "pub fn new() -> Self {", "Self {"]
 
     def access(field):
@@ -206,7 +208,7 @@ def stores(p):
             (slot, t) for slot, t in enumerate(buckets[start : start + 64], start + 1)
             if t not in inline
         ]
-        code += [f"struct Group{i}<S: Backing> {{"]
+        code += ["#[derive_where(Drop)]", f"struct Group{i}<S: Backing> {{"]
         code += [f"field_{slot}: S::Cell<Vec<{t}>>," for slot, t in group]
         code += ["}", f"impl<S: Backing> Group{i}<S> {{", "fn new() -> Box<Self> {", "Box::new(Self {"]
         code += [f"field_{slot}: S::new_cell(Vec::new())," for slot, t in group]
