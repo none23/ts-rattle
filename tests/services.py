@@ -50,7 +50,7 @@ class Rpc:
 
     def call(self, method, params=None):
         self.id += 1
-        self.send(id=self.id, method=method, params=params)
+        self.send(id=self.id, method=method, **({} if params is None else {"params": params}))
         signal.alarm(45)
         while True:
             headers = {}
