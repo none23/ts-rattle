@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from math import ceil
 from pathlib import Path
 import re
 import sys
@@ -19,10 +20,18 @@ def main():
 
     catalog = Catalog()
     modules = {}
+    sizes = []
     for path in (tree / "src").glob("*/unit_*.rt"):
         text = path.read_text()
         origin = text.partition("\n")[0].removeprefix("// Ported from ")
-        names = re.findall(r"^pub fn (\w+)\(", text, re.M)
+        # In the formatted output each public function closes at column zero.
+        names = []
+        for fn in re.finditer(r"^pub fn (\w+)\(.*?^\}$", text, re.M | re.S):
+            names.append(fn[1])
+            lines = (line.strip() for line in fn[0].splitlines())
+            sizes.append(sum(1 for line in lines if line and not line.startswith("//")))
+        if len(names) != text.count("\npub fn "):
+            raise ValueError(f"Unexpected function formatting in {path}")
         if origin in modules or len(names) != len(set(names)):
             raise ValueError(f"Duplicate module or function in {path}")
         modules[origin] = set(names)
@@ -62,6 +71,7 @@ def main():
     for origin, extra in modules.items():
         if extra:
             raise ValueError(f"Unaccounted functions in {origin}: {extra}")
+    sizes.sort()
     result = dict(
         source_files=len(catalog.files),
         modules=len(modules),
@@ -71,6 +81,13 @@ def main():
         specializations=specializations,
         definitions=direct + sum(specializations.values()),
         dispatch=dispatch,
+        generated_function_lines=dict(
+            total=sum(sizes),
+            median=sizes[ceil(0.50 * len(sizes)) - 1],
+            p95=sizes[ceil(0.95 * len(sizes)) - 1],
+            p99=sizes[ceil(0.99 * len(sizes)) - 1],
+            above_200=sum(n > 200 for n in sizes),
+        ),
     )
     print(json.dumps(result, indent=2))
 

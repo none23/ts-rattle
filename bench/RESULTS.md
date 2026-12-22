@@ -51,6 +51,17 @@ This is where the refactor helped most directly. The new source separates the co
 
 The newer code is easier to audit locally. In [13,109 functions with matching names and owners](results/lineage.json), the 95th percentile of branch points fell from 24 to 12. The total across the program fell only 5.5%. Some work moved into the 4,267 new functions. For example, [option validation](../src/compiler/unit_option_validation.rt#L4) now reads as a guard and eleven ordered calls. The [source comparison](README.md#what-the-refactor-changed) explains how we counted branches, moves and renames.
 
+The change is visible in the generated Rattle too. The main option validation function went from 721 lines to 23. Across **all** generated public functions, including the new helpers, the median grew slightly from 23 lines to 25. The benefit shows up in the longest functions.
+
+| Generated Rattle function size | [Before](results/translation-before.json) | [Refactored](results/translation-after.json) |
+| --- | ---: | ---: |
+| 95th percentile, lines | 144 | 89 |
+| 99th percentile, lines | 318 | 145 |
+| Functions over 200 lines | 352 | 77 |
+| Lines across all functions | 639,946 | 646,010 |
+
+Adding short helpers can lower a percentile. The absolute count over 200 lines also fell by **78%** while the total line count rose by about 1%. That is the clearest benefit of starting with the refactored BAML tree.
+
 The new source also introduced language features that the older compiler didn't exercise, including guarded arms and function-valued parameters. Implementing one shared decoder in BAML meant generating eleven concrete methods with our current lowering. A different translator could retain a generic method.
 
 ## Which changes cost memory
