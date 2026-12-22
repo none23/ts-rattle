@@ -198,9 +198,14 @@ def stores(p):
         init.append(f"{key}: S::new_cell({value}),")
         code.append(f"pub fn {key}(&self) -> Slot<'_, {ty}> {{ let h = self; {access(key)} }}")
     code.append("}")
+    # Reserve each source type's tag even if all its values are inline.
+    inline = {path(t) for t in p.values}
     for start in range(0, len(buckets), 64):
         i = start // 64
-        group = list(enumerate(buckets[start : start + 64], start + 1))
+        group = [
+            (slot, t) for slot, t in enumerate(buckets[start : start + 64], start + 1)
+            if t not in inline
+        ]
         code += [f"struct Group{i}<S: Backing> {{"]
         code += [f"field_{slot}: S::Cell<Vec<{t}>>," for slot, t in group]
         code += ["}", f"impl<S: Backing> Group{i}<S> {{", "fn new() -> Box<Self> {", "Box::new(Self {"]
@@ -219,7 +224,7 @@ def stores(p):
         top.append(f"group_{i}: Box<Group{i}<S>>,")
         init.append(f"group_{i}: Group{i}::new(),")
     write("heap.rt", "\n".join(code + top + ["}"] + init + ["}", "}", "}"]))
-    print(len(buckets), "typed storage pools")
+    print(len(buckets) - len(inline), "typed storage pools")
 
 
 def equality(p):

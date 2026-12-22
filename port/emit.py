@@ -131,6 +131,10 @@ def terminates(block):
 
 
 class Port:
+    # Short immutable values have no observable object identity in either
+    # source revision. A write or identity comparison would fail to compile.
+    values = {"text.Rune", "checker.TypeOptionality"}
+
     def __init__(self, catalog):
         self.c = catalog
         # A key is always a stream of bytes. The source masks every write or
@@ -178,6 +182,8 @@ class Port:
             return "Option<" + self.rt(bare(ty)) + ">"
         if self.dynamic(ty):
             return "Variant"
+        if ty in self.values:
+            return path(ty)
         if ty in self.c.classes:
             return "Id<" + path(ty) + ">"
         if ty in self.c.enums:
@@ -524,7 +530,8 @@ class Lower:
         fields = self.c.classes.get(r.ty)
         if fields is not None and key in fields:
             self.port.class_fields[(r.ty, key)] += 1
-            return Expr(fields[key], f"{r.code}.read(h).{rust(key)}")
+            value = r.code if r.ty in self.port.values else r.code + ".read(h)"
+            return Expr(fields[key], f"{value}.{rust(key)}")
         method = self.method(r.ty, key)
         if method:
             return self.fn_value(method, r)
@@ -560,14 +567,17 @@ class Lower:
                 val = self.value(item, schema[key])
                 args.append(rust(key) if val == rust(key) else rust(key) + ": " + val)
         if base:
-            args.append(".." + base + ".read(h)")
+            args.append(".." + (base if ty in self.port.values else base + ".read(h)"))
         else:
             for key in schema:
                 if key not in used:
                     if not schema[key].endswith("?"):
                         raise ValueError(f"missing {ty}.{key}")
                     args.append(rust(key) + ": None")
-        return Expr(ty, f"alloc(h, {path(ty)} {{ " + ", ".join(args) + " })")
+        record = f"{path(ty)} {{ " + ", ".join(args) + " }"
+        if ty in self.port.values:
+            return Expr(ty, f"({record})")
+        return Expr(ty, f"alloc(h, {record})")
 
     def method(self, ty, name):
         choices = self.c.methods.get(ty, {}).get(name)
