@@ -193,6 +193,7 @@ NATIVE = {
     "scanner.next_byte": "next_byte",
     "scanner.jsdoc_text_end": "jsdoc_text_end",
     "text.next_line_end": "next_line_end",
+    "text.encode_rune": "encode_rune",
     "path.index_byte": "index_byte",
     "path.last_index_byte": "last_index_byte",
     "path.index_multibyte_sequence": "index_sequence",
@@ -212,7 +213,15 @@ LINES = {
     "checker.Relation": "results settled",
     "checker.SignatureInstantiator": "instantiations",
     "checker.PropertyKeyTypes": "types",
-    "checker.CheckerMemos": "member_orders property_names modules indexed_accesses",
+    "checker.CheckerMemos": "member_orders property_names modules indexed_accesses contextual_properties "
+    "contextual_elements unrelated",
+    "checker.Checker": "instantiated_signatures discriminated_contextual_types source_file_checks "
+    "module_symbol_links declared_type_parameters declared_class_interface_types declared_type_aliases "
+    "declared_alias_types",
+    "checker.ApparentTypes": "intersection_types",
+    "checker.CheckerTypeNormalization": "equivalent_base_types",
+    "checker.TypeSimplification": "reading writing",
+    "compiler.CompilerCheckerProgram": "file_metadata",
 }
 
 # The largest of them grow with the program. For each of their entries, it loads about so many bytes.
@@ -326,7 +335,7 @@ NARROW = {
     "scanner.State", "scanner.Mark", "scanner.ScannedToken", "parser.ParserState", "binder.NameLookup",
     "checker.Type", "checker.StructuredType", "checker.Signature", "checker.CheckerSymbolLinks",
     "checker.CheckerNodeLinks", "checker.ReferenceFlowTraversal",
-    "checker.InferenceInfo",
+    "checker.InferenceInfo", "checker.CheckerInferenceWork", "checker.CheckerInferenceStep",
     "checker.TypeMapper", "checker.CheckerInferenceState", "checker.CheckerConditionalEvaluation",
     "checker.IntersectionConstruction", "checker.InterfaceType",
 }
@@ -611,6 +620,23 @@ def unchanged(body):
             for value in values:
                 read(value)
     return found
+
+
+# Functions that give out lists of others, so that no caller changes the result. When there is
+# none, they all give the same empty list.
+LENDERS = {
+    "ast.Node.children", "ast.node_list_nodes", "ast.type_declaration_arguments", "ast.eager_jsdoc",
+    "ast.node_statements", "ast.node_parameters", "ast.node_arguments", "checker.no_types",
+}
+
+
+def lent(node):
+    """The empty lists of a function's body that no local holds."""
+    if isinstance(node, (tuple, list)) and node[:1] != ("let",):
+        if node == ("list", []):
+            yield id(node)
+        for child in node:
+            yield from lent(child)
 
 
 def pushed(node):
@@ -2133,6 +2159,8 @@ class Lower:
         if table:
             return f"#[inline(always)]\n{decl} {{\n{table}\n}}\n"
         self.unchanged = unchanged(sig.fn.body)
+        if sig.key in LENDERS:
+            self.unchanged.update(lent(sig.fn.body))
         self.pushed = set(pushed(sig.fn.body))
         if sig.key in EARLY and not early:
             Lower(self.port, sig, self.spec).function(early=True)

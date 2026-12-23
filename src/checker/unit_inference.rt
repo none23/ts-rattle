@@ -15,45 +15,15 @@ pub struct CheckerInferenceState {
     pub bivariant: bool,
     pub expanding_flags: i32,
     pub propagation_type: Option<Id<checker::Type>>,
-    pub visits: Option<List<Id<checker::CheckerInferenceVisits>>>,
     pub source_stack: Option<List<Id<checker::Type>>>,
     pub target_stack: Option<List<Id<checker::Type>>>,
-    pub memo: Option<Id<checker::CheckerInferenceMemo>>,
+    pub memo: Id<checker::CheckerInferenceMemo>,
+    pub remembers: bool,
+    pub visit: i32,
     pub record: Option<Id<checker::CheckerInferenceRecord>>,
     pub unsettled: bool,
     pub spare: Option<Id<checker::CheckerInferenceState>>,
 }
-#[derive(Clone, Copy)]
-pub struct CheckerInferenceVisits {
-    pub priority: i64,
-    pub contravariant: bool,
-    pub bivariant: bool,
-    pub results: Map<i64, i64>,
-}
-pub fn checker_inference_visits(state: Id<checker::CheckerInferenceState>) -> Map<i64, i64> {
-    let known = match state.get().visits {
-        Some(_value1) => _value1,
-        None => new_list::<Id<checker::CheckerInferenceVisits>>(),
-    };
-    put!(state, visits, Some(known));
-    for visits in known.walk() {
-        if (((visits.get().priority == (state.get().priority as i64))
-            && (visits.get().contravariant == state.get().contravariant))
-            && (visits.get().bivariant == state.get().bivariant))
-        {
-            return visits.get().results;
-        }
-    }
-    let results: Map<i64, i64> = new_map::<i64, i64>();
-    known.push(alloc(checker::CheckerInferenceVisits {
-        priority: (state.get().priority as i64),
-        contravariant: state.get().contravariant,
-        bivariant: state.get().bivariant,
-        results,
-    }));
-    results
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CheckerInferenceAction {
     Walk,
@@ -87,6 +57,10 @@ pub fn checker_infer_types(
     priority: i64,
     contravariant: bool,
 ) -> () {
+    let memo = checker::checker_inference_memo(checker, inferences);
+    put!(memo, busy, true);
+    put!(memo, visits, (memo.get().visits).checked_add(1i64).unwrap());
+    let remembers = (checker.get().skip_direct_inference_nodes.length() == 0i64);
     let mut state = checker.get().spare_inference;
     if (state).is_none() {
         state = Some(alloc(checker::CheckerInferenceState {
@@ -99,10 +73,11 @@ pub fn checker_infer_types(
             bivariant: false,
             expanding_flags: 0,
             propagation_type: None,
-            visits: None,
             source_stack: None,
             target_stack: None,
-            memo: None,
+            memo,
+            remembers,
+            visit: to_i32(memo.get().visits),
             record: None,
             unsettled: false,
             spare: None,
@@ -117,20 +92,18 @@ pub fn checker_infer_types(
         put!((state).unwrap(), bivariant, false);
         put!((state).unwrap(), expanding_flags, 0);
         put!((state).unwrap(), propagation_type, None);
-        put!((state).unwrap(), visits, None);
         put!((state).unwrap(), source_stack, None);
         put!((state).unwrap(), target_stack, None);
+        put!((state).unwrap(), memo, memo);
+        put!((state).unwrap(), remembers, remembers);
+        put!((state).unwrap(), visit, to_i32(memo.get().visits));
         put!((state).unwrap(), record, None);
         put!((state).unwrap(), unsettled, false);
     };
     put!((state).unwrap(), inference_priority, 2048);
-    put!(
-        (state).unwrap(),
-        memo,
-        checker::checker_inference_memo(checker, inferences)
-    );
     checker::checker_inference_start(checker, (state).unwrap(), source, target);
     // Nothing keeps it after a normal return.
+    put!(memo, busy, false);
     put!((state).unwrap(), spare, checker.get().spare_inference);
     put!(checker, spare_inference, state);
     ()
@@ -154,12 +127,17 @@ pub fn checker_infer_from_types(
         checker::checker_inference_walk(checker, state, input_source, input_target);
         return ();
     };
+    if (!state.get().remembers) {
+        checker::checker_inference_walk(checker, state, input_source, input_target);
+        return ();
+    };
     checker::checker_inference_perform(
         checker,
         state,
         input_source,
         input_target,
         checker::CheckerInferenceAction::Walk,
+        checker::checker_inference_work(state, input_source, input_target, checker::CheckerInferenceAction::Walk),
     );
     ()
 }
@@ -176,13 +154,13 @@ pub fn checker_inference_walk(
     {
         let paused = checker::checker_inference_pause(checker, state);
         checker::checker_inference_forget(state, paused);
-        let memo = state.get().memo;
+        let remembers = state.get().remembers;
         let saved = state.get().propagation_type;
-        put!(state, memo, None);
+        put!(state, remembers, false);
         put!(state, propagation_type, Some(input_source));
         checker::checker_infer_from_types(checker, state, input_target, input_target);
         put!(state, propagation_type, saved);
-        put!(state, memo, memo);
+        put!(state, remembers, remembers);
         checker::checker_inference_resume(checker, state, paused);
         return ();
     };
@@ -479,8 +457,8 @@ pub fn checker_inference_from_simplified_target(
     let data = match payload {
         _case1 if is::<Id<checker::IndexedAccessType>>(_case1) => unpack::<Id<checker::IndexedAccessType>>(payload),
         _case1 => panic_at(
-            text!(536908636, "checker.checker_inference_from_simplified_target"),
-            text!(536891494, "Indexed access has no payload"),
+            text!(536908621, "checker.checker_inference_from_simplified_target"),
+            text!(536891490, "Indexed access has no payload"),
         ),
     };
     let index = checker::checker_TypeSimplification_get(
@@ -488,8 +466,8 @@ pub fn checker_inference_from_simplified_target(
         match data.get().index_type {
             Some(_value2) => _value2,
             None => panic_at(
-                text!(536908636, "checker.checker_inference_from_simplified_target"),
-                text!(536892817, "Indexed access has no index type"),
+                text!(536908621, "checker.checker_inference_from_simplified_target"),
+                text!(536892813, "Indexed access has no index type"),
             ),
         },
         false,
@@ -502,8 +480,8 @@ pub fn checker_inference_from_simplified_target(
         match data.get().object_type {
             Some(_value3) => _value3,
             None => panic_at(
-                text!(536908636, "checker.checker_inference_from_simplified_target"),
-                text!(536892810, "Indexed access has no object type"),
+                text!(536908621, "checker.checker_inference_from_simplified_target"),
+                text!(536892806, "Indexed access has no object type"),
             ),
         },
         false,
@@ -583,8 +561,8 @@ pub fn checker_inference_from_structure(
                 match unpack::<Id<checker::SubstitutionType>>(data).get().base_type {
                     Some(_value2) => _value2,
                     None => panic_at(
-                        text!(536908644, "checker.checker_inference_from_structure"),
-                        text!(536908651, "Substitution base absent"),
+                        text!(536908629, "checker.checker_inference_from_structure"),
+                        text!(536908636, "Substitution base absent"),
                     ),
                 },
                 target,
@@ -598,8 +576,8 @@ pub fn checker_inference_from_structure(
             );
         }
         _case1 if (true) && (((source.get().flags as i64) & 16777216i64) != 0i64) => panic_at(
-            text!(536908644, "checker.checker_inference_from_structure"),
-            text!(536908656, "Substitution payload absent"),
+            text!(536908629, "checker.checker_inference_from_structure"),
+            text!(536908641, "Substitution payload absent"),
         ),
         _case1 if (true) && (((target.get().flags as i64) & 67108864i64) != 0i64) => {
             checker::checker_inference_invoke_once(
@@ -651,15 +629,15 @@ pub fn checker_inference_from_indexed_access(
     let source_access = match source_data {
         _case1 if is::<Id<checker::IndexedAccessType>>(_case1) => unpack::<Id<checker::IndexedAccessType>>(source_data),
         _case1 => panic_at(
-            text!(536908662, "checker.checker_inference_from_indexed_access"),
-            text!(536908670, "Indexed source payload absent"),
+            text!(536908647, "checker.checker_inference_from_indexed_access"),
+            text!(536908655, "Indexed source payload absent"),
         ),
     };
     let target_access = match target_data {
         _case2 if is::<Id<checker::IndexedAccessType>>(_case2) => unpack::<Id<checker::IndexedAccessType>>(target_data),
         _case2 => panic_at(
-            text!(536908662, "checker.checker_inference_from_indexed_access"),
-            text!(536908676, "Indexed target payload absent"),
+            text!(536908647, "checker.checker_inference_from_indexed_access"),
+            text!(536908661, "Indexed target payload absent"),
         ),
     };
     checker::checker_infer_from_types(
@@ -668,15 +646,15 @@ pub fn checker_inference_from_indexed_access(
         match source_access.get().object_type {
             Some(_value3) => _value3,
             None => panic_at(
-                text!(536908662, "checker.checker_inference_from_indexed_access"),
-                text!(536908682, "Indexed source object absent"),
+                text!(536908647, "checker.checker_inference_from_indexed_access"),
+                text!(536908667, "Indexed source object absent"),
             ),
         },
         match target_access.get().object_type {
             Some(_value4) => _value4,
             None => panic_at(
-                text!(536908662, "checker.checker_inference_from_indexed_access"),
-                text!(536908688, "Indexed target object absent"),
+                text!(536908647, "checker.checker_inference_from_indexed_access"),
+                text!(536908673, "Indexed target object absent"),
             ),
         },
     );
@@ -686,15 +664,15 @@ pub fn checker_inference_from_indexed_access(
         match source_access.get().index_type {
             Some(_value5) => _value5,
             None => panic_at(
-                text!(536908662, "checker.checker_inference_from_indexed_access"),
-                text!(536908694, "Indexed source index absent"),
+                text!(536908647, "checker.checker_inference_from_indexed_access"),
+                text!(536908679, "Indexed source index absent"),
             ),
         },
         match target_access.get().index_type {
             Some(_value6) => _value6,
             None => panic_at(
-                text!(536908662, "checker.checker_inference_from_indexed_access"),
-                text!(536908700, "Indexed target index absent"),
+                text!(536908647, "checker.checker_inference_from_indexed_access"),
+                text!(536908685, "Indexed target index absent"),
             ),
         },
     );
@@ -715,15 +693,15 @@ pub fn checker_inference_from_string_mapping(
     let source_mapping = match source_data {
         _case1 if is::<Id<checker::StringMappingType>>(_case1) => unpack::<Id<checker::StringMappingType>>(source_data),
         _case1 => panic_at(
-            text!(536908706, "checker.checker_inference_from_string_mapping"),
-            text!(536908714, "Mapping source payload absent"),
+            text!(536908691, "checker.checker_inference_from_string_mapping"),
+            text!(536908699, "Mapping source payload absent"),
         ),
     };
     let target_mapping = match target_data {
         _case2 if is::<Id<checker::StringMappingType>>(_case2) => unpack::<Id<checker::StringMappingType>>(target_data),
         _case2 => panic_at(
-            text!(536908706, "checker.checker_inference_from_string_mapping"),
-            text!(536908720, "Mapping target payload absent"),
+            text!(536908691, "checker.checker_inference_from_string_mapping"),
+            text!(536908705, "Mapping target payload absent"),
         ),
     };
     checker::checker_infer_from_types(
@@ -732,15 +710,15 @@ pub fn checker_inference_from_string_mapping(
         match source_mapping.get().target {
             Some(_value3) => _value3,
             None => panic_at(
-                text!(536908706, "checker.checker_inference_from_string_mapping"),
-                text!(536908726, "Mapping source absent"),
+                text!(536908691, "checker.checker_inference_from_string_mapping"),
+                text!(536908711, "Mapping source absent"),
             ),
         },
         match target_mapping.get().target {
             Some(_value4) => _value4,
             None => panic_at(
-                text!(536908706, "checker.checker_inference_from_string_mapping"),
-                text!(536908731, "Mapping target absent"),
+                text!(536908691, "checker.checker_inference_from_string_mapping"),
+                text!(536908716, "Mapping target absent"),
             ),
         },
     );
