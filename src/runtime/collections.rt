@@ -519,13 +519,21 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
         let table = *self.get();
         let entries = row::<Entry<K, V>>(table.entries);
         if table.mask == 0 {
+            // Compare all of the hashes instead of guessing where the search ends.
+            let mut found = 0u32;
             let mut i = 0;
-            while i < table.used {
-                let entry = unsafe { entries.add(i as usize) };
-                if unsafe { (*entry).hash == hash && (*entry).key.same_key(key) } {
+            while i < table.cap {
+                let same = |i: u32| unsafe { (*entries.add(i as usize)).hash == hash } as u32;
+                found |= (same(i) | same(i + 1) << 1 | same(i + 2) << 2 | same(i + 3) << 3) << i;
+                i += 4;
+            }
+            found &= (1 << table.used) - 1;
+            while found != 0 {
+                let entry = unsafe { entries.add(found.trailing_zeros() as usize) };
+                if unsafe { (*entry).key.same_key(key) } {
                     return Some(entry);
                 }
-                i += 1;
+                found &= found - 1;
             }
             return None;
         }
@@ -767,26 +775,34 @@ pub fn new_lines<V: Copy>() -> Lines<V> {
 }
 
 impl<V> Cache<V> {
-    // The value's place, or where it belongs and that it isn't there.
+    // The value's place, or where it belongs and that it isn't there. Which of the five places
+    // has a key is as good as random, so this compares all of them instead of guessing.
     #[inline(always)]
     fn place(&self, key: u64) -> (*mut Line, usize, bool) {
         let mut at = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
         loop {
             let line = unsafe { row::<Line>(self.lines).add(at as usize & self.mask as usize) };
             let keys = unsafe { &(*line).keys };
-            let mut i = 0;
-            while i < 5 {
-                if keys[i] == key {
-                    return (line, i, true);
-                }
-                if keys[i] == 0 {
-                    return (line, i, false);
-                }
-                i += 1;
+            let found = (keys[0] == key) as u32
+                | ((keys[1] == key) as u32) << 1
+                | ((keys[2] == key) as u32) << 2
+                | ((keys[3] == key) as u32) << 3
+                | ((keys[4] == key) as u32) << 4;
+            if found != 0 {
+                return (line, found.trailing_zeros() as usize, true);
+            }
+            if keys[4] == 0 {
+                return (line, used_places(keys), false);
             }
             at += 1;
         }
     }
+}
+
+// Keys fill a line from its start. This is for a line that has room.
+#[inline(always)]
+fn used_places(keys: &[u64; 5]) -> usize {
+    (keys[0] != 0) as usize + (keys[1] != 0) as usize + (keys[2] != 0) as usize + (keys[3] != 0) as usize
 }
 
 impl<V: Copy> Id<Cache<V>> {
@@ -817,24 +833,35 @@ impl<V: Copy> Id<Cache<V>> {
     }
     #[inline(never)]
     fn grow(self, key: u64) -> (*mut Line, usize) {
+        let count = self.get().mask as usize + 1;
+        self.resize(if count < 4096 { 4 * count } else { 2 * count });
+        let (line, i, _) = self.get().place(key);
+        (line, i)
+    }
+    // Room for that many keys, so that a map which is sure to get them doesn't grow step by step.
+    pub fn expect(self, keys: i64) {
+        let count = (2 * keys as usize / 7 + 1).next_power_of_two();
+        if count > self.get().mask as usize + 1 {
+            let change = change();
+            self.resize(count);
+            change.done();
+        }
+    }
+    fn resize(self, count: usize) {
         let old = *self.get();
-        let count = old.mask as usize + 1;
-        let table = new_cache::<V>(if count < 4096 { 4 * count } else { 2 * count }, old.used);
-        for from in 0..count {
+        let table = new_cache::<V>(count, old.used);
+        for from in 0..old.mask as usize + 1 {
             let line = unsafe { &*row::<Line>(old.lines).add(from) };
-            for i in 0..5 {
-                if line.keys[i] != 0 {
-                    let (to, place, _) = table.place(line.keys[i]);
-                    unsafe {
-                        (*to).keys[place] = line.keys[i];
-                        (*to).values[place] = line.values[i];
-                    }
+            let used = used_places(&line.keys) + (line.keys[4] != 0) as usize;
+            for i in 0..used {
+                let (to, place, _) = table.place(line.keys[i]);
+                unsafe {
+                    (*to).keys[place] = line.keys[i];
+                    (*to).values[place] = line.values[i];
                 }
             }
         }
         unsafe { *self.ptr() = table };
-        let (line, i, _) = table.place(key);
-        (line, i)
     }
 }
 
