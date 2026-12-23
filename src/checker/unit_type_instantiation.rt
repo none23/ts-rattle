@@ -6,9 +6,43 @@ use crate::*;
 #[derive(Clone, Copy)]
 pub struct ActiveInstantiationMapper {
     pub mapper: Id<checker::TypeMapper>,
+    pub serial: i64,
     pub types: Map<i64, Id<checker::Type>>,
     pub aliased: Map<Text, Id<checker::Type>>,
 }
+
+pub fn checker_ActiveInstantiationMapper_result(
+    self_: Id<checker::ActiveInstantiationMapper>,
+    type_: Id<checker::Type>,
+) -> Option<Id<checker::Type>> {
+    let owner = type_.get().instantiated_by;
+    if (((owner).is_some() && (type_.get().instantiated_serial == self_.get().serial)) && ((owner).unwrap() == self_)) {
+        return type_.get().instantiated;
+    };
+    if (self_.get().types.length() == 0i64) {
+        return None;
+    };
+    self_.get().types.lookup(type_.get().id)
+}
+
+pub fn checker_ActiveInstantiationMapper_keep(
+    self_: Id<checker::ActiveInstantiationMapper>,
+    type_: Id<checker::Type>,
+    result: Id<checker::Type>,
+) -> () {
+    let owner = type_.get().instantiated_by;
+    if (((owner).is_some() && ((owner).unwrap().get().serial == type_.get().instantiated_serial))
+        && (!((owner).unwrap() == self_)))
+    {
+        self_.get().types.insert(type_.get().id, result);
+        return ();
+    };
+    put!(type_, instantiated_by, Some(self_));
+    put!(type_, instantiated_serial, self_.get().serial);
+    put!(type_, instantiated, Some(result));
+    ()
+}
+
 pub fn can_reuse_instantiation_input(type_: Id<checker::Type>) -> bool {
     if (type_.get().alias).is_some() {
         return false;
@@ -56,6 +90,7 @@ pub struct TypeInstantiationEngine {
     pub instantiation_stack: List<Id<checker::Type>>,
     pub active_mappers: List<Id<checker::ActiveInstantiationMapper>>,
     pub active_count: i64,
+    pub activations: i64,
 }
 
 pub fn checker_TypeInstantiationEngine_clear_active_mapper_caches(self_: Id<checker::TypeInstantiationEngine>) -> () {
@@ -64,6 +99,8 @@ pub fn checker_TypeInstantiationEngine_clear_active_mapper_caches(self_: Id<chec
         while (i < self_.get().active_count) {
             {
                 let active = self_.get().active_mappers.item(i);
+                put!(self_, activations, (self_.get().activations).checked_add(1i64).unwrap());
+                put!(active, serial, self_.get().activations);
                 active.get().types.clear();
                 active.get().aliased.clear();
             };
@@ -163,7 +200,7 @@ pub fn checker_TypeInstantiationEngine_instantiate_with_alias(
     } else {
         let active = self_.get().active_mappers.item(index);
         let cached = if (alias).is_none() {
-            active.get().types.lookup(type_.get().id)
+            checker::checker_ActiveInstantiationMapper_result(active, type_)
         } else {
             active.get().aliased.lookup(key)
         };
@@ -190,14 +227,9 @@ pub fn checker_TypeInstantiationEngine_instantiate_with_alias(
             active_count,
             (self_.get().active_count).checked_sub(1i64).unwrap()
         );
+        put!(self_.get().active_mappers.item(self_.get().active_count), serial, 0i64);
     } else if (alias).is_none() {
-        self_
-            .get()
-            .active_mappers
-            .item(index)
-            .get()
-            .types
-            .insert(type_.get().id, result);
+        checker::checker_ActiveInstantiationMapper_keep(self_.get().active_mappers.item(index), type_, result);
     } else {
         self_.get().active_mappers.item(index).get().aliased.insert(key, result);
     };
@@ -208,9 +240,11 @@ pub fn checker_TypeInstantiationEngine_activate(
     self_: Id<checker::TypeInstantiationEngine>,
     mapper: Id<checker::TypeMapper>,
 ) -> () {
+    put!(self_, activations, (self_.get().activations).checked_add(1i64).unwrap());
     if (self_.get().active_count < self_.get().active_mappers.length()) {
         let active = self_.get().active_mappers.item(self_.get().active_count);
         put!(active, mapper, mapper);
+        put!(active, serial, self_.get().activations);
         active.get().types.clear();
         active.get().aliased.clear();
     } else {
@@ -219,6 +253,7 @@ pub fn checker_TypeInstantiationEngine_activate(
             .active_mappers
             .push(alloc(checker::ActiveInstantiationMapper {
                 mapper,
+                serial: self_.get().activations,
                 types: new_map::<i64, Id<checker::Type>>(),
                 aliased: new_map::<Text, Id<checker::Type>>(),
             }));
@@ -500,5 +535,6 @@ pub fn type_instantiation_engine(
         instantiation_stack: new_list::<Id<checker::Type>>(),
         active_mappers: new_list::<Id<checker::ActiveInstantiationMapper>>(),
         active_count: 0i64,
+        activations: 0i64,
     })
 }

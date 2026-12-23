@@ -101,11 +101,6 @@ pub fn checker_report_flow_control_error(checker: Id<checker::Checker>, node: Id
     ()
 }
 
-#[derive(Clone, Copy)]
-pub struct FlowAssignmentSymbols {
-    pub resolved: Id<ast::Symbol>,
-    pub identity: List<Id<ast::Symbol>>,
-}
 // This is the common declaration-assignment case of flow_matching_reference
 // (or flow_contains_matching_reference for a plain dotted root).
 pub fn flow_assignment_reference_root(reference: Id<ast::Node>) -> Option<Id<ast::Node>> {
@@ -155,10 +150,8 @@ pub struct ReferenceFlowTraversal {
     pub reference_key: Option<Text>,
     pub assignment_root: Option<Id<ast::Node>>,
     pub assignment_root_checked: bool,
-    pub assignment_symbols: Option<Id<checker::FlowAssignmentSymbols>>,
+    pub assignment_symbol: Option<Id<ast::Symbol>>,
     pub assignment_bit: i64,
-    pub export_bit: i64,
-    pub class_member_bit: i64,
 }
 
 pub fn checker_ReferenceFlowTraversal_enter(
@@ -201,7 +194,7 @@ pub fn checker_ReferenceFlowTraversal_enter(
     if ((flags & self_.get().assignment_bit) != 0i64) {
         return checker::checker_ReferenceFlowTraversal_enter_assignment(self_, frame);
     };
-    put!(self_, assignment_symbols, None);
+    put!(self_, assignment_symbol, None);
     match flags {
         _case1 if (true) && ((_case1 & 96i64) != 0i64) => {
             put!(frame, condition, true);
@@ -427,12 +420,12 @@ pub fn checker_ReferenceFlowTraversal_enter_start(
     ))
 }
 
-pub fn checker_ReferenceFlowTraversal_skips_declaration(
+pub fn checker_ReferenceFlowTraversal_declared_symbol(
     self_: Id<checker::ReferenceFlowTraversal>,
-    target: Id<ast::Node>,
-) -> bool {
-    if ((target.get().kind != ast::Kind::VariableDeclaration) && (target.get().kind != ast::Kind::BindingElement)) {
-        return false;
+) -> Option<Id<ast::Symbol>> {
+    let known = self_.get().assignment_symbol;
+    if (known).is_some() {
+        return Some((known).unwrap());
     };
     if (!self_.get().assignment_root_checked) {
         put!(
@@ -444,30 +437,36 @@ pub fn checker_ReferenceFlowTraversal_skips_declaration(
     };
     let base = self_.get().assignment_root;
     if (base).is_none() {
-        return false;
+        return None;
     };
-    let mut symbols = self_.get().assignment_symbols;
-    if (symbols).is_none() {
-        let resolved = checker::resolved_symbol(self_.get().checker, (base).unwrap());
-        symbols = Some(alloc(checker::FlowAssignmentSymbols {
-            resolved,
-            identity: crate::list([resolved]),
-        }));
-        put!(self_, assignment_symbols, symbols);
+    let symbol = checker::export_symbol_of_value_symbol(
+        self_.get().checker,
+        checker::resolved_symbol(self_.get().checker, (base).unwrap()),
+    );
+    if symbol.get().has_merge_entry {
+        return None;
     };
-    let resolved = (symbols).unwrap().get().resolved;
-    let bound = target.get().symbol;
-    ((((!resolved.get().has_merge_entry) && ((resolved.get().flags & self_.get().export_bit) == 0i64))
-        && ((bound).is_none()
-            || (((!(bound).unwrap().get().has_merge_entry)
-                && (((bound).unwrap().get().flags & self_.get().class_member_bit) == 0i64))
-                && (!(symbols)
-                    .unwrap()
-                    .get()
-                    .identity
-                    .identity_index((bound).unwrap())
-                    .is_some()))))
-        && (!checker::flow_assignment_is_for_in(target)))
+    put!(self_, assignment_symbol, Some(symbol));
+    Some(symbol)
+}
+
+pub fn checker_ReferenceFlowTraversal_past_declarations(
+    self_: Id<checker::ReferenceFlowTraversal>,
+    flow: Id<ast::FlowNode>,
+) -> Option<Id<ast::FlowNode>> {
+    let run = checker::flow_declaration_run(self_.get().checker, flow);
+    if (run).is_none() {
+        return None;
+    };
+    let symbol = checker::checker_ReferenceFlowTraversal_declared_symbol(self_);
+    if (symbol).is_none() {
+        return None;
+    };
+    let next = checker::checker_FlowDeclarationRun_next((run).unwrap(), flow.get().run_position, (symbol).unwrap());
+    if ast::same_flow(Some(next), Some(flow)) {
+        return None;
+    };
+    Some(next)
 }
 
 pub fn checker_ReferenceFlowTraversal_enter_assignment(
@@ -482,20 +481,12 @@ pub fn checker_ReferenceFlowTraversal_enter_assignment(
             text!(536909154, "Assignment flow has no node"),
         ),
     };
-    if checker::checker_ReferenceFlowTraversal_skips_declaration(self_, target) {
-        checker::checker_ReferenceFlowFrame_follow(
-            frame,
-            match frame.get().flow.get().antecedent {
-                Some(_value2) => _value2,
-                None => panic_at(
-                    text!(536909146, "checker.ReferenceFlowTraversal.enter_assignment"),
-                    text!(536909160, "Assignment flow has no antecedent"),
-                ),
-            },
-        );
+    let next = checker::checker_ReferenceFlowTraversal_past_declarations(self_, frame.get().flow);
+    if (next).is_some() {
+        checker::checker_ReferenceFlowFrame_follow(frame, (next).unwrap());
         return None;
     };
-    put!(self_, assignment_symbols, None);
+    put!(self_, assignment_symbol, None);
     let checker = self_.get().checker;
     let matches = checker::flow_matching_reference(checker, self_.get().reference, target);
     put!(
@@ -530,7 +521,7 @@ pub fn checker_ReferenceFlowTraversal_enter_assignment(
         );
     };
     let antecedent = match frame.get().flow.get().antecedent {
-        Some(_value3) => _value3,
+        Some(_value2) => _value2,
         None => panic_at(
             text!(536909146, "checker.ReferenceFlowTraversal.enter_assignment"),
             text!(536909160, "Assignment flow has no antecedent"),
@@ -630,7 +621,7 @@ pub fn checker_ReferenceFlowTraversal_accept_child(
     frame: Id<checker::ReferenceFlowFrame>,
     child: Id<checker::ReferenceFlowType>,
 ) -> () {
-    put!(self_, assignment_symbols, None);
+    put!(self_, assignment_symbol, None);
     let key = frame.get().loop_key;
     if ((key).is_some() && (frame.get().index != 0i64)) {
         let state = self_.get().checker.get().flow_loops;
@@ -982,10 +973,8 @@ pub fn flow_type_at_node(
                 reference_key: None,
                 assignment_root: None,
                 assignment_root_checked: false,
-                assignment_symbols: None,
+                assignment_symbol: None,
                 assignment_bit: 16i64,
-                export_bit: 1048576i64,
-                class_member_bit: 106500i64,
             });
             let frames = crate::list([checker::reference_flow_frame(start, 0i64)]);
             let mut result: Option<Id<checker::ReferenceFlowType>> = None;

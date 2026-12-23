@@ -513,6 +513,36 @@ index 0000000..c05a3d4
 +        _ => {},
 +    };
 +}
+diff --git a/ns_ast/flow.baml b/ns_ast/flow.baml
+index 27c067b..1ecbf85 100644
+--- a/ns_ast/flow.baml
++++ b/ns_ast/flow.baml
+@@ -3,6 +3,9 @@ class FlowNode {
+     data: Node | FlowSwitchClause | FlowReduceLabel | null,
+     antecedent: FlowNode?,
+     antecedents: FlowList?,
++    // The declarations around this one, and its place among them.
++    run: root.checker.FlowDeclarationRun?,
++    run_position: int,
+ }
+ 
+ class FlowList {
+@@ -22,7 +25,14 @@ class FlowReduceLabel {
+ }
+ 
+ function flow_node(flags: int) -> FlowNode throws never {
+-    FlowNode { flags, data: null, antecedent: null, antecedents: null }
++    FlowNode {
++        flags,
++        data: null,
++        antecedent: null,
++        antecedents: null,
++        run: null,
++        run_position: 0,
++    }
+ }
+ 
+ function same_flow(left: FlowNode?, right: FlowNode?) -> bool throws never {
 diff --git a/ns_ast/nodes.baml b/ns_ast/nodes.baml
 index 3aa639f..c03e813 100644
 --- a/ns_ast/nodes.baml
@@ -1149,6 +1179,26 @@ index 0000000..9cd2472
 +        _ => {},
 +    };
 +}
+diff --git a/ns_binder/flow_nodes.baml b/ns_binder/flow_nodes.baml
+index f8ce1ab..25609ab 100644
+--- a/ns_binder/flow_nodes.baml
++++ b/ns_binder/flow_nodes.baml
+@@ -28,7 +28,14 @@ function flow_node(
+     data: Node | root.ast.FlowSwitchClause | root.ast.FlowReduceLabel | null = null,
+     antecedent: root.ast.FlowNode? = null,
+ ) -> root.ast.FlowNode throws never {
+-    root.ast.FlowNode { flags, data, antecedent, antecedents: null }
++    root.ast.FlowNode {
++        flags,
++        data,
++        antecedent,
++        antecedents: null,
++        run: null,
++        run_position: 0,
++    }
+ }
+ 
+ function reference_flow(flow: root.ast.FlowNode) -> void throws never {
 diff --git a/ns_checker/apparent_types.baml b/ns_checker/apparent_types.baml
 index f95a34e..5c17066 100644
 --- a/ns_checker/apparent_types.baml
@@ -2436,7 +2486,7 @@ index 9e27650..ab934fd 100644
 +    builder.key()
  }
 diff --git a/ns_checker/checker.baml b/ns_checker/checker.baml
-index f0c112e..aee77b8 100644
+index f0c112e..0bf17a0 100644
 --- a/ns_checker/checker.baml
 +++ b/ns_checker/checker.baml
 @@ -93,13 +93,14 @@ class CheckerHost {
@@ -2644,15 +2694,18 @@ index f0c112e..aee77b8 100644
          files: orders,
      };
      let strict_null_checks = root.options.strict_option_value(options, options.strict_null_checks);
-@@ -1140,6 +1089,7 @@ function new_checker(
+@@ -1140,6 +1089,10 @@ function new_checker(
          data: IntrinsicType {
              intrinsic_name: b"never",
          },
 +        recursion_key: 0,
++        instantiated: null,
++        instantiated_by: null,
++        instantiated_serial: 0,
      };
      let unions = UnionTypeConstructor {
          cache: union_type_cache(factory, ordering, never_placeholder),
-@@ -1336,8 +1286,10 @@ function new_checker(
+@@ -1336,8 +1289,10 @@ function new_checker(
          serialization_level: 0,
          variance_type_parameter: null,
          skip_direct_inference_nodes: {},
@@ -2664,7 +2717,7 @@ index f0c112e..aee77b8 100644
          referenced_alias_symbols: {},
          import_export_emit_links: {},
          global_abstract_module_source_type: null,
-@@ -1373,7 +1325,6 @@ function new_checker(
+@@ -1373,7 +1328,6 @@ function new_checker(
          suggestion_diagnostics: root.diagnostics.collection(),
          globals,
          merged_symbols: {},
@@ -2672,7 +2725,7 @@ index f0c112e..aee77b8 100644
          instantiated_signatures: {},
          explicit_generic_metadata: {},
          explicit_generic_annotation_memos: {},
-@@ -1396,11 +1347,11 @@ function new_checker(
+@@ -1396,11 +1350,11 @@ function new_checker(
          global: null,
          source_file_checks: [],
          resolutions: TypeResolutionStack {
@@ -2685,7 +2738,7 @@ index f0c112e..aee77b8 100644
          node_signatures: {},
          decorator_state: checker_decorator_state(),
          jsx: checker_jsx_state(),
-@@ -1424,7 +1375,6 @@ function new_checker(
+@@ -1424,7 +1378,6 @@ function new_checker(
          constructor_flow: checker_constructor_flow_state(),
          flow_condition_inline_level: 0,
          evolving_array_types: TypeIdentityMap { entries: {} },
@@ -3813,7 +3866,7 @@ index 51a9c2b..46df761 100644
          checker_inference_to_union(checker, state, source, targets)
      } else {
 diff --git a/ns_checker/checker_inference_structured_objects.baml b/ns_checker/checker_inference_structured_objects.baml
-index d9f110e..7431493 100644
+index d9f110e..e6a4fab 100644
 --- a/ns_checker/checker_inference_structured_objects.baml
 +++ b/ns_checker/checker_inference_structured_objects.baml
 @@ -92,10 +92,8 @@ function checker_inference_definitely_unrelated(
@@ -3833,7 +3886,7 @@ index d9f110e..7431493 100644
      let rest = element_bit(ElementFlag.Rest);
      if ((first & second & variadic) != 0) {
          let info = checker_inference_info(state, targets[start]);
-+        checker_inference_forget(state.record);
++        checker_inference_forget(state, state.record);
          if (info == null || info.implied_arity < 0) {
              return;
          }
@@ -7495,6 +7548,123 @@ index c75c4f3..c1a8fff 100644
          return cached;
      }
  
+diff --git a/ns_checker/flow_declaration_runs.baml b/ns_checker/flow_declaration_runs.baml
+new file mode 100644
+index 0000000..f962162
+--- /dev/null
++++ b/ns_checker/flow_declaration_runs.baml
+@@ -0,0 +1,111 @@
++// Not in Go. A reference to an import or a constant walks back over every declaration
++// before it, and only the one of its own symbol matters. Consecutive declarations are
++// kept in one run, so the walk goes there at once.
++class FlowDeclarationRun {
++    owner: Checker,
++    nodes: root.ast.FlowNode[],
++    // Where the first declaration goes on.
++    base: root.ast.FlowNode,
++    // The last position that declares a symbol, by the identity of the symbol.
++    last: map<int, int>,
++    // For each position the one before it with the same symbol, or -1.
++    earlier: int[],
++
++    function add(self, flow: root.ast.FlowNode) -> void throws never {
++        let position = self.nodes.length();
++        self.nodes.push(flow);
++        flow.run = self;
++        flow.run_position = position;
++        let symbol = flow_declaration_target(flow)?.symbol;
++        if (symbol == null) {
++            self.earlier.push(-1);
++            return;
++        }
++        let key = root.identity.key_of(symbol);
++        self.earlier.push(self.last.get(key) ?? -1);
++        self.last[key] = position;
++    }
++
++    // The flow node where a walk that starts at a position and looks for this symbol stops.
++    function next(self, start: int, symbol: root.ast.Symbol) -> root.ast.FlowNode throws never {
++        let position = self.last.get(root.identity.key_of(symbol)) ?? -1;
++        while (position > start) {
++            position = self.earlier[position];
++        }
++        if (position < 0) {
++            return self.base;
++        }
++        self.nodes[position]
++    }
++}
++
++// The declaration of an assignment that only the symbol of the declaration can match.
++function flow_declaration_target(flow: root.ast.FlowNode) -> root.ast.Node? throws never {
++    if ((flow.flags & root.ast.flow_bit(root.ast.FlowFlag.Assignment)) == 0) {
++        return null;
++    }
++    let data = flow.data;
++    let target = match (data) {
++        root.ast.Node => data,
++        _ => {
++            return null;
++        },
++    };
++    if (
++        target.kind != root.ast.Kind.VariableDeclaration
++            && target.kind != root.ast.Kind.BindingElement
++            || flow_assignment_is_for_in(target)
++    ) {
++        return null;
++    }
++    let symbol = target.symbol;
++    if (
++        symbol != null
++            && (
++                symbol.has_merge_entry
++                    || (symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.ClassMember)) != 0
++            )
++    ) {
++        return null;
++    }
++    target
++}
++
++function flow_declaration_run(checker: Checker, flow: root.ast.FlowNode) -> FlowDeclarationRun?
++    throws never
++{
++    let known = flow.run;
++    if (known != null && root.identity.same(known.owner, checker)) {
++        return known;
++    }
++    if (flow_declaration_target(flow) == null) {
++        return null;
++    }
++    let shared = root.ast.flow_bit(root.ast.FlowFlag.Shared);
++    let added = [flow];
++    let base = flow.antecedent ?? baml.sys.panic("Assignment flow has no antecedent");
++    let run: FlowDeclarationRun? = null;
++    // The type at a shared node is kept for the rest of the walk, so a walk stops there.
++    while ((base.flags & shared) == 0 && flow_declaration_target(base) != null) {
++        let earlier = base.run;
++        if (earlier != null && root.identity.same(earlier.owner, checker)) {
++            if (base.run_position == earlier.nodes.length() - 1) {
++                run = earlier;
++            }
++            break;
++        }
++        added.push(base);
++        base = base.antecedent ?? baml.sys.panic("Assignment flow has no antecedent");
++    }
++    let result = run ?? FlowDeclarationRun {
++        owner: checker,
++        nodes: [],
++        base,
++        last: {},
++        earlier: [],
++    };
++    for (let i = added.length() - 1; i >= 0; i -= 1) {
++        result.add(added[i]);
++    }
++    result
++}
 diff --git a/ns_checker/flow_loop_state.baml b/ns_checker/flow_loop_state.baml
 index d48a3bf..cceed3f 100644
 --- a/ns_checker/flow_loop_state.baml
@@ -7528,10 +7698,22 @@ index d48a3bf..cceed3f 100644
  }
  
 diff --git a/ns_checker/flow_narrowing_graph.baml b/ns_checker/flow_narrowing_graph.baml
-index c89db72..0e5b1a6 100644
+index c89db72..943b7ca 100644
 --- a/ns_checker/flow_narrowing_graph.baml
 +++ b/ns_checker/flow_narrowing_graph.baml
-@@ -123,7 +123,7 @@ class ReferenceFlowTraversal {
+@@ -80,11 +80,6 @@ function checker_report_flow_control_error(checker: Checker, node: root.ast.Node
+     );
+ }
+ 
+-class FlowAssignmentSymbols {
+-    resolved: root.ast.Symbol,
+-    identity: root.ast.Symbol[],
+-}
+-
+ // This is the common declaration-assignment case of flow_matching_reference
+ // (or flow_contains_matching_reference for a plain dotted root).
+ function flow_assignment_reference_root(reference: root.ast.Node) -> root.ast.Node? throws never {
+@@ -123,13 +118,11 @@ class ReferenceFlowTraversal {
      container: root.ast.Node?,
      shared_start: int,
      reduce_labels: root.ast.FlowReduceLabel[],
@@ -7539,8 +7721,120 @@ index c89db72..0e5b1a6 100644
 +    reference_key: string?,
      assignment_root: root.ast.Node?,
      assignment_root_checked: bool,
-     assignment_symbols: FlowAssignmentSymbols?,
-@@ -394,7 +394,7 @@ class ReferenceFlowTraversal {
+-    assignment_symbols: FlowAssignmentSymbols?,
++    assignment_symbol: root.ast.Symbol?,
+     assignment_bit: int,
+-    export_bit: int,
+-    class_member_bit: int,
+ 
+     function enter(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
+         let checker = self.checker;
+@@ -163,7 +156,7 @@ class ReferenceFlowTraversal {
+         if ((flags & self.assignment_bit) != 0) {
+             return self.enter_assignment(frame);
+         }
+-        self.assignment_symbols = null;
++        self.assignment_symbol = null;
+         match (flags) {
+             let bits if (bits & root.ast.flow_bit(root.ast.FlowFlag.Condition)) != 0 => {
+                 frame.condition = true;
+@@ -284,13 +277,12 @@ class ReferenceFlowTraversal {
+         reference_flow_type(self.checker, self.initial_type)
+     }
+ 
+-    // Only consecutive pure declaration skips may reuse a resolved symbol.
+-    function skips_declaration(self, target: root.ast.Node) -> bool {
+-        if (
+-            target.kind != root.ast.Kind.VariableDeclaration
+-                && target.kind != root.ast.Kind.BindingElement
+-        ) {
+-            return false;
++    // What a declaration must declare to match the root of the reference. Null when more
++    // than the symbol counts. Kept only for consecutive declarations.
++    function declared_symbol(self) -> root.ast.Symbol? {
++        let known = self.assignment_symbol;
++        if (known != null) {
++            return known;
+         }
+         if (!self.assignment_root_checked) {
+             self.assignment_root = flow_assignment_reference_root(self.reference);
+@@ -298,30 +290,34 @@ class ReferenceFlowTraversal {
+         }
+         let base = self.assignment_root;
+         if (base == null) {
+-            return false;
++            return null;
+         }
+-        let symbols = self.assignment_symbols;
+-        if (symbols == null) {
+-            let resolved = resolved_symbol(self.checker, base);
+-            symbols = FlowAssignmentSymbols {
+-                resolved,
+-                identity: [resolved],
+-            };
+-            self.assignment_symbols = symbols;
+-        }
+-        let resolved = symbols.resolved;
+-        let bound = target.symbol;
+-        !resolved.has_merge_entry
+-            && (resolved.flags & self.export_bit) == 0
+-            && (
+-                bound == null
+-                    || (
+-                        !bound.has_merge_entry
+-                            && (bound.flags & self.class_member_bit) == 0
+-                            && !root.identity.contains(symbols.identity, bound)
+-                    )
+-            )
+-            && !flow_assignment_is_for_in(target)
++        let symbol = export_symbol_of_value_symbol(
++            self.checker,
++            resolved_symbol(self.checker, base),
++        );
++        if (symbol.has_merge_entry) {
++            return null;
++        }
++        self.assignment_symbol = symbol;
++        symbol
++    }
++
++    // The next flow node that can matter, when that is not this declaration.
++    function past_declarations(self, flow: root.ast.FlowNode) -> root.ast.FlowNode? {
++        let run = flow_declaration_run(self.checker, flow);
++        if (run == null) {
++            return null;
++        }
++        let symbol = self.declared_symbol();
++        if (symbol == null) {
++            return null;
++        }
++        let next = run.next(flow.run_position, symbol);
++        if (root.ast.same_flow(next, flow)) {
++            return null;
++        }
++        next
+     }
+ 
+     function enter_assignment(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
+@@ -330,13 +326,12 @@ class ReferenceFlowTraversal {
+             root.ast.Node => data,
+             _ => baml.sys.panic("Assignment flow has no node"),
+         };
+-        if (self.skips_declaration(target)) {
+-            frame.follow(
+-                frame.flow.antecedent ?? baml.sys.panic("Assignment flow has no antecedent"),
+-            );
++        let next = self.past_declarations(frame.flow);
++        if (next != null) {
++            frame.follow(next);
+             return null;
+         }
+-        self.assignment_symbols = null;
++        self.assignment_symbol = null;
+         let checker = self.checker;
+         let matches = flow_matching_reference(checker, self.reference, target);
+         frame.compound =
+@@ -394,7 +389,7 @@ class ReferenceFlowTraversal {
  
      function enter_loop(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
          let hash = self.reference_key;
@@ -7549,6 +7843,27 @@ index c89db72..0e5b1a6 100644
              hash = checker_get_flow_reference_key(
                  self.checker,
                  self.reference,
+@@ -429,7 +424,7 @@ class ReferenceFlowTraversal {
+     }
+ 
+     function accept_child(self, frame: ReferenceFlowFrame, child: ReferenceFlowType) -> void {
+-        self.assignment_symbols = null;
++        self.assignment_symbol = null;
+         let key = frame.loop_key;
+         if (key != null && frame.index != 0) {
+             let state = self.checker.flow_loops;
+@@ -695,10 +690,8 @@ function flow_type_at_node(
+         reference_key: null,
+         assignment_root: null,
+         assignment_root_checked: false,
+-        assignment_symbols: null,
++        assignment_symbol: null,
+         assignment_bit: root.ast.flow_bit(root.ast.FlowFlag.Assignment),
+-        export_bit: root.ast.symbol_bit(root.ast.SymbolFlag.ExportValue),
+-        class_member_bit: root.ast.symbol_bit(root.ast.SymbolFlag.ClassMember),
+     };
+     let frames = [reference_flow_frame(start)];
+     let result: ReferenceFlowType? = null;
 diff --git a/ns_checker/identifiers.baml b/ns_checker/identifiers.baml
 index e299f54..28b9470 100644
 --- a/ns_checker/identifiers.baml
@@ -7860,10 +8175,10 @@ index 4a10537..3b26d50 100644
  }
  
 diff --git a/ns_checker/inference.baml b/ns_checker/inference.baml
-index 2932fd0..ee80cab 100644
+index 2932fd0..0b7544f 100644
 --- a/ns_checker/inference.baml
 +++ b/ns_checker/inference.baml
-@@ -11,12 +11,47 @@ class CheckerInferenceState {
+@@ -11,12 +11,49 @@ class CheckerInferenceState {
      bivariant: bool,
      expanding_flags: int,
      propagation_type: Type?,
@@ -7876,6 +8191,8 @@ index 2932fd0..ee80cab 100644
 +    memo: CheckerInferenceMemo?,
 +    // The work whose steps are being written down.
 +    record: CheckerInferenceRecord?,
++    // Something here depends on more than the types and the inferences.
++    unsettled: bool,
 +}
 +
 +class CheckerInferenceVisits {
@@ -7912,7 +8229,7 @@ index 2932fd0..ee80cab 100644
      AliasArguments,
      ReferenceArguments,
      Conditional,
-@@ -40,6 +75,7 @@ function checker_inference_info(state: CheckerInferenceState, type: Type) -> Inf
+@@ -40,6 +77,7 @@ function checker_inference_info(state: CheckerInferenceState, type: Type) -> Inf
  }
  
  function checker_inference_state(
@@ -7920,7 +8237,7 @@ index 2932fd0..ee80cab 100644
      inferences: InferenceInfo[],
      source: Type,
      target: Type,
-@@ -56,9 +92,11 @@ function checker_inference_state(
+@@ -56,9 +94,12 @@ function checker_inference_state(
          bivariant: false,
          expanding_flags: 0,
          propagation_type: null,
@@ -7930,18 +8247,23 @@ index 2932fd0..ee80cab 100644
          target_stack: [],
 +        memo: checker_inference_memo(checker, inferences),
 +        record: null,
++        unsettled: false,
      }
  }
  
-@@ -73,6 +111,7 @@ function checker_infer_types(
-     checker_infer_from_types(
+@@ -70,9 +111,10 @@ function checker_infer_types(
+     priority: int = 0,
+     contravariant: bool = false,
+ ) -> void {
+-    checker_infer_from_types(
++    checker_inference_start(
          checker,
          checker_inference_state(
 +            checker,
              inferences,
              source,
              target,
-@@ -97,14 +136,40 @@ function checker_infer_from_types(
+@@ -97,14 +139,40 @@ function checker_infer_from_types(
      ) {
          return;
      }
@@ -7970,7 +8292,7 @@ index 2932fd0..ee80cab 100644
              || same_type(input_source, checker.types.blocked_string_type)
      ) {
 +        let paused = checker_inference_pause(checker, state);
-+        checker_inference_forget(paused);
++        checker_inference_forget(state, paused);
 +        let memo = state.memo;
          let saved = state.propagation_type;
 +        state.memo = null;
@@ -7982,7 +8304,7 @@ index 2932fd0..ee80cab 100644
          return;
      }
      let source_alias = input_source.alias;
-@@ -242,6 +307,16 @@ function checker_inference_record_candidate(
+@@ -242,6 +310,16 @@ function checker_inference_record_candidate(
      target: Type,
      info: InferenceInfo,
  ) -> void {
@@ -8001,10 +8323,10 @@ index 2932fd0..ee80cab 100644
              || same_type(source, checker.types.non_inferrable_any_type)
 diff --git a/ns_checker/inference_memo.baml b/ns_checker/inference_memo.baml
 new file mode 100644
-index 0000000..7f274ba
+index 0000000..1a6d368
 --- /dev/null
 +++ b/ns_checker/inference_memo.baml
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,380 @@
 +// Not in Go. The same pairs of types meet in inference again and again: each call of one
 +// generic function walks the same parameters and the same contextual return type. What one
 +// action does to the inferences is a short list of steps, so the next action of the same
@@ -8026,6 +8348,8 @@ index 0000000..7f274ba
 +class CheckerInferenceWork {
 +    mode: int,
 +    steps: CheckerInferenceStep[]?,
++    // For a whole traversal from inferences without candidates: the inferences after it.
++    outcome: InferenceInfo[]?,
 +    next: CheckerInferenceWork?,
 +}
 +
@@ -8140,7 +8464,7 @@ index 0000000..7f274ba
 +        }
 +        work = work.next;
 +    }
-+    let created = CheckerInferenceWork { mode, steps: null, next: first };
++    let created = CheckerInferenceWork { mode, steps: null, outcome: null, next: first };
 +    memo.works[key] = created;
 +    created
 +}
@@ -8271,7 +8595,11 @@ index 0000000..7f274ba
 +}
 +
 +// The rest of this work depends on more than its steps say.
-+function checker_inference_forget(record: CheckerInferenceRecord?) -> void throws never {
++function checker_inference_forget(
++    state: CheckerInferenceState,
++    record: CheckerInferenceRecord?,
++) -> void throws never {
++    state.unsettled = true;
 +    if (record != null) {
 +        record.work += 1;
 +    }
@@ -8285,6 +8613,99 @@ index 0000000..7f274ba
 +        position += 1;
 +    }
 +    position
++}
++
++// The start of a traversal. Its whole result is what it did to the inferences.
++function checker_inference_start(
++    checker: Checker,
++    state: CheckerInferenceState,
++    source: Type,
++    target: Type,
++) -> void {
++    let memo = state.memo;
++    if (
++        memo == null
++            || (target.flags & type_bit(TypeFlag.TypeVariable)) != 0
++            || !checker_inferences_are_fresh(state.inferences)
++            || !checker_type_services(checker).instantiation.variables
++                .could_contain_type_variables(target)
++    ) {
++        checker_infer_from_types(checker, state, source, target);
++        return;
++    }
++    let work =
++        checker_inference_work(memo, state, source, target, CheckerInferenceAction.Walk);
++    let outcome = work.outcome;
++    if (outcome != null) {
++        checker_inference_take_outcome(state.inferences, outcome);
++        return;
++    }
++    let before = checker_unsettled_work(checker);
++    checker_infer_from_types(checker, state, source, target);
++    if (
++        !state.unsettled
++            && checker.open_member_lists == 0
++            && checker_unsettled_work(checker) == before
++    ) {
++        work.outcome = checker_inference_outcome(state.inferences);
++    }
++}
++
++function checker_inferences_are_fresh(inferences: InferenceInfo[]) -> bool throws never {
++    for (let info in inferences) {
++        if (
++            info.is_fixed
++                || info.candidates != null
++                || info.contra_candidates != null
++                || !info.top_level
++                || info.priority != inference_priority_value(InferencePriority.MaxValue)
++        ) {
++            return false;
++        }
++    }
++    true
++}
++
++function checker_inference_outcome(inferences: InferenceInfo[]) -> InferenceInfo[]? throws never {
++    let outcome: InferenceInfo[] = [];
++    for (let info in inferences) {
++        if (info.is_fixed) {
++            return null;
++        }
++        outcome.push(InferenceInfo {
++            type_parameter: info.type_parameter,
++            candidates: info.candidates?.slice(0),
++            contra_candidates: info.contra_candidates?.slice(0),
++            inferred_type: null,
++            priority: info.priority,
++            top_level: info.top_level,
++            is_fixed: false,
++            implied_arity: info.implied_arity,
++        });
++    }
++    outcome
++}
++
++function checker_inference_take_outcome(
++    inferences: InferenceInfo[],
++    outcome: InferenceInfo[],
++) -> void throws never {
++    let changed = false;
++    for (let i = 0; i < outcome.length(); i += 1) {
++        let info = inferences[i];
++        let result = outcome[i];
++        if (result.priority == info.priority) {
++            continue;
++        }
++        info.candidates = result.candidates?.slice(0);
++        info.contra_candidates = result.contra_candidates?.slice(0);
++        info.priority = result.priority;
++        info.top_level = result.top_level;
++        changed = true;
++    }
++    if (changed) {
++        clear_cached_inferences(inferences);
++    }
 +}
 diff --git a/ns_checker/intersection_construction.baml b/ns_checker/intersection_construction.baml
 index a1b526a..0a7675e 100644
@@ -8690,7 +9111,7 @@ index faa3e54..250a135 100644
          data.min_length = min_length;
          data.fixed_length = fixed_length;
 diff --git a/ns_checker/type_factory.baml b/ns_checker/type_factory.baml
-index a667664..6c58925 100644
+index a667664..5b9b6d2 100644
 --- a/ns_checker/type_factory.baml
 +++ b/ns_checker/type_factory.baml
 @@ -6,7 +6,6 @@ function structured_type_data() -> StructuredType throws never {
@@ -8701,16 +9122,19 @@ index a667664..6c58925 100644
          signatures: null,
          call_signature_count: 0,
          index_infos: null,
-@@ -76,6 +75,7 @@ class TypeFactory {
+@@ -76,6 +75,10 @@ class TypeFactory {
              symbol: null,
              alias: null,
              data,
 +            recursion_key: 0,
++            instantiated: null,
++            instantiated_by: null,
++            instantiated_serial: 0,
          };
          let observer = self.observer; if (observer != null) { observer.record_type(created); }
          created
 diff --git a/ns_checker/type_instantiation.baml b/ns_checker/type_instantiation.baml
-index 077ee89..6abfd6d 100644
+index 077ee89..a5ee16c 100644
 --- a/ns_checker/type_instantiation.baml
 +++ b/ns_checker/type_instantiation.baml
 @@ -11,18 +11,6 @@ interface TypeInstantiationHost {
@@ -8741,7 +9165,7 @@ index 077ee89..6abfd6d 100644
          throws baml.errors.InvalidArgument | baml.errors.ParseError;
      function conditional_instantiation(
          self,
-@@ -50,72 +38,12 @@ interface TypeInstantiationHost {
+@@ -50,71 +38,44 @@ interface TypeInstantiationHost {
          throws baml.errors.InvalidArgument | baml.errors.ParseError;
  }
  
@@ -8788,7 +9212,27 @@ index 077ee89..6abfd6d 100644
 -    mapper_result: Type,
 -    child_mapper: TypeMapper?,
 -}
--
++    // Which activation this is, or 0 after its end. A type points to the activation that
++    // instantiated it last. Its result goes to `types` while an outer one still needs that.
++    serial: int,
++    types: map<int, Type>,
++    aliased: map<string, Type>,
++
++    function result(self, type: Type) -> Type? throws never {
++        let owner = type.instantiated_by;
++        if (
++            owner != null
++                && type.instantiated_serial == self.serial
++                && root.identity.same(owner, self)
++        ) {
++            return type.instantiated;
++        }
++        if (self.types.length() == 0) {
++            return null;
++        }
++        self.types.get(type.id)
++    }
+ 
 -function type_instantiation_frame(
 -    type: Type,
 -    mapper: TypeMapper,
@@ -8812,13 +9256,23 @@ index 077ee89..6abfd6d 100644
 -        mapper_tasks: null,
 -        mapper_result: type,
 -        child_mapper: null,
--    }
-+    types: map<int, Type>,
-+    aliased: map<string, Type>,
++    function keep(self, type: Type, result: Type) -> void throws never {
++        let owner = type.instantiated_by;
++        if (
++            owner != null
++                && owner.serial == type.instantiated_serial
++                && !root.identity.same(owner, self)
++        ) {
++            self.types[type.id] = result;
++            return;
++        }
++        type.instantiated_by = self;
++        type.instantiated_serial = self.serial;
++        type.instantiated = result;
+     }
  }
  
- function can_reuse_instantiation_input(type: Type) -> bool throws never {
-@@ -141,76 +69,6 @@ function instantiated_type_list(original: Type[]?, mapped: Type[]) -> Type[]? th
+@@ -141,76 +102,6 @@ function instantiated_type_list(original: Type[]?, mapped: Type[]) -> Type[]? th
      original
  }
  
@@ -8895,7 +9349,7 @@ index 077ee89..6abfd6d 100644
  class TypeInstantiationEngine {
      host: TypeInstantiationHost,
      variables: TypeVariableQueries,
-@@ -219,12 +77,17 @@ class TypeInstantiationEngine {
+@@ -219,12 +110,20 @@ class TypeInstantiationEngine {
      // Reset only instantiation_count at a checker statement/expression boundary.
      instantiation_count: int,
      total_instantiation_count: int,
@@ -8904,18 +9358,21 @@ index 077ee89..6abfd6d 100644
      instantiation_stack: Type[],
      active_mappers: ActiveInstantiationMapper[],
 +    active_count: int,
++    activations: int,
  
      function clear_active_mapper_caches(self) -> void throws never {
 -        for (let active in self.active_mappers) {
 -            active.cache = {};
 +        for (let i = 0; i < self.active_count; i += 1) {
 +            let active = self.active_mappers[i];
++            self.activations += 1;
++            active.serial = self.activations;
 +            active.types.clear();
 +            active.aliased.clear();
          }
      }
  
-@@ -275,462 +138,154 @@ class TypeInstantiationEngine {
+@@ -275,462 +174,162 @@ class TypeInstantiationEngine {
          mapper: TypeMapper?,
          alias: TypeAlias?,
      ) -> Type {
@@ -9084,14 +9541,18 @@ index 077ee89..6abfd6d 100644
 -            };
 -            self.host.report_instantiation_limit(code, names);
 -            return self.error_type;
--        }
++            return self.report_limit(type);
+         }
 -
 -        let cached = self.enter_mapper(frame);
 -        if (cached != null) {
 -            // Cache hits have no stack entry to finish.
 -            frame.active_index = -1;
 -            return cached;
--        }
++        let index = self.active_count - 1;
++        while (index >= 0 && !root.identity.same(self.active_mappers[index].mapper, mapper)) {
++            index -= 1;
+         }
 -        self.instantiation_count += 1;
 -        self.total_instantiation_count += 1;
 -        self.instantiation_stack.push(current);
@@ -9113,8 +9574,7 @@ index 077ee89..6abfd6d 100644
 -                frame.active_index = i;
 -                break;
 -            }
-+            return self.report_limit(type);
-         }
+-        }
 -        if (frame.active_index == -1) {
 -            frame.owns_mapper = true;
 -            frame.active_index = self.active_mappers.length();
@@ -9122,10 +9582,7 @@ index 077ee89..6abfd6d 100644
 -                mapper: frame.mapper,
 -                cache: {},
 -            });
-+        let index = self.active_count - 1;
-+        while (index >= 0 && !root.identity.same(self.active_mappers[index].mapper, mapper)) {
-+            index -= 1;
-         }
+-        }
 -
 -        let alias = frame.alias;
 +        let key = "";
@@ -9139,11 +9596,11 @@ index 077ee89..6abfd6d 100644
 -        } else if (!frame.owns_mapper) {
 -            // The prefix separates these u32 IDs from alias hashes.
 -            frame.key = "i:" + (frame.type.id & 4294967295).to_string();
-+            key = builder.key();
-         }
+-        }
 -        if (frame.owns_mapper) {
 -            return null;
--        }
++            key = builder.key();
+         }
 -        self.active_mappers[frame.active_index].cache.get(frame.key)
 -    }
 -
@@ -9167,7 +9624,7 @@ index 077ee89..6abfd6d 100644
 +            self.activate(mapper);
 +        } else {
 +            let active = self.active_mappers[index];
-+            let cached = if (alias == null) { active.types.get(type.id) } else { active.aliased.get(key) };
++            let cached = if (alias == null) { active.result(type) } else { active.aliased.get(key) };
 +            if (cached != null) {
 +                return cached;
              }
@@ -9192,8 +9649,9 @@ index 077ee89..6abfd6d 100644
 +        self.instantiation_stack.pop();
 +        if (index < 0) {
 +            self.active_count -= 1;
++            self.active_mappers[self.active_count].serial = 0;
 +        } else if (alias == null) {
-+            self.active_mappers[index].types[type.id] = result;
++            self.active_mappers[index].keep(type, result);
 +        } else {
 +            self.active_mappers[index].aliased[key] = result;
          }
@@ -9217,13 +9675,20 @@ index 077ee89..6abfd6d 100644
 -            },
 -            _ => finished,
 +    function activate(self, mapper: TypeMapper) -> void throws never {
++        self.activations += 1;
 +        if (self.active_count < self.active_mappers.length()) {
 +            let active = self.active_mappers[self.active_count];
 +            active.mapper = mapper;
++            active.serial = self.activations;
 +            active.types.clear();
 +            active.aliased.clear();
 +        } else {
-+            self.active_mappers.push(ActiveInstantiationMapper { mapper, types: {}, aliased: {} });
++            self.active_mappers.push(ActiveInstantiationMapper {
++                mapper,
++                serial: self.activations,
++                types: {},
++                aliased: {},
++            });
          }
 +        self.active_count += 1;
      }
@@ -9333,7 +9798,13 @@ index 077ee89..6abfd6d 100644
 -                frame.children = [
 -                    data.target ?? baml.sys.panic("String mapping has no target"),
 -                ];
--            },
++                let new_alias = alias ?? instantiate_type_alias(type.alias, mapper, self);
++                let object = self.instantiate_type(
++                    data.object_type ?? baml.sys.panic("Indexed access has no object"), mapper);
++                let index = self.instantiate_type(
++                    data.index_type ?? baml.sys.panic("Indexed access has no index"), mapper);
++                self.host.indexed_access(object, index, data.access_flags, new_alias)
+             },
 -            ConditionalType => {
 -                return self.host.conditional_instantiation(
 -                    type,
@@ -9346,13 +9817,7 @@ index 077ee89..6abfd6d 100644
 -            },
 -            _ => {
 -                return type;
-+                let new_alias = alias ?? instantiate_type_alias(type.alias, mapper, self);
-+                let object = self.instantiate_type(
-+                    data.object_type ?? baml.sys.panic("Indexed access has no object"), mapper);
-+                let index = self.instantiate_type(
-+                    data.index_type ?? baml.sys.panic("Indexed access has no index"), mapper);
-+                self.host.indexed_access(object, index, data.access_flags, new_alias)
-             },
+-            },
 -        };
 -        null
 -    }
@@ -9488,7 +9953,7 @@ index 077ee89..6abfd6d 100644
          }
      }
  }
-@@ -754,7 +309,9 @@ function type_instantiation_engine(
+@@ -754,7 +353,10 @@ function type_instantiation_engine(
          error_type,
          instantiation_count: 0,
          total_instantiation_count: 0,
@@ -9496,6 +9961,7 @@ index 077ee89..6abfd6d 100644
          instantiation_stack: [],
          active_mappers: [],
 +        active_count: 0,
++        activations: 0,
      }
  }
 diff --git a/ns_checker/type_instantiation_mapper.baml b/ns_checker/type_instantiation_mapper.baml
@@ -11266,19 +11732,23 @@ index 37fbf40..6c256c7 100644
      }
  }
 diff --git a/ns_checker/types.baml b/ns_checker/types.baml
-index ecf246c..6f536fa 100644
+index ecf246c..a43ec85 100644
 --- a/ns_checker/types.baml
 +++ b/ns_checker/types.baml
-@@ -28,6 +28,8 @@ class Type {
+@@ -28,6 +28,12 @@ class Type {
      symbol: root.ast.Symbol?,
      alias: TypeAlias?,
      data: TypeData,
 +    // The key of its recursion identity, or zero until something asks.
 +    recursion_key: int,
++    // Its last result in an instantiation, and the mapper that made it.
++    instantiated: Type?,
++    instantiated_by: ActiveInstantiationMapper?,
++    instantiated_serial: int,
  
      function distributed(self) -> Type[]? throws never {
          if ((self.flags & type_bit(TypeFlag.Union)) != 0) {
-@@ -261,8 +263,7 @@ class ConstrainedType {
+@@ -261,8 +267,7 @@ class ConstrainedType {
  
  class StructuredType {
      constrained: ConstrainedType,
@@ -11288,7 +11758,7 @@ index ecf246c..6f536fa 100644
      signatures: Signature[]?,
      call_signature_count: int,
      index_infos: IndexInfo[]?,
-@@ -307,7 +308,7 @@ class InterfaceType {
+@@ -307,7 +312,7 @@ class InterfaceType {
      declared_members_resolved: bool,
      resolved_base_constructor_type: Type?,
      resolved_base_types: Type[]?,
@@ -11297,7 +11767,7 @@ index ecf246c..6f536fa 100644
      declared_call_signatures: Signature[]?,
      declared_construct_signatures: Signature[]?,
      declared_index_infos: IndexInfo[]?,
-@@ -326,6 +327,15 @@ class InterfaceType {
+@@ -326,6 +331,15 @@ class InterfaceType {
          }
          parameters.slice(self.outer_type_parameter_count, parameters.length() - 1)
      }

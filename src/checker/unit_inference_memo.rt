@@ -21,6 +21,7 @@ pub struct CheckerInferenceMemo {
 pub struct CheckerInferenceWork {
     pub mode: i64,
     pub steps: Option<List<Id<checker::CheckerInferenceStep>>>,
+    pub outcome: Option<List<Id<checker::InferenceInfo>>>,
     pub next: Option<Id<checker::CheckerInferenceWork>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,6 +152,7 @@ pub fn checker_inference_work(
     let created = alloc(checker::CheckerInferenceWork {
         mode,
         steps: None,
+        outcome: None,
         next: first,
     });
     memo.get().works.insert(key, created);
@@ -315,7 +317,11 @@ pub fn checker_inference_resume(
 }
 
 // The rest of this work depends on more than its steps say.
-pub fn checker_inference_forget(record: Option<Id<checker::CheckerInferenceRecord>>) -> () {
+pub fn checker_inference_forget(
+    state: Id<checker::CheckerInferenceState>,
+    record: Option<Id<checker::CheckerInferenceRecord>>,
+) -> () {
+    put!(state, unsettled, true);
     if (record).is_some() {
         put!(
             (record).unwrap(),
@@ -333,4 +339,136 @@ pub fn checker_inference_position(state: Id<checker::CheckerInferenceState>, inf
         };
     }
     position
+}
+
+// The start of a traversal. Its whole result is what it did to the inferences.
+pub fn checker_inference_start(
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+) -> () {
+    let memo = state.get().memo;
+    if ((((memo).is_none() || ((target.get().flags & 34078720i64) != 0i64))
+        || (!checker::checker_inferences_are_fresh(state.get().inferences)))
+        || (!checker::checker_TypeVariableQueries_could_contain_type_variables(
+            checker::checker_type_services(checker)
+                .get()
+                .instantiation
+                .get()
+                .variables,
+            target,
+        )))
+    {
+        checker::checker_infer_from_types(checker, state, source, target);
+        return ();
+    };
+    let work = checker::checker_inference_work(
+        (memo).unwrap(),
+        state,
+        source,
+        target,
+        checker::CheckerInferenceAction::Walk,
+    );
+    let outcome = work.get().outcome;
+    if (outcome).is_some() {
+        checker::checker_inference_take_outcome(state.get().inferences, (outcome).unwrap());
+        return ();
+    };
+    let before = checker::checker_unsettled_work(checker);
+    checker::checker_infer_from_types(checker, state, source, target);
+    if (((!state.get().unsettled) && (checker.get().open_member_lists == 0i64))
+        && (checker::checker_unsettled_work(checker) == before))
+    {
+        put!(
+            work,
+            outcome,
+            checker::checker_inference_outcome(state.get().inferences)
+        );
+    }
+}
+
+pub fn checker_inferences_are_fresh(inferences: List<Id<checker::InferenceInfo>>) -> bool {
+    for info in inferences.walk() {
+        if ((((info.get().is_fixed || (info.get().candidates).is_some()) || (info.get().contra_candidates).is_some())
+            || (!info.get().top_level))
+            || (info.get().priority != 2048i64))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn checker_inference_outcome(
+    inferences: List<Id<checker::InferenceInfo>>,
+) -> Option<List<Id<checker::InferenceInfo>>> {
+    let outcome: List<Id<checker::InferenceInfo>> = new_list::<Id<checker::InferenceInfo>>();
+    for info in inferences.walk() {
+        if info.get().is_fixed {
+            return None;
+        };
+        outcome.push(alloc(checker::InferenceInfo {
+            type_parameter: info.get().type_parameter,
+            candidates: match info.get().candidates {
+                Some(_it1) => Some(_it1.suffix(0i64)),
+                None => None,
+            },
+            contra_candidates: match info.get().contra_candidates {
+                Some(_it2) => Some(_it2.suffix(0i64)),
+                None => None,
+            },
+            inferred_type: None,
+            priority: info.get().priority,
+            top_level: info.get().top_level,
+            is_fixed: false,
+            implied_arity: info.get().implied_arity,
+        }));
+    }
+    Some(outcome)
+}
+
+pub fn checker_inference_take_outcome(
+    inferences: List<Id<checker::InferenceInfo>>,
+    outcome: List<Id<checker::InferenceInfo>>,
+) -> () {
+    let mut changed = false;
+    {
+        let mut i = 0i64;
+        while (i < outcome.length()) {
+            {
+                let info = inferences.item(i);
+                let result = outcome.item(i);
+                if (result.get().priority == info.get().priority) {
+                    {
+                        i = (i).checked_add(1i64).unwrap();
+                        continue;
+                    };
+                };
+                put!(
+                    info,
+                    candidates,
+                    match result.get().candidates {
+                        Some(_it1) => Some(_it1.suffix(0i64)),
+                        None => None,
+                    }
+                );
+                put!(
+                    info,
+                    contra_candidates,
+                    match result.get().contra_candidates {
+                        Some(_it2) => Some(_it2.suffix(0i64)),
+                        None => None,
+                    }
+                );
+                put!(info, priority, result.get().priority);
+                put!(info, top_level, result.get().top_level);
+                changed = true;
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    if changed {
+        checker::clear_cached_inferences(Some(inferences));
+    }
 }
