@@ -939,7 +939,9 @@ class Lower:
                 return Expr("int", f"crate::place_number({r.code})")
             if (r.ty, key) in SMALL:
                 return Expr(fields[key], f"{code}.variant()")
-            if r.ty == "checker.TypeMapper" and key in ("data", "serial"):
+            if r.ty == "checker.TypeMapper" and key == "data":
+                return Expr(fields[key], f"crate::mapper_data({r.code})")
+            if r.ty == "checker.TypeMapper" and key == "serial":
                 return Expr(fields[key], code + "()")
             if self.port.stored(r.ty, key):
                 code = f"{code}.map(|it| it as i64)" if fields[key].endswith("?") else f"({code} as i64)"
