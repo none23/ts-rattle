@@ -38,7 +38,9 @@ def main():
     # This file implements reference identity through bound-method equality.
     # The port compares handles at the call sites instead.
     intrinsic = "ns_identity/reference.baml"
-    if set(catalog.files) - {intrinsic} != modules.keys():
+    # A module that only declares interfaces leaves nothing to generate.
+    bodies = {sig.path for sig in catalog.index}
+    if modules.keys() - set(catalog.files) or bodies - {intrinsic} - modules.keys():
         raise ValueError("Unexpected source coverage")
     inlined = set()
     direct = 0
@@ -60,14 +62,22 @@ def main():
                 raise ValueError(f"Missing {sig.key} from {sig.path}")
             names.remove(name)
             direct += 1
-    if inlined != {"identity.marker", "identity.same", "identity.index_of", "identity.contains"}:
+    helpers = "marker same key_of index_of contains make_room"
+    if inlined != {"identity." + name for name in helpers.split()}:
         raise ValueError(f"Unexpected identity helpers: {inlined}")
     dispatch = 0
     for methods in catalog.faces.values():
         for sig in methods.values():
-            if sig.fn.body is None and fn_name(sig) in modules[sig.path]:
+            if sig.fn.body is None and fn_name(sig) in modules.get(sig.path, ()):
                 modules[sig.path].remove(fn_name(sig))
                 dispatch += 1
+    # The generator splits the rare part of some functions from the part that inlines, and
+    # writes the empty payloads of types as records.
+    split = 0
+    for names in modules.values():
+        rest = {name for name in names if name.endswith(("_rest", "_type_record", "type_reference_record"))}
+        split += len(rest)
+        names -= rest
     for origin, extra in modules.items():
         if extra:
             raise ValueError(f"Unaccounted functions in {origin}: {extra}")
@@ -81,6 +91,7 @@ def main():
         specializations=specializations,
         definitions=direct + sum(specializations.values()),
         dispatch=dispatch,
+        split=split,
         generated_function_lines=dict(
             total=sum(sizes),
             median=sizes[ceil(0.50 * len(sizes)) - 1],

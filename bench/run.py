@@ -38,7 +38,7 @@ def use_base_pages():
     return os.sysconf("SC_PAGE_SIZE")
 
 
-def sample(binary, mode, transport, report=None, *, probe=None):
+def sample(binary, mode, *, probe=None):
     work = probe or WORK
     env = dict(
         os.environ,
@@ -48,20 +48,12 @@ def sample(binary, mode, transport, report=None, *, probe=None):
         BAML_TELEMETRY="off",
         TS_BAML_RECORDING="off",
     )
-    cli = Path(binary)
-    if transport in ("host", "shared"):
-        env["TS_RATTLE_BIN"] = str(cli)
-        cli = ROOT / "ts-rattle"
-    args = [cli, "--singleThreaded", "--pretty", "false", "-p", "tsconfig.matched.json", "--listFiles"]
-    # The driver reserves thread-safe pools before it parses a possible watch
-    # command. Explicit false still performs one ordinary batch compilation.
-    if transport == "shared":
-        args.extend(["--watch", "false"])
+    args = [binary, "--singleThreaded", "--pretty", "false", "-p", "tsconfig.matched.json", "--listFiles"]
     if mode == "frontend":
         args.append("--noCheck")
     # Rust 7.1 can exit after its worker writes the result but before the
     # worker exits. Adopt it so getrusage includes the actual compilation.
-    timed = report is None and probe is None
+    timed = probe is None
     if timed:
         PR_SET_CHILD_SUBREAPER = 36
         enable_process_flag(PR_SET_CHILD_SUBREAPER)
@@ -80,12 +72,8 @@ def sample(binary, mode, transport, report=None, *, probe=None):
             adopted += 1
     tree_wall = time.perf_counter() - start
     use = resource.getrusage(resource.RUSAGE_CHILDREN)
-    if report is not None:
-        if any(not row.startswith(b"POOL\t") for row in response.stderr.splitlines()):
-            raise ValueError(response.stderr[:400])
-        report.write_bytes(response.stderr)
     invalid = probe is not None and mode == "check"
-    if response.returncode != (2 if invalid else 0) or (response.stderr and report is None):
+    if response.returncode != (2 if invalid else 0) or response.stderr:
         raise ValueError((response.returncode, response.stdout[:800], response.stderr[:800]))
     files = response.stdout.decode().splitlines()
     if invalid:
@@ -118,12 +106,10 @@ def probe_types(compilers):
         work = shutil.copytree(WORK, Path(directory).resolve() / "contracts")
         with (work / "src/projectClone.ts").open("ab") as f:
             f.write(b'\nexport const probe: ProjectClonePhase = "queued";\n')
-        for name, (binary, transport, digest) in compilers.items():
+        for name, (binary, digest) in compilers.items():
             for mode in ("frontend", "check"):
-                sample(binary, mode, transport, probe=work)
-            record = dict(
-                name=name, sha256=digest, transport=transport, frontend=[], check=[PROBE_DIAGNOSTIC]
-            )
+                sample(binary, mode, probe=work)
+            record = dict(name=name, sha256=digest, frontend=[], check=[PROBE_DIAGNOSTIC])
             print(json.dumps(record), flush=True)
 
 
@@ -136,10 +122,10 @@ def schedule(args, compilers, modes, page_bytes):
         if n % 2:
             order.reverse()
         for name in order:
-            _, transport, digest = compilers[name]
+            _, digest = compilers[name]
             for mode in modes if n % 2 == 0 else reversed(modes):
                 yield dict(
-                    name=name, mode=mode, transport=transport, sha256=digest,
+                    name=name, mode=mode, sha256=digest,
                     cpu=args.cpu, round=n, page_bytes=page_bytes, subreaper=True,
                 )
 
@@ -161,19 +147,7 @@ def recorded(path, plan):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--host", action="append", default=[], metavar="NAME=BINARY", help="Use this repo's OS transport"
-    )
-    parser.add_argument(
-        "--shared",
-        action="append",
-        default=[],
-        metavar="NAME=BINARY",
-        help="Use the same port with synchronized storage for one batch",
-    )
-    parser.add_argument(
-        "--native", action="append", default=[], metavar="NAME=BINARY", help="Use a standalone CLI"
-    )
+    parser.add_argument("compiler", nargs="+", metavar="NAME=BINARY")
     parser.add_argument(
         "--probe", action="store_true", help="Verify inference and --noCheck in a temporary copy, then exit"
     )
@@ -184,18 +158,17 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "target/samples.jsonl")
     parser.add_argument("--resume", action="store_true", help="Continue a matching interrupted run")
     args = parser.parse_args()
-    if not (args.host or args.shared or args.native) or args.rounds < 1 or args.warmup < 0:
-        parser.error("Specify at least one compiler and one timed round")
+    if args.rounds < 1 or args.warmup < 0:
+        parser.error("Specify at least one timed round")
     os.sched_setaffinity(0, {args.cpu})
     modes = ["frontend", "check"] if args.mode == "both" else [args.mode]
     compilers = {}
-    for transport in ("host", "shared", "native"):
-        for spec in getattr(args, transport):
-            name, path = spec.split("=", 1)
-            if name in compilers:
-                parser.error(f"Duplicate name {name}")
-            binary = Path(path).resolve(strict=True)
-            compilers[name] = (str(binary), transport, sha256(binary.read_bytes()).hexdigest())
+    for spec in args.compiler:
+        name, path = spec.split("=", 1)
+        if name in compilers:
+            parser.error(f"Duplicate name {name}")
+        binary = Path(path).resolve(strict=True)
+        compilers[name] = (str(binary), sha256(binary.read_bytes()).hexdigest())
     if args.probe:
         return probe_types(compilers)
     plan = list(schedule(args, compilers, modes, use_base_pages()))
@@ -203,10 +176,10 @@ def main():
     with args.output.open("a" if args.resume else "x") as file:
         for task in plan[len(samples) :]:
             n, name, mode = task["round"], task["name"], task["mode"]
-            binary, transport, _ = compilers[name]
+            binary, _ = compilers[name]
             # Isolate getrusage's high water mark from earlier compilers.
             row = json.loads(
-                subprocess.check_output([sys.executable, "-B", __file__, "sample", binary, mode, transport])
+                subprocess.check_output([sys.executable, "-B", __file__, "sample", binary, mode])
             )
             row.update(task)
             samples.append(row)
