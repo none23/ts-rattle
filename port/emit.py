@@ -168,6 +168,7 @@ NATIVE = {
         ).split()
     },
     "checker.empty_member_list": "list_of_none",
+    "checker.type_list_prefix": "list_prefix",
     "compiler.prebuilt_files": "prebuilt_files",
     "checker.push_key_word": "push_key_word",
     "checker.push_key_text": "push_key_text",
@@ -241,7 +242,7 @@ NARROW = {
     "checker.Type", "checker.StructuredType", "checker.Signature", "checker.CheckerSymbolLinks",
     "checker.CheckerNodeLinks", "checker.ReferenceFlowTraversal",
     "checker.InferenceInfo",
-    "checker.CheckerInferenceState", "checker.CheckerConditionalEvaluation",
+    "checker.TypeMapper", "checker.CheckerInferenceState", "checker.CheckerConditionalEvaluation",
     "checker.IntersectionConstructionFrame", "checker.InterfaceType",
 }
 UNSIGNED = {"flags", "check_flags", "object_flags", "id", "recursion_key", "cached_subtree_facts"}

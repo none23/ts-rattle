@@ -175,7 +175,13 @@ pub fn checker_TypeInstantiationEngine_instantiate_with_alias(
     mapper: Option<Id<checker::TypeMapper>>,
     alias: Option<Id<checker::TypeAlias>>,
 ) -> Id<checker::Type> {
-    if (((mapper).is_none() || checker::can_reuse_instantiation_input(type_))
+    if (mapper).is_none() {
+        return type_;
+    };
+    if ((((type_.get().flags as i64) & 524288i64) != 0i64) && (alias).is_none()) {
+        return checker::checker_TypeInstantiationEngine_instantiate_parameter(self_, type_, (mapper).unwrap());
+    };
+    if (checker::can_reuse_instantiation_input(type_)
         || (!checker::checker_TypeInstantiationEngine_needs_instantiation(self_, type_)))
     {
         return type_;
@@ -183,12 +189,7 @@ pub fn checker_TypeInstantiationEngine_instantiate_with_alias(
     if ((self_.get().instantiation_stack.length() == 100i64) || (self_.get().instantiation_count >= 5000000i64)) {
         return checker::checker_TypeInstantiationEngine_report_limit(self_, type_);
     };
-    let mut index = (self_.get().active_count).checked_sub(1i64).unwrap();
-    while ((index >= 0i64) && (!(self_.get().active_mappers.item(index).get().mapper == (mapper).unwrap()))) {
-        {
-            index = (index).checked_sub(1i64).unwrap();
-        };
-    }
+    let index = ((mapper).unwrap().get().active as i64).checked_sub(1i64).unwrap();
     let mut key = text!(536871432, "");
     if (alias).is_some() {
         // Assign the alias symbol ID even for a fresh mapper.
@@ -224,18 +225,80 @@ pub fn checker_TypeInstantiationEngine_instantiate_with_alias(
     let result = checker::checker_TypeInstantiationEngine_instantiate_worker(self_, type_, (mapper).unwrap(), alias);
     self_.get().instantiation_stack.pop();
     if (index < 0i64) {
-        put!(
-            self_,
-            active_count,
-            (self_.get().active_count).checked_sub(1i64).unwrap()
-        );
-        put!(self_.get().active_mappers.item(self_.get().active_count), serial, 0i64);
+        checker::checker_TypeInstantiationEngine_deactivate(self_, (mapper).unwrap());
     } else if (alias).is_none() {
         checker::checker_ActiveInstantiationMapper_keep(self_.get().active_mappers.item(index), type_, result);
     } else {
         self_.get().active_mappers.item(index).get().aliased.insert(key, result);
     };
     result
+}
+
+pub fn checker_TypeInstantiationEngine_instantiate_parameter(
+    self_: Id<checker::TypeInstantiationEngine>,
+    type_: Id<checker::Type>,
+    mapper: Id<checker::TypeMapper>,
+) -> Id<checker::Type> {
+    if ((self_.get().instantiation_stack.length() == 100i64) || (self_.get().instantiation_count >= 5000000i64)) {
+        return checker::checker_TypeInstantiationEngine_report_limit(self_, type_);
+    };
+    let index = (mapper.get().active as i64).checked_sub(1i64).unwrap();
+    if (index >= 0i64) {
+        let cached = checker::checker_ActiveInstantiationMapper_result(self_.get().active_mappers.item(index), type_);
+        if (cached).is_some() {
+            return (cached).unwrap();
+        }
+    };
+    put!(
+        self_,
+        instantiation_count,
+        (self_.get().instantiation_count).checked_add(1i64).unwrap()
+    );
+    put!(
+        self_,
+        total_instantiation_count,
+        (self_.get().total_instantiation_count).checked_add(1i64).unwrap()
+    );
+    let parameter = checker::non_distributed_type_parameter(type_);
+    // Only a mapper with parts or a callback can lead to another instantiation.
+    let result = if checker::checker_TypeMapper_is_table(mapper) {
+        match checker::map_type_leaf(mapper.get().data, parameter) {
+            Some(_value1) => _value1,
+            None => panic_at(
+                text!(536910115, "checker.TypeInstantiationEngine.instantiate_parameter"),
+                text!(536910124, "Missing mapper leaf"),
+            ),
+        }
+    } else {
+        if (index < 0i64) {
+            checker::checker_TypeInstantiationEngine_activate(self_, mapper);
+        };
+        self_.get().instantiation_stack.push(type_);
+        let mapped = checker::checker_TypeMapper_map_type(mapper, parameter);
+        self_.get().instantiation_stack.pop();
+        if (index < 0i64) {
+            checker::checker_TypeInstantiationEngine_deactivate(self_, mapper);
+        };
+        mapped
+    };
+    if (index >= 0i64) {
+        checker::checker_ActiveInstantiationMapper_keep(self_.get().active_mappers.item(index), type_, result);
+    };
+    result
+}
+
+pub fn checker_TypeInstantiationEngine_deactivate(
+    self_: Id<checker::TypeInstantiationEngine>,
+    mapper: Id<checker::TypeMapper>,
+) -> () {
+    put!(
+        self_,
+        active_count,
+        (self_.get().active_count).checked_sub(1i64).unwrap()
+    );
+    put!(self_.get().active_mappers.item(self_.get().active_count), serial, 0i64);
+    put!(mapper, active, 0);
+    ()
 }
 
 pub fn checker_TypeInstantiationEngine_activate(
@@ -265,6 +328,7 @@ pub fn checker_TypeInstantiationEngine_activate(
         active_count,
         (self_.get().active_count).checked_add(1i64).unwrap()
     );
+    put!(mapper, active, to_i32(self_.get().active_count));
     ()
 }
 
@@ -304,6 +368,7 @@ pub fn checker_TypeInstantiationEngine_instantiate_worker(
 ) -> Id<checker::Type> {
     let flags = (type_.get().flags as i64);
     if ((flags & 524288i64) != 0i64) {
+        // Only one with an alias gets here.
         return checker::checker_TypeMapper_map_type(mapper, checker::non_distributed_type_parameter(type_));
     };
     if ((flags & 1048576i64) != 0i64) {
@@ -322,7 +387,7 @@ pub fn checker_TypeInstantiationEngine_instantiate_worker(
                     match unpack::<Id<checker::IndexType>>(data).get().target {
                         Some(_value2) => _value2,
                         None => panic_at(
-                            text!(536910115, "checker.TypeInstantiationEngine.instantiate_worker"),
+                            text!(536910129, "checker.TypeInstantiationEngine.instantiate_worker"),
                             text!(536888225, "Index has no target"),
                         ),
                     },
@@ -340,7 +405,7 @@ pub fn checker_TypeInstantiationEngine_instantiate_worker(
                 match unpack::<Id<checker::IndexedAccessType>>(data).get().object_type {
                     Some(_value4) => _value4,
                     None => panic_at(
-                        text!(536910115, "checker.TypeInstantiationEngine.instantiate_worker"),
+                        text!(536910129, "checker.TypeInstantiationEngine.instantiate_worker"),
                         text!(536908691, "Indexed access has no object"),
                     ),
                 },
@@ -351,7 +416,7 @@ pub fn checker_TypeInstantiationEngine_instantiate_worker(
                 match unpack::<Id<checker::IndexedAccessType>>(data).get().index_type {
                     Some(_value5) => _value5,
                     None => panic_at(
-                        text!(536910115, "checker.TypeInstantiationEngine.instantiate_worker"),
+                        text!(536910129, "checker.TypeInstantiationEngine.instantiate_worker"),
                         text!(536908697, "Indexed access has no index"),
                     ),
                 },
@@ -382,7 +447,7 @@ pub fn checker_TypeInstantiationEngine_instantiate_worker(
                 match type_.get().symbol {
                     Some(_value6) => _value6,
                     None => panic_at(
-                        text!(536910115, "checker.TypeInstantiationEngine.instantiate_worker"),
+                        text!(536910129, "checker.TypeInstantiationEngine.instantiate_worker"),
                         text!(536888332, "String mapping has no symbol"),
                     ),
                 },
@@ -391,7 +456,7 @@ pub fn checker_TypeInstantiationEngine_instantiate_worker(
                     match unpack::<Id<checker::StringMappingType>>(data).get().target {
                         Some(_value7) => _value7,
                         None => panic_at(
-                            text!(536910115, "checker.TypeInstantiationEngine.instantiate_worker"),
+                            text!(536910129, "checker.TypeInstantiationEngine.instantiate_worker"),
                             text!(536909159, "String mapping has no target"),
                         ),
                     },
@@ -437,7 +502,7 @@ pub fn checker_TypeInstantiationEngine_instantiate_object(
         let reference = match checker::checker_Type_as_type_reference(type_) {
             Some(_value1) => _value1,
             None => panic_at(
-                text!(536910124, "checker.TypeInstantiationEngine.instantiate_object"),
+                text!(536910138, "checker.TypeInstantiationEngine.instantiate_object"),
                 text!(536905165, "Reference has no payload"),
             ),
         };
@@ -452,7 +517,7 @@ pub fn checker_TypeInstantiationEngine_instantiate_object(
                 match checker::checker_Type_target(type_) {
                     Some(_value2) => _value2,
                     None => panic_at(
-                        text!(536910124, "checker.TypeInstantiationEngine.instantiate_object"),
+                        text!(536910138, "checker.TypeInstantiationEngine.instantiate_object"),
                         text!(536888263, "Reference has no target"),
                     ),
                 },
