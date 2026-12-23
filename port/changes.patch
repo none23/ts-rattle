@@ -182,6 +182,1025 @@ index c567ade..512fb69 100644
          let target = named.entries[key];
          let index = root.identity.index_of(all, target);
          if (index == null) {
+diff --git a/ns_checker/apparent_types.baml b/ns_checker/apparent_types.baml
+index f95a34e..5c17066 100644
+--- a/ns_checker/apparent_types.baml
++++ b/ns_checker/apparent_types.baml
+@@ -11,69 +11,6 @@ interface ApparentTypeHost {
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+ }
+ 
+-enum ApparentTypeTask {
+-    Apparent,
+-    Mapped,
+-    Intersection,
+-    WithThis,
+-}
+-
+-enum ApparentTypeStage {
+-    Start,
+-    ReturnChild,
+-    MappedBase,
+-    IntersectionFinish,
+-    Members,
+-}
+-
+-class ApparentTypeFrame {
+-    type: Type,
+-    task: ApparentTypeTask,
+-    stage: ApparentTypeStage,
+-    this_argument: Type?,
+-    need_apparent: bool,
+-    target: Type?,
+-    variable: Type?,
+-    child: Type?,
+-    members: Type[],
+-    index: int,
+-    mapped: Type[],
+-    changed: bool,
+-
+-    function accept_child(self, result: Type) -> void throws never {
+-        if (self.stage == ApparentTypeStage.Members) {
+-            if (!same_type(result, self.members[self.index])) {
+-                self.changed = true;
+-            }
+-            self.mapped.push(result);
+-            self.index += 1;
+-        }
+-        self.child = result;
+-    }
+-}
+-
+-function apparent_type_frame(
+-    type: Type,
+-    task: ApparentTypeTask,
+-    this_argument: Type? = null,
+-    need_apparent: bool = false,
+-) -> ApparentTypeFrame throws never {
+-    ApparentTypeFrame {
+-        type,
+-        task,
+-        stage: ApparentTypeStage.Start,
+-        this_argument,
+-        need_apparent,
+-        target: null,
+-        variable: null,
+-        child: null,
+-        members: [],
+-        index: 0,
+-        mapped: [],
+-        changed: false,
+-    }
+-}
+-
+ class ApparentTypes {
+     host: ApparentTypeHost,
+     arguments: TypeArgumentResolver,
+@@ -91,20 +28,28 @@ class ApparentTypes {
+     readonly_array_type: Type,
+     strict_null_checks: bool,
+     // Native apparent-intersection entries are keyed only by the this argument.
+-    intersection_types: map<string, Type>,
++    intersection_types: map<int, Type>,
+ 
+     function get(self, type: Type) -> Type {
+-        // Constraint resolution retains the original type as the this argument.
+-        if ((type.flags & type_bit(TypeFlag.Instantiable)) != 0) {
+-            return self.evaluate(apparent_type_frame(type, ApparentTypeTask.Apparent));
++        let resolved = if ((type.flags & type_bit(TypeFlag.Instantiable)) != 0) {
++            self.host.base_constraint(type) ?? self.unknown_type
++        } else {
++            type
++        };
++        if ((resolved.object_flags & object_bit(ObjectFlag.Mapped)) != 0) {
++            return self.mapped_type(resolved);
+         }
+-        if ((type.object_flags & object_bit(ObjectFlag.Mapped)) != 0) {
+-            return self.mapped_type(type);
++        // Constraint resolution retains the original type as the this argument.
++        if (
++            (resolved.object_flags & object_bit(ObjectFlag.Reference)) != 0
++                && !same_type(resolved, type)
++        ) {
++            return self.with_this_argument(resolved, type, false);
+         }
+-        if (type.is_intersection()) {
+-            return self.intersection_type(type, type);
++        if (resolved.is_intersection()) {
++            return self.intersection_type(resolved, type);
+         }
+-        self.apparent_non_object(type)
++        self.apparent_non_object(resolved)
+     }
+ 
+     function apparent_non_object(self, type: Type) -> Type {
+@@ -134,12 +79,37 @@ class ApparentTypes {
+         }
+         type
+     }
++
+     function mapped_type(self, type: Type) -> Type {
+-        let cached = self.mapped_data(type).resolved_apparent_type;
++        let data = self.mapped_data(type);
++        let cached = data.resolved_apparent_type;
+         if (cached != null) {
+             return cached;
+         }
+-        self.evaluate(apparent_type_frame(type, ApparentTypeTask.Mapped))
++        let result = self.resolve_mapped_type(type, data);
++        data.resolved_apparent_type = result;
++        result
++    }
++
++    function resolve_mapped_type(self, type: Type, data: MappedType) -> Type {
++        let target = data.object.target ?? type;
++        let variable = self.homomorphic_type_variable(target);
++        if (variable == null || !self.is_unrenamed_mapping(target)) {
++            return type;
++        }
++        let modifiers = self.host.modifiers_type(type);
++        let base = if (self.generics.is_generic_mapped_type(modifiers)) {
++            self.mapped_type(modifiers)
++        } else {
++            self.host.base_constraint(modifiers)
++        };
++        if (base == null || !self.every_array_or_tuple(base)) {
++            return type;
++        }
++        self.instantiator.instantiate_type(
++            target,
++            prepend_type_mapping(variable, base, type.mapper()),
++        )
+     }
+ 
+     function mapped_data(self, type: Type, error: string = "Invalid mapped payload") -> MappedType
+@@ -158,46 +128,58 @@ class ApparentTypes {
+         data
+     }
+ 
+-    function cached_intersection(self, type: Type, this_argument: Type) -> Type? throws never {
++    function intersection_type(self, type: Type, this_argument: Type) -> Type {
+         if (same_type(type, this_argument)) {
+-            return self.intersection_data(type).resolved_apparent_type;
++            let data = self.intersection_data(type);
++            let cached = data.resolved_apparent_type;
++            if (cached != null) {
++                return cached;
++            }
++            let result = self.with_this_argument(type, this_argument, true);
++            data.resolved_apparent_type = result;
++            return result;
+         }
+-        self.intersection_types.get(this_argument.id.to_string())
+-    }
+-
+-    function intersection_type(self, type: Type, this_argument: Type) -> Type {
+-        let cached = self.cached_intersection(type, this_argument);
++        let cached = self.intersection_types.get(this_argument.id);
+         if (cached != null) {
+             return cached;
+         }
+-        self.evaluate(apparent_type_frame(
+-            type,
+-            ApparentTypeTask.Intersection,
+-            this_argument = this_argument,
+-        ))
++        let result = self.with_this_argument(type, this_argument, true);
++        self.intersection_types[this_argument.id] = result;
++        result
+     }
++
+     function with_this_argument(
+         self,
+         type: Type,
+         this_argument: Type?,
+         need_apparent: bool,
+     ) -> Type {
+-        if (
+-            (type.object_flags & object_bit(ObjectFlag.Reference)) == 0 && !type.is_intersection()
+-        ) {
+-            return if (need_apparent) {
+-                self.get(type)
++        if ((type.object_flags & object_bit(ObjectFlag.Reference)) != 0) {
++            return self.reference_with_this(type, this_argument);
++        }
++        if (type.is_intersection()) {
++            let mapped: Type[] = [];
++            let changed = false;
++            for (let member in type.types() ?? []) {
++                let result = self.with_this_argument(member, this_argument, need_apparent);
++                if (!same_type(result, member)) {
++                    changed = true;
++                }
++                mapped.push(result);
++            }
++            return if (changed) {
++                self.intersections.get_intersection_type(mapped)
+             } else {
+                 type
+             };
+         }
+-        self.evaluate(apparent_type_frame(
+-            type,
+-            ApparentTypeTask.WithThis,
+-            this_argument = this_argument,
+-            need_apparent = need_apparent,
+-        ))
++        if (need_apparent) {
++            self.get(type)
++        } else {
++            type
++        }
+     }
++
+     function homomorphic_type_variable(self, type: Type) -> Type? {
+         let constraint = self.generics.mapped.constraint_type(type);
+         if ((constraint.flags & type_bit(TypeFlag.Index)) != 0) {
+@@ -228,115 +210,17 @@ class ApparentTypes {
+         }
+         true
+     }
+-    function mapped_base(self, frame: ApparentTypeFrame, constraint: Type?) -> Type {
+-        if (constraint == null) {
+-            return frame.type;
++    function every_array_or_tuple(self, constraint: Type) -> bool throws never {
++        if (!constraint.is_union()) {
++            return self.array_or_tuple(constraint)
++                || self.array_or_tuple_or_intersection(constraint);
+         }
+-        let members = if (constraint.is_union()) {
+-            constraint.types() ?? []
+-        } else {
+-            [constraint]
+-        };
+-        for (let member in members) {
++        for (let member in constraint.types() ?? []) {
+             if (!self.array_or_tuple(member) && !self.array_or_tuple_or_intersection(member)) {
+-                return frame.type;
+-            }
+-        }
+-        self.instantiator.instantiate_type(
+-            frame.target ?? baml.sys.panic("Missing mapped target"),
+-            prepend_type_mapping(
+-                frame.variable ?? baml.sys.panic("Missing homomorphic variable"),
+-                constraint,
+-                frame.type.mapper(),
+-            ),
+-        )
+-    }
+-
+-    // A stage returns null while its frame has more work, or a type to pass to its parent.
+-    function evaluate(self, initial: ApparentTypeFrame) -> Type {
+-        let frames: ApparentTypeFrame[] = [initial];
+-        while (frames.length() != 0) {
+-            let frame = frames[frames.length() - 1];
+-            let result: Type? = match (frame.stage) {
+-                ApparentTypeStage.Start => self.start(frame, frames),
+-                ApparentTypeStage.ReturnChild =>
+-                    frame.child ?? baml.sys.panic("Missing apparent child"),
+-                ApparentTypeStage.MappedBase => self.finish_mapped(frame),
+-                ApparentTypeStage.IntersectionFinish => self.finish_intersection(frame),
+-                ApparentTypeStage.Members => self.resolve_member(frame, frames),
+-            };
+-            if (result == null) {
+-                continue;
+-            }
+-            frames.pop();
+-            if (frames.length() == 0) {
+-                return result;
++                return false;
+             }
+-            frames[frames.length() - 1].accept_child(result);
+-        }
+-        baml.sys.panic("Apparent type traversal ended without a type")
+-    }
+-
+-    function start(self, frame: ApparentTypeFrame, frames: ApparentTypeFrame[]) -> Type? {
+-        match (frame.task) {
+-            ApparentTypeTask.Apparent => self.start_apparent(frame, frames),
+-            ApparentTypeTask.Mapped => self.start_mapped(frame, frames),
+-            ApparentTypeTask.Intersection => self.start_intersection(frame, frames),
+-            ApparentTypeTask.WithThis => self.start_with_this(frame, frames),
+-        }
+-    }
+-
+-    function start_apparent(self, frame: ApparentTypeFrame, frames: ApparentTypeFrame[]) -> Type? {
+-        let current = frame.type;
+-        let type = if ((current.flags & type_bit(TypeFlag.Instantiable)) != 0) {
+-            self.host.base_constraint(current) ?? self.unknown_type
+-        } else {
+-            current
+-        };
+-        frame.stage = ApparentTypeStage.ReturnChild;
+-        if ((type.object_flags & object_bit(ObjectFlag.Mapped)) != 0) {
+-            frames.push(apparent_type_frame(type, ApparentTypeTask.Mapped));
+-        } else if (
+-            (type.object_flags & object_bit(ObjectFlag.Reference)) != 0 && !same_type(type, current)
+-        ) {
+-            frames.push(
+-                apparent_type_frame(type, ApparentTypeTask.WithThis, this_argument = current),
+-            );
+-        } else if (type.is_intersection()) {
+-            frames.push(
+-                apparent_type_frame(type, ApparentTypeTask.Intersection, this_argument = current),
+-            );
+-        } else {
+-            return self.apparent_non_object(type);
+-        }
+-        null
+-    }
+-
+-    function start_mapped(self, frame: ApparentTypeFrame, frames: ApparentTypeFrame[]) -> Type? {
+-        let current = frame.type;
+-        let data = self.mapped_data(current);
+-        let cached = data.resolved_apparent_type;
+-        if (cached != null) {
+-            return cached;
+-        }
+-
+-        let target = data.object.target ?? current;
+-        let variable = self.homomorphic_type_variable(target);
+-        if (variable == null || !self.is_unrenamed_mapping(target)) {
+-            data.resolved_apparent_type = current;
+-            return current;
+         }
+-        frame.target = target;
+-        frame.variable = variable;
+-        let modifiers = self.host.modifiers_type(current);
+-        if (self.generics.is_generic_mapped_type(modifiers)) {
+-            frame.stage = ApparentTypeStage.MappedBase;
+-            frames.push(apparent_type_frame(modifiers, ApparentTypeTask.Mapped));
+-            return null;
+-        }
+-        let result = self.mapped_base(frame, self.host.base_constraint(modifiers));
+-        data.resolved_apparent_type = result;
+-        result
++        true
+     }
+ 
+     function is_unrenamed_mapping(self, target: Type) -> bool throws never {
+@@ -348,91 +232,15 @@ class ApparentTypes {
+         syntax.name_type == null
+     }
+ 
+-    function finish_mapped(self, frame: ApparentTypeFrame) -> Type {
+-        let current = frame.type;
+-        let result = self.mapped_base(frame, frame.child ?? baml.sys.panic("Missing mapped base"));
+-        self.mapped_data(current).resolved_apparent_type = result;
+-        result
+-    }
+-
+-    function start_intersection(
+-        self,
+-        frame: ApparentTypeFrame,
+-        frames: ApparentTypeFrame[],
+-    ) -> Type? {
+-        let current = frame.type;
+-        let this_argument =
+-            frame.this_argument ?? baml.sys.panic("Missing intersection this argument");
+-        let cached = self.cached_intersection(current, this_argument);
+-        if (cached != null) {
+-            return cached;
+-        }
+-        frame.stage = ApparentTypeStage.IntersectionFinish;
+-        frames.push(apparent_type_frame(
+-            current,
+-            ApparentTypeTask.WithThis,
+-            this_argument = this_argument,
+-            need_apparent = true,
+-        ));
+-        null
+-    }
+-
+-    function finish_intersection(self, frame: ApparentTypeFrame) -> Type {
+-        let result = frame.child ?? baml.sys.panic("Missing apparent intersection");
+-        let this_argument =
+-            frame.this_argument ?? baml.sys.panic("Missing intersection this argument");
+-        if (same_type(frame.type, this_argument)) {
+-            self.intersection_data(frame.type).resolved_apparent_type = result;
+-        } else {
+-            self.intersection_types[this_argument.id.to_string()] = result;
+-        }
+-        result
+-    }
+-
+-    function resolve_member(self, frame: ApparentTypeFrame, frames: ApparentTypeFrame[]) -> Type? {
+-        if (frame.index < frame.members.length()) {
+-            frames.push(apparent_type_frame(
+-                frame.members[frame.index],
+-                ApparentTypeTask.WithThis,
+-                this_argument = frame.this_argument,
+-                need_apparent = frame.need_apparent,
+-            ));
+-            return null;
+-        }
+-        if (frame.changed) {
+-            self.intersections.get_intersection_type(frame.mapped)
+-        } else {
+-            frame.type
+-        }
+-    }
+-
+-    function start_with_this(self, frame: ApparentTypeFrame, frames: ApparentTypeFrame[]) -> Type? {
+-        let current = frame.type;
+-        if ((current.object_flags & object_bit(ObjectFlag.Reference)) != 0) {
+-            return self.reference_with_this(frame);
+-        }
+-        if (current.is_intersection()) {
+-            frame.stage = ApparentTypeStage.Members;
+-            frame.members = current.types() ?? [];
+-        } else if (frame.need_apparent) {
+-            frame.stage = ApparentTypeStage.ReturnChild;
+-            frames.push(apparent_type_frame(current, ApparentTypeTask.Apparent));
+-        } else {
+-            return current;
+-        }
+-        null
+-    }
+-
+-    function reference_with_this(self, frame: ApparentTypeFrame) -> Type {
+-        let current = frame.type;
++    function reference_with_this(self, current: Type, this_argument: Type?) -> Type {
+         let target = current.target() ?? baml.sys.panic("Reference has no target");
+         let arguments = self.arguments.type_arguments(current) ?? [];
+         let interface_type = target.as_interface_type()
+             ?? baml.sys.panic("Reference target has no interface payload");
+-        if ((interface_type.type_parameters() ?? []).length() != arguments.length()) {
++        if (interface_type.type_parameter_count() != arguments.length()) {
+             return current;
+         }
+-        let argument = frame.this_argument
++        let argument = this_argument
+             ?? interface_type.this_type
+             ?? baml.sys.panic("Reference target has no this type");
+         let mapped = arguments.slice(0, arguments.length());
+diff --git a/ns_checker/base_constraints.baml b/ns_checker/base_constraints.baml
+index b4e2a8e..7f46874 100644
+--- a/ns_checker/base_constraints.baml
++++ b/ns_checker/base_constraints.baml
+@@ -12,98 +12,22 @@ interface BaseConstraintHost {
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+ }
+ 
+-enum BaseConstraintStage {
+-    Start,
+-    Compute,
+-    Finish,
+-    Next,
+-    Members,
+-    Mapping,
+-    IndexedObject,
+-    IndexedIndex,
+-    Tuple,
+-}
+-
+-class BaseConstraintFrame {
+-    type: Type,
+-    current: Type,
+-    stack: RecursionIdentity[],
+-    stage: BaseConstraintStage,
+-    result: Type?,
+-    child: Type?,
+-    members: Type[],
+-    mapped: Type[],
+-    index: int,
+-    waiting: bool,
+-    different: bool,
+-    object_constraint: Type?,
+-
+-    function resolve_child(
+-        self,
+-        frames: BaseConstraintFrame[],
+-        child: Type,
+-        resume: BaseConstraintStage = BaseConstraintStage.Next,
+-    ) -> void throws never {
+-        self.stage = resume;
+-        frames.push(base_constraint_frame(child, self.stack));
++// Stop at a repeated identity after ten nested constraints, and always at fifty.
++function can_descend_constraint(stack: RecursionIdentity[], identity: RecursionIdentity) -> bool
++    throws never
++{
++    if (stack.length() < 10) {
++        return true;
+     }
+-
+-    function resolve_parameter(self, frames: BaseConstraintFrame[], constraint: Type?) -> void
+-        throws never
+-    {
+-        let data = self.current.data;
+-        let is_this = match (data) {
+-            TypeParameter => data.is_this_type,
+-            _ => baml.sys.panic("Invalid parameter payload"),
+-        };
+-        if (is_this) {
+-            self.result = constraint;
+-        } else if (constraint != null) {
+-            self.resolve_child(frames, constraint);
+-        }
++    if (stack.length() >= 50) {
++        return false;
+     }
+-
+-    function can_descend(self, identity: RecursionIdentity) -> bool throws never {
+-        if (self.stack.length() < 10) {
+-            return true;
+-        }
+-        if (self.stack.length() >= 50) {
++    for (let previous in stack) {
++        if (same_recursion_identity(previous, identity)) {
+             return false;
+         }
+-        for (let previous in self.stack) {
+-            if (same_recursion_identity(previous, identity)) {
+-                return false;
+-            }
+-        }
+-        true
+-    }
+-
+-    function indexed_access(self) -> IndexedAccessType throws never {
+-        let data = self.current.data;
+-        match (data) {
+-            IndexedAccessType => data,
+-            _ => baml.sys.panic("Invalid indexed payload"),
+-        }
+-    }
+-}
+-
+-function base_constraint_frame(type: Type, stack: RecursionIdentity[]) -> BaseConstraintFrame
+-    throws never
+-{
+-    BaseConstraintFrame {
+-        type,
+-        current: type,
+-        stack,
+-        stage: BaseConstraintStage.Start,
+-        result: null,
+-        child: null,
+-        members: [],
+-        mapped: [],
+-        index: 0,
+-        waiting: false,
+-        different: false,
+-        object_constraint: null,
+     }
++    true
+ }
+ 
+ function can_have_base_constraint(type: Type) -> bool throws never {
+@@ -152,12 +76,6 @@ class BaseConstraintTypes {
+             self.circular_constraint_type,
+         )
+     }
+-    function next_constraint(self, type: Type?, stack: RecursionIdentity[]) -> Type? {
+-        if (type == null) {
+-            return null;
+-        }
+-        self.without_sentinel(self.resolved_constraint(type, stack = stack))
+-    }
+     function fixed_array_or_tuple_constraint(self, type: Type) -> bool throws never {
+         let members = if (type.is_union()) {
+             type.types() ?? []
+@@ -176,148 +94,111 @@ class BaseConstraintTypes {
+         }
+         true
+     }
+-    function resolved_constraint(self, type: Type, stack: RecursionIdentity[] = []) -> Type {
+-        let frames = [base_constraint_frame(type, stack)];
+-        while (frames.length() != 0) {
+-            let frame = frames[frames.length() - 1];
+-            let completed: Type? = null;
+-            match (frame.stage) {
+-                BaseConstraintStage.Start => {
+-                    completed = self.start_constraint(frame);
+-                },
+-                BaseConstraintStage.Compute => self.compute_constraint(frame, frames),
+-                BaseConstraintStage.Finish => {
+-                    completed = self.finish_constraint(frame);
+-                },
+-                BaseConstraintStage.Next => {
+-                    frame.result = self.without_sentinel(frame.child);
+-                    frame.stage = BaseConstraintStage.Finish;
+-                },
+-                BaseConstraintStage.Members => self.resolve_members(frame, frames),
+-                BaseConstraintStage.Mapping => {
+-                    frame.result = self.string_mapping_constraint(frame);
+-                    frame.stage = BaseConstraintStage.Finish;
+-                },
+-                BaseConstraintStage.IndexedObject => {
+-                    frame.object_constraint = self.without_sentinel(frame.child);
+-                    let index =
+-                        frame.indexed_access().index_type ?? baml.sys.panic("Missing index type");
+-                    frame.resolve_child(frames, index, resume = BaseConstraintStage.IndexedIndex);
+-                },
+-                BaseConstraintStage.IndexedIndex => self.resolve_indexed_result(frame, frames),
+-                BaseConstraintStage.Tuple => self.resolve_tuple_elements(frame, frames),
+-            };
+-            if (completed == null) {
+-                continue;
+-            }
+-            frames.pop();
+-            if (frames.length() == 0) {
+-                return completed;
+-            }
+-            frames[frames.length() - 1].child = completed;
++    function resolved_constraint(self, type: Type) -> Type {
++        let constrained = type.as_constrained_type();
++        if (constrained == null) {
++            return type;
+         }
+-        baml.sys.panic("Constraint traversal ended without a result")
++        constrained.resolved_base_constraint ?? self.resolve_constraint(type, constrained, [])
+     }
+ 
+-    // Cache hits and cycles return immediately. A successful push always reaches Finish.
+-    function start_constraint(self, frame: BaseConstraintFrame) -> Type? {
+-        let constrained = frame.type.as_constrained_type();
++    // The constraint of a type reached while resolving another, or null for a sentinel.
++    function nested_constraint(self, type: Type, stack: RecursionIdentity[]) -> Type? {
++        let constrained = type.as_constrained_type();
+         if (constrained == null) {
+-            return frame.type;
++            return self.without_sentinel(type);
+         }
+-        let cached = constrained.resolved_base_constraint;
+-        if (cached != null) {
+-            return cached;
+-        }
+-        if (!self.resolutions.push(frame.type, TypeResolutionProperty.ResolvedBaseConstraint)) {
++        self.without_sentinel(
++            constrained.resolved_base_constraint
++                ?? self.resolve_constraint(type, constrained, stack),
++        )
++    }
++
++    function resolve_constraint(
++        self,
++        type: Type,
++        constrained: ConstrainedType,
++        stack: RecursionIdentity[],
++    ) -> Type {
++        if (!self.resolutions.push(type, TypeResolutionProperty.ResolvedBaseConstraint)) {
+             return self.circular_constraint_type;
+         }
+-
+-        let identity = recursion_identity(frame.type, self.recursion);
+-        if (frame.can_descend(identity)) {
+-            frame.stack = frame.stack.concat([identity]);
+-            frame.current = self.host.simplified_type(frame.type);
+-            frame.stage = BaseConstraintStage.Compute;
+-        } else {
+-            frame.stage = BaseConstraintStage.Finish;
++        let result: Type? = null;
++        let identity = recursion_identity(type, self.recursion);
++        if (can_descend_constraint(stack, identity)) {
++            stack.push(identity);
++            result = self.compute_constraint(self.host.simplified_type(type), stack);
++            stack.pop();
+         }
+-        null
+-    }
+-
+-    function finish_constraint(self, frame: BaseConstraintFrame) -> Type {
+-        let value = frame.result ?? self.no_constraint_type;
++        let value = result ?? self.no_constraint_type;
+         if (!self.resolutions.pop()) {
+-            if (frame.type.is_type_parameter()) {
+-                self.host.report_circular_constraint(frame.type);
++            if (type.is_type_parameter()) {
++                self.host.report_circular_constraint(type);
+             }
+             value = self.circular_constraint_type;
+         }
+-        let constrained =
+-            frame.type.as_constrained_type() ?? baml.sys.panic("Missing constrained payload");
+         if (constrained.resolved_base_constraint == null) {
+             constrained.resolved_base_constraint = value;
+         }
+         value
+     }
+ 
+-    function compute_constraint(
+-        self,
+-        frame: BaseConstraintFrame,
+-        frames: BaseConstraintFrame[],
+-    ) -> void {
+-        let current = frame.current;
+-        frame.stage = BaseConstraintStage.Finish;
++    function compute_constraint(self, current: Type, stack: RecursionIdentity[]) -> Type? {
+         if (current.is_type_parameter()) {
+-            frame.resolve_parameter(frames, self.host.type_parameter_constraint(current));
+-        } else if ((current.flags & type_bit(TypeFlag.UnionOrIntersection)) != 0) {
+-            frame.members = current.types() ?? [];
+-            frame.stage = BaseConstraintStage.Members;
+-        } else if (current.is_index()) {
+-            self.resolve_index(frame, frames);
+-        } else if ((current.flags & type_bit(TypeFlag.TemplateLiteral)) != 0) {
+-            frame.members = current.types() ?? [];
+-            frame.stage = BaseConstraintStage.Members;
+-        } else if ((current.flags & type_bit(TypeFlag.StringMapping)) != 0) {
+-            frame.resolve_child(
+-                frames,
+-                current.target() ?? baml.sys.panic("Mapping has no target"),
+-                resume = BaseConstraintStage.Mapping,
+-            );
+-        } else if ((current.flags & type_bit(TypeFlag.IndexedAccess)) != 0) {
+-            self.resolve_indexed_object(frame, frames);
+-        } else if ((current.flags & type_bit(TypeFlag.Conditional)) != 0) {
+-            let constraint = self.conditional_base_constraint(current);
+-            if (constraint != null) {
+-                frame.resolve_child(frames, constraint);
++            let constraint = self.host.type_parameter_constraint(current);
++            let data: TypeParameter = current.data else {
++                return baml.sys.panic("Invalid parameter payload");
++            };
++            if (constraint == null || data.is_this_type) {
++                return constraint;
+             }
+-        } else if ((current.flags & type_bit(TypeFlag.Substitution)) != 0) {
+-            frame.resolve_child(
+-                frames,
++            return self.nested_constraint(constraint, stack);
++        }
++        if ((current.flags & type_bit(TypeFlag.UnionOrIntersection)) != 0) {
++            return self.member_constraint(current, stack);
++        }
++        if (current.is_index()) {
++            return self.index_constraint(current, stack);
++        }
++        if ((current.flags & type_bit(TypeFlag.TemplateLiteral)) != 0) {
++            return self.template_constraint(current, stack);
++        }
++        if ((current.flags & type_bit(TypeFlag.StringMapping)) != 0) {
++            return self.string_mapping_constraint(current, stack);
++        }
++        if ((current.flags & type_bit(TypeFlag.IndexedAccess)) != 0) {
++            return self.indexed_constraint(current, stack);
++        }
++        if ((current.flags & type_bit(TypeFlag.Conditional)) != 0) {
++            let constraint = self.conditional_base_constraint(current);
++            return if (constraint == null) {
++                null
++            } else {
++                self.nested_constraint(constraint, stack)
++            };
++        }
++        if ((current.flags & type_bit(TypeFlag.Substitution)) != 0) {
++            return self.nested_constraint(
+                 substitution_intersection(current, self.indexed.intersections),
++                stack,
+             );
+-        } else if (is_generic_tuple_type(current)) {
+-            frame.members = self.tuples.element_types(current) ?? [];
+-            frame.stage = BaseConstraintStage.Tuple;
+-        } else {
+-            frame.result = current;
+         }
++        if (is_generic_tuple_type(current)) {
++            return self.tuple_constraint(current, stack);
++        }
++        current
+     }
+ 
+-    function resolve_index(
+-        self,
+-        frame: BaseConstraintFrame,
+-        frames: BaseConstraintFrame[],
+-    ) -> void {
+-        let mapped = frame.current.target() ?? baml.sys.panic("Index has no target");
++    function index_constraint(self, current: Type, stack: RecursionIdentity[]) -> Type? {
++        let mapped = current.target() ?? baml.sys.panic("Index has no target");
+         if (
+             self.indexed.generics.is_generic_mapped_type(mapped)
+                 && self.indexed.generics.mapped.name_type(mapped) != null
+                 && !self.mapped.resolver.keyof_constraint_declaration(mapped)
+         ) {
+-            frame.resolve_child(frames, self.mapped.get(mapped, 0));
+-        } else {
+-            frame.result = self.string_number_symbol_type;
++            return self.nested_constraint(self.mapped.get(mapped, 0), stack);
+         }
++        self.string_number_symbol_type
+     }
+ 
+     function conditional_base_constraint(self, type: Type) -> Type? {
+@@ -330,144 +211,109 @@ class BaseConstraintTypes {
+         constraint
+     }
+ 
+-    function resolve_members(
+-        self,
+-        frame: BaseConstraintFrame,
+-        frames: BaseConstraintFrame[],
+-    ) -> void {
+-        if (frame.waiting) {
+-            let child = self.without_sentinel(frame.child);
+-            if (!same_type(child, frame.members[frame.index])) {
+-                frame.different = true;
++    function member_constraint(self, current: Type, stack: RecursionIdentity[]) -> Type? {
++        let members = current.types() ?? [];
++        let mapped: Type[] = [];
++        let different = false;
++        for (let member in members) {
++            let constraint = self.nested_constraint(member, stack);
++            if (constraint == null) {
++                different = true;
++                continue;
+             }
+-            if (child != null) {
+-                frame.mapped.push(child);
++            if (!same_type(constraint, member)) {
++                different = true;
+             }
+-            frame.index += 1;
++            mapped.push(constraint);
+         }
+-        if (frame.index < frame.members.length()) {
+-            frame.waiting = true;
+-            frames.push(
+-                base_constraint_frame(frame.members[frame.index], frame.stack),
+-            );
+-        } else {
+-            frame.result = self.member_constraint(frame);
+-            frame.stage = BaseConstraintStage.Finish;
++        if (!different) {
++            return current;
++        }
++        if (current.is_union() && mapped.length() == members.length()) {
++            return self.indexed.unions.get_union_type(mapped);
+         }
++        if (current.is_intersection() && mapped.length() != 0) {
++            return self.indexed.intersections.get_intersection_type(mapped);
++        }
++        null
+     }
+ 
+-    function member_constraint(self, frame: BaseConstraintFrame) -> Type? {
+-        let current = frame.current;
+-        let all_resolved = frame.mapped.length() == frame.members.length();
+-        if ((current.flags & type_bit(TypeFlag.TemplateLiteral)) != 0) {
+-            if (!all_resolved) {
+-                return self.indexed.string_type;
++    function template_constraint(self, current: Type, stack: RecursionIdentity[]) -> Type {
++        let members = current.types() ?? [];
++        let mapped: Type[] = [];
++        for (let member in members) {
++            let constraint = self.nested_constraint(member, stack);
++            if (constraint != null) {
++                mapped.push(constraint);
+             }
+-            let data = current.data;
+-            return match (data) {
+-                TemplateLiteralType => self.strings.templates
+-                    .get_template_literal_type(data.texts ?? [], frame.mapped),
+-                _ => baml.sys.panic("Invalid template payload"),
+-            };
+         }
+-        if (!frame.different) {
+-            return current;
+-        }
+-        if (current.is_union() && all_resolved) {
+-            return self.indexed.unions.get_union_type(frame.mapped);
+-        }
+-        if (current.is_intersection() && frame.mapped.length() != 0) {
+-            return self.indexed.intersections.get_intersection_type(frame.mapped);
++        if (mapped.length() != members.length()) {
++            return self.indexed.string_type;
+         }
+-        null
++        let data: TemplateLiteralType = current.data else {
++            return baml.sys.panic("Invalid template payload");
++        };
++        self.strings.templates.get_template_literal_type(data.texts ?? [], mapped)
+     }
+ 
+-    function string_mapping_constraint(self, frame: BaseConstraintFrame) -> Type {
+-        let child = self.without_sentinel(frame.child);
+-        if (child == null || same_type(child, frame.current.target())) {
++    function string_mapping_constraint(self, current: Type, stack: RecursionIdentity[]) -> Type {
++        let target = current.target() ?? baml.sys.panic("Mapping has no target");
++        let constraint = self.nested_constraint(target, stack);
++        if (constraint == null || same_type(constraint, target)) {
+             return self.indexed.string_type;
+         }
+         self.strings.get_string_mapping_type(
+-            frame.current.symbol ?? baml.sys.panic("String mapping has no symbol"),
+-            child,
++            current.symbol ?? baml.sys.panic("String mapping has no symbol"),
++            constraint,
+         )
+     }
+ 
+-    function resolve_indexed_object(
+-        self,
+-        frame: BaseConstraintFrame,
+-        frames: BaseConstraintFrame[],
+-    ) -> void {
+-        let data = frame.indexed_access();
++    function indexed_constraint(self, current: Type, stack: RecursionIdentity[]) -> Type? {
++        let data: IndexedAccessType = current.data else {
++            return baml.sys.panic("Invalid indexed payload");
++        };
+         let object = data.object_type ?? baml.sys.panic("Missing indexed object");
+         let index = data.index_type ?? baml.sys.panic("Missing indexed key");
+-        if (is_mapped_type_generic_indexed_access(frame.current, self.indexed.generics)) {
+-            frame.resolve_child(
+-                frames,
++        if (is_mapped_type_generic_indexed_access(current, self.indexed.generics)) {
++            return self.nested_constraint(
+                 self.host.substitute_indexed_mapped_type(object, index),
++                stack,
+             );
+-        } else {
+-            frame.resolve_child(frames, object, resume = BaseConstraintStage.IndexedObject);
+         }
+-    }
+-
+-    function resolve_indexed_result(
+-        self,
+-        frame: BaseConstraintFrame,
+-        frames: BaseConstraintFrame[],
+-    ) -> void {
+-        let index = self.without_sentinel(frame.child);
+-        let object = frame.object_constraint;
+-        frame.stage = BaseConstraintStage.Finish;
+-        if (object == null || index == null) {
+-            return;
+-        }
+-        let result = self.indexed
+-            .get_or_undefined(object, index, flags = frame.indexed_access().access_flags);
+-        if (result != null) {
+-            frame.resolve_child(frames, result);
++        let base_object = self.nested_constraint(object, stack);
++        let base_index = self.nested_constraint(index, stack);
++        if (base_object == null || base_index == null) {
++            return null;
++        }
++        let result =
++            self.indexed.get_or_undefined(base_object, base_index, flags = data.access_flags);
++        if (result == null) {
++            return null;
+         }
++        self.nested_constraint(result, stack)
+     }
+ 
+-    function resolve_tuple_elements(
+-        self,
+-        frame: BaseConstraintFrame,
+-        frames: BaseConstraintFrame[],
+-    ) -> void {
+-        let target = target_tuple_type(frame.current);
++    function tuple_constraint(self, current: Type, stack: RecursionIdentity[]) -> Type {
++        let target = target_tuple_type(current);
+         let infos = target.element_infos ?? [];
+-        if (frame.waiting) {
+-            let original = frame.members[frame.index];
+-            let constraint = self.without_sentinel(frame.child);
+-            frame.mapped.push(
++        let mapped: Type[] = [];
++        for (let member in self.tuples.element_types(current) ?? []) {
++            let element = member;
++            if (
++                member.is_type_parameter()
++                    && (infos[mapped.length()].flags & element_bit(ElementFlag.Variadic)) != 0
++            ) {
++                let constraint = self.nested_constraint(member, stack);
+                 if (
+                     constraint != null
+-                        && !same_type(constraint, original)
++                        && !same_type(constraint, member)
+                         && self.fixed_array_or_tuple_constraint(constraint)
+                 ) {
+-                    constraint
+-                } else {
+-                    original
+-                },
+-            );
+-            frame.index += 1;
+-            frame.waiting = false;
+-        }
+-        while (frame.index < frame.members.length()) {
+-            let member = frame.members[frame.index];
+-            if (
+-                member.is_type_parameter()
+-                    && (infos[frame.index].flags & element_bit(ElementFlag.Variadic)) != 0
+-            ) {
+-                frame.waiting = true;
+-                frames.push(base_constraint_frame(member, frame.stack));
+-                return;
++                    element = constraint;
++                }
+             }
+-            frame.mapped.push(member);
+-            frame.index += 1;
++            mapped.push(element);
+         }
+-        frame.result =
+-            self.tuples.create_tuple_type(frame.mapped, target.element_infos, target.readonly);
+-        frame.stage = BaseConstraintStage.Finish;
++        self.tuples.create_tuple_type(mapped, target.element_infos, target.readonly)
+     }
+ }
 diff --git a/ns_checker/cache_keys.baml b/ns_checker/cache_keys.baml
 index 9e27650..ab934fd 100644
 --- a/ns_checker/cache_keys.baml
@@ -2609,6 +3628,110 @@ index 75ce74d..d9c92f9 100644
          ) {
              return constraint;
          }
+diff --git a/ns_checker/recursion_identity.baml b/ns_checker/recursion_identity.baml
+index 4987223..4702d98 100644
+--- a/ns_checker/recursion_identity.baml
++++ b/ns_checker/recursion_identity.baml
+@@ -9,26 +9,7 @@ interface MappedTypeModifiersResolver {
+ function same_recursion_identity(left: RecursionIdentity, right: RecursionIdentity) -> bool
+     throws never
+ {
+-    match (left) {
+-        Type => {
+-            match (right) {
+-                Type => same_type(left, right),
+-                _ => false,
+-            }
+-        },
+-        root.ast.Node => {
+-            match (right) {
+-                root.ast.Node => root.ast.same_node(left, right),
+-                _ => false,
+-            }
+-        },
+-        root.ast.Symbol => {
+-            match (right) {
+-                root.ast.Symbol => root.ast.same_symbol(left, right),
+-                _ => false,
+-            }
+-        },
+-    }
++    root.identity.same(left, right)
+ }
+ 
+ function has_recursion_symbol(type: Type) -> bool throws never {
+@@ -127,35 +108,17 @@ function recursion_identity(
+     recursion_identity_from_target(recursion_identity_target(type, resolver))
+ }
+ 
+-// Expand intersections lazily, pushing in reverse to visit members in source order.
+-function next_recursion_identity(
+-    pending: Type[],
+-    resolver: MappedTypeModifiersResolver,
+-) -> RecursionIdentity? {
+-    while (pending.length() > 0) {
+-        let current = pending[pending.length() - 1];
+-        pending.pop();
+-        let target = recursion_identity_target(current, resolver);
+-        if (!target.is_intersection()) {
+-            return recursion_identity_from_target(target);
+-        }
+-        let members = target.types() ?? [];
+-        for (let i = members.length() - 1; i >= 0; i -= 1) {
+-            pending.push(members[i]);
+-        }
+-    }
+-    null
+-}
+-
+ function has_matching_recursion_identity(
+     type: Type,
+     identity: RecursionIdentity,
+     resolver: MappedTypeModifiersResolver,
+ ) -> bool {
+-    let pending = [type];
+-    while (pending.length() > 0) {
+-        let candidate = next_recursion_identity(pending, resolver);
+-        if (candidate != null && same_recursion_identity(candidate, identity)) {
++    let target = recursion_identity_target(type, resolver);
++    if (!target.is_intersection()) {
++        return same_recursion_identity(recursion_identity_from_target(target), identity);
++    }
++    for (let member in target.types() ?? []) {
++        if (has_matching_recursion_identity(member, identity, resolver)) {
+             return true;
+         }
+     }
+@@ -168,17 +131,20 @@ function is_deeply_nested_type(
+     maximum_depth: int,
+     resolver: MappedTypeModifiersResolver,
+ ) -> bool {
+-    let types = stack ?? [];
+-    if (types.length() < maximum_depth) {
++    if (stack == null || stack.length() < maximum_depth) {
+         return false;
+     }
+-    let pending = [type];
+-    while (pending.length() > 0) {
+-        let identity = next_recursion_identity(pending, resolver);
+-        if (identity == null) {
+-            return false;
+-        }
+-        if (recursion_identity_reaches_depth(identity, types, maximum_depth, resolver)) {
++    let target = recursion_identity_target(type, resolver);
++    if (!target.is_intersection()) {
++        return recursion_identity_reaches_depth(
++            recursion_identity_from_target(target),
++            stack,
++            maximum_depth,
++            resolver,
++        );
++    }
++    for (let member in target.types() ?? []) {
++        if (is_deeply_nested_type(member, stack, maximum_depth, resolver)) {
+             return true;
+         }
+     }
 diff --git a/ns_checker/signature_instantiation.baml b/ns_checker/signature_instantiation.baml
 index f9b3ef0..ecb9592 100644
 --- a/ns_checker/signature_instantiation.baml
@@ -3608,10 +4731,10 @@ index 9c0607f..6564f78 100644
              };
          }
 diff --git a/ns_checker/type_ordering.baml b/ns_checker/type_ordering.baml
-index 9535b06..d7d970e 100644
+index 9535b06..4025fb6 100644
 --- a/ns_checker/type_ordering.baml
 +++ b/ns_checker/type_ordering.baml
-@@ -125,12 +125,7 @@ class TypeOrdering {
+@@ -125,48 +125,62 @@ class TypeOrdering {
          if (result != 0) {
              return result;
          }
@@ -3621,10 +4744,458 @@ index 9535b06..d7d970e 100644
 -                    baml.sys.panic("Symbol identity difference exceeds BAML int range")
 -                },
 -            }
+-    }
+-
+-    function compare_types(self, left: Type?, right: Type?) -> int throws never {
+-        self.compare([CompareTypePair { left, right }])
+-    }
+-    function compare_lists(self, left: Type[]?, right: Type[]?) -> int throws never {
+-        self.compare([CompareTypeLists { left, right }])
+-    }
+-    function compare_mappers(self, left: TypeMapper?, right: TypeMapper?) -> int throws never {
+-        self.compare([CompareTypeMappers { left, right }])
 +        self.identities.symbol_id(left) - self.identities.symbol_id(right)
      }
  
-     function compare_types(self, left: Type?, right: Type?) -> int throws never {
+-    // Tasks run last-in, first-out. Each step returns an order or queues its tie-breakers.
+-    function compare(self, tasks: TypeComparisonTask[]) -> int throws never {
+-        let task = tasks.pop();
+-        while (task != null) {
+-            let result = match (task) {
+-                TypeComparisonResult => task.value,
+-                CompareTypeLists => task.compare(tasks),
+-                CompareTypeMappers => task.compare(tasks),
+-                CompareTypePair => self.compare_pair(task, tasks),
+-                CompareTypeStructure => self.compare_structure(task.left, task.right, tasks),
+-            };
++    function compare_lists(self, a: Type[]?, b: Type[]?) -> int throws never {
++        let left = a ?? [];
++        let right = b ?? [];
++        if (left.length() != right.length()) {
++            return left.length() - right.length();
++        }
++        for (let i = 0; i < left.length(); i += 1) {
++            let result = self.compare_types(left[i], right[i]);
+             if (result != 0) {
+                 return result;
+             }
+-            task = tasks.pop();
+         }
+         0
+     }
+ 
+-    function compare_pair(self, task: CompareTypePair, tasks: TypeComparisonTask[]) -> int
+-        throws never
+-    {
+-        let left = task.left;
+-        let right = task.right;
++    function compare_mappers(self, left: TypeMapper?, right: TypeMapper?) -> int throws never {
++        if (root.identity.same(left, right)) {
++            return 0;
++        }
++        if (left == null) {
++            return 1;
++        }
++        if (right == null) {
++            return -1;
++        }
++        let kind_left = left.kind();
++        let kind_right = right.kind();
++        if (kind_left != kind_right) {
++            return type_mapper_kind_value(kind_left) - type_mapper_kind_value(kind_right);
++        }
++        let a = left.data;
++        let b = right.data;
++        match (a) {
++            SimpleTypeMapper if b is SimpleTypeMapper => {
++                let result = self.compare_types(a.source, b.source);
++                if (result != 0) { return result; }
++                self.compare_types(a.target, b.target)
++            },
++            ArrayTypeMapper if b is ArrayTypeMapper => {
++                let result = self.compare_lists(a.sources, b.sources);
++                if (result != 0) { return result; }
++                self.compare_lists(a.targets, b.targets)
++            },
++            MergedTypeMapper if b is MergedTypeMapper => {
++                let result = self.compare_mappers(a.first, b.first);
++                if (result != 0) { return result; }
++                self.compare_mappers(a.second, b.second)
++            },
++            _ => 0,
++        }
++    }
++
++    function compare_types(self, left: Type?, right: Type?) -> int throws never {
+         if (same_type(left, right)) {
+             return 0;
+         }
+@@ -176,41 +190,25 @@ class TypeOrdering {
+         if (right == null) {
+             return 1;
+         }
+-        if (!root.identity.same(left.factory, right.factory)) {
+-            return baml.sys.panic("Cannot compare types from different checkers");
+-        }
+         let flags = sort_order_flags(left) - sort_order_flags(right);
+         if (flags != 0) {
+             return flags;
+         }
+-
+-        // Capture the final tie-breaker before symbol identity lookup can run caller code.
+-        let id_order = left.id - right.id;
+         let symbol_left = ordering_name_symbol(left);
+         let symbol_right = ordering_name_symbol(right);
+-        let arguments: CompareTypeLists? = null;
+-        let name_order = if (root.ast.same_symbol(symbol_left, symbol_right)) {
+-            let a = type_alias_arguments(left.alias) ?? [];
+-            let b = type_alias_arguments(right.alias) ?? [];
+-            if (a.length() != 0) {
+-                arguments = CompareTypeLists { left: a, right: b };
++        if (!root.ast.same_symbol(symbol_left, symbol_right)) {
++            let names = self.compare_distinct_type_names(symbol_left, symbol_right);
++            if (names != 0) {
++                return names;
++            }
++        } else if (left.alias != null || right.alias != null) {
++            let arguments = self.compare_lists(type_alias_arguments(left.alias), type_alias_arguments(right.alias));
++            if (arguments != 0) {
++                return arguments;
+             }
+-            a.length() - b.length()
+-        } else {
+-            self.compare_distinct_type_names(symbol_left, symbol_right)
+-        };
+-        if (name_order != 0) {
+-            return name_order;
+-        }
+-        if (arguments == null && (left.flags & ORDERING_INTRINSIC) != 0) {
+-            return id_order;
+-        }
+-        tasks.push(TypeComparisonResult { value: id_order });
+-        tasks.push(CompareTypeStructure { left, right });
+-        if (arguments != null) {
+-            tasks.push(arguments);
+         }
+-        0
++        let result = self.compare_structure(left, right);
++        if (result != 0) { result } else { left.id - right.id }
+     }
+ 
+     function compare_distinct_type_names(
+@@ -231,7 +229,7 @@ class TypeOrdering {
+         self.compare_symbols(left, right)
+     }
+ 
+-    function compare_structure(self, left: Type, right: Type, tasks: TypeComparisonTask[]) -> int
++    function compare_structure(self, left: Type, right: Type) -> int
+         throws never
+     {
+         let flags = left.flags;
+@@ -239,15 +237,14 @@ class TypeOrdering {
+             return 0;
+         }
+         if ((flags & type_bit(TypeFlag.Object)) != 0) {
+-            return self.compare_object_types(left, right, tasks);
++            return self.compare_object_types(left, right);
+         }
+         let union = left.is_union();
+         if (union) {
+             let a = type_union_origin(left);
+             let b = type_union_origin(right);
+             if (a != null && b != null) {
+-                tasks.push(CompareTypePair { left: a, right: b });
+-                return 0;
++                return self.compare_types(a, b);
+             }
+             if (a != null) {
+                 return -1;
+@@ -257,83 +254,42 @@ class TypeOrdering {
+             }
+         }
+         if (union || left.is_intersection()) {
+-            tasks.push(CompareTypeLists {
+-                left: left.types(),
+-                right: right.types(),
+-            });
+-            return 0;
++            return self.compare_lists(left.types(), right.types());
+         }
+         if ((flags & ORDERING_BY_SYMBOL) != 0) {
+             return self.compare_symbols(left.symbol, right.symbol);
+         }
+-        self.compare_payloads(left.data, right.data, tasks)
++        self.compare_payloads(left.data, right.data)
+     }
+ 
+-    function compare_payloads(self, a: TypeData, b: TypeData, tasks: TypeComparisonTask[]) -> int
++    function compare_payloads(self, a: TypeData, b: TypeData) -> int
+         throws never
+     {
+         match (a) {
+-            LiteralType if b is LiteralType => {
+-                return compare_literal_values(a.value, b.value);
+-            },
++            LiteralType if b is LiteralType => compare_literal_values(a.value, b.value),
+             IndexType if b is IndexType => {
+-                tasks.push(TypeComparisonResult {
+-                    value: a.index_flags - b.index_flags,
+-                });
+-                tasks.push(CompareTypePair {
+-                    left: a.target,
+-                    right: b.target,
+-                });
++                let result = self.compare_types(a.target, b.target);
++                if (result != 0) { result } else { a.index_flags - b.index_flags }
+             },
+             IndexedAccessType if b is IndexedAccessType => {
+-                tasks.push(CompareTypePair {
+-                    left: a.index_type,
+-                    right: b.index_type,
+-                });
+-                tasks.push(CompareTypePair {
+-                    left: a.object_type,
+-                    right: b.object_type,
+-                });
++                let result = self.compare_types(a.object_type, b.object_type);
++                if (result != 0) { result } else { self.compare_types(a.index_type, b.index_type) }
+             },
+             ConditionalType if b is ConditionalType => {
+                 let result = self.compare_nodes(conditional_root_node(a), conditional_root_node(b));
+-                if (result != 0) {
+-                    return result;
+-                }
+-                tasks.push(CompareTypeMappers {
+-                    left: a.mapper,
+-                    right: b.mapper,
+-                });
++                if (result != 0) { result } else { self.compare_mappers(a.mapper, b.mapper) }
+             },
+             SubstitutionType if b is SubstitutionType => {
+-                tasks.push(CompareTypePair {
+-                    left: a.constraint,
+-                    right: b.constraint,
+-                });
+-                tasks.push(CompareTypePair {
+-                    left: a.base_type,
+-                    right: b.base_type,
+-                });
++                let result = self.compare_types(a.base_type, b.base_type);
++                if (result != 0) { result } else { self.compare_types(a.constraint, b.constraint) }
+             },
+             TemplateLiteralType if b is TemplateLiteralType => {
+                 let result = compare_template_texts(a.texts, b.texts);
+-                if (result != 0) {
+-                    return result;
+-                }
+-                tasks.push(CompareTypeLists {
+-                    left: a.types,
+-                    right: b.types,
+-                });
+-            },
+-            StringMappingType if b is StringMappingType => {
+-                tasks.push(CompareTypePair {
+-                    left: a.target,
+-                    right: b.target,
+-                });
++                if (result != 0) { result } else { self.compare_lists(a.types, b.types) }
+             },
+-            _ => {},
+-        };
+-        0
++            StringMappingType if b is StringMappingType => self.compare_types(a.target, b.target),
++            _ => 0,
++        }
+     }
+ 
+     function compare_object_declarations(self, left: Type, right: Type) -> int throws never {
+@@ -359,7 +315,7 @@ class TypeOrdering {
+         )
+     }
+ 
+-    function compare_object_types(self, left: Type, right: Type, tasks: TypeComparisonTask[]) -> int
++    function compare_object_types(self, left: Type, right: Type) -> int
+         throws never
+     {
+         let declarations = self.compare_object_declarations(left, right);
+@@ -371,7 +327,7 @@ class TypeOrdering {
+             if ((right.object_flags & reference) == 0) {
+                 return -1;
+             }
+-            return self.compare_references(left, right, tasks);
++            return self.compare_references(left, right);
+         }
+         if ((right.object_flags & reference) != 0) {
+             return 1;
+@@ -389,32 +345,22 @@ class TypeOrdering {
+             mapper_a = mapped_type_instantiation_mapper(mapper_a);
+             mapper_b = mapped_type_instantiation_mapper(mapper_b);
+         }
+-        tasks.push(CompareTypeMappers {
+-            left: mapper_a,
+-            right: mapper_b,
+-        });
+         if ((left.object_flags & object_bit(ObjectFlag.ReverseMapped)) != 0) {
+             let data_a = left.data;
+             let data_b = right.data;
+             if (data_a is ReverseMappedType && data_b is ReverseMappedType) {
+-                tasks.push(CompareTypePair {
+-                    left: data_a.constraint_type,
+-                    right: data_b.constraint_type,
+-                });
+-                tasks.push(CompareTypePair {
+-                    left: data_a.mapped_type,
+-                    right: data_b.mapped_type,
+-                });
+-                tasks.push(CompareTypePair {
+-                    left: data_a.source,
+-                    right: data_b.source,
+-                });
++                let result = self.compare_types(data_a.source, data_b.source);
++                if (result != 0) { return result; }
++                result = self.compare_types(data_a.mapped_type, data_b.mapped_type);
++                if (result != 0) { return result; }
++                result = self.compare_types(data_a.constraint_type, data_b.constraint_type);
++                if (result != 0) { return result; }
+             }
+         }
+-        0
++        self.compare_mappers(mapper_a, mapper_b)
+     }
+ 
+-    function compare_references(self, left: Type, right: Type, tasks: TypeComparisonTask[]) -> int
++    function compare_references(self, left: Type, right: Type) -> int
+         throws never
+     {
+         let a = left.as_type_reference();
+@@ -437,124 +383,13 @@ class TypeOrdering {
+             }
+         }
+         if (a.node == null && b.node == null) {
+-            tasks.push(CompareTypeLists {
+-                left: a.resolved_type_arguments,
+-                right: b.resolved_type_arguments,
+-            });
+-        } else {
+-            let result = self.compare_nodes(a.node, b.node);
+-            if (result != 0) {
+-                return result;
+-            }
+-            tasks.push(CompareTypeMappers {
+-                left: a.object.mapper,
+-                right: b.object.mapper,
+-            });
++            return self.compare_lists(a.resolved_type_arguments, b.resolved_type_arguments);
+         }
+-        0
++        let result = self.compare_nodes(a.node, b.node);
++        if (result != 0) { result } else { self.compare_mappers(a.object.mapper, b.object.mapper) }
+     }
+ }
+ 
+-type TypeComparisonTask = CompareTypePair
+-    | CompareTypeLists
+-    | CompareTypeMappers
+-    | CompareTypeStructure
+-    | TypeComparisonResult;
+-
+-class CompareTypePair {
+-    left: Type?,
+-    right: Type?,
+-}
+-
+-class CompareTypeLists {
+-    left: Type[]?,
+-    right: Type[]?,
+-
+-    function compare(self, tasks: TypeComparisonTask[]) -> int throws never {
+-        let left = self.left ?? [];
+-        let right = self.right ?? [];
+-        if (left.length() != right.length()) {
+-            return left.length() - right.length();
+-        }
+-        for (let i = left.length() - 1; i >= 0; i -= 1) {
+-            tasks.push(CompareTypePair {
+-                left: left[i],
+-                right: right[i],
+-            });
+-        }
+-        0
+-    }
+-}
+-
+-class CompareTypeMappers {
+-    left: TypeMapper?,
+-    right: TypeMapper?,
+-
+-    function compare(self, tasks: TypeComparisonTask[]) -> int throws never {
+-        let left = self.left;
+-        let right = self.right;
+-        if (root.identity.same(left, right)) {
+-            return 0;
+-        }
+-        if (left == null) {
+-            return 1;
+-        }
+-        if (right == null) {
+-            return -1;
+-        }
+-        let kind_left = left.kind();
+-        let kind_right = right.kind();
+-        if (kind_left != kind_right) {
+-            return type_mapper_kind_value(kind_left) - type_mapper_kind_value(kind_right);
+-        }
+-        let a = left.data;
+-        let b = right.data;
+-        match (a) {
+-            SimpleTypeMapper if b is SimpleTypeMapper => {
+-                tasks.push(CompareTypePair {
+-                    left: a.target,
+-                    right: b.target,
+-                });
+-                tasks.push(CompareTypePair {
+-                    left: a.source,
+-                    right: b.source,
+-                });
+-            },
+-            ArrayTypeMapper if b is ArrayTypeMapper => {
+-                tasks.push(CompareTypeLists {
+-                    left: a.targets,
+-                    right: b.targets,
+-                });
+-                tasks.push(CompareTypeLists {
+-                    left: a.sources,
+-                    right: b.sources,
+-                });
+-            },
+-            MergedTypeMapper if b is MergedTypeMapper => {
+-                tasks.push(CompareTypeMappers {
+-                    left: a.second,
+-                    right: b.second,
+-                });
+-                tasks.push(CompareTypeMappers {
+-                    left: a.first,
+-                    right: b.first,
+-                });
+-            },
+-            _ => {},
+-        };
+-        0
+-    }
+-}
+-
+-class CompareTypeStructure {
+-    left: Type,
+-    right: Type,
+-}
+-
+-class TypeComparisonResult {
+-    value: int,
+-}
+-
+ function ordering_name_symbol(type: Type) -> root.ast.Symbol? throws never {
+     let alias = type.alias;
+     if (alias != null) {
 diff --git a/ns_checker/type_references.baml b/ns_checker/type_references.baml
 index 93a85a0..74ba755 100644
 --- a/ns_checker/type_references.baml
@@ -3638,6 +5209,441 @@ index 93a85a0..74ba755 100644
      }
  }
  
+diff --git a/ns_checker/type_simplification.baml b/ns_checker/type_simplification.baml
+index 8623720..3882efa 100644
+--- a/ns_checker/type_simplification.baml
++++ b/ns_checker/type_simplification.baml
+@@ -9,65 +9,6 @@ interface TypeSimplificationHost {
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+ }
+ 
+-enum SimplificationStage {
+-    Start,
+-    Object,
+-    Index,
+-    DistributeIndex,
+-    DistributeObject,
+-    Map,
+-    Return,
+-}
+-
+-class SimplificationFrame {
+-    type: Type,
+-    stage: SimplificationStage,
+-    child: Type?,
+-    object: Type?,
+-    index: Type?,
+-    members: Type[],
+-    mapped: Type[],
+-    next: int,
+-    waiting: bool,
+-    changed: bool,
+-    map_source: Type?,
+-    cache_result: bool,
+-
+-    function next_member(self) -> Type? throws never {
+-        if (self.waiting) {
+-            let child = self.child ?? baml.sys.panic("Missing simplified member");
+-            if (!same_type(child, self.members[self.next])) {
+-                self.changed = true;
+-            }
+-            self.mapped.push(child);
+-            self.next += 1;
+-            self.waiting = false;
+-        }
+-        if (self.next >= self.members.length()) {
+-            return null;
+-        }
+-        self.waiting = true;
+-        self.members[self.next]
+-    }
+-}
+-
+-function simplification_frame(type: Type) -> SimplificationFrame throws never {
+-    SimplificationFrame {
+-        type,
+-        stage: SimplificationStage.Start,
+-        child: null,
+-        object: null,
+-        index: null,
+-        members: [],
+-        mapped: [],
+-        next: 0,
+-        waiting: false,
+-        changed: false,
+-        map_source: null,
+-        cache_result: false,
+-    }
+-}
+-
+ class TypeSimplification {
+     host: TypeSimplificationHost,
+     relations: IndexTypeRelations,
+@@ -75,8 +16,8 @@ class TypeSimplification {
+     conditionals: ConditionalTypeConstraints,
+     tuples: TupleElementTypes,
+     mapped: IndexedMappedTypes,
+-    reading: map<string, Type>,
+-    writing: map<string, Type>,
++    reading: map<int, Type>,
++    writing: map<int, Type>,
+ 
+     function intersection_empty(self, left: Type, right: Type) -> bool {
+         let intersection = self.indexed.intersections.get_intersection_type([left, right]);
+@@ -89,111 +30,43 @@ class TypeSimplification {
+         ) != 0
+     }
+ 
+-    // All recursive simplification, including mapType's named-union origins, uses frames.
+     function get(self, type: Type, writing: bool = false) -> Type {
++        if ((type.flags & type_bit(TypeFlag.IndexedAccess)) != 0) {
++            return self.simplify_indexed(type, writing);
++        }
++        if ((type.flags & type_bit(TypeFlag.Conditional)) != 0) {
++            return self.simplify_conditional(type, writing);
++        }
++        type
++    }
++
++    function simplify_indexed(self, type: Type, writing: bool) -> Type {
+         let cache = if (writing) {
+             self.writing
+         } else {
+             self.reading
+         };
+-        let frames = [simplification_frame(type)];
+-        while (frames.length() != 0) {
+-            let frame = frames[frames.length() - 1];
+-            let result: Type? = match (frame.stage) {
+-                SimplificationStage.Start => self.start(frame, frames, cache),
+-                SimplificationStage.Object => {
+-                    frame.object = frame.child;
+-                    frame.stage = SimplificationStage.Index;
+-                    let index = self.indexed_data(frame.type).index_type
+-                        ?? baml.sys.panic("Missing indexed key");
+-                    frames.push(simplification_frame(index));
+-                    null
+-                },
+-                SimplificationStage.Index => self.resolve_index(frame, frames, writing),
+-                SimplificationStage.DistributeIndex | SimplificationStage.DistributeObject =>
+-                    self.distribute_member(frame, frames, writing),
+-                SimplificationStage.Map => self.map_member(frame, frames),
+-                SimplificationStage.Return =>
+-                    frame.child ?? baml.sys.panic("Missing simplified result"),
++        let cached = cache.get(type.id);
++        if (cached != null) {
++            let circular = self.conditionals.constraints.base.circular_constraint_type;
++            return if (same_type(cached, circular)) {
++                type
++            } else {
++                cached
+             };
+-            if (result == null) {
+-                continue;
+-            }
+-            result = self.cache_completed(frame, result, cache);
+-            frames.pop();
+-            if (frames.length() == 0) {
+-                return result;
+-            }
+-            frames[frames.length() - 1].child = result;
+-        }
+-        baml.sys.panic("Simplification traversal ended without a result")
+-    }
+-
+-    function cache_completed(
+-        self,
+-        frame: SimplificationFrame,
+-        result: Type,
+-        cache: map<string, Type>,
+-    ) -> Type {
+-        if (frame.cache_result && !same_type(result, frame.type)) {
+-            let simplified = self.indexed.unions.cache.remove_type(result, frame.type);
+-            cache[frame.type.id.to_string()] = simplified;
+-            return simplified;
+-        }
+-        result
+-    }
+-
+-    function start(
+-        self,
+-        frame: SimplificationFrame,
+-        frames: SimplificationFrame[],
+-        cache: map<string, Type>,
+-    ) -> Type? {
+-        let current = frame.type;
+-        if ((current.flags & type_bit(TypeFlag.IndexedAccess)) != 0) {
+-            return self.start_indexed(frame, frames, cache);
+-        }
+-        if ((current.flags & type_bit(TypeFlag.Conditional)) != 0) {
+-            return self.resolve_conditional(frame, frames);
+         }
+-        current
+-    }
+-
+-    function start_indexed(
+-        self,
+-        frame: SimplificationFrame,
+-        frames: SimplificationFrame[],
+-        cache: map<string, Type>,
+-    ) -> Type? {
+-        let current = frame.type;
+-        let key = current.id.to_string();
+-        let cached = cache.get(key);
+-        if (cached != null) {
+-            if (
+-                same_type(
+-                    cached,
+-                    self.conditionals.constraints.base.circular_constraint_type,
+-                )
+-            ) {
+-                return current;
+-            }
+-            return cached;
++        // A nested request for this type sees it unsimplified.
++        cache[type.id] = type;
++        let result = self.simplify_access(type, writing);
++        if (same_type(result, type)) {
++            return result;
+         }
+-        cache[key] = current;
+-        frame.cache_result = true;
+-        frame.stage = SimplificationStage.Object;
+-        let object =
+-            self.indexed_data(current).object_type ?? baml.sys.panic("Missing indexed object");
+-        frames.push(simplification_frame(object));
+-        null
++        let simplified = self.indexed.unions.cache.remove_type(result, type);
++        cache[type.id] = simplified;
++        simplified
+     }
+ 
+-    function resolve_conditional(
+-        self,
+-        frame: SimplificationFrame,
+-        frames: SimplificationFrame[],
+-    ) -> Type? {
+-        let current = frame.type;
++    function simplify_conditional(self, current: Type, writing: bool) -> Type {
+         let data: ConditionalType = current.data else {
+             return baml.sys.panic("Invalid conditional payload");
+         };
+@@ -220,13 +93,14 @@ class TypeSimplification {
+                 return self.indexed.unions.cache.never_type;
+             }
+         }
+-        frame.stage = SimplificationStage.Return;
+-        frames.push(simplification_frame(if (keep_when_assignable) {
+-            when_true
+-        } else {
+-            when_false
+-        }));
+-        null
++        self.get(
++            if (keep_when_assignable) {
++                when_true
++            } else {
++                when_false
++            },
++            writing = writing,
++        )
+     }
+ 
+     function is_identity_branch(self, branch: Type, other: Type, check: Type) -> bool {
+@@ -237,42 +111,43 @@ class TypeSimplification {
+             )
+     }
+ 
+-    function resolve_index(
+-        self,
+-        frame: SimplificationFrame,
+-        frames: SimplificationFrame[],
+-        writing: bool,
+-    ) -> Type? {
+-        let object = frame.object ?? baml.sys.panic("Missing simplified object");
+-        let index = frame.child ?? baml.sys.panic("Missing simplified index");
+-        frame.index = index;
++    function simplify_access(self, type: Type, writing: bool) -> Type {
++        let data: IndexedAccessType = type.data else {
++            return baml.sys.panic("Invalid indexed payload");
++        };
++        let original_index = data.index_type ?? baml.sys.panic("Missing indexed key");
++        let object = self.get(
++            data.object_type ?? baml.sys.panic("Missing indexed object"),
++            writing = writing,
++        );
++        let index = self.get(original_index, writing = writing);
+         if (index.is_union()) {
+-            frame.members = index.types() ?? [];
+-            frame.stage = SimplificationStage.DistributeIndex;
+-            return null;
++            let mapped: Type[] = [];
++            for (let member in index.types() ?? []) {
++                mapped.push(self.get(self.indexed.get(object, member), writing = writing));
++            }
++            return if (writing) {
++                self.indexed.intersections.get_intersection_type(mapped)
++            } else {
++                self.indexed.unions.get_union_type(mapped)
++            };
+         }
+-        if (
+-            (index.flags & type_bit(TypeFlag.Instantiable)) == 0
+-                && (
+-                    object.is_union()
+-                        || object.is_intersection() && !self.host.should_defer_index_type(object)
+-                )
+-        ) {
+-            frame.members = object.types() ?? [];
+-            frame.stage = SimplificationStage.DistributeObject;
+-            return null;
++        if ((index.flags & type_bit(TypeFlag.Instantiable)) == 0) {
++            if (
++                object.is_union()
++                    || object.is_intersection() && !self.host.should_defer_index_type(object)
++            ) {
++                let mapped: Type[] = [];
++                for (let member in object.types() ?? []) {
++                    mapped.push(self.get(self.indexed.get(member, index), writing = writing));
++                }
++                return if (writing || object.is_intersection()) {
++                    self.indexed.intersections.get_intersection_type(mapped)
++                } else {
++                    self.indexed.unions.get_union_type(mapped)
++                };
++            }
+         }
+-        self.resolve_direct_index(frame, frames, object, index, writing)
+-    }
+-
+-    function resolve_direct_index(
+-        self,
+-        frame: SimplificationFrame,
+-        frames: SimplificationFrame[],
+-        object: Type,
+-        index: Type,
+-        writing: bool,
+-    ) -> Type? {
+         if (is_generic_tuple_type(object) && (index.flags & type_bit(TypeFlag.NumberLike)) != 0) {
+             let start = if ((index.flags & type_bit(TypeFlag.Number)) != 0) {
+                 0
+@@ -285,7 +160,7 @@ class TypeSimplification {
+             }
+         }
+         if (!self.indexed.generics.is_generic_mapped_type(object)) {
+-            return frame.type;
++            return type;
+         }
+         let name = self.mapped.declarations.get_name_type(object);
+         if (
+@@ -293,83 +168,36 @@ class TypeSimplification {
+                 && !self.relations
+                     .assignable(name, self.mapped.declarations.get_type_parameter(object))
+         ) {
+-            return frame.type;
++            return type;
+         }
+         // Substitution uses the original key, even when simplifying it changed the type.
+-        let key =
+-            self.indexed_data(frame.type).index_type ?? baml.sys.panic("Missing original key");
+-        let substituted = self.mapped.substitute(object, key);
+-        frame.stage = SimplificationStage.Return;
+-        frames.push(self.mapping_frame(substituted));
+-        null
++        self.map_simplified(self.mapped.substitute(object, original_index), writing)
+     }
+ 
+-    function map_member(self, frame: SimplificationFrame, frames: SimplificationFrame[]) -> Type? {
+-        let member = frame.next_member();
+-        if (member != null) {
+-            frames.push(self.mapping_frame(member));
+-            return null;
+-        }
+-        if (!frame.changed) {
+-            return frame.map_source ?? baml.sys.panic("Missing mapped union");
++    // mapType: simplify each member of the named-union origin.
++    function map_simplified(self, type: Type, writing: bool) -> Type {
++        if (!type.is_union()) {
++            return self.get(type, writing = writing);
+         }
+-        self.indexed.unions.get_union_type(frame.mapped)
+-    }
+-
+-    function distribute_member(
+-        self,
+-        frame: SimplificationFrame,
+-        frames: SimplificationFrame[],
+-        writing: bool,
+-    ) -> Type? {
+-        let member = frame.next_member();
+-        if (member != null) {
+-            let access = if (frame.stage == SimplificationStage.DistributeIndex) {
+-                self.indexed.get(
+-                    frame.object ?? baml.sys.panic("Missing distributed object"),
+-                    member,
+-                )
+-            } else {
+-                self.indexed.get(
+-                    member,
+-                    frame.index ?? baml.sys.panic("Missing distributed key"),
+-                )
+-            };
+-            frames.push(simplification_frame(access));
+-            return null;
+-        }
+-        if (
+-            writing
+-                || frame.stage == SimplificationStage.DistributeObject
+-                    && (frame.object ?? baml.sys.panic("Missing distributed object"))
+-                        .is_intersection()
+-        ) {
+-            return self.indexed.intersections.get_intersection_type(frame.mapped);
+-        }
+-        self.indexed.unions.get_union_type(frame.mapped)
+-    }
+-
+-    function indexed_data(self, type: Type) -> IndexedAccessType throws never {
+-        let data = type.data;
+-        match (data) {
+-            IndexedAccessType => data,
+-            _ => baml.sys.panic("Invalid indexed payload"),
++        let origin = type_union_origin(type);
++        let members = if (origin != null && origin.is_union()) {
++            origin.types() ?? []
++        } else {
++            type.types() ?? []
++        };
++        let mapped: Type[] = [];
++        let changed = false;
++        for (let member in members) {
++            let result = self.map_simplified(member, writing);
++            if (!same_type(result, member)) {
++                changed = true;
++            }
++            mapped.push(result);
+         }
+-    }
+-
+-    function mapping_frame(self, type: Type) -> SimplificationFrame throws never {
+-        let frame = simplification_frame(type);
+-        // mapType preserves never without invoking its transform.
+-        if (type.is_union()) {
+-            let origin = type_union_origin(type);
+-            frame.members = if (origin != null && origin.is_union()) {
+-                origin.types() ?? []
+-            } else {
+-                type.types() ?? []
+-            };
+-            frame.map_source = type;
+-            frame.stage = SimplificationStage.Map;
++        if (changed) {
++            self.indexed.unions.get_union_type(mapped)
++        } else {
++            type
+         }
+-        frame
+     }
+ }
 diff --git a/ns_checker/type_variables.baml b/ns_checker/type_variables.baml
 index 37fbf40..6c256c7 100644
 --- a/ns_checker/type_variables.baml
@@ -3839,6 +5845,26 @@ index 37fbf40..6c256c7 100644
 +        false
      }
  }
+diff --git a/ns_checker/types.baml b/ns_checker/types.baml
+index ecf246c..6433fdc 100644
+--- a/ns_checker/types.baml
++++ b/ns_checker/types.baml
+@@ -326,6 +326,15 @@ class InterfaceType {
+         }
+         parameters.slice(self.outer_type_parameter_count, parameters.length() - 1)
+     }
++    // The last entry of all_type_parameters is the this type.
++    function type_parameter_count(self) -> int throws never {
++        let parameters = self.all_type_parameters;
++        if (parameters == null || parameters.length() == 0) {
++            0
++        } else {
++            parameters.length() - 1
++        }
++    }
+     function type_parameters(self) -> Type[]? throws never {
+         let parameters = self.all_type_parameters;
+         if (parameters == null || parameters.length() == 0) {
 diff --git a/ns_checker/union_construction.baml b/ns_checker/union_construction.baml
 index 6e2adce..29d24f6 100644
 --- a/ns_checker/union_construction.baml

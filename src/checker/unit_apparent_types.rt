@@ -1,71 +1,6 @@
 // Ported from ns_checker/apparent_types.baml
 use crate::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ApparentTypeTask {
-    Apparent,
-    Mapped,
-    Intersection,
-    WithThis,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ApparentTypeStage {
-    Start,
-    ReturnChild,
-    MappedBase,
-    IntersectionFinish,
-    Members,
-}
-#[derive(Clone, Copy)]
-pub struct ApparentTypeFrame {
-    pub type_: Id<checker::Type>,
-    pub task: checker::ApparentTypeTask,
-    pub stage: checker::ApparentTypeStage,
-    pub this_argument: Option<Id<checker::Type>>,
-    pub need_apparent: bool,
-    pub target: Option<Id<checker::Type>>,
-    pub variable: Option<Id<checker::Type>>,
-    pub child: Option<Id<checker::Type>>,
-    pub members: List<Id<checker::Type>>,
-    pub index: i64,
-    pub mapped: List<Id<checker::Type>>,
-    pub changed: bool,
-}
-
-pub fn checker_ApparentTypeFrame_accept_child(self_: Id<checker::ApparentTypeFrame>, result: Id<checker::Type>) -> () {
-    if (self_.get().stage == checker::ApparentTypeStage::Members) {
-        if (!checker::same_type(Some(result), Some(self_.get().members.item(self_.get().index)))) {
-            put!(self_, changed, true);
-        };
-        self_.get().mapped.push(result);
-        put!(self_, index, (self_.get().index).checked_add(1i64).unwrap());
-    };
-    put!(self_, child, Some(result));
-    ()
-}
-
-pub fn apparent_type_frame(
-    type_: Id<checker::Type>,
-    task: checker::ApparentTypeTask,
-    this_argument: Option<Id<checker::Type>>,
-    need_apparent: bool,
-) -> Id<checker::ApparentTypeFrame> {
-    alloc(checker::ApparentTypeFrame {
-        type_,
-        task,
-        stage: checker::ApparentTypeStage::Start,
-        this_argument,
-        need_apparent,
-        target: None,
-        variable: None,
-        child: None,
-        members: new_list::<Id<checker::Type>>(),
-        index: 0i64,
-        mapped: new_list::<Id<checker::Type>>(),
-        changed: false,
-    })
-}
-
 #[derive(Clone, Copy)]
 pub struct ApparentTypes {
     pub host: Id<checker::CheckerStructuredApparentHost>,
@@ -83,24 +18,32 @@ pub struct ApparentTypes {
     pub array_type: Id<checker::Type>,
     pub readonly_array_type: Id<checker::Type>,
     pub strict_null_checks: bool,
-    pub intersection_types: Map<Text, Id<checker::Type>>,
+    pub intersection_types: Map<i64, Id<checker::Type>>,
 }
 
 pub fn checker_ApparentTypes_get(self_: Id<checker::ApparentTypes>, type_: Id<checker::Type>) -> Id<checker::Type> {
+    let resolved = if ((type_.get().flags & 132644864i64) != 0i64) {
+        match checker::checker_CheckerStructuredApparentHost_checker_ApparentTypeHost_base_constraint(
+            self_.get().host,
+            type_,
+        ) {
+            Some(_value1) => _value1,
+            None => self_.get().unknown_type,
+        }
+    } else {
+        type_
+    };
+    if ((resolved.get().object_flags & 32i64) != 0i64) {
+        return checker::checker_ApparentTypes_mapped_type(self_, resolved);
+    };
     // Constraint resolution retains the original type as the this argument.
-    if ((type_.get().flags & 132644864i64) != 0i64) {
-        return checker::checker_ApparentTypes_evaluate(
-            self_,
-            checker::apparent_type_frame(type_, checker::ApparentTypeTask::Apparent, None, false),
-        );
+    if (((resolved.get().object_flags & 4i64) != 0i64) && (!checker::same_type(Some(resolved), Some(type_)))) {
+        return checker::checker_ApparentTypes_with_this_argument(self_, resolved, Some(type_), false);
     };
-    if ((type_.get().object_flags & 32i64) != 0i64) {
-        return checker::checker_ApparentTypes_mapped_type(self_, type_);
+    if checker::checker_Type_is_intersection(resolved) {
+        return checker::checker_ApparentTypes_intersection_type(self_, resolved, type_);
     };
-    if checker::checker_Type_is_intersection(type_) {
-        return checker::checker_ApparentTypes_intersection_type(self_, type_, type_);
-    };
-    checker::checker_ApparentTypes_apparent_non_object(self_, type_)
+    checker::checker_ApparentTypes_apparent_non_object(self_, resolved)
 }
 
 pub fn checker_ApparentTypes_apparent_non_object(
@@ -142,15 +85,50 @@ pub fn checker_ApparentTypes_mapped_type(
     self_: Id<checker::ApparentTypes>,
     type_: Id<checker::Type>,
 ) -> Id<checker::Type> {
-    let cached = checker::checker_ApparentTypes_mapped_data(self_, type_, text!(536888192, "Invalid mapped payload"))
-        .get()
-        .resolved_apparent_type;
+    let data = checker::checker_ApparentTypes_mapped_data(self_, type_, text!(536888192, "Invalid mapped payload"));
+    let cached = data.get().resolved_apparent_type;
     if (cached).is_some() {
         return (cached).unwrap();
     };
-    checker::checker_ApparentTypes_evaluate(
-        self_,
-        checker::apparent_type_frame(type_, checker::ApparentTypeTask::Mapped, None, false),
+    let result = checker::checker_ApparentTypes_resolve_mapped_type(self_, type_, data);
+    put!(data, resolved_apparent_type, Some(result));
+    result
+}
+
+pub fn checker_ApparentTypes_resolve_mapped_type(
+    self_: Id<checker::ApparentTypes>,
+    type_: Id<checker::Type>,
+    data: Id<checker::MappedType>,
+) -> Id<checker::Type> {
+    let target = match data.get().object.get().target {
+        Some(_value1) => _value1,
+        None => type_,
+    };
+    let variable = checker::checker_ApparentTypes_homomorphic_type_variable(self_, target);
+    if ((variable).is_none() || (!checker::checker_ApparentTypes_is_unrenamed_mapping(self_, target))) {
+        return type_;
+    };
+    let modifiers =
+        checker::checker_CheckerStructuredApparentHost_checker_ApparentTypeHost_modifiers_type(self_.get().host, type_);
+    let base = if checker::checker_GenericTypeQueries_is_generic_mapped_type(self_.get().generics, modifiers) {
+        Some({ checker::checker_ApparentTypes_mapped_type(self_, modifiers) })
+    } else {
+        checker::checker_CheckerStructuredApparentHost_checker_ApparentTypeHost_base_constraint(
+            self_.get().host,
+            modifiers,
+        )
+    };
+    if ((base).is_none() || (!checker::checker_ApparentTypes_every_array_or_tuple(self_, (base).unwrap()))) {
+        return type_;
+    };
+    checker::checker_TypeInstantiator_instantiate_type(
+        self_.get().instantiator,
+        target,
+        checker::prepend_type_mapping(
+            (variable).unwrap(),
+            (base).unwrap(),
+            checker::checker_Type_mapper(type_),
+        ),
     )
 }
 
@@ -182,40 +160,28 @@ pub fn checker_ApparentTypes_intersection_data(
     data
 }
 
-pub fn checker_ApparentTypes_cached_intersection(
-    self_: Id<checker::ApparentTypes>,
-    type_: Id<checker::Type>,
-    this_argument: Id<checker::Type>,
-) -> Option<Id<checker::Type>> {
-    if checker::same_type(Some(type_), Some(this_argument)) {
-        return checker::checker_ApparentTypes_intersection_data(self_, type_)
-            .get()
-            .resolved_apparent_type;
-    };
-    self_
-        .get()
-        .intersection_types
-        .lookup(crate::display(this_argument.get().id))
-}
-
 pub fn checker_ApparentTypes_intersection_type(
     self_: Id<checker::ApparentTypes>,
     type_: Id<checker::Type>,
     this_argument: Id<checker::Type>,
 ) -> Id<checker::Type> {
-    let cached = checker::checker_ApparentTypes_cached_intersection(self_, type_, this_argument);
+    if checker::same_type(Some(type_), Some(this_argument)) {
+        let data = checker::checker_ApparentTypes_intersection_data(self_, type_);
+        let cached = data.get().resolved_apparent_type;
+        if (cached).is_some() {
+            return (cached).unwrap();
+        };
+        let result = checker::checker_ApparentTypes_with_this_argument(self_, type_, Some(this_argument), true);
+        put!(data, resolved_apparent_type, Some(result));
+        return result;
+    };
+    let cached = self_.get().intersection_types.lookup(this_argument.get().id);
     if (cached).is_some() {
         return (cached).unwrap();
     };
-    checker::checker_ApparentTypes_evaluate(
-        self_,
-        checker::apparent_type_frame(
-            type_,
-            checker::ApparentTypeTask::Intersection,
-            Some(this_argument),
-            false,
-        ),
-    )
+    let result = checker::checker_ApparentTypes_with_this_argument(self_, type_, Some(this_argument), true);
+    self_.get().intersection_types.insert(this_argument.get().id, result);
+    result
 }
 
 pub fn checker_ApparentTypes_with_this_argument(
@@ -224,17 +190,40 @@ pub fn checker_ApparentTypes_with_this_argument(
     this_argument: Option<Id<checker::Type>>,
     need_apparent: bool,
 ) -> Id<checker::Type> {
-    if (((type_.get().object_flags & 4i64) == 0i64) && (!checker::checker_Type_is_intersection(type_))) {
-        return if need_apparent {
-            checker::checker_ApparentTypes_get(self_, type_)
+    if ((type_.get().object_flags & 4i64) != 0i64) {
+        return checker::checker_ApparentTypes_reference_with_this(self_, type_, this_argument);
+    };
+    if checker::checker_Type_is_intersection(type_) {
+        let mapped: List<Id<checker::Type>> = new_list::<Id<checker::Type>>();
+        let mut changed = false;
+        for member in match checker::checker_Type_types(type_) {
+            Some(_value1) => _value1,
+            None => new_list::<Id<checker::Type>>(),
+        }
+        .walk()
+        {
+            let result = checker::checker_ApparentTypes_with_this_argument(self_, member, this_argument, need_apparent);
+            if (!checker::same_type(Some(result), Some(member))) {
+                changed = true;
+            };
+            mapped.push(result);
+        }
+        return if changed {
+            checker::checker_IntersectionTypeConstructor_get_intersection_type(
+                self_.get().intersections,
+                mapped,
+                0i64,
+                None,
+            )
         } else {
             type_
         };
     };
-    checker::checker_ApparentTypes_evaluate(
-        self_,
-        checker::apparent_type_frame(type_, checker::ApparentTypeTask::WithThis, this_argument, need_apparent),
-    )
+    if need_apparent {
+        checker::checker_ApparentTypes_get(self_, type_)
+    } else {
+        type_
+    }
 }
 
 pub fn checker_ApparentTypes_homomorphic_type_variable(
@@ -290,392 +279,62 @@ pub fn checker_ApparentTypes_array_or_tuple_or_intersection(
     true
 }
 
-pub fn checker_ApparentTypes_mapped_base(
+pub fn checker_ApparentTypes_every_array_or_tuple(
     self_: Id<checker::ApparentTypes>,
-    frame: Id<checker::ApparentTypeFrame>,
-    constraint: Option<Id<checker::Type>>,
-) -> Id<checker::Type> {
-    if (constraint).is_none() {
-        return frame.get().type_;
+    constraint: Id<checker::Type>,
+) -> bool {
+    if (!checker::checker_Type_is_union(constraint)) {
+        return (checker::checker_ApparentTypes_array_or_tuple(self_, constraint)
+            || checker::checker_ApparentTypes_array_or_tuple_or_intersection(self_, constraint));
     };
-    let members = if checker::checker_Type_is_union((constraint).unwrap()) {
-        match checker::checker_Type_types((constraint).unwrap()) {
-            Some(_value1) => _value1,
-            None => new_list::<Id<checker::Type>>(),
-        }
-    } else {
-        crate::list([(constraint).unwrap()])
-    };
-    for member in members.walk() {
+    for member in match checker::checker_Type_types(constraint) {
+        Some(_value1) => _value1,
+        None => new_list::<Id<checker::Type>>(),
+    }
+    .walk()
+    {
         if ((!checker::checker_ApparentTypes_array_or_tuple(self_, member))
             && (!checker::checker_ApparentTypes_array_or_tuple_or_intersection(self_, member)))
         {
-            return frame.get().type_;
+            return false;
         }
     }
-    checker::checker_TypeInstantiator_instantiate_type(
-        self_.get().instantiator,
-        match frame.get().target {
-            Some(_value2) => _value2,
-            None => panic_at(
-                text!(536888230, "checker.ApparentTypes.mapped_base"),
-                text!(536888237, "Missing mapped target"),
-            ),
-        },
-        checker::prepend_type_mapping(
-            match frame.get().variable {
-                Some(_value3) => _value3,
-                None => panic_at(
-                    text!(536888230, "checker.ApparentTypes.mapped_base"),
-                    text!(536888242, "Missing homomorphic variable"),
-                ),
-            },
-            (constraint).unwrap(),
-            checker::checker_Type_mapper(frame.get().type_),
-        ),
-    )
-}
-
-pub fn checker_ApparentTypes_evaluate(
-    self_: Id<checker::ApparentTypes>,
-    initial: Id<checker::ApparentTypeFrame>,
-) -> Id<checker::Type> {
-    let frames: List<Id<checker::ApparentTypeFrame>> = crate::list([initial]);
-    while (frames.length() != 0i64) {
-        {
-            let frame = frames.item((frames.length()).checked_sub(1i64).unwrap());
-            let result: Option<Id<checker::Type>> = match frame.get().stage {
-                _case1 if (_case1 == checker::ApparentTypeStage::Start) => {
-                    checker::checker_ApparentTypes_start(self_, frame, frames)
-                }
-                _case1 if (_case1 == checker::ApparentTypeStage::ReturnChild) => match frame.get().child {
-                    Some(_value2) => Some(_value2),
-                    None => panic_at(
-                        text!(536888248, "checker.ApparentTypes.evaluate"),
-                        text!(536888254, "Missing apparent child"),
-                    ),
-                },
-                _case1 if (_case1 == checker::ApparentTypeStage::MappedBase) => {
-                    Some(checker::checker_ApparentTypes_finish_mapped(self_, frame))
-                }
-                _case1 if (_case1 == checker::ApparentTypeStage::IntersectionFinish) => {
-                    Some(checker::checker_ApparentTypes_finish_intersection(self_, frame))
-                }
-                _case1 if (_case1 == checker::ApparentTypeStage::Members) => {
-                    checker::checker_ApparentTypes_resolve_member(self_, frame, frames)
-                }
-                _ => unreachable!("non-exhaustive match"),
-            };
-            if (result).is_none() {
-                continue;
-            };
-            frames.pop();
-            if (frames.length() == 0i64) {
-                return (result).unwrap();
-            };
-            checker::checker_ApparentTypeFrame_accept_child(
-                frames.item((frames.length()).checked_sub(1i64).unwrap()),
-                (result).unwrap(),
-            );
-        };
-    }
-    panic_at(
-        text!(536888248, "checker.ApparentTypes.evaluate"),
-        text!(536888259, "Apparent type traversal ended without a type"),
-    )
-}
-
-pub fn checker_ApparentTypes_start(
-    self_: Id<checker::ApparentTypes>,
-    frame: Id<checker::ApparentTypeFrame>,
-    frames: List<Id<checker::ApparentTypeFrame>>,
-) -> Option<Id<checker::Type>> {
-    match frame.get().task {
-        _case1 if (_case1 == checker::ApparentTypeTask::Apparent) => {
-            checker::checker_ApparentTypes_start_apparent(self_, frame, frames)
-        }
-        _case1 if (_case1 == checker::ApparentTypeTask::Mapped) => {
-            checker::checker_ApparentTypes_start_mapped(self_, frame, frames)
-        }
-        _case1 if (_case1 == checker::ApparentTypeTask::Intersection) => {
-            checker::checker_ApparentTypes_start_intersection(self_, frame, frames)
-        }
-        _case1 if (_case1 == checker::ApparentTypeTask::WithThis) => {
-            checker::checker_ApparentTypes_start_with_this(self_, frame, frames)
-        }
-        _ => unreachable!("non-exhaustive match"),
-    }
-}
-
-pub fn checker_ApparentTypes_start_apparent(
-    self_: Id<checker::ApparentTypes>,
-    frame: Id<checker::ApparentTypeFrame>,
-    frames: List<Id<checker::ApparentTypeFrame>>,
-) -> Option<Id<checker::Type>> {
-    let current = frame.get().type_;
-    let type_ = if ((current.get().flags & 132644864i64) != 0i64) {
-        match checker::checker_CheckerStructuredApparentHost_checker_ApparentTypeHost_base_constraint(
-            self_.get().host,
-            current,
-        ) {
-            Some(_value1) => _value1,
-            None => self_.get().unknown_type,
-        }
-    } else {
-        current
-    };
-    put!(frame, stage, checker::ApparentTypeStage::ReturnChild);
-    if ((type_.get().object_flags & 32i64) != 0i64) {
-        frames.push(checker::apparent_type_frame(
-            type_,
-            checker::ApparentTypeTask::Mapped,
-            None,
-            false,
-        ));
-    } else if (((type_.get().object_flags & 4i64) != 0i64) && (!checker::same_type(Some(type_), Some(current)))) {
-        frames.push(checker::apparent_type_frame(
-            type_,
-            checker::ApparentTypeTask::WithThis,
-            Some(current),
-            false,
-        ));
-    } else if checker::checker_Type_is_intersection(type_) {
-        frames.push(checker::apparent_type_frame(
-            type_,
-            checker::ApparentTypeTask::Intersection,
-            Some(current),
-            false,
-        ));
-    } else {
-        return Some(checker::checker_ApparentTypes_apparent_non_object(self_, type_));
-    };
-    None
-}
-
-pub fn checker_ApparentTypes_start_mapped(
-    self_: Id<checker::ApparentTypes>,
-    frame: Id<checker::ApparentTypeFrame>,
-    frames: List<Id<checker::ApparentTypeFrame>>,
-) -> Option<Id<checker::Type>> {
-    let current = frame.get().type_;
-    let data = checker::checker_ApparentTypes_mapped_data(self_, current, text!(536888192, "Invalid mapped payload"));
-    let cached = data.get().resolved_apparent_type;
-    if (cached).is_some() {
-        return Some((cached).unwrap());
-    };
-    let target = match data.get().object.get().target {
-        Some(_value1) => _value1,
-        None => current,
-    };
-    let variable = checker::checker_ApparentTypes_homomorphic_type_variable(self_, target);
-    if ((variable).is_none() || (!checker::checker_ApparentTypes_is_unrenamed_mapping(self_, target))) {
-        put!(data, resolved_apparent_type, Some(current));
-        return Some(current);
-    };
-    put!(frame, target, Some(target));
-    put!(frame, variable, Some((variable).unwrap()));
-    let modifiers = checker::checker_CheckerStructuredApparentHost_checker_ApparentTypeHost_modifiers_type(
-        self_.get().host,
-        current,
-    );
-    if checker::checker_GenericTypeQueries_is_generic_mapped_type(self_.get().generics, modifiers) {
-        put!(frame, stage, checker::ApparentTypeStage::MappedBase);
-        frames.push(checker::apparent_type_frame(
-            modifiers,
-            checker::ApparentTypeTask::Mapped,
-            None,
-            false,
-        ));
-        return None;
-    };
-    let result = checker::checker_ApparentTypes_mapped_base(
-        self_,
-        frame,
-        checker::checker_CheckerStructuredApparentHost_checker_ApparentTypeHost_base_constraint(
-            self_.get().host,
-            modifiers,
-        ),
-    );
-    put!(data, resolved_apparent_type, Some(result));
-    Some(result)
+    true
 }
 
 pub fn checker_ApparentTypes_is_unrenamed_mapping(
     self_: Id<checker::ApparentTypes>,
     target: Id<checker::Type>,
 ) -> bool {
-    let data = checker::checker_ApparentTypes_mapped_data(self_, target, text!(536888267, "Invalid mapped target"));
+    let data = checker::checker_ApparentTypes_mapped_data(self_, target, text!(536888230, "Invalid mapped target"));
     let declaration = match data.get().declaration {
         Some(_value1) => _value1,
         None => panic_at(
-            text!(536888272, "checker.ApparentTypes.is_unrenamed_mapping"),
-            text!(536888280, "Mapped type has no declaration"),
+            text!(536888235, "checker.ApparentTypes.is_unrenamed_mapping"),
+            text!(536888243, "Mapped type has no declaration"),
         ),
     };
     let _subject2 = declaration.get().data;
     if !(is::<Id<ast::MappedType>>(_subject2)) {
         panic_at(
-            text!(536888272, "checker.ApparentTypes.is_unrenamed_mapping"),
-            text!(536888286, "Invalid mapped declaration"),
+            text!(536888235, "checker.ApparentTypes.is_unrenamed_mapping"),
+            text!(536888249, "Invalid mapped declaration"),
         );
     }
     let syntax: Id<ast::MappedType> = unpack::<Id<ast::MappedType>>(_subject2);
     (syntax.get().name_type).is_none()
 }
 
-pub fn checker_ApparentTypes_finish_mapped(
-    self_: Id<checker::ApparentTypes>,
-    frame: Id<checker::ApparentTypeFrame>,
-) -> Id<checker::Type> {
-    let current = frame.get().type_;
-    let result = checker::checker_ApparentTypes_mapped_base(
-        self_,
-        frame,
-        match frame.get().child {
-            Some(_value1) => Some(_value1),
-            None => panic_at(
-                text!(536888292, "checker.ApparentTypes.finish_mapped"),
-                text!(536888299, "Missing mapped base"),
-            ),
-        },
-    );
-    put!(
-        checker::checker_ApparentTypes_mapped_data(self_, current, text!(536888192, "Invalid mapped payload")),
-        resolved_apparent_type,
-        Some(result)
-    );
-    result
-}
-
-pub fn checker_ApparentTypes_start_intersection(
-    self_: Id<checker::ApparentTypes>,
-    frame: Id<checker::ApparentTypeFrame>,
-    frames: List<Id<checker::ApparentTypeFrame>>,
-) -> Option<Id<checker::Type>> {
-    let current = frame.get().type_;
-    let this_argument = match frame.get().this_argument {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(536888304, "checker.ApparentTypes.start_intersection"),
-            text!(536888311, "Missing intersection this argument"),
-        ),
-    };
-    let cached = checker::checker_ApparentTypes_cached_intersection(self_, current, this_argument);
-    if (cached).is_some() {
-        return Some((cached).unwrap());
-    };
-    put!(frame, stage, checker::ApparentTypeStage::IntersectionFinish);
-    frames.push(checker::apparent_type_frame(
-        current,
-        checker::ApparentTypeTask::WithThis,
-        Some(this_argument),
-        true,
-    ));
-    None
-}
-
-pub fn checker_ApparentTypes_finish_intersection(
-    self_: Id<checker::ApparentTypes>,
-    frame: Id<checker::ApparentTypeFrame>,
-) -> Id<checker::Type> {
-    let result = match frame.get().child {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(536888318, "checker.ApparentTypes.finish_intersection"),
-            text!(536888326, "Missing apparent intersection"),
-        ),
-    };
-    let this_argument = match frame.get().this_argument {
-        Some(_value2) => _value2,
-        None => panic_at(
-            text!(536888318, "checker.ApparentTypes.finish_intersection"),
-            text!(536888311, "Missing intersection this argument"),
-        ),
-    };
-    if checker::same_type(Some(frame.get().type_), Some(this_argument)) {
-        put!(
-            checker::checker_ApparentTypes_intersection_data(self_, frame.get().type_),
-            resolved_apparent_type,
-            Some(result)
-        );
-    } else {
-        self_
-            .get()
-            .intersection_types
-            .insert(crate::display(this_argument.get().id), result);
-    };
-    result
-}
-
-pub fn checker_ApparentTypes_resolve_member(
-    self_: Id<checker::ApparentTypes>,
-    frame: Id<checker::ApparentTypeFrame>,
-    frames: List<Id<checker::ApparentTypeFrame>>,
-) -> Option<Id<checker::Type>> {
-    if (frame.get().index < frame.get().members.length()) {
-        frames.push(checker::apparent_type_frame(
-            frame.get().members.item(frame.get().index),
-            checker::ApparentTypeTask::WithThis,
-            frame.get().this_argument,
-            frame.get().need_apparent,
-        ));
-        return None;
-    };
-    if frame.get().changed {
-        Some(checker::checker_IntersectionTypeConstructor_get_intersection_type(
-            self_.get().intersections,
-            frame.get().mapped,
-            0i64,
-            None,
-        ))
-    } else {
-        Some(frame.get().type_)
-    }
-}
-
-pub fn checker_ApparentTypes_start_with_this(
-    self_: Id<checker::ApparentTypes>,
-    frame: Id<checker::ApparentTypeFrame>,
-    frames: List<Id<checker::ApparentTypeFrame>>,
-) -> Option<Id<checker::Type>> {
-    let current = frame.get().type_;
-    if ((current.get().object_flags & 4i64) != 0i64) {
-        return Some(checker::checker_ApparentTypes_reference_with_this(self_, frame));
-    };
-    if checker::checker_Type_is_intersection(current) {
-        put!(frame, stage, checker::ApparentTypeStage::Members);
-        put!(
-            frame,
-            members,
-            match checker::checker_Type_types(current) {
-                Some(_value1) => _value1,
-                None => new_list::<Id<checker::Type>>(),
-            }
-        );
-    } else if frame.get().need_apparent {
-        put!(frame, stage, checker::ApparentTypeStage::ReturnChild);
-        frames.push(checker::apparent_type_frame(
-            current,
-            checker::ApparentTypeTask::Apparent,
-            None,
-            false,
-        ));
-    } else {
-        return Some(current);
-    };
-    None
-}
-
 pub fn checker_ApparentTypes_reference_with_this(
     self_: Id<checker::ApparentTypes>,
-    frame: Id<checker::ApparentTypeFrame>,
+    current: Id<checker::Type>,
+    this_argument: Option<Id<checker::Type>>,
 ) -> Id<checker::Type> {
-    let current = frame.get().type_;
     let target = match checker::checker_Type_target(current) {
         Some(_value1) => _value1,
         None => panic_at(
-            text!(536888332, "checker.ApparentTypes.reference_with_this"),
-            text!(536888340, "Reference has no target"),
+            text!(536888255, "checker.ApparentTypes.reference_with_this"),
+            text!(536888263, "Reference has no target"),
         ),
     };
     let arguments = match checker::checker_CheckerHost_checker_TypeArgumentResolver_type_arguments(
@@ -688,26 +347,20 @@ pub fn checker_ApparentTypes_reference_with_this(
     let interface_type = match checker::checker_Type_as_interface_type(target) {
         Some(_value3) => _value3,
         None => panic_at(
-            text!(536888332, "checker.ApparentTypes.reference_with_this"),
-            text!(536888345, "Reference target has no interface payload"),
+            text!(536888255, "checker.ApparentTypes.reference_with_this"),
+            text!(536888268, "Reference target has no interface payload"),
         ),
     };
-    if (match checker::checker_InterfaceType_type_parameters(interface_type) {
-        Some(_value4) => _value4,
-        None => new_list::<Id<checker::Type>>(),
-    }
-    .length()
-        != arguments.length())
-    {
+    if (checker::checker_InterfaceType_type_parameter_count(interface_type) != arguments.length()) {
         return current;
     };
-    let argument = match frame.get().this_argument {
-        Some(_value6) => _value6,
+    let argument = match this_argument {
+        Some(_value5) => _value5,
         None => match interface_type.get().this_type {
-            Some(_value5) => _value5,
+            Some(_value4) => _value4,
             None => panic_at(
-                text!(536888332, "checker.ApparentTypes.reference_with_this"),
-                text!(536888353, "Reference target has no this type"),
+                text!(536888255, "checker.ApparentTypes.reference_with_this"),
+                text!(536888276, "Reference target has no this type"),
             ),
         },
     };

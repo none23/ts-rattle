@@ -1,72 +1,6 @@
 // Ported from ns_checker/type_simplification.baml
 use crate::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SimplificationStage {
-    Start,
-    Object,
-    Index,
-    DistributeIndex,
-    DistributeObject,
-    Map,
-    Return,
-}
-#[derive(Clone, Copy)]
-pub struct SimplificationFrame {
-    pub type_: Id<checker::Type>,
-    pub stage: checker::SimplificationStage,
-    pub child: Option<Id<checker::Type>>,
-    pub object: Option<Id<checker::Type>>,
-    pub index: Option<Id<checker::Type>>,
-    pub members: List<Id<checker::Type>>,
-    pub mapped: List<Id<checker::Type>>,
-    pub next: i64,
-    pub waiting: bool,
-    pub changed: bool,
-    pub map_source: Option<Id<checker::Type>>,
-    pub cache_result: bool,
-}
-
-pub fn checker_SimplificationFrame_next_member(self_: Id<checker::SimplificationFrame>) -> Option<Id<checker::Type>> {
-    if self_.get().waiting {
-        let child = match self_.get().child {
-            Some(_value1) => _value1,
-            None => panic_at(
-                text!(536911797, "checker.SimplificationFrame.next_member"),
-                text!(536911804, "Missing simplified member"),
-            ),
-        };
-        if (!checker::same_type(Some(child), Some(self_.get().members.item(self_.get().next)))) {
-            put!(self_, changed, true);
-        };
-        self_.get().mapped.push(child);
-        put!(self_, next, (self_.get().next).checked_add(1i64).unwrap());
-        put!(self_, waiting, false);
-    };
-    if (self_.get().next >= self_.get().members.length()) {
-        return None;
-    };
-    put!(self_, waiting, true);
-    Some(self_.get().members.item(self_.get().next))
-}
-
-pub fn simplification_frame(type_: Id<checker::Type>) -> Id<checker::SimplificationFrame> {
-    alloc(checker::SimplificationFrame {
-        type_,
-        stage: checker::SimplificationStage::Start,
-        child: None,
-        object: None,
-        index: None,
-        members: new_list::<Id<checker::Type>>(),
-        mapped: new_list::<Id<checker::Type>>(),
-        next: 0i64,
-        waiting: false,
-        changed: false,
-        map_source: None,
-        cache_result: false,
-    })
-}
-
 #[derive(Clone, Copy)]
 pub struct TypeSimplification {
     pub host: Id<checker::CheckerHost>,
@@ -75,8 +9,8 @@ pub struct TypeSimplification {
     pub conditionals: Id<checker::ConditionalTypeConstraints>,
     pub tuples: Id<checker::TupleElementTypes>,
     pub mapped: Id<checker::IndexedMappedTypes>,
-    pub reading: Map<Text, Id<checker::Type>>,
-    pub writing: Map<Text, Id<checker::Type>>,
+    pub reading: Map<i64, Id<checker::Type>>,
+    pub writing: Map<i64, Id<checker::Type>>,
 }
 
 pub fn checker_TypeSimplification_intersection_empty(
@@ -111,183 +45,79 @@ pub fn checker_TypeSimplification_get(
     type_: Id<checker::Type>,
     writing: bool,
 ) -> Id<checker::Type> {
+    if ((type_.get().flags & 33554432i64) != 0i64) {
+        return checker::checker_TypeSimplification_simplify_indexed(self_, type_, writing);
+    };
+    if ((type_.get().flags & 67108864i64) != 0i64) {
+        return checker::checker_TypeSimplification_simplify_conditional(self_, type_, writing);
+    };
+    type_
+}
+
+pub fn checker_TypeSimplification_simplify_indexed(
+    self_: Id<checker::TypeSimplification>,
+    type_: Id<checker::Type>,
+    writing: bool,
+) -> Id<checker::Type> {
     let cache = if writing {
         self_.get().writing
     } else {
         self_.get().reading
     };
-    let frames = crate::list([checker::simplification_frame(type_)]);
-    while (frames.length() != 0i64) {
-        {
-            let frame = frames.item((frames.length()).checked_sub(1i64).unwrap());
-            let mut result: Option<Id<checker::Type>> = match frame.get().stage {
-                _case1 if (_case1 == checker::SimplificationStage::Start) => {
-                    checker::checker_TypeSimplification_start(self_, frame, frames, cache)
-                }
-                _case1 if (_case1 == checker::SimplificationStage::Object) => {
-                    put!(frame, object, frame.get().child);
-                    put!(frame, stage, checker::SimplificationStage::Index);
-                    let index = match checker::checker_TypeSimplification_indexed_data(self_, frame.get().type_)
-                        .get()
-                        .index_type
-                    {
-                        Some(_value2) => _value2,
-                        None => panic_at(
-                            text!(536911810, "checker.TypeSimplification.get"),
-                            text!(536888485, "Missing indexed key"),
-                        ),
-                    };
-                    frames.push(checker::simplification_frame(index));
-                    None
-                }
-                _case1 if (_case1 == checker::SimplificationStage::Index) => {
-                    checker::checker_TypeSimplification_resolve_index(self_, frame, frames, writing)
-                }
-                _case1
-                    if (_case1 == checker::SimplificationStage::DistributeIndex)
-                        || (_case1 == checker::SimplificationStage::DistributeObject) =>
-                {
-                    checker::checker_TypeSimplification_distribute_member(self_, frame, frames, writing)
-                }
-                _case1 if (_case1 == checker::SimplificationStage::Map) => {
-                    checker::checker_TypeSimplification_map_member(self_, frame, frames)
-                }
-                _case1 if (_case1 == checker::SimplificationStage::Return) => match frame.get().child {
-                    Some(_value3) => Some(_value3),
-                    None => panic_at(
-                        text!(536911810, "checker.TypeSimplification.get"),
-                        text!(536911816, "Missing simplified result"),
-                    ),
-                },
-                _ => unreachable!("non-exhaustive match"),
-            };
-            if (result).is_none() {
-                continue;
-            };
-            result = Some(checker::checker_TypeSimplification_cache_completed(
-                self_,
-                frame,
-                (result).unwrap(),
-                cache,
-            ));
-            frames.pop();
-            if (frames.length() == 0i64) {
-                return (result).unwrap();
-            };
-            put!(frames.item((frames.length()).checked_sub(1i64).unwrap()), child, result);
-        };
-    }
-    panic_at(
-        text!(536911810, "checker.TypeSimplification.get"),
-        text!(536911822, "Simplification traversal ended without a result"),
-    )
-}
-
-pub fn checker_TypeSimplification_cache_completed(
-    self_: Id<checker::TypeSimplification>,
-    frame: Id<checker::SimplificationFrame>,
-    result: Id<checker::Type>,
-    cache: Map<Text, Id<checker::Type>>,
-) -> Id<checker::Type> {
-    if (frame.get().cache_result && (!checker::same_type(Some(result), Some(frame.get().type_)))) {
-        let simplified = checker::checker_UnionTypeCache_remove_type(
-            self_.get().indexed.get().unions.get().cache,
-            result,
-            frame.get().type_,
-        );
-        cache.insert(crate::display(frame.get().type_.get().id), simplified);
-        return simplified;
-    };
-    result
-}
-
-pub fn checker_TypeSimplification_start(
-    self_: Id<checker::TypeSimplification>,
-    frame: Id<checker::SimplificationFrame>,
-    frames: List<Id<checker::SimplificationFrame>>,
-    cache: Map<Text, Id<checker::Type>>,
-) -> Option<Id<checker::Type>> {
-    let current = frame.get().type_;
-    if ((current.get().flags & 33554432i64) != 0i64) {
-        return checker::checker_TypeSimplification_start_indexed(self_, frame, frames, cache);
-    };
-    if ((current.get().flags & 67108864i64) != 0i64) {
-        return checker::checker_TypeSimplification_resolve_conditional(self_, frame, frames);
-    };
-    Some(current)
-}
-
-pub fn checker_TypeSimplification_start_indexed(
-    self_: Id<checker::TypeSimplification>,
-    frame: Id<checker::SimplificationFrame>,
-    frames: List<Id<checker::SimplificationFrame>>,
-    cache: Map<Text, Id<checker::Type>>,
-) -> Option<Id<checker::Type>> {
-    let current = frame.get().type_;
-    let key = crate::display(current.get().id);
-    let cached = cache.lookup(key);
+    let cached = cache.lookup(type_.get().id);
     if (cached).is_some() {
-        if checker::same_type(
-            Some((cached).unwrap()),
-            Some(
-                self_
-                    .get()
-                    .conditionals
-                    .get()
-                    .constraints
-                    .get()
-                    .base
-                    .get()
-                    .circular_constraint_type,
-            ),
-        ) {
-            return Some(current);
+        let circular = self_
+            .get()
+            .conditionals
+            .get()
+            .constraints
+            .get()
+            .base
+            .get()
+            .circular_constraint_type;
+        return if checker::same_type(Some((cached).unwrap()), Some(circular)) {
+            type_
+        } else {
+            (cached).unwrap()
         };
-        return Some((cached).unwrap());
     };
-    cache.insert(key, current);
-    put!(frame, cache_result, true);
-    put!(frame, stage, checker::SimplificationStage::Object);
-    let object = match checker::checker_TypeSimplification_indexed_data(self_, current)
-        .get()
-        .object_type
-    {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(536911830, "checker.TypeSimplification.start_indexed"),
-            text!(536888480, "Missing indexed object"),
-        ),
+    // A nested request for this type sees it unsimplified.
+    cache.insert(type_.get().id, type_);
+    let result = checker::checker_TypeSimplification_simplify_access(self_, type_, writing);
+    if checker::same_type(Some(result), Some(type_)) {
+        return result;
     };
-    frames.push(checker::simplification_frame(object));
-    None
+    let simplified =
+        checker::checker_UnionTypeCache_remove_type(self_.get().indexed.get().unions.get().cache, result, type_);
+    cache.insert(type_.get().id, simplified);
+    simplified
 }
 
-pub fn checker_TypeSimplification_resolve_conditional(
+pub fn checker_TypeSimplification_simplify_conditional(
     self_: Id<checker::TypeSimplification>,
-    frame: Id<checker::SimplificationFrame>,
-    frames: List<Id<checker::SimplificationFrame>>,
-) -> Option<Id<checker::Type>> {
-    let current = frame.get().type_;
+    current: Id<checker::Type>,
+    writing: bool,
+) -> Id<checker::Type> {
     let _subject1 = current.get().data;
     if !(is::<Id<checker::ConditionalType>>(_subject1)) {
         panic_at(
-            text!(536911837, "checker.TypeSimplification.resolve_conditional"),
-            text!(536908168, "Invalid conditional payload"),
+            text!(536911661, "checker.TypeSimplification.simplify_conditional"),
+            text!(536908039, "Invalid conditional payload"),
         );
     }
     let data: Id<checker::ConditionalType> = unpack::<Id<checker::ConditionalType>>(_subject1);
     let check = match data.get().check_type {
         Some(_value2) => _value2,
         None => panic_at(
-            text!(536911837, "checker.TypeSimplification.resolve_conditional"),
-            text!(536911845, "Missing conditional check"),
+            text!(536911661, "checker.TypeSimplification.simplify_conditional"),
+            text!(536911669, "Missing conditional check"),
         ),
     };
     let extends_type = match data.get().extends_type {
         Some(_value3) => _value3,
         None => panic_at(
-            text!(536911837, "checker.TypeSimplification.resolve_conditional"),
-            text!(536891812, "Missing conditional extends type"),
+            text!(536911661, "checker.TypeSimplification.simplify_conditional"),
+            text!(536891683, "Missing conditional extends type"),
         ),
     };
     let when_true = checker::checker_ConditionalTypeConstraints_true_type(self_.get().conditionals, current);
@@ -298,7 +128,7 @@ pub fn checker_TypeSimplification_resolve_conditional(
     if ((!keep_when_assignable)
         && (!checker::checker_TypeSimplification_is_identity_branch(self_, when_false, when_true, check)))
     {
-        return Some(current);
+        return current;
     };
     // Both forms keep their surviving branch for any. Otherwise a failed
     // assignment only decides the conditional when the intersection is empty.
@@ -315,19 +145,17 @@ pub fn checker_TypeSimplification_resolve_conditional(
             ),
         );
         if ((!assignable) && (!checker::checker_TypeSimplification_intersection_empty(self_, check, extends_type))) {
-            return Some(current);
+            return current;
         };
         if (assignable != keep_when_assignable) {
-            return Some(self_.get().indexed.get().unions.get().cache.get().never_type);
+            return self_.get().indexed.get().unions.get().cache.get().never_type;
         }
     };
-    put!(frame, stage, checker::SimplificationStage::Return);
-    frames.push(checker::simplification_frame(if keep_when_assignable {
-        when_true
-    } else {
-        when_false
-    }));
-    None
+    checker::checker_TypeSimplification_get(
+        self_,
+        if keep_when_assignable { when_true } else { when_false },
+        writing,
+    )
 }
 
 pub fn checker_TypeSimplification_is_identity_branch(
@@ -349,69 +177,108 @@ pub fn checker_TypeSimplification_is_identity_branch(
         ))
 }
 
-pub fn checker_TypeSimplification_resolve_index(
+pub fn checker_TypeSimplification_simplify_access(
     self_: Id<checker::TypeSimplification>,
-    frame: Id<checker::SimplificationFrame>,
-    frames: List<Id<checker::SimplificationFrame>>,
+    type_: Id<checker::Type>,
     writing: bool,
-) -> Option<Id<checker::Type>> {
-    let object = match frame.get().object {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(536911851, "checker.TypeSimplification.resolve_index"),
-            text!(536911858, "Missing simplified object"),
-        ),
-    };
-    let index = match frame.get().child {
+) -> Id<checker::Type> {
+    let _subject1 = type_.get().data;
+    if !(is::<Id<checker::IndexedAccessType>>(_subject1)) {
+        panic_at(
+            text!(536911675, "checker.TypeSimplification.simplify_access"),
+            text!(536888346, "Invalid indexed payload"),
+        );
+    }
+    let data: Id<checker::IndexedAccessType> = unpack::<Id<checker::IndexedAccessType>>(_subject1);
+    let original_index = match data.get().index_type {
         Some(_value2) => _value2,
         None => panic_at(
-            text!(536911851, "checker.TypeSimplification.resolve_index"),
-            text!(536911864, "Missing simplified index"),
+            text!(536911675, "checker.TypeSimplification.simplify_access"),
+            text!(536888356, "Missing indexed key"),
         ),
     };
-    put!(frame, index, Some(index));
+    let object = checker::checker_TypeSimplification_get(
+        self_,
+        match data.get().object_type {
+            Some(_value3) => _value3,
+            None => panic_at(
+                text!(536911675, "checker.TypeSimplification.simplify_access"),
+                text!(536888351, "Missing indexed object"),
+            ),
+        },
+        writing,
+    );
+    let index = checker::checker_TypeSimplification_get(self_, original_index, writing);
     if checker::checker_Type_is_union(index) {
-        put!(
-            frame,
-            members,
-            match checker::checker_Type_types(index) {
-                Some(_value3) => _value3,
-                None => new_list::<Id<checker::Type>>(),
-            }
-        );
-        put!(frame, stage, checker::SimplificationStage::DistributeIndex);
-        return None;
+        let mapped: List<Id<checker::Type>> = new_list::<Id<checker::Type>>();
+        for member in match checker::checker_Type_types(index) {
+            Some(_value4) => _value4,
+            None => new_list::<Id<checker::Type>>(),
+        }
+        .walk()
+        {
+            mapped.push(checker::checker_TypeSimplification_get(
+                self_,
+                checker::checker_IndexedAccessTypes_get(self_.get().indexed, object, member, 0i64, None, None),
+                writing,
+            ));
+        }
+        return if writing {
+            checker::checker_IntersectionTypeConstructor_get_intersection_type(
+                self_.get().indexed.get().intersections,
+                mapped,
+                0i64,
+                None,
+            )
+        } else {
+            checker::checker_UnionTypeConstructor_get_union_type(
+                self_.get().indexed.get().unions,
+                Some(mapped),
+                checker::UnionReduction::Literal,
+                None,
+                None,
+            )
+        };
     };
-    if (((index.get().flags & 132644864i64) == 0i64)
-        && (checker::checker_Type_is_union(object)
+    if ((index.get().flags & 132644864i64) == 0i64) {
+        if (checker::checker_Type_is_union(object)
             || (checker::checker_Type_is_intersection(object)
                 && (!checker::checker_CheckerHost_checker_TypeSimplificationHost_should_defer_index_type(
                     self_.get().host,
                     object,
-                )))))
-    {
-        put!(
-            frame,
-            members,
-            match checker::checker_Type_types(object) {
-                Some(_value4) => _value4,
+                ))))
+        {
+            let mapped: List<Id<checker::Type>> = new_list::<Id<checker::Type>>();
+            for member in match checker::checker_Type_types(object) {
+                Some(_value5) => _value5,
                 None => new_list::<Id<checker::Type>>(),
             }
-        );
-        put!(frame, stage, checker::SimplificationStage::DistributeObject);
-        return None;
+            .walk()
+            {
+                mapped.push(checker::checker_TypeSimplification_get(
+                    self_,
+                    checker::checker_IndexedAccessTypes_get(self_.get().indexed, member, index, 0i64, None, None),
+                    writing,
+                ));
+            }
+            return if (writing || checker::checker_Type_is_intersection(object)) {
+                checker::checker_IntersectionTypeConstructor_get_intersection_type(
+                    self_.get().indexed.get().intersections,
+                    mapped,
+                    0i64,
+                    None,
+                )
+            } else {
+                checker::checker_UnionTypeConstructor_get_union_type(
+                    self_.get().indexed.get().unions,
+                    Some(mapped),
+                    checker::UnionReduction::Literal,
+                    None,
+                    None,
+                )
+            };
+        }
     };
-    checker::checker_TypeSimplification_resolve_direct_index(self_, frame, frames, object, index, writing)
-}
-
-pub fn checker_TypeSimplification_resolve_direct_index(
-    self_: Id<checker::TypeSimplification>,
-    frame: Id<checker::SimplificationFrame>,
-    frames: List<Id<checker::SimplificationFrame>>,
-    object: Id<checker::Type>,
-    index: Id<checker::Type>,
-    writing: bool,
-) -> Option<Id<checker::Type>> {
     if (checker::is_generic_tuple_type(object) && ((index.get().flags & 67648i64) != 0i64)) {
         let start = if ((index.get().flags & 64i64) != 0i64) {
             0i64
@@ -421,11 +288,11 @@ pub fn checker_TypeSimplification_resolve_direct_index(
         let slice =
             checker::checker_TupleElementTypes_slice_type(self_.get().tuples, object, start, 0i64, writing, false);
         if (slice).is_some() {
-            return Some((slice).unwrap());
+            return (slice).unwrap();
         }
     };
     if (!checker::checker_GenericTypeQueries_is_generic_mapped_type(self_.get().indexed.get().generics, object)) {
-        return Some(frame.get().type_);
+        return type_;
     };
     let name = checker::checker_MappedTypeDeclarations_get_name_type(self_.get().mapped.get().declarations, object);
     if ((name).is_some()
@@ -435,163 +302,54 @@ pub fn checker_TypeSimplification_resolve_direct_index(
             checker::checker_MappedTypeDeclarations_get_type_parameter(self_.get().mapped.get().declarations, object),
         )))
     {
-        return Some(frame.get().type_);
+        return type_;
     };
     // Substitution uses the original key, even when simplifying it changed the type.
-    let key = match checker::checker_TypeSimplification_indexed_data(self_, frame.get().type_)
-        .get()
-        .index_type
-    {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(536911869, "checker.TypeSimplification.resolve_direct_index"),
-            text!(536911877, "Missing original key"),
-        ),
-    };
-    let substituted = checker::checker_IndexedMappedTypes_substitute(self_.get().mapped, object, key);
-    put!(frame, stage, checker::SimplificationStage::Return);
-    frames.push(checker::checker_TypeSimplification_mapping_frame(self_, substituted));
-    None
+    checker::checker_TypeSimplification_map_simplified(
+        self_,
+        checker::checker_IndexedMappedTypes_substitute(self_.get().mapped, object, original_index),
+        writing,
+    )
 }
 
-pub fn checker_TypeSimplification_map_member(
+pub fn checker_TypeSimplification_map_simplified(
     self_: Id<checker::TypeSimplification>,
-    frame: Id<checker::SimplificationFrame>,
-    frames: List<Id<checker::SimplificationFrame>>,
-) -> Option<Id<checker::Type>> {
-    let member = checker::checker_SimplificationFrame_next_member(frame);
-    if (member).is_some() {
-        frames.push(checker::checker_TypeSimplification_mapping_frame(
-            self_,
-            (member).unwrap(),
-        ));
-        return None;
-    };
-    if (!frame.get().changed) {
-        return match frame.get().map_source {
-            Some(_value1) => Some(_value1),
-            None => panic_at(
-                text!(536911882, "checker.TypeSimplification.map_member"),
-                text!(536911889, "Missing mapped union"),
-            ),
-        };
-    };
-    Some(checker::checker_UnionTypeConstructor_get_union_type(
-        self_.get().indexed.get().unions,
-        Some(frame.get().mapped),
-        checker::UnionReduction::Literal,
-        None,
-        None,
-    ))
-}
-
-pub fn checker_TypeSimplification_distribute_member(
-    self_: Id<checker::TypeSimplification>,
-    frame: Id<checker::SimplificationFrame>,
-    frames: List<Id<checker::SimplificationFrame>>,
+    type_: Id<checker::Type>,
     writing: bool,
-) -> Option<Id<checker::Type>> {
-    let member = checker::checker_SimplificationFrame_next_member(frame);
-    if (member).is_some() {
-        let access = if (frame.get().stage == checker::SimplificationStage::DistributeIndex) {
-            checker::checker_IndexedAccessTypes_get(
-                self_.get().indexed,
-                match frame.get().object {
-                    Some(_value1) => _value1,
-                    None => panic_at(
-                        text!(536911894, "checker.TypeSimplification.distribute_member"),
-                        text!(536911902, "Missing distributed object"),
-                    ),
-                },
-                (member).unwrap(),
-                0i64,
-                None,
-                None,
-            )
-        } else {
-            checker::checker_IndexedAccessTypes_get(
-                self_.get().indexed,
-                (member).unwrap(),
-                match frame.get().index {
-                    Some(_value2) => _value2,
-                    None => panic_at(
-                        text!(536911894, "checker.TypeSimplification.distribute_member"),
-                        text!(536911908, "Missing distributed key"),
-                    ),
-                },
-                0i64,
-                None,
-                None,
-            )
+) -> Id<checker::Type> {
+    if (!checker::checker_Type_is_union(type_)) {
+        return checker::checker_TypeSimplification_get(self_, type_, writing);
+    };
+    let origin = checker::type_union_origin(type_);
+    let members = if ((origin).is_some() && checker::checker_Type_is_union((origin).unwrap())) {
+        match checker::checker_Type_types((origin).unwrap()) {
+            Some(_value1) => _value1,
+            None => new_list::<Id<checker::Type>>(),
+        }
+    } else {
+        match checker::checker_Type_types(type_) {
+            Some(_value2) => _value2,
+            None => new_list::<Id<checker::Type>>(),
+        }
+    };
+    let mapped: List<Id<checker::Type>> = new_list::<Id<checker::Type>>();
+    let mut changed = false;
+    for member in members.walk() {
+        let result = checker::checker_TypeSimplification_map_simplified(self_, member, writing);
+        if (!checker::same_type(Some(result), Some(member))) {
+            changed = true;
         };
-        frames.push(checker::simplification_frame(access));
-        return None;
-    };
-    if (writing
-        || ((frame.get().stage == checker::SimplificationStage::DistributeObject)
-            && checker::checker_Type_is_intersection(match frame.get().object {
-                Some(_value3) => _value3,
-                None => panic_at(
-                    text!(536911894, "checker.TypeSimplification.distribute_member"),
-                    text!(536911902, "Missing distributed object"),
-                ),
-            })))
-    {
-        return Some(checker::checker_IntersectionTypeConstructor_get_intersection_type(
-            self_.get().indexed.get().intersections,
-            frame.get().mapped,
-            0i64,
-            None,
-        ));
-    };
-    Some(checker::checker_UnionTypeConstructor_get_union_type(
-        self_.get().indexed.get().unions,
-        Some(frame.get().mapped),
-        checker::UnionReduction::Literal,
-        None,
-        None,
-    ))
-}
-
-pub fn checker_TypeSimplification_indexed_data(
-    self_: Id<checker::TypeSimplification>,
-    type_: Id<checker::Type>,
-) -> Id<checker::IndexedAccessType> {
-    let data = type_.get().data;
-    match data {
-        _case1 if is::<Id<checker::IndexedAccessType>>(_case1) => unpack::<Id<checker::IndexedAccessType>>(data),
-        _case1 => panic_at(
-            text!(536911913, "checker.TypeSimplification.indexed_data"),
-            text!(536888382, "Invalid indexed payload"),
-        ),
+        mapped.push(result);
     }
-}
-
-pub fn checker_TypeSimplification_mapping_frame(
-    self_: Id<checker::TypeSimplification>,
-    type_: Id<checker::Type>,
-) -> Id<checker::SimplificationFrame> {
-    let frame = checker::simplification_frame(type_);
-    // mapType preserves never without invoking its transform.
-    if checker::checker_Type_is_union(type_) {
-        let origin = checker::type_union_origin(type_);
-        put!(
-            frame,
-            members,
-            if ((origin).is_some() && checker::checker_Type_is_union((origin).unwrap())) {
-                match checker::checker_Type_types((origin).unwrap()) {
-                    Some(_value1) => _value1,
-                    None => new_list::<Id<checker::Type>>(),
-                }
-            } else {
-                match checker::checker_Type_types(type_) {
-                    Some(_value2) => _value2,
-                    None => new_list::<Id<checker::Type>>(),
-                }
-            }
-        );
-        put!(frame, map_source, Some(type_));
-        put!(frame, stage, checker::SimplificationStage::Map);
-    };
-    frame
+    if changed {
+        checker::checker_UnionTypeConstructor_get_union_type(
+            self_.get().indexed.get().unions,
+            Some(mapped),
+            checker::UnionReduction::Literal,
+            None,
+            None,
+        )
+    } else {
+        type_
+    }
 }

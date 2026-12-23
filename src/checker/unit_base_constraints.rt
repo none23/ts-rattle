@@ -1,115 +1,20 @@
 // Ported from ns_checker/base_constraints.baml
 use crate::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BaseConstraintStage {
-    Start,
-    Compute,
-    Finish,
-    Next,
-    Members,
-    Mapping,
-    IndexedObject,
-    IndexedIndex,
-    Tuple,
-}
-#[derive(Clone, Copy)]
-pub struct BaseConstraintFrame {
-    pub type_: Id<checker::Type>,
-    pub current: Id<checker::Type>,
-    pub stack: List<Variant>,
-    pub stage: checker::BaseConstraintStage,
-    pub result: Option<Id<checker::Type>>,
-    pub child: Option<Id<checker::Type>>,
-    pub members: List<Id<checker::Type>>,
-    pub mapped: List<Id<checker::Type>>,
-    pub index: i64,
-    pub waiting: bool,
-    pub different: bool,
-    pub object_constraint: Option<Id<checker::Type>>,
-}
-
-pub fn checker_BaseConstraintFrame_resolve_child(
-    self_: Id<checker::BaseConstraintFrame>,
-    frames: List<Id<checker::BaseConstraintFrame>>,
-    child: Id<checker::Type>,
-    resume: checker::BaseConstraintStage,
-) -> () {
-    put!(self_, stage, resume);
-    frames.push(checker::base_constraint_frame(child, self_.get().stack));
-    ()
-}
-
-pub fn checker_BaseConstraintFrame_resolve_parameter(
-    self_: Id<checker::BaseConstraintFrame>,
-    frames: List<Id<checker::BaseConstraintFrame>>,
-    constraint: Option<Id<checker::Type>>,
-) -> () {
-    let data = self_.get().current.get().data;
-    let is_this = match data {
-        _case1 if is::<Id<checker::TypeParameter>>(_case1) => {
-            unpack::<Id<checker::TypeParameter>>(data).get().is_this_type
-        }
-        _case1 => panic_at(
-            text!(536888360, "checker.BaseConstraintFrame.resolve_parameter"),
-            text!(536888368, "Invalid parameter payload"),
-        ),
-    };
-    if is_this {
-        put!(self_, result, constraint);
-    } else if (constraint).is_some() {
-        checker::checker_BaseConstraintFrame_resolve_child(
-            self_,
-            frames,
-            (constraint).unwrap(),
-            checker::BaseConstraintStage::Next,
-        );
-    }
-}
-
-pub fn checker_BaseConstraintFrame_can_descend(self_: Id<checker::BaseConstraintFrame>, identity: Variant) -> bool {
-    if (self_.get().stack.length() < 10i64) {
+// Stop at a repeated identity after ten nested constraints, and always at fifty.
+pub fn can_descend_constraint(stack: List<Variant>, identity: Variant) -> bool {
+    if (stack.length() < 10i64) {
         return true;
     };
-    if (self_.get().stack.length() >= 50i64) {
+    if (stack.length() >= 50i64) {
         return false;
     };
-    for previous in self_.get().stack.walk() {
+    for previous in stack.walk() {
         if checker::same_recursion_identity(previous, identity) {
             return false;
         }
     }
     true
-}
-
-pub fn checker_BaseConstraintFrame_indexed_access(
-    self_: Id<checker::BaseConstraintFrame>,
-) -> Id<checker::IndexedAccessType> {
-    let data = self_.get().current.get().data;
-    match data {
-        _case1 if is::<Id<checker::IndexedAccessType>>(_case1) => unpack::<Id<checker::IndexedAccessType>>(data),
-        _case1 => panic_at(
-            text!(536888374, "checker.BaseConstraintFrame.indexed_access"),
-            text!(536888382, "Invalid indexed payload"),
-        ),
-    }
-}
-
-pub fn base_constraint_frame(type_: Id<checker::Type>, stack: List<Variant>) -> Id<checker::BaseConstraintFrame> {
-    alloc(checker::BaseConstraintFrame {
-        type_,
-        current: type_,
-        stack,
-        stage: checker::BaseConstraintStage::Start,
-        result: None,
-        child: None,
-        members: new_list::<Id<checker::Type>>(),
-        mapped: new_list::<Id<checker::Type>>(),
-        index: 0i64,
-        waiting: false,
-        different: false,
-        object_constraint: None,
-    })
 }
 
 pub fn can_have_base_constraint(type_: Id<checker::Type>) -> bool {
@@ -151,11 +56,7 @@ pub fn checker_BaseConstraintTypes_base_constraint(
     if checker::can_have_base_constraint(type_) {
         return checker::checker_BaseConstraintTypes_without_sentinel(
             self_,
-            Some(checker::checker_BaseConstraintTypes_resolved_constraint(
-                self_,
-                type_,
-                new_list::<Variant>(),
-            )),
+            Some(checker::checker_BaseConstraintTypes_resolved_constraint(self_, type_)),
         );
     };
     None
@@ -176,31 +77,9 @@ pub fn checker_BaseConstraintTypes_has_non_circular_constraint(
     type_: Id<checker::Type>,
 ) -> bool {
     (!checker::same_type(
-        Some(checker::checker_BaseConstraintTypes_resolved_constraint(
-            self_,
-            type_,
-            new_list::<Variant>(),
-        )),
+        Some(checker::checker_BaseConstraintTypes_resolved_constraint(self_, type_)),
         Some(self_.get().circular_constraint_type),
     ))
-}
-
-pub fn checker_BaseConstraintTypes_next_constraint(
-    self_: Id<checker::BaseConstraintTypes>,
-    type_: Option<Id<checker::Type>>,
-    stack: List<Variant>,
-) -> Option<Id<checker::Type>> {
-    if (type_).is_none() {
-        return None;
-    };
-    checker::checker_BaseConstraintTypes_without_sentinel(
-        self_,
-        Some(checker::checker_BaseConstraintTypes_resolved_constraint(
-            self_,
-            (type_).unwrap(),
-            stack,
-        )),
-    )
 }
 
 pub fn checker_BaseConstraintTypes_fixed_array_or_tuple_constraint(
@@ -234,155 +113,81 @@ pub fn checker_BaseConstraintTypes_fixed_array_or_tuple_constraint(
 pub fn checker_BaseConstraintTypes_resolved_constraint(
     self_: Id<checker::BaseConstraintTypes>,
     type_: Id<checker::Type>,
-    stack: List<Variant>,
 ) -> Id<checker::Type> {
-    let frames = crate::list([checker::base_constraint_frame(type_, stack)]);
-    while (frames.length() != 0i64) {
-        {
-            let frame = frames.item((frames.length()).checked_sub(1i64).unwrap());
-            let mut completed: Option<Id<checker::Type>> = None;
-            match frame.get().stage {
-                _case1 if (_case1 == checker::BaseConstraintStage::Start) => {
-                    completed = checker::checker_BaseConstraintTypes_start_constraint(self_, frame);
-                }
-                _case1 if (_case1 == checker::BaseConstraintStage::Compute) => {
-                    checker::checker_BaseConstraintTypes_compute_constraint(self_, frame, frames)
-                }
-                _case1 if (_case1 == checker::BaseConstraintStage::Finish) => {
-                    completed = Some(checker::checker_BaseConstraintTypes_finish_constraint(self_, frame));
-                }
-                _case1 if (_case1 == checker::BaseConstraintStage::Next) => {
-                    put!(
-                        frame,
-                        result,
-                        checker::checker_BaseConstraintTypes_without_sentinel(self_, frame.get().child)
-                    );
-                    put!(frame, stage, checker::BaseConstraintStage::Finish);
-                }
-                _case1 if (_case1 == checker::BaseConstraintStage::Members) => {
-                    checker::checker_BaseConstraintTypes_resolve_members(self_, frame, frames)
-                }
-                _case1 if (_case1 == checker::BaseConstraintStage::Mapping) => {
-                    put!(
-                        frame,
-                        result,
-                        Some(checker::checker_BaseConstraintTypes_string_mapping_constraint(
-                            self_, frame
-                        ))
-                    );
-                    put!(frame, stage, checker::BaseConstraintStage::Finish);
-                }
-                _case1 if (_case1 == checker::BaseConstraintStage::IndexedObject) => {
-                    put!(
-                        frame,
-                        object_constraint,
-                        checker::checker_BaseConstraintTypes_without_sentinel(self_, frame.get().child)
-                    );
-                    let index = match checker::checker_BaseConstraintFrame_indexed_access(frame)
-                        .get()
-                        .index_type
-                    {
-                        Some(_value2) => _value2,
-                        None => panic_at(
-                            text!(536888387, "checker.BaseConstraintTypes.resolved_constraint"),
-                            text!(536888395, "Missing index type"),
-                        ),
-                    };
-                    checker::checker_BaseConstraintFrame_resolve_child(
-                        frame,
-                        frames,
-                        index,
-                        checker::BaseConstraintStage::IndexedIndex,
-                    );
-                }
-                _case1 if (_case1 == checker::BaseConstraintStage::IndexedIndex) => {
-                    checker::checker_BaseConstraintTypes_resolve_indexed_result(self_, frame, frames)
-                }
-                _case1 if (_case1 == checker::BaseConstraintStage::Tuple) => {
-                    checker::checker_BaseConstraintTypes_resolve_tuple_elements(self_, frame, frames)
-                }
-                _ => unreachable!("non-exhaustive match"),
-            };
-            if (completed).is_none() {
-                continue;
-            };
-            frames.pop();
-            if (frames.length() == 0i64) {
-                return (completed).unwrap();
-            };
-            put!(
-                frames.item((frames.length()).checked_sub(1i64).unwrap()),
-                child,
-                Some((completed).unwrap())
-            );
-        };
+    let constrained = checker::checker_Type_as_constrained_type(type_);
+    if (constrained).is_none() {
+        return type_;
+    };
+    match (constrained).unwrap().get().resolved_base_constraint {
+        Some(_value1) => _value1,
+        None => checker::checker_BaseConstraintTypes_resolve_constraint(
+            self_,
+            type_,
+            (constrained).unwrap(),
+            new_list::<Variant>(),
+        ),
     }
-    panic_at(
-        text!(536888387, "checker.BaseConstraintTypes.resolved_constraint"),
-        text!(536888400, "Constraint traversal ended without a result"),
+}
+
+pub fn checker_BaseConstraintTypes_nested_constraint(
+    self_: Id<checker::BaseConstraintTypes>,
+    type_: Id<checker::Type>,
+    stack: List<Variant>,
+) -> Option<Id<checker::Type>> {
+    let constrained = checker::checker_Type_as_constrained_type(type_);
+    if (constrained).is_none() {
+        return checker::checker_BaseConstraintTypes_without_sentinel(self_, Some(type_));
+    };
+    checker::checker_BaseConstraintTypes_without_sentinel(
+        self_,
+        match (constrained).unwrap().get().resolved_base_constraint {
+            Some(_value1) => Some(_value1),
+            None => Some(checker::checker_BaseConstraintTypes_resolve_constraint(
+                self_,
+                type_,
+                (constrained).unwrap(),
+                stack,
+            )),
+        },
     )
 }
 
-pub fn checker_BaseConstraintTypes_start_constraint(
+pub fn checker_BaseConstraintTypes_resolve_constraint(
     self_: Id<checker::BaseConstraintTypes>,
-    frame: Id<checker::BaseConstraintFrame>,
-) -> Option<Id<checker::Type>> {
-    let constrained = checker::checker_Type_as_constrained_type(frame.get().type_);
-    if (constrained).is_none() {
-        return Some(frame.get().type_);
-    };
-    let cached = (constrained).unwrap().get().resolved_base_constraint;
-    if (cached).is_some() {
-        return Some((cached).unwrap());
-    };
+    type_: Id<checker::Type>,
+    constrained: Id<checker::ConstrainedType>,
+    stack: List<Variant>,
+) -> Id<checker::Type> {
     if (!checker::checker_TypeResolutionStack_push(
         self_.get().resolutions,
-        pack(frame.get().type_),
+        pack(type_),
         checker::TypeResolutionProperty::ResolvedBaseConstraint,
     )) {
-        return Some(self_.get().circular_constraint_type);
+        return self_.get().circular_constraint_type;
     };
-    let identity = checker::recursion_identity(frame.get().type_, self_.get().recursion);
-    if checker::checker_BaseConstraintFrame_can_descend(frame, identity) {
-        put!(frame, stack, frame.get().stack.concat(crate::list([identity])));
-        put!(
-            frame,
-            current,
-            checker::checker_CheckerConstraintHost_checker_BaseConstraintHost_simplified_type(
-                self_.get().host,
-                frame.get().type_
-            )
+    let mut result: Option<Id<checker::Type>> = None;
+    let identity = checker::recursion_identity(type_, self_.get().recursion);
+    if checker::can_descend_constraint(stack, identity) {
+        stack.push(identity);
+        result = checker::checker_BaseConstraintTypes_compute_constraint(
+            self_,
+            checker::checker_CheckerConstraintHost_checker_BaseConstraintHost_simplified_type(self_.get().host, type_),
+            stack,
         );
-        put!(frame, stage, checker::BaseConstraintStage::Compute);
-    } else {
-        put!(frame, stage, checker::BaseConstraintStage::Finish);
+        stack.pop();
     };
-    None
-}
-
-pub fn checker_BaseConstraintTypes_finish_constraint(
-    self_: Id<checker::BaseConstraintTypes>,
-    frame: Id<checker::BaseConstraintFrame>,
-) -> Id<checker::Type> {
-    let mut value = match frame.get().result {
+    let mut value = match result {
         Some(_value1) => _value1,
         None => self_.get().no_constraint_type,
     };
     if (!checker::checker_TypeResolutionStack_pop(self_.get().resolutions)) {
-        if checker::checker_Type_is_type_parameter(frame.get().type_) {
+        if checker::checker_Type_is_type_parameter(type_) {
             checker::checker_CheckerConstraintHost_checker_BaseConstraintHost_report_circular_constraint(
                 self_.get().host,
-                frame.get().type_,
+                type_,
             );
         };
         value = self_.get().circular_constraint_type;
-    };
-    let constrained = match checker::checker_Type_as_constrained_type(frame.get().type_) {
-        Some(_value2) => _value2,
-        None => panic_at(
-            text!(536888408, "checker.BaseConstraintTypes.finish_constraint"),
-            text!(536888416, "Missing constrained payload"),
-        ),
     };
     if (constrained.get().resolved_base_constraint).is_none() {
         put!(constrained, resolved_base_constraint, Some(value));
@@ -392,98 +197,78 @@ pub fn checker_BaseConstraintTypes_finish_constraint(
 
 pub fn checker_BaseConstraintTypes_compute_constraint(
     self_: Id<checker::BaseConstraintTypes>,
-    frame: Id<checker::BaseConstraintFrame>,
-    frames: List<Id<checker::BaseConstraintFrame>>,
-) -> () {
-    let current = frame.get().current;
-    put!(frame, stage, checker::BaseConstraintStage::Finish);
+    current: Id<checker::Type>,
+    stack: List<Variant>,
+) -> Option<Id<checker::Type>> {
     if checker::checker_Type_is_type_parameter(current) {
-        checker::checker_BaseConstraintFrame_resolve_parameter(
-            frame,
-            frames,
-            checker::checker_CheckerConstraintHost_checker_BaseConstraintHost_type_parameter_constraint(
-                self_.get().host,
-                current,
-            ),
+        let constraint = checker::checker_CheckerConstraintHost_checker_BaseConstraintHost_type_parameter_constraint(
+            self_.get().host,
+            current,
         );
-    } else if ((current.get().flags & 402653184i64) != 0i64) {
-        put!(
-            frame,
-            members,
-            match checker::checker_Type_types(current) {
-                Some(_value1) => _value1,
-                None => new_list::<Id<checker::Type>>(),
-            }
-        );
-        put!(frame, stage, checker::BaseConstraintStage::Members);
-    } else if checker::checker_Type_is_index(current) {
-        checker::checker_BaseConstraintTypes_resolve_index(self_, frame, frames);
-    } else if ((current.get().flags & 4194304i64) != 0i64) {
-        put!(
-            frame,
-            members,
-            match checker::checker_Type_types(current) {
-                Some(_value2) => _value2,
-                None => new_list::<Id<checker::Type>>(),
-            }
-        );
-        put!(frame, stage, checker::BaseConstraintStage::Members);
-    } else if ((current.get().flags & 8388608i64) != 0i64) {
-        checker::checker_BaseConstraintFrame_resolve_child(
-            frame,
-            frames,
-            match checker::checker_Type_target(current) {
-                Some(_value3) => _value3,
-                None => panic_at(
-                    text!(536888422, "checker.BaseConstraintTypes.compute_constraint"),
-                    text!(536888430, "Mapping has no target"),
-                ),
-            },
-            checker::BaseConstraintStage::Mapping,
-        );
-    } else if ((current.get().flags & 33554432i64) != 0i64) {
-        checker::checker_BaseConstraintTypes_resolve_indexed_object(self_, frame, frames);
-    } else if ((current.get().flags & 67108864i64) != 0i64) {
-        let constraint = checker::checker_BaseConstraintTypes_conditional_base_constraint(self_, current);
-        if (constraint).is_some() {
-            checker::checker_BaseConstraintFrame_resolve_child(
-                frame,
-                frames,
-                (constraint).unwrap(),
-                checker::BaseConstraintStage::Next,
+        let _subject1 = current.get().data;
+        if !(is::<Id<checker::TypeParameter>>(_subject1)) {
+            panic_at(
+                text!(536888283, "checker.BaseConstraintTypes.compute_constraint"),
+                text!(536888291, "Invalid parameter payload"),
             );
         }
-    } else if ((current.get().flags & 16777216i64) != 0i64) {
-        checker::checker_BaseConstraintFrame_resolve_child(
-            frame,
-            frames,
+        let data: Id<checker::TypeParameter> = unpack::<Id<checker::TypeParameter>>(_subject1);
+        if ((constraint).is_none() || data.get().is_this_type) {
+            return constraint;
+        };
+        return checker::checker_BaseConstraintTypes_nested_constraint(self_, (constraint).unwrap(), stack);
+    };
+    if ((current.get().flags & 402653184i64) != 0i64) {
+        return checker::checker_BaseConstraintTypes_member_constraint(self_, current, stack);
+    };
+    if checker::checker_Type_is_index(current) {
+        return checker::checker_BaseConstraintTypes_index_constraint(self_, current, stack);
+    };
+    if ((current.get().flags & 4194304i64) != 0i64) {
+        return Some(checker::checker_BaseConstraintTypes_template_constraint(
+            self_, current, stack,
+        ));
+    };
+    if ((current.get().flags & 8388608i64) != 0i64) {
+        return Some(checker::checker_BaseConstraintTypes_string_mapping_constraint(
+            self_, current, stack,
+        ));
+    };
+    if ((current.get().flags & 33554432i64) != 0i64) {
+        return checker::checker_BaseConstraintTypes_indexed_constraint(self_, current, stack);
+    };
+    if ((current.get().flags & 67108864i64) != 0i64) {
+        let constraint = checker::checker_BaseConstraintTypes_conditional_base_constraint(self_, current);
+        return if (constraint).is_none() {
+            None
+        } else {
+            checker::checker_BaseConstraintTypes_nested_constraint(self_, (constraint).unwrap(), stack)
+        };
+    };
+    if ((current.get().flags & 16777216i64) != 0i64) {
+        return checker::checker_BaseConstraintTypes_nested_constraint(
+            self_,
             checker::substitution_intersection(current, self_.get().indexed.get().intersections),
-            checker::BaseConstraintStage::Next,
+            stack,
         );
-    } else if checker::is_generic_tuple_type(current) {
-        put!(
-            frame,
-            members,
-            match checker::checker_TupleTypeConstructor_element_types(self_.get().tuples, current) {
-                Some(_value4) => _value4,
-                None => new_list::<Id<checker::Type>>(),
-            }
-        );
-        put!(frame, stage, checker::BaseConstraintStage::Tuple);
-    } else {
-        put!(frame, result, Some(current));
-    }
+    };
+    if checker::is_generic_tuple_type(current) {
+        return Some(checker::checker_BaseConstraintTypes_tuple_constraint(
+            self_, current, stack,
+        ));
+    };
+    Some(current)
 }
 
-pub fn checker_BaseConstraintTypes_resolve_index(
+pub fn checker_BaseConstraintTypes_index_constraint(
     self_: Id<checker::BaseConstraintTypes>,
-    frame: Id<checker::BaseConstraintFrame>,
-    frames: List<Id<checker::BaseConstraintFrame>>,
-) -> () {
-    let mapped = match checker::checker_Type_target(frame.get().current) {
+    current: Id<checker::Type>,
+    stack: List<Variant>,
+) -> Option<Id<checker::Type>> {
+    let mapped = match checker::checker_Type_target(current) {
         Some(_value1) => _value1,
         None => panic_at(
-            text!(536888435, "checker.BaseConstraintTypes.resolve_index"),
+            text!(536888297, "checker.BaseConstraintTypes.index_constraint"),
             text!(536888225, "Index has no target"),
         ),
     };
@@ -498,15 +283,13 @@ pub fn checker_BaseConstraintTypes_resolve_index(
             mapped,
         )))
     {
-        checker::checker_BaseConstraintFrame_resolve_child(
-            frame,
-            frames,
+        return checker::checker_BaseConstraintTypes_nested_constraint(
+            self_,
             checker::checker_MappedIndexTypes_get(self_.get().mapped, mapped, 0i64),
-            checker::BaseConstraintStage::Next,
+            stack,
         );
-    } else {
-        put!(frame, result, Some(self_.get().string_number_symbol_type));
-    }
+    };
+    Some(self_.get().string_number_symbol_type)
 }
 
 pub fn checker_BaseConstraintTypes_conditional_base_constraint(
@@ -533,81 +316,44 @@ pub fn checker_BaseConstraintTypes_conditional_base_constraint(
     constraint
 }
 
-pub fn checker_BaseConstraintTypes_resolve_members(
-    self_: Id<checker::BaseConstraintTypes>,
-    frame: Id<checker::BaseConstraintFrame>,
-    frames: List<Id<checker::BaseConstraintFrame>>,
-) -> () {
-    if frame.get().waiting {
-        let child = checker::checker_BaseConstraintTypes_without_sentinel(self_, frame.get().child);
-        if (!checker::same_type(child, Some(frame.get().members.item(frame.get().index)))) {
-            put!(frame, different, true);
-        };
-        if (child).is_some() {
-            frame.get().mapped.push((child).unwrap());
-        };
-        put!(frame, index, (frame.get().index).checked_add(1i64).unwrap());
-    };
-    if (frame.get().index < frame.get().members.length()) {
-        put!(frame, waiting, true);
-        frames.push(checker::base_constraint_frame(
-            frame.get().members.item(frame.get().index),
-            frame.get().stack,
-        ));
-    } else {
-        put!(
-            frame,
-            result,
-            checker::checker_BaseConstraintTypes_member_constraint(self_, frame)
-        );
-        put!(frame, stage, checker::BaseConstraintStage::Finish);
-    }
-}
-
 pub fn checker_BaseConstraintTypes_member_constraint(
     self_: Id<checker::BaseConstraintTypes>,
-    frame: Id<checker::BaseConstraintFrame>,
+    current: Id<checker::Type>,
+    stack: List<Variant>,
 ) -> Option<Id<checker::Type>> {
-    let current = frame.get().current;
-    let all_resolved = (frame.get().mapped.length() == frame.get().members.length());
-    if ((current.get().flags & 4194304i64) != 0i64) {
-        if (!all_resolved) {
-            return Some(self_.get().indexed.get().string_type);
-        };
-        let data = current.get().data;
-        return match data {
-            _case1 if is::<Id<checker::TemplateLiteralType>>(_case1) => {
-                Some(checker::checker_TemplateTypeConstructor_get_template_literal_type(
-                    self_.get().strings.get().templates,
-                    match unpack::<Id<checker::TemplateLiteralType>>(data).get().texts {
-                        Some(_value2) => _value2,
-                        None => new_list::<Bytes>(),
-                    },
-                    frame.get().mapped,
-                ))
-            }
-            _case1 => panic_at(
-                text!(536888443, "checker.BaseConstraintTypes.member_constraint"),
-                text!(536888451, "Invalid template payload"),
-            ),
-        };
+    let members = match checker::checker_Type_types(current) {
+        Some(_value1) => _value1,
+        None => new_list::<Id<checker::Type>>(),
     };
-    if (!frame.get().different) {
+    let mapped: List<Id<checker::Type>> = new_list::<Id<checker::Type>>();
+    let mut different = false;
+    for member in members.walk() {
+        let constraint = checker::checker_BaseConstraintTypes_nested_constraint(self_, member, stack);
+        if (constraint).is_none() {
+            different = true;
+            continue;
+        };
+        if (!checker::same_type(Some((constraint).unwrap()), Some(member))) {
+            different = true;
+        };
+        mapped.push((constraint).unwrap());
+    }
+    if (!different) {
         return Some(current);
     };
-    if (checker::checker_Type_is_union(current) && all_resolved) {
+    if (checker::checker_Type_is_union(current) && (mapped.length() == members.length())) {
         return Some(checker::checker_UnionTypeConstructor_get_union_type(
             self_.get().indexed.get().unions,
-            Some(frame.get().mapped),
+            Some(mapped),
             checker::UnionReduction::Literal,
             None,
             None,
         ));
     };
-    if (checker::checker_Type_is_intersection(current) && (frame.get().mapped.length() != 0i64)) {
+    if (checker::checker_Type_is_intersection(current) && (mapped.length() != 0i64)) {
         return Some(checker::checker_IntersectionTypeConstructor_get_intersection_type(
             self_.get().indexed.get().intersections,
-            frame.get().mapped,
+            mapped,
             0i64,
             None,
         ));
@@ -615,153 +361,163 @@ pub fn checker_BaseConstraintTypes_member_constraint(
     None
 }
 
+pub fn checker_BaseConstraintTypes_template_constraint(
+    self_: Id<checker::BaseConstraintTypes>,
+    current: Id<checker::Type>,
+    stack: List<Variant>,
+) -> Id<checker::Type> {
+    let members = match checker::checker_Type_types(current) {
+        Some(_value1) => _value1,
+        None => new_list::<Id<checker::Type>>(),
+    };
+    let mapped: List<Id<checker::Type>> = new_list::<Id<checker::Type>>();
+    for member in members.walk() {
+        let constraint = checker::checker_BaseConstraintTypes_nested_constraint(self_, member, stack);
+        if (constraint).is_some() {
+            mapped.push((constraint).unwrap());
+        }
+    }
+    if (mapped.length() != members.length()) {
+        return self_.get().indexed.get().string_type;
+    };
+    let _subject2 = current.get().data;
+    if !(is::<Id<checker::TemplateLiteralType>>(_subject2)) {
+        panic_at(
+            text!(536888305, "checker.BaseConstraintTypes.template_constraint"),
+            text!(536888313, "Invalid template payload"),
+        );
+    }
+    let data: Id<checker::TemplateLiteralType> = unpack::<Id<checker::TemplateLiteralType>>(_subject2);
+    checker::checker_TemplateTypeConstructor_get_template_literal_type(
+        self_.get().strings.get().templates,
+        match data.get().texts {
+            Some(_value3) => _value3,
+            None => new_list::<Bytes>(),
+        },
+        mapped,
+    )
+}
+
 pub fn checker_BaseConstraintTypes_string_mapping_constraint(
     self_: Id<checker::BaseConstraintTypes>,
-    frame: Id<checker::BaseConstraintFrame>,
+    current: Id<checker::Type>,
+    stack: List<Variant>,
 ) -> Id<checker::Type> {
-    let child = checker::checker_BaseConstraintTypes_without_sentinel(self_, frame.get().child);
-    if ((child).is_none()
-        || checker::same_type(
-            Some((child).unwrap()),
-            checker::checker_Type_target(frame.get().current),
-        ))
-    {
+    let target = match checker::checker_Type_target(current) {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(536888318, "checker.BaseConstraintTypes.string_mapping_constraint"),
+            text!(536888327, "Mapping has no target"),
+        ),
+    };
+    let constraint = checker::checker_BaseConstraintTypes_nested_constraint(self_, target, stack);
+    if ((constraint).is_none() || checker::same_type(Some((constraint).unwrap()), Some(target))) {
         return self_.get().indexed.get().string_type;
     };
     checker::checker_StringMappingConstructor_get_string_mapping_type(
         self_.get().strings,
-        match frame.get().current.get().symbol {
-            Some(_value1) => _value1,
+        match current.get().symbol {
+            Some(_value2) => _value2,
             None => panic_at(
-                text!(536888456, "checker.BaseConstraintTypes.string_mapping_constraint"),
-                text!(536888465, "String mapping has no symbol"),
+                text!(536888318, "checker.BaseConstraintTypes.string_mapping_constraint"),
+                text!(536888332, "String mapping has no symbol"),
             ),
         },
-        (child).unwrap(),
+        (constraint).unwrap(),
     )
 }
 
-pub fn checker_BaseConstraintTypes_resolve_indexed_object(
+pub fn checker_BaseConstraintTypes_indexed_constraint(
     self_: Id<checker::BaseConstraintTypes>,
-    frame: Id<checker::BaseConstraintFrame>,
-    frames: List<Id<checker::BaseConstraintFrame>>,
-) -> () {
-    let data = checker::checker_BaseConstraintFrame_indexed_access(frame);
+    current: Id<checker::Type>,
+    stack: List<Variant>,
+) -> Option<Id<checker::Type>> {
+    let _subject1 = current.get().data;
+    if !(is::<Id<checker::IndexedAccessType>>(_subject1)) {
+        panic_at(
+            text!(536888338, "checker.BaseConstraintTypes.indexed_constraint"),
+            text!(536888346, "Invalid indexed payload"),
+        );
+    }
+    let data: Id<checker::IndexedAccessType> = unpack::<Id<checker::IndexedAccessType>>(_subject1);
     let object = match data.get().object_type {
-        Some(_value1) => _value1,
+        Some(_value2) => _value2,
         None => panic_at(
-            text!(536888471, "checker.BaseConstraintTypes.resolve_indexed_object"),
-            text!(536888480, "Missing indexed object"),
+            text!(536888338, "checker.BaseConstraintTypes.indexed_constraint"),
+            text!(536888351, "Missing indexed object"),
         ),
     };
     let index = match data.get().index_type {
-        Some(_value2) => _value2,
+        Some(_value3) => _value3,
         None => panic_at(
-            text!(536888471, "checker.BaseConstraintTypes.resolve_indexed_object"),
-            text!(536888485, "Missing indexed key"),
+            text!(536888338, "checker.BaseConstraintTypes.indexed_constraint"),
+            text!(536888356, "Missing indexed key"),
         ),
     };
-    if checker::is_mapped_type_generic_indexed_access(frame.get().current, self_.get().indexed.get().generics) {
-        checker::checker_BaseConstraintFrame_resolve_child(
-            frame,
-            frames,
+    if checker::is_mapped_type_generic_indexed_access(current, self_.get().indexed.get().generics) {
+        return checker::checker_BaseConstraintTypes_nested_constraint(
+            self_,
             checker::checker_CheckerConstraintHost_checker_BaseConstraintHost_substitute_indexed_mapped_type(
                 self_.get().host,
                 object,
                 index,
             ),
-            checker::BaseConstraintStage::Next,
+            stack,
         );
-    } else {
-        checker::checker_BaseConstraintFrame_resolve_child(
-            frame,
-            frames,
-            object,
-            checker::BaseConstraintStage::IndexedObject,
-        );
-    }
-}
-
-pub fn checker_BaseConstraintTypes_resolve_indexed_result(
-    self_: Id<checker::BaseConstraintTypes>,
-    frame: Id<checker::BaseConstraintFrame>,
-    frames: List<Id<checker::BaseConstraintFrame>>,
-) -> () {
-    let index = checker::checker_BaseConstraintTypes_without_sentinel(self_, frame.get().child);
-    let object = frame.get().object_constraint;
-    put!(frame, stage, checker::BaseConstraintStage::Finish);
-    if ((object).is_none() || (index).is_none()) {
-        return ();
+    };
+    let base_object = checker::checker_BaseConstraintTypes_nested_constraint(self_, object, stack);
+    let base_index = checker::checker_BaseConstraintTypes_nested_constraint(self_, index, stack);
+    if ((base_object).is_none() || (base_index).is_none()) {
+        return None;
     };
     let result = checker::checker_IndexedAccessTypes_get_or_undefined(
         self_.get().indexed,
-        (object).unwrap(),
-        (index).unwrap(),
-        checker::checker_BaseConstraintFrame_indexed_access(frame)
-            .get()
-            .access_flags,
+        (base_object).unwrap(),
+        (base_index).unwrap(),
+        data.get().access_flags,
         None,
         None,
     );
-    if (result).is_some() {
-        checker::checker_BaseConstraintFrame_resolve_child(
-            frame,
-            frames,
-            (result).unwrap(),
-            checker::BaseConstraintStage::Next,
-        );
-    }
+    if (result).is_none() {
+        return None;
+    };
+    checker::checker_BaseConstraintTypes_nested_constraint(self_, (result).unwrap(), stack)
 }
 
-pub fn checker_BaseConstraintTypes_resolve_tuple_elements(
+pub fn checker_BaseConstraintTypes_tuple_constraint(
     self_: Id<checker::BaseConstraintTypes>,
-    frame: Id<checker::BaseConstraintFrame>,
-    frames: List<Id<checker::BaseConstraintFrame>>,
-) -> () {
-    let target = checker::target_tuple_type(frame.get().current);
+    current: Id<checker::Type>,
+    stack: List<Variant>,
+) -> Id<checker::Type> {
+    let target = checker::target_tuple_type(current);
     let infos = match target.get().element_infos {
         Some(_value1) => _value1,
         None => new_list::<Id<checker::TupleElementInfo>>(),
     };
-    if frame.get().waiting {
-        let original = frame.get().members.item(frame.get().index);
-        let constraint = checker::checker_BaseConstraintTypes_without_sentinel(self_, frame.get().child);
-        frame.get().mapped.push(
-            if (((constraint).is_some() && (!checker::same_type(Some((constraint).unwrap()), Some(original))))
+    let mapped: List<Id<checker::Type>> = new_list::<Id<checker::Type>>();
+    for member in match checker::checker_TupleTypeConstructor_element_types(self_.get().tuples, current) {
+        Some(_value2) => _value2,
+        None => new_list::<Id<checker::Type>>(),
+    }
+    .walk()
+    {
+        let mut element = member;
+        if (checker::checker_Type_is_type_parameter(member)
+            && ((infos.item(mapped.length()).get().flags & 8i64) != 0i64))
+        {
+            let constraint = checker::checker_BaseConstraintTypes_nested_constraint(self_, member, stack);
+            if (((constraint).is_some() && (!checker::same_type(Some((constraint).unwrap()), Some(member))))
                 && checker::checker_BaseConstraintTypes_fixed_array_or_tuple_constraint(self_, (constraint).unwrap()))
             {
-                (constraint).unwrap()
-            } else {
-                original
-            },
-        );
-        put!(frame, index, (frame.get().index).checked_add(1i64).unwrap());
-        put!(frame, waiting, false);
-    };
-    while (frame.get().index < frame.get().members.length()) {
-        {
-            let member = frame.get().members.item(frame.get().index);
-            if (checker::checker_Type_is_type_parameter(member)
-                && ((infos.item(frame.get().index).get().flags & 8i64) != 0i64))
-            {
-                put!(frame, waiting, true);
-                frames.push(checker::base_constraint_frame(member, frame.get().stack));
-                return ();
-            };
-            frame.get().mapped.push(member);
-            put!(frame, index, (frame.get().index).checked_add(1i64).unwrap());
+                element = (constraint).unwrap();
+            }
         };
+        mapped.push(element);
     }
-    put!(
-        frame,
-        result,
-        Some(checker::checker_TupleTypeConstructor_create_tuple_type(
-            self_.get().tuples,
-            Some(frame.get().mapped),
-            target.get().element_infos,
-            target.get().readonly
-        ))
-    );
-    put!(frame, stage, checker::BaseConstraintStage::Finish);
-    ()
+    checker::checker_TupleTypeConstructor_create_tuple_type(
+        self_.get().tuples,
+        Some(mapped),
+        target.get().element_infos,
+        target.get().readonly,
+    )
 }
