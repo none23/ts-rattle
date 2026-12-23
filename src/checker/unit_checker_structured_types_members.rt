@@ -245,29 +245,95 @@ pub fn checker_member_order(
     symbols: List<Id<ast::Symbol>>,
     container: Option<Id<ast::Symbol>>,
 ) -> Option<List<i64>> {
-    let order = checker::checker_symbol_order(checker, symbols);
-    if ((container).is_none() || ((((container).unwrap().get().flags as i64) & (32i64 | 64i64)) == 0i64)) {
-        return order;
+    if (symbols.length() < 2i64) {
+        return None;
     };
-    let own: List<i64> = list_to_push::<i64>();
-    let rest: List<i64> = list_to_push::<i64>();
-    let mut moved = false;
+    let mut owner: Option<Id<ast::Symbol>> = None;
+    if ((container).is_some() && ((((container).unwrap().get().flags as i64) & (32i64 | 64i64)) != 0i64)) {
+        owner = Some((container).unwrap());
+    };
+    if (checker::checker_declared_in_order(symbols) && (!checker::checker_own_member_after_other(symbols, None, owner)))
+    {
+        return None;
+    };
+    let key = checker::hash_declarations(
+        if (owner).is_none() {
+            0i64
+        } else {
+            ((owner).unwrap().slot() as i64)
+        },
+        symbols,
+    );
+    let known = if (key == 0i64) {
+        let _: Option<()> = { None };
+        None
+    } else {
+        checker.get().memos.get().member_orders.lookup(key)
+    };
+    if (known).is_some() {
+        return if ((known).unwrap().length() == 0i64) {
+            None
+        } else {
+            Some((known).unwrap())
+        };
+    };
+    let sorted = checker::checker_symbol_order(checker, symbols);
+    let mut order = sorted.get().positions;
+    if ((owner).is_some() && checker::checker_own_member_after_other(symbols, order, Some((owner).unwrap()))) {
+        let own: List<i64> = list_to_push::<i64>();
+        let rest: List<i64> = list_to_push::<i64>();
+        {
+            let mut i = 0i64;
+            while (i < symbols.length()) {
+                {
+                    let position = if (order).is_none() { i } else { (order).unwrap().item(i) };
+                    if checker::checker_structured_declaration_contained_by(symbols.item(position), (owner).unwrap()) {
+                        own.push(position);
+                    } else {
+                        rest.push(position);
+                    }
+                };
+                i = (i).checked_add(1i64).unwrap();
+            }
+        }
+        order = Some(own.concat(rest));
+    };
+    if ((key != 0i64) && sorted.get().by_declaration) {
+        checker.get().memos.get().member_orders.insert(
+            key,
+            match order {
+                Some(_value1) => _value1,
+                None => new_list::<i64>(),
+            },
+        );
+    };
+    order
+}
+
+pub fn checker_own_member_after_other(
+    symbols: List<Id<ast::Symbol>>,
+    order: Option<List<i64>>,
+    owner: Option<Id<ast::Symbol>>,
+) -> bool {
+    if (owner).is_none() {
+        return false;
+    };
+    let mut other = false;
     {
         let mut i = 0i64;
         while (i < symbols.length()) {
             {
                 let position = if (order).is_none() { i } else { (order).unwrap().item(i) };
-                if checker::checker_structured_declaration_contained_by(symbols.item(position), (container).unwrap()) {
-                    own.push(position);
-                    moved = (moved || (rest.length() != 0i64));
-                } else {
-                    rest.push(position);
+                if (!checker::checker_structured_declaration_contained_by(symbols.item(position), (owner).unwrap())) {
+                    other = true;
+                } else if other {
+                    return true;
                 }
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    if moved { Some(own.concat(rest)) } else { order }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -327,8 +393,6 @@ pub fn checker_symbol_sort_file(
     created
 }
 
-// The positions of the symbols in the order of native utilities.go:sortSymbols. Null if they
-// are in order already, which is usual: members come in the order of their declarations.
 // Whether one declaration has all of these symbols, one after the other.
 pub fn checker_declared_in_order(symbols: List<Id<ast::Symbol>>) -> bool {
     let mut parent: Option<Id<ast::Node>> = None;
@@ -349,10 +413,16 @@ pub fn checker_declared_in_order(symbols: List<Id<ast::Symbol>>) -> bool {
     (parent).is_some()
 }
 
-pub fn checker_symbol_order(checker: Id<checker::Checker>, symbols: List<Id<ast::Symbol>>) -> Option<List<i64>> {
-    if ((symbols.length() < 2i64) || checker::checker_declared_in_order(symbols)) {
-        return None;
-    };
+#[derive(Clone, Copy)]
+pub struct CheckerSymbolOrder {
+    pub positions: Option<List<i64>>,
+    pub by_declaration: bool,
+}
+// The positions of the symbols in the order of native utilities.go:sortSymbols.
+pub fn checker_symbol_order(
+    checker: Id<checker::Checker>,
+    symbols: List<Id<ast::Symbol>>,
+) -> Id<checker::CheckerSymbolOrder> {
     let places: List<i64> = list_to_push::<i64>();
     let sources: List<Id<checker::SourceFileOrder>> = new_list::<Id<checker::SourceFileOrder>>();
     let mut source: Option<Id<checker::SourceFileOrder>> = None;
@@ -404,7 +474,10 @@ pub fn checker_symbol_order(checker: Id<checker::Checker>, symbols: List<Id<ast:
         }
     }
     if (ascending && (!ambiguous)) {
-        return None;
+        return alloc(checker::CheckerSymbolOrder {
+            positions: None,
+            by_declaration: true,
+        });
     };
     let positions: List<i64> = list_to_push::<i64>();
     {
@@ -432,17 +505,38 @@ pub fn checker_symbol_order(checker: Id<checker::Checker>, symbols: List<Id<ast:
                     > 0i64)
                 {
                     sort::sort(pack(data));
-                    return Some(positions);
+                    let mut distinct = true;
+                    {
+                        let mut j = 1i64;
+                        while (j < positions.length()) {
+                            {
+                                distinct = (distinct
+                                    && (places.item(positions.item((j).checked_sub(1i64).unwrap()))
+                                        != places.item(positions.item(j))));
+                            };
+                            j = (j).checked_add(1i64).unwrap();
+                        }
+                    }
+                    return alloc(checker::CheckerSymbolOrder {
+                        positions: Some(positions),
+                        by_declaration: (distinct && (!ambiguous)),
+                    });
                 }
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    None
+    alloc(checker::CheckerSymbolOrder {
+        positions: None,
+        by_declaration: false,
+    })
 }
 
 pub fn checker_structured_sort_symbols(checker: Id<checker::Checker>, symbols: List<Id<ast::Symbol>>) -> () {
-    let sorted = checker::checker_symbols_at(symbols, checker::checker_symbol_order(checker, symbols));
+    if ((symbols.length() < 2i64) || checker::checker_declared_in_order(symbols)) {
+        return ();
+    };
+    let sorted = checker::checker_symbols_at(symbols, checker::checker_symbol_order(checker, symbols).get().positions);
     {
         let mut i = 0i64;
         while (i < sorted.length()) {

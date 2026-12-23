@@ -174,6 +174,12 @@ NATIVE = {
     "checker.push_key_text": "push_key_text",
     "checker.cache_key_text": "cache_key_text",
     "checker.hash_types": "hash_types",
+    "checker.hash_types_and_last": "hash_types_and_last",
+    "checker.hash_declarations": "hash_declarations",
+    "checker.number_key": "number_key",
+    "scanner.plain_integer": "plain_integer",
+    "scanner.whole_number": "float_from_int",
+    "scanner.whole_part": "float_to_int",
     "bytes.join": "join_bytes",
     "path.compare_bytes": "compare_bytes",
     "checker.same_type_lists": "same_type_lists",
@@ -191,6 +197,7 @@ LINES = {
     "checker.Relation": "results",
     "checker.SignatureInstantiator": "instantiations",
     "checker.PropertyKeyTypes": "types",
+    "checker.CheckerMemos": "member_orders property_names modules",
 }
 
 # Tables that nothing changes. A process needs each of them once.
@@ -224,6 +231,7 @@ EARLY = {
     "checker.GenericTypeQueries.object_flags": 2,
     "checker.TypeOrdering.compare_types": 5,
     "checker.TypeReduction.reduce": 1,
+    "checker.TypeVariableQueries.could_contain_type_variables": 3,
     "checker.IndexedAccessTypes.actual_type_variable": 1,
     "checker.checker_get_late_bound_symbol": 1,
     "checker.checker_identifier_declaration_modifiers": 3,
@@ -347,8 +355,9 @@ class Port:
 
     def __init__(self, catalog):
         self.c = catalog
-        for owner, key in LINES.items():
-            catalog.classes[owner][key] = catalog.classes[owner][key].replace("map<", "lines<", 1)
+        for owner, keys in LINES.items():
+            for key in keys.split():
+                catalog.classes[owner][key] = catalog.classes[owner][key].replace("map<", "lines<", 1)
         # Collections that go into a union, which needs a tag for each.
         self.stores = set()
         self.intrinsics = Counter()
