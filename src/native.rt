@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn ts_is_terminal() -> i32;
     fn ts_clock(now: *mut i64, label: *mut u8) -> usize;
     fn ts_exec(args: *const *const u8, this: *const u8);
+    fn ts_leave_memory();
     fn ts_child_start(args: *const *const u8, pipes: *mut i32) -> i32;
 }
 
@@ -64,8 +65,18 @@ pub fn read(path: Bytes) -> Option<Bytes> {
     if fd < 0 {
         return None;
     }
+    let library = prebuilt_files().lookup(path::base_file_name(path));
+    let start = heap_end();
     let text = unread(size, |to, room| unsafe { ts_read(fd, to, room) });
     unsafe { ts_close(fd) };
+    // The program came with its library files. Use the room of another copy for lists.
+    if let (Some(known), Some(copy)) = (library, text) {
+        let known = known.get().text;
+        if same_bytes(known, copy) {
+            outgrow(start, heap_end() - start);
+            return Some(known);
+        }
+    }
     text
 }
 
@@ -271,6 +282,13 @@ pub fn helper() -> Id<Transport> {
         output: FileId::attach(unsafe { File::from_raw_fd(pipes[0]) }),
         input: FileId::attach(unsafe { File::from_raw_fd(pipes[1]) }),
     })
+}
+
+// Exit right after this.
+pub fn leave_memory() {
+    if loaded() > 16 << 20 {
+        unsafe { ts_leave_memory() };
+    }
 }
 
 // Hand a session over to the Python host. It starts this program again.

@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
@@ -16,6 +17,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -282,4 +284,37 @@ size_t ts_clock(int64_t now[3], char label[32]) {
 void ts_exec(char *const args[], const char *self) {
     setenv("TS_RATTLE_BIN", self, 1);
     execvp(args[0], args);
+}
+
+// Whoever waits for a process also waits until the kernel has taken its memory apart, 4 ms
+// for 150 MB. A child that shares the memory and ends after this process does that instead.
+// It holds nothing open but the pipe that tells it.
+static int last_user(void *pipe) {
+    char none;
+    dup2((int)(intptr_t)pipe, 0);
+    syscall(SYS_close_range, 1, ~0U, 0);
+    while (read(0, &none, 1) < 0 && errno == EINTR) {}
+    _exit(0);
+}
+
+// Call this right before the exit. The child becomes one of process 1, which in a container
+// can be a program that never collects it. So do this only for those known to.
+void ts_leave_memory(void) {
+    static const char *const collect[] = {"systemd\n", "init\n", "docker-init\n", "tini\n", "dumb-init\n",
+                                          "bash\n", "sh\n"};
+    static char stack[16 << 10] __attribute__((aligned(16)));
+    char first[32] = "";
+    int file = open("/proc/1/comm", O_RDONLY | O_CLOEXEC);
+    if (file < 0) return;
+    ssize_t size = read(file, first, sizeof first - 1);
+    close(file);
+    int known = 0;
+    for (size_t i = 0; size > 0 && i < sizeof collect / sizeof *collect; i++) known |= !strcmp(first, collect[i]);
+    int pipe[2];
+    if (!known || pipe2(pipe, O_CLOEXEC)) return;
+    // The child has no thread data of its own, so no signal handler may run in it.
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);
+    clone(last_user, stack + sizeof stack, CLONE_VM, (void *)(intptr_t)pipe[0]);
 }
