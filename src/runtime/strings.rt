@@ -1024,6 +1024,15 @@ fn first_stop(pos: i64, end: i64, stops: impl Fn(i64) -> Mask<i8, 32> + Drop) ->
     end
 }
 
+// The first quote, backslash or line break.
+pub fn plain_string_end(source: Bytes, pos: i64, end: i64) -> i64 {
+    let is = |block: Block, byte: u8| block.simd_eq(Block::splat(byte));
+    first_stop(pos, end, |at| {
+        let here = block(source, at);
+        is(here, b'"') | is(here, b'\'') | is(here, b'\\') | is(here, b'\n') | is(here, b'\r')
+    })
+}
+
 // The first byte in a comment that its scan has to look at.
 pub fn plain_comment_end(source: Bytes, pos: i64, end: i64) -> i64 {
     let is = |block: Block, byte: u8| block.simd_eq(Block::splat(byte));
@@ -1086,6 +1095,89 @@ pub fn source_range(source: Bytes, start: i64, end: i64) -> Bytes {
     source.share();
     let from = source.0.get().data + start as usize;
     Bytes::header(reserve(16), from, (end - start) as usize, SHARED)
+}
+
+// The same for a name, of which each has one object. `Root.names` is a table of their hashes
+// and handles. Threads that share the heap make an object each time, and long strings aren't
+// names.
+pub fn name_range(source: Bytes, start: i64, end: i64) -> Bytes {
+    if shared() || end - start > 64 {
+        return source_range(source, start, end);
+    }
+    let (from, len) = (source.0.get().data + start as usize, (end - start) as usize);
+    let hash = hash_memory(from, len);
+    let names = unsafe { &raw mut (*root()).names };
+    let Names { table, mask, used } = unsafe { *names };
+    let mut slot = hash >> 1 & mask;
+    loop {
+        let entry = unsafe { *crate::runtime::collections::row::<[u32; 2]>(table).add(slot as usize) };
+        if entry[1] == 0 {
+            break;
+        }
+        if entry[0] == hash {
+            let known = Bytes(Id::from_slot(entry[1]));
+            let s = known.0.get();
+            if s.len as usize == len && same_memory(s.data, from, len) {
+                return known;
+            }
+        }
+        slot = slot + 1 & mask;
+    }
+    // Its text follows it, so that a comparison finds both in one place.
+    let at = reserve(NAME + len + 7 & !7);
+    copy_to(from, at + NAME, len);
+    let name = Bytes::header(at, at + NAME, len, SHARED | hash);
+    unsafe { *((at + 16) as *mut ast::Kind) = scanner::identifier_kind_bytes(name) };
+    unsafe {
+        *crate::runtime::collections::row::<[u32; 2]>(table).add(slot as usize) = [hash, name.0.slot()];
+        (*names).used = used + 1;
+    }
+    if 2 * used >= mask {
+        more_names();
+    }
+    name
+}
+
+// The text of an object that name_range made is this far from it, and its kind is between.
+const NAME: usize = 24;
+
+#[inline(always)]
+pub fn name_kind(name: Bytes) -> ast::Kind {
+    let at = (name.0.slot() as usize) << 3;
+    if name.0.get().data == at + NAME {
+        return unsafe { *((at + 16) as *const ast::Kind) };
+    }
+    scanner::identifier_kind_bytes(name)
+}
+
+#[derive(Clone, Copy)]
+pub struct Names {
+    pub table: u32,
+    pub mask: u32,
+    pub used: u32,
+}
+
+// New pages are zero, which stands for a place without a name.
+#[cold]
+#[inline(never)]
+pub fn more_names() {
+    unsafe {
+        let names = &raw mut (*root()).names;
+        let Names { table, mask, used } = *names;
+        let slots = if table == 0 { 4096 } else { 2 * (mask + 1) };
+        let to = crate::runtime::collections::row::<[u32; 2]>((reserve(8 * slots as usize) >> 3) as u32);
+        for i in 0..if table == 0 { 0 } else { mask + 1 } {
+            let entry = *crate::runtime::collections::row::<[u32; 2]>(table).add(i as usize);
+            if entry[1] != 0 {
+                let mut slot = entry[0] >> 1 & slots - 1;
+                while (*to.add(slot as usize))[1] != 0 {
+                    slot = slot + 1 & slots - 1;
+                }
+                *to.add(slot as usize) = entry;
+            }
+        }
+        *names = Names { table: (to as usize >> 3) as u32, mask: slots - 1, used };
+    }
 }
 
 // The kinds are declared in the order of their numbers; the generator checks it.

@@ -188,6 +188,9 @@ NATIVE = {
     "scanner.plain_comment_end": "plain_comment_end",
     "scanner.plain_name_end": "plain_name_end",
     "scanner.source_range": "source_range",
+    "scanner.name_range": "name_range",
+    "scanner.name_kind": "name_kind",
+    "scanner.plain_string_end": "plain_string_end",
     "parser.next_import_or_require": "next_import_or_require",
 }
 
