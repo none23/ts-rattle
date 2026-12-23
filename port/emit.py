@@ -170,6 +170,8 @@ NATIVE = {
     "checker.push_key_word": "push_key_word",
     "checker.push_key_text": "push_key_text",
     "checker.cache_key_text": "cache_key_text",
+    "checker.hash_types": "hash_types",
+    "checker.same_type_lists": "same_type_lists",
     "scanner.plain_comment_end": "plain_comment_end",
 }
 
