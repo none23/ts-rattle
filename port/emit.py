@@ -185,6 +185,8 @@ NATIVE = {
     "path.compare_bytes": "compare_bytes",
     "checker.same_type_lists": "same_type_lists",
     "ast.kind_value": "kind_number",
+    "scanner.scan_plain_name": "scan_plain_name",
+    "scanner.after_spaces": "after_spaces",
     "scanner.comment_end": "comment_end",
     "scanner.last_line_start": "last_line_start",
     "scanner.next_byte": "next_byte",

@@ -68,6 +68,37 @@ pub fn next_byte(source: Bytes, byte: i64, pos: i64, end: i64) -> i64 {
     crate::next_byte(source, byte, pos, end)
 }
 
+// Written in Rattle. The first position at or after pos without a space, or end.
+#[inline(always)]
+pub fn after_spaces(source: Bytes, pos: i64, end: i64) -> i64 {
+    crate::after_spaces(source, pos, end)
+}
+
+// Written in Rattle. Scans the name at start, which begins with an ASCII letter, an underscore or
+// a dollar sign. False leaves the state as it was: the name is long or has other characters.
+#[inline(always)]
+pub fn scan_plain_name(state: Id<scanner::State>, source: Bytes, start: i64, end: i64) -> bool {
+    crate::scan_plain_name(state, source, start, end)
+}
+
+// The token that a byte always is by itself.
+pub fn single_byte_token(ch: i64) -> Option<ast::Kind> {
+    match ch {
+        _case1 if (_case1 == 40i64) => Some(ast::Kind::OpenParenToken),
+        _case1 if (_case1 == 41i64) => Some(ast::Kind::CloseParenToken),
+        _case1 if (_case1 == 44i64) => Some(ast::Kind::CommaToken),
+        _case1 if (_case1 == 58i64) => Some(ast::Kind::ColonToken),
+        _case1 if (_case1 == 59i64) => Some(ast::Kind::SemicolonToken),
+        _case1 if (_case1 == 64i64) => Some(ast::Kind::AtToken),
+        _case1 if (_case1 == 91i64) => Some(ast::Kind::OpenBracketToken),
+        _case1 if (_case1 == 93i64) => Some(ast::Kind::CloseBracketToken),
+        _case1 if (_case1 == 123i64) => Some(ast::Kind::OpenBraceToken),
+        _case1 if (_case1 == 125i64) => Some(ast::Kind::CloseBraceToken),
+        _case1 if (_case1 == 126i64) => Some(ast::Kind::TildeToken),
+        _case1 => None,
+    }
+}
+
 // Written in Rattle. The first byte at or after pos that isn't a letter, a digit, an
 // underscore or a dollar sign.
 #[inline(always)]
@@ -119,6 +150,8 @@ pub struct Scanner {
     pub directives_shared: bool,
     pub diagnostics: List<Id<scanner::Diagnostic>>,
     pub recent: List<scanner::ScannedToken>,
+    pub last_recent: i64,
+    pub looking_ahead: bool,
     pub repeatable: bool,
 }
 
@@ -182,6 +215,7 @@ pub fn scanner_Scanner_finish(self_: Id<scanner::Scanner>, kind: ast::Kind, widt
 pub fn scanner_Scanner_mark(self_: Id<scanner::Scanner>) -> scanner::Mark {
     let s = self_.get().state;
     put!(self_, directives_shared, true);
+    put!(self_, looking_ahead, true);
     (scanner::Mark {
         pos: to_i32((s.get().pos as i64)),
         full_start: to_i32((s.get().full_start as i64)),
@@ -205,6 +239,7 @@ pub fn scanner_Scanner_rewind(self_: Id<scanner::Scanner>, saved: scanner::Mark)
     put!(s, directives, saved.directives);
     put!(s, jsdoc_asterisks, to_i32((saved.jsdoc_asterisks as i64)));
     put!(self_, directives_shared, true);
+    put!(self_, looking_ahead, false);
     ()
 }
 
@@ -795,6 +830,17 @@ pub fn scanner_Scanner_scan_newline(self_: Id<scanner::Scanner>, ch: i64) -> Opt
             to_i32((self_.get().state.get().pos as i64).checked_add(1i64).unwrap())
         );
     };
+    if self_.get().skip_trivia {
+        put!(
+            self_.get().state,
+            pos,
+            to_i32(scanner::after_spaces(
+                self_.get().source,
+                (self_.get().state.get().pos as i64),
+                self_.get().end
+            ))
+        );
+    };
     scanner::scanner_Scanner_finish_trivia(self_, ast::Kind::NewLineTrivia)
 }
 
@@ -804,18 +850,26 @@ pub fn scanner_Scanner_scan(self_: Id<scanner::Scanner>) -> ast::Kind {
     if (((!self_.get().skip_trivia) || ((state.get().jsdoc_asterisks as i64) != 0i64)) || (full_start < 0i64)) {
         return scanner::scanner_Scanner_scan_token(self_);
     };
-    let known = self_.get().recent.item((full_start & 7i64));
-    if ((known.full_start as i64) == full_start) {
-        put!(state, full_start, to_i32(full_start));
-        put!(state, start, to_i32((known.start as i64)));
-        put!(state, pos, to_i32((known.pos as i64)));
-        put!(state, kind, known.kind);
-        put!(state, flags, to_u32((known.flags as i64)));
-        put!(state, value, known.value);
-        return known.kind;
+    if (full_start <= self_.get().last_recent) {
+        let known = self_.get().recent.item((full_start & 7i64));
+        if ((known.full_start as i64) == full_start) {
+            put!(state, full_start, to_i32(full_start));
+            put!(state, start, to_i32((known.start as i64)));
+            put!(state, pos, to_i32((known.pos as i64)));
+            put!(state, kind, known.kind);
+            put!(state, flags, to_u32((known.flags as i64)));
+            put!(state, value, known.value);
+            return known.kind;
+        }
     };
     let kind = scanner::scanner_Scanner_scan_token(self_);
+    if (!self_.get().looking_ahead) {
+        return kind;
+    };
     if self_.get().repeatable {
+        if (full_start > self_.get().last_recent) {
+            put!(self_, last_recent, full_start);
+        };
         self_.get().recent.replace(
             (full_start & 7i64),
             (scanner::ScannedToken {
@@ -857,15 +911,20 @@ pub fn scanner_Scanner_scan_token(self_: Id<scanner::Scanner>) -> ast::Kind {
             let ch = source.byte(pos);
             let lower = (ch | 0x20i64);
             // Fold ASCII case for the letter range test.
-            if (((((lower >= 97i64) && (lower <= 122i64)) || (ch == 95i64)) || (ch == 36i64))
-                && scanner::scanner_Scanner_scan_ascii_identifier(
-                    self_,
-                    pos,
-                    pos,
-                    scanner::IdentifierVariant::Standard,
-                ))
-            {
-                return scanner::scanner_Scanner_finish(self_, scanner::name_kind(state.get().value), 0i64);
+            if ((((lower >= 97i64) && (lower <= 122i64)) || (ch == 95i64)) || (ch == 36i64)) {
+                if scanner::scan_plain_name(state, source, pos, end) {
+                    return state.get().kind;
+                };
+                if scanner::scanner_Scanner_scan_ascii_identifier(self_, pos, pos, scanner::IdentifierVariant::Standard)
+                {
+                    return scanner::scanner_Scanner_finish(self_, scanner::name_kind(state.get().value), 0i64);
+                }
+            };
+            let single = scanner::single_byte_token(ch);
+            if (single).is_some() {
+                put!(state, pos, to_i32((pos).checked_add(1i64).unwrap()));
+                put!(state, kind, (single).unwrap());
+                return (single).unwrap();
             };
             let kind = scanner::scanner_Scanner_scan_other(self_, ch, pos);
             if (kind).is_some() {
@@ -920,7 +979,8 @@ pub fn scanner_Scanner_scan_other(self_: Id<scanner::Scanner>, ch: i64, pos: i64
         )),
         _case1
             if ((_case1 == 60i64) || (_case1 == 61i64) || (_case1 == 62i64) || (_case1 == 124i64))
-                && scanner::scanner_Scanner_conflict_marker(self_, pos) =>
+                && ((scanner::scanner_Scanner_byte_at(self_, (pos).checked_add(1i64).unwrap()) == ch)
+                    && scanner::scanner_Scanner_conflict_marker(self_, pos)) =>
         {
             scanner::scanner_Scanner_scan_conflict(self_);
             scanner::scanner_Scanner_finish_trivia(self_, ast::Kind::ConflictMarkerTrivia)
@@ -1033,6 +1093,8 @@ pub fn create(
         directives_shared: false,
         diagnostics: new_list::<Id<scanner::Diagnostic>>(),
         recent: scanner::no_scanned_tokens(),
+        last_recent: (1i64).checked_neg().unwrap(),
+        looking_ahead: false,
         repeatable: true,
     })
 }

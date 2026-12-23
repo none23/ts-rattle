@@ -32542,10 +32542,10 @@ index d9e553f..ad6d9ea 100644
  
      function class_set_union(self, complement: bool, start: int, operand: uint8array) -> void {
 diff --git a/ns_scanner/scanner.baml b/ns_scanner/scanner.baml
-index cf3a0f3..be9189d 100644
+index cf3a0f3..8f7f698 100644
 --- a/ns_scanner/scanner.baml
 +++ b/ns_scanner/scanner.baml
-@@ -25,6 +25,60 @@ class State {
+@@ -25,6 +25,87 @@ class State {
      jsdoc_asterisks: int,
  }
  
@@ -32581,6 +32581,33 @@ index cf3a0f3..be9189d 100644
 +// Written in Rattle. The first position of the byte at or after pos, or end.
 +function next_byte(source: uint8array, byte: int, pos: int, end: int) -> int throws never { pos }
 +
++// Written in Rattle. The first position at or after pos without a space, or end.
++function after_spaces(source: uint8array, pos: int, end: int) -> int throws never { pos }
++
++// Written in Rattle. Scans the name at start, which begins with an ASCII letter, an underscore or
++// a dollar sign. False leaves the state as it was: the name is long or has other characters.
++function scan_plain_name(state: State, source: uint8array, start: int, end: int) -> bool throws never {
++    false
++}
++
++// The token that a byte always is by itself.
++function single_byte_token(ch: int) -> Kind? throws never {
++    match (ch) {
++        40 => root.ast.Kind.OpenParenToken,
++        41 => root.ast.Kind.CloseParenToken,
++        44 => root.ast.Kind.CommaToken,
++        58 => root.ast.Kind.ColonToken,
++        59 => root.ast.Kind.SemicolonToken,
++        64 => root.ast.Kind.AtToken,
++        91 => root.ast.Kind.OpenBracketToken,
++        93 => root.ast.Kind.CloseBracketToken,
++        123 => root.ast.Kind.OpenBraceToken,
++        125 => root.ast.Kind.CloseBraceToken,
++        126 => root.ast.Kind.TildeToken,
++        _ => null,
++    }
++}
++
 +// Written in Rattle. The first byte at or after pos that isn't a letter, a digit, an
 +// underscore or a dollar sign.
 +function plain_name_end(source: uint8array, pos: int, end: int) -> int throws never { pos }
@@ -32606,18 +32633,22 @@ index cf3a0f3..be9189d 100644
  class Escape {
      code_point: int,
      end: int,
-@@ -41,6 +95,10 @@ class Scanner {
+@@ -41,6 +122,14 @@ class Scanner {
      state: State,
      directives_shared: bool,
      diagnostics: Diagnostic[],
-+    // The last tokens, each at the low bits of its full start.
++    // The last tokens from lookaheads, each at the low bits of its full start.
 +    recent: ScannedToken[],
++    // The highest full start of those.
++    last_recent: int,
++    // The parser may still return to a mark.
++    looking_ahead: bool,
 +    // Another scan of the current token would do no more than the first one.
 +    repeatable: bool,
  
      function byte_at(self, pos: int) -> int throws never {
          if (pos >= 0 && pos < self.end) {
-@@ -54,17 +112,9 @@ class Scanner {
+@@ -54,17 +143,9 @@ class Scanner {
          root.text.decode_rune(self.source, pos, self.end)
      }
  
@@ -32638,7 +32669,7 @@ index cf3a0f3..be9189d 100644
      }
  
      function report(self, code: int, start: int, length: int) -> void throws never {
-@@ -82,6 +132,7 @@ class Scanner {
+@@ -82,6 +163,7 @@ class Scanner {
      function report_args(self, code: int, start: int, length: int, arguments: string[]) -> void
          throws never
      {
@@ -32646,7 +32677,7 @@ index cf3a0f3..be9189d 100644
          self.diagnostics.push(Diagnostic {
              code,
              start,
-@@ -97,10 +148,10 @@ class Scanner {
+@@ -97,10 +179,11 @@ class Scanner {
      }
  
      /// Copy mutable scanner state. Diagnostics are callbacks, so rewind does not undo them.
@@ -32655,11 +32686,12 @@ index cf3a0f3..be9189d 100644
          let s = self.state;
          self.directives_shared = true;
 -        State {
++        self.looking_ahead = true;
 +        Mark {
              pos: s.pos,
              full_start: s.full_start,
              start: s.start,
-@@ -112,10 +163,17 @@ class Scanner {
+@@ -112,10 +195,18 @@ class Scanner {
          }
      }
  
@@ -32678,10 +32710,11 @@ index cf3a0f3..be9189d 100644
 +        s.directives = saved.directives;
 +        s.jsdoc_asterisks = saved.jsdoc_asterisks;
 +        self.directives_shared = true;
++        self.looking_ahead = false;
      }
  
      function reset_token_state(self, pos: int) -> void throws never {
-@@ -191,7 +249,8 @@ class Scanner {
+@@ -191,7 +282,8 @@ class Scanner {
      }
  
      function read_identifier(self, first: bool, variant: IdentifierVariant) -> uint8array {
@@ -32691,7 +32724,7 @@ index cf3a0f3..be9189d 100644
          while (true) {
              let rune = self.rune_at(self.state.pos);
              let escape = self.identifier_escape(self.state.pos);
-@@ -208,16 +267,20 @@ class Scanner {
+@@ -208,16 +300,20 @@ class Scanner {
              if (!valid) {
                  break;
              }
@@ -32714,7 +32747,7 @@ index cf3a0f3..be9189d 100644
      }
  
      function scan_identifier(
-@@ -242,29 +305,12 @@ class Scanner {
+@@ -242,29 +338,12 @@ class Scanner {
      ) -> bool {
          // Native scanIdentifier keeps ordinary ASCII names as a source slice.
          let source = self.source;
@@ -32747,7 +32780,7 @@ index cf3a0f3..be9189d 100644
          true
      }
  
-@@ -279,7 +325,7 @@ class Scanner {
+@@ -279,7 +358,7 @@ class Scanner {
          if (text.length() == 0) {
              return false;
          }
@@ -32756,7 +32789,7 @@ index cf3a0f3..be9189d 100644
          true
      }
  
-@@ -308,9 +354,9 @@ class Scanner {
+@@ -308,9 +387,9 @@ class Scanner {
              return 0;
          }
          pos += 1;
@@ -32768,7 +32801,7 @@ index cf3a0f3..be9189d 100644
              2
          } else {
              0
-@@ -328,14 +374,15 @@ class Scanner {
+@@ -328,14 +407,15 @@ class Scanner {
              self.state.directives = directives.slice(0, directives.length());
              self.directives_shared = false;
          }
@@ -32787,7 +32820,7 @@ index cf3a0f3..be9189d 100644
          if (next == end) {
              return true;
          }
-@@ -351,21 +398,27 @@ class Scanner {
+@@ -351,21 +431,27 @@ class Scanner {
          deprecated: int,
          see_or_link: int,
      ) -> int throws never {
@@ -32829,7 +32862,7 @@ index cf3a0f3..be9189d 100644
      }
  
      function conflict_marker(self, pos: int) -> bool throws never {
-@@ -429,42 +482,21 @@ class Scanner {
+@@ -429,42 +515,21 @@ class Scanner {
          let deprecated = bit(Flag.PrecedingJSDocWithDeprecated);
          let see_or_link = bit(Flag.PrecedingJSDocWithSeeOrLink);
          let flags = self.state.flags;
@@ -32884,7 +32917,7 @@ index cf3a0f3..be9189d 100644
      }
  
      function finish_multiline_comment(
-@@ -537,7 +569,7 @@ class Scanner {
+@@ -537,7 +602,7 @@ class Scanner {
  
      function scan_identifier_or_rune(self) -> Kind? {
          if (self.scan_identifier(0)) {
@@ -32893,7 +32926,14 @@ index cf3a0f3..be9189d 100644
          }
          let rune = self.rune_at(self.state.pos);
          if (rune.code_point == 0xFFFD) {
-@@ -572,30 +604,68 @@ class Scanner {
+@@ -568,34 +633,91 @@ class Scanner {
+         if (ch == 13 && self.byte_at(self.state.pos) == 10) {
+             self.state.pos += 1;
+         }
++        if (self.skip_trivia) {
++            self.state.pos = after_spaces(self.source, self.state.pos, self.end);
++        }
+         self.finish_trivia(root.ast.Kind.NewLineTrivia)
      }
  
      function scan(self) -> Kind {
@@ -32904,18 +32944,26 @@ index cf3a0f3..be9189d 100644
 +        if (!self.skip_trivia || state.jsdoc_asterisks != 0 || full_start < 0) {
 +            return self.scan_token();
 +        }
-+        let known = self.recent[full_start & 7];
-+        if (known.full_start == full_start) {
-+            state.full_start = full_start;
-+            state.start = known.start;
-+            state.pos = known.pos;
-+            state.kind = known.kind;
-+            state.flags = known.flags;
-+            state.value = known.value;
-+            return known.kind;
++        if (full_start <= self.last_recent) {
++            let known = self.recent[full_start & 7];
++            if (known.full_start == full_start) {
++                state.full_start = full_start;
++                state.start = known.start;
++                state.pos = known.pos;
++                state.kind = known.kind;
++                state.flags = known.flags;
++                state.value = known.value;
++                return known.kind;
++            }
 +        }
 +        let kind = self.scan_token();
++        if (!self.looking_ahead) {
++            return kind;
++        }
 +        if (self.repeatable) {
++            if (full_start > self.last_recent) {
++                self.last_recent = full_start;
++            }
 +            self.recent[full_start & 7] = ScannedToken {
 +                full_start,
 +                start: state.start,
@@ -32958,12 +33006,24 @@ index cf3a0f3..be9189d 100644
              }
 +            let ch = source[pos];
              let lower = ch | 0x20; // Fold ASCII case for the letter range test.
-             if (
-                 ((lower >= 97 && lower <= 122) || ch == 95 || ch == 36)
-                     && self.scan_ascii_identifier(pos, pos, IdentifierVariant.Standard)
-             ) {
+-            if (
+-                ((lower >= 97 && lower <= 122) || ch == 95 || ch == 36)
+-                    && self.scan_ascii_identifier(pos, pos, IdentifierVariant.Standard)
+-            ) {
 -                return self.finish(identifier_kind_bytes(self.state.value), 0);
-+                return self.finish(name_kind(state.value), 0);
++            if ((lower >= 97 && lower <= 122) || ch == 95 || ch == 36) {
++                if (scan_plain_name(state, source, pos, end)) {
++                    return state.kind;
++                }
++                if (self.scan_ascii_identifier(pos, pos, IdentifierVariant.Standard)) {
++                    return self.finish(name_kind(state.value), 0);
++                }
++            }
++            let single = single_byte_token(ch);
++            if (single != null) {
++                state.pos = pos + 1;
++                state.kind = single;
++                return single;
              }
              let kind = self.scan_other(ch, pos);
              if (kind != null) {
@@ -32973,7 +33033,16 @@ index cf3a0f3..be9189d 100644
          }
      }
  
-@@ -640,7 +710,8 @@ class Scanner {
+@@ -617,7 +739,7 @@ class Scanner {
+                 self.finish(root.ast.Kind.StringLiteral, 0)
+             },
+             96 => self.finish(scan_template(self, false), 0),
+-            60 | 61 | 62 | 124 if self.conflict_marker(pos) => {
++            60 | 61 | 62 | 124 if self.byte_at(pos + 1) == ch && self.conflict_marker(pos) => {
+                 self.scan_conflict();
+                 self.finish_trivia(root.ast.Kind.ConflictMarkerTrivia)
+             },
+@@ -640,7 +762,8 @@ class Scanner {
          }
          for (let width = 4; width > 0; width -= 1) {
              if (self.state.start + width <= self.end) {
@@ -32983,7 +33052,7 @@ index cf3a0f3..be9189d 100644
                      .to_string();
                  let kind = punctuation_kind(candidate);
                  if (kind != null) {
-@@ -666,6 +737,18 @@ class Scanner {
+@@ -666,6 +789,18 @@ class Scanner {
      }
  }
  
@@ -33002,11 +33071,13 @@ index cf3a0f3..be9189d 100644
  function create(
      source: uint8array,
      skip_trivia: bool,
-@@ -691,19 +774,7 @@ function create(
+@@ -691,19 +826,9 @@ function create(
          },
          directives_shared: false,
          diagnostics: [],
 +        recent: no_scanned_tokens(),
++        last_recent: -1,
++        looking_ahead: false,
 +        repeatable: true,
      }
  }
