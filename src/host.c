@@ -70,7 +70,9 @@ int ts_child_finish(int pid, int terminate) {
 int ts_map(size_t at, size_t size) {
     void *p = mmap((void *)at, size, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    return p == (void *)at ? 0 : 1;
+    if (p != (void *)at) return 1;
+    madvise(p, size, MADV_HUGEPAGE);
+    return 0;
 }
 
 __asm__(".section .rodata\n.balign 16\nts_literal_data:\n.incbin \"" LITERALS "\"\nts_literal_end:\n.previous\n");

@@ -5,399 +5,350 @@ use crate::*;
 // subscribers that started watching at different points in a batch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FileChange {
-    Create,
-    Update,
-    Remove,
+Create,
+Update,
+Remove,
 }
 #[derive(Clone, Copy)]
 pub struct FSEventEntry {
-    pub path: Bytes,
-    pub created: Big,
-    pub updated: Big,
-    pub deleted: Big,
-    pub included_watch_root: bool,
+pub path: Bytes,
+pub created: Big,
+pub updated: Big,
+pub deleted: Big,
+pub included_watch_root: bool,
 }
 
 pub fn watch_manager_FSEventEntry_create(self_: Id<watch_manager::FSEventEntry>, seq: Big) -> () {
-    if ((self_.get().deleted.compare(self_.get().created) > 0)
-        && (self_.get().deleted.compare(self_.get().updated) > 0))
-    {
-        // An atomic save can remove and recreate a file within one batch.
-        put!(self_, deleted, Big(0i128));
-        put!(self_, created, Big(0i128));
-        put!(self_, updated, seq);
-    } else {
-        put!(self_, created, seq);
-    }
+
+if ((self_.get().deleted.compare(self_.get().created) > 0) && (self_.get().deleted.compare(self_.get().updated) > 0)) {
+// An atomic save can remove and recreate a file within one batch.
+put!(self_, deleted, Big(0i128));
+put!(self_, created, Big(0i128));
+put!(self_, updated, seq);
+} else {
+put!(self_, created, seq);
+}
 }
 
+
 pub fn watch_manager_FSEventEntry_kind_since(self_: Id<watch_manager::FSEventEntry>, start: Big) -> i64 {
-    if (self_.get().deleted.compare(start) > 0) {
-        // A file created and removed after the subscription never became visible.
-        if (((self_.get().created.compare(start) > 0) && (self_.get().created.compare(self_.get().deleted) < 0))
-            && (self_.get().updated.compare(self_.get().deleted) < 0))
-        {
-            return 0i64;
-        };
-        return 2i64;
-    };
-    if ((self_.get().created.compare(start) > 0) || (self_.get().updated.compare(start) > 0)) {
-        1i64
-    } else {
-        0i64
-    }
+if (self_.get().deleted.compare(start) > 0) {
+// A file created and removed after the subscription never became visible.
+if (((self_.get().created.compare(start) > 0) && (self_.get().created.compare(self_.get().deleted) < 0)) && (self_.get().updated.compare(self_.get().deleted) < 0)) {
+return 0i64;
+
+};
+return 2i64;
+
+};
+if ((self_.get().created.compare(start) > 0) || (self_.get().updated.compare(start) > 0)) {
+1i64
+} else {
+0i64
+}
 }
 
 #[derive(Clone, Copy)]
 pub struct FSEventDrain {
-    pub events: List<Id<watch_manager::FSEvent>>,
-    pub error: Option<Id<watch_manager::WatchError>>,
+pub events: List<Id<watch_manager::FSEvent>>,
+pub error: Option<Id<watch_manager::WatchError>>,
 }
 #[derive(Clone, Copy)]
 pub struct FSSequenceDrain {
-    pub events: List<List<Id<watch_manager::FSEvent>>>,
-    pub error: Option<Id<watch_manager::WatchError>>,
+pub events: List<List<Id<watch_manager::FSEvent>>>,
+pub error: Option<Id<watch_manager::WatchError>>,
 }
 #[derive(Clone, Copy)]
 pub struct FSEventList {
-    pub mutex: Id<watch_host::Mutex>,
-    pub entries: Map<Text, Id<watch_manager::FSEventEntry>>,
-    pub error: Option<Id<watch_manager::WatchError>>,
-    pub seq: Big,
+pub mutex: Id<watch_host::Mutex>,
+pub entries: Map<Text, Id<watch_manager::FSEventEntry>>,
+pub error: Option<Id<watch_manager::WatchError>>,
+pub seq: Big,
 }
 
-pub fn watch_manager_FSEventList_get_or_create(
-    self_: Id<watch_manager::FSEventList>,
-    path: Bytes,
-) -> Id<watch_manager::FSEventEntry> {
-    let key = path.to_hex();
-    let prior = self_.get().entries.lookup(key);
-    if (prior).is_some() {
-        return (prior).unwrap();
-    };
-    let entry = alloc(watch_manager::FSEventEntry {
-        path,
-        created: Big(0i128),
-        updated: Big(0i128),
-        deleted: Big(0i128),
-        included_watch_root: false,
-    });
-    self_.get().entries.insert(key, entry);
-    entry
+pub fn watch_manager_FSEventList_get_or_create(self_: Id<watch_manager::FSEventList>, path: Bytes) -> Id<watch_manager::FSEventEntry> {
+let key = path.to_hex();
+let prior = self_.get().entries.lookup(key);
+if (prior).is_some() {
+return (prior).unwrap();
+
+};
+let entry = alloc(watch_manager::FSEventEntry { path, created: Big(0i128), updated: Big(0i128), deleted: Big(0i128), included_watch_root: false });
+self_.get().entries.insert(key, entry);
+entry
 }
+
 
 pub fn watch_manager_FSEventList_sequence_locked(self_: Id<watch_manager::FSEventList>, supplied: Option<Big>) -> Big {
-    // Keep an older backend event's sequence without moving the clock back.
-    if (supplied).is_some() {
-        if ((supplied).unwrap().compare(self_.get().seq) > 0) {
-            put!(self_, seq, (supplied).unwrap());
-        };
-        return (supplied).unwrap();
-    };
-    put!(
-        self_,
-        seq,
-        self_
-            .get()
-            .seq
-            .big_add(Big(1i128))
-            .big_and(Big(18446744073709551615i128))
-    );
-    self_.get().seq
+// Keep an older backend event's sequence without moving the clock back.
+if (supplied).is_some() {
+if ((supplied).unwrap().compare(self_.get().seq) > 0) {
+put!(self_, seq, (supplied).unwrap());
+};
+return (supplied).unwrap();
+
+};
+put!(self_, seq, self_.get().seq.big_add(Big(1i128)).big_and(Big(18446744073709551615i128)));
+self_.get().seq
 }
 
-pub fn watch_manager_FSEventList_record(
-    self_: Id<watch_manager::FSEventList>,
-    path: Bytes,
-    change: watch_manager::FileChange,
-    sequence: Option<Big>,
-    watch_root: bool,
-) -> Big {
-    watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
-    {
-        let mut _scope2_finish = || -> () {
-            {
-                watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
-            };
-        };
-        let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
-        _scope2_node.enter();
-        let _scope2 = (|| -> Jump<Big, Big> {
-            let seq = watch_manager::watch_manager_FSEventList_sequence_locked(self_, sequence);
-            let entry = watch_manager::watch_manager_FSEventList_get_or_create(self_, path);
-            match change {
-                _case1 if (_case1 == watch_manager::FileChange::Create) => {
-                    watch_manager::watch_manager_FSEventEntry_create(entry, seq)
-                }
-                _case1 if (_case1 == watch_manager::FileChange::Update) => {
-                    put!(entry, updated, seq);
-                }
-                _case1 if (_case1 == watch_manager::FileChange::Remove) => {
-                    put!(entry, deleted, seq);
-                }
-                _ => unreachable!("non-exhaustive match"),
-            };
-            if watch_root {
-                put!(entry, included_watch_root, true);
-            };
-            Jump::Next(seq)
-        })();
-        _scope2_node.finish();
-        match _scope2 {
-            Jump::Next(v) => v,
-            Jump::Return(v) => return v,
-            Jump::Break => unreachable!(),
-            Jump::Continue => unreachable!(),
-        }
-    }
+
+pub fn watch_manager_FSEventList_record(self_: Id<watch_manager::FSEventList>, path: Bytes, change: watch_manager::FileChange, sequence: Option<Big>, watch_root: bool) -> Big {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
+{
+let mut _scope2_finish = || -> () { {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
+}; };
+let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
+_scope2_node.enter();
+let _scope2 = (|| -> Jump<Big, Big> {
+let seq = watch_manager::watch_manager_FSEventList_sequence_locked(self_, sequence);
+let entry = watch_manager::watch_manager_FSEventList_get_or_create(self_, path);
+match change {
+_case1 if (_case1 == watch_manager::FileChange::Create) => watch_manager::watch_manager_FSEventEntry_create(entry, seq),
+_case1 if (_case1 == watch_manager::FileChange::Update) => {
+put!(entry, updated, seq);
+},
+_case1 if (_case1 == watch_manager::FileChange::Remove) => {
+put!(entry, deleted, seq);
+},
+_ => unreachable!("non-exhaustive match"),
+};
+if watch_root {
+put!(entry, included_watch_root, true);
+};
+Jump::Next(seq)
+})();
+_scope2_node.finish();
+match _scope2 {
+Jump::Next(v) => v,
+Jump::Return(v) => return v,
+Jump::Break => unreachable!(),
+Jump::Continue => unreachable!(),
 }
+}
+}
+
 
 pub fn watch_manager_FSEventList_create(self_: Id<watch_manager::FSEventList>, path: Bytes) -> () {
-    watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Create, None, false);
-    ()
+watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Create, None, false);
+()
 }
+
 
 pub fn watch_manager_FSEventList_create_at(self_: Id<watch_manager::FSEventList>, path: Bytes, seq: Big) -> () {
-    watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Create, Some(seq), false);
-    ()
+watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Create, Some(seq), false);
+()
 }
+
 
 pub fn watch_manager_FSEventList_update(self_: Id<watch_manager::FSEventList>, path: Bytes) -> () {
-    watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Update, None, false);
-    ()
+watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Update, None, false);
+()
 }
+
 
 pub fn watch_manager_FSEventList_update_at(self_: Id<watch_manager::FSEventList>, path: Bytes, seq: Big) -> () {
-    watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Update, Some(seq), false);
-    ()
+watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Update, Some(seq), false);
+()
 }
 
-pub fn watch_manager_FSEventList_update_watch_root_at(
-    self_: Id<watch_manager::FSEventList>,
-    path: Bytes,
-    seq: Big,
-) -> () {
-    watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Update, Some(seq), true);
-    ()
+
+pub fn watch_manager_FSEventList_update_watch_root_at(self_: Id<watch_manager::FSEventList>, path: Bytes, seq: Big) -> () {
+watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Update, Some(seq), true);
+()
 }
+
 
 pub fn watch_manager_FSEventList_remove(self_: Id<watch_manager::FSEventList>, path: Bytes) -> () {
-    watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Remove, None, false);
-    ()
+watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Remove, None, false);
+()
 }
+
 
 pub fn watch_manager_FSEventList_remove_and_get_sequence(self_: Id<watch_manager::FSEventList>, path: Bytes) -> Big {
-    watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Remove, None, false)
+
+watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Remove, None, false)
 }
+
 
 pub fn watch_manager_FSEventList_remove_at(self_: Id<watch_manager::FSEventList>, path: Bytes, seq: Big) -> () {
-    watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Remove, Some(seq), false);
-    ()
+watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Remove, Some(seq), false);
+()
 }
 
-pub fn watch_manager_FSEventList_remove_watch_root_at(
-    self_: Id<watch_manager::FSEventList>,
-    path: Bytes,
-    seq: Big,
-) -> () {
-    watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Remove, Some(seq), true);
-    ()
+
+pub fn watch_manager_FSEventList_remove_watch_root_at(self_: Id<watch_manager::FSEventList>, path: Bytes, seq: Big) -> () {
+watch_manager::watch_manager_FSEventList_record(self_, path, watch_manager::FileChange::Remove, Some(seq), true);
+()
 }
 
-pub fn watch_manager_FSEventList_snapshot_since_locked(
-    self_: Id<watch_manager::FSEventList>,
-    start: Big,
-) -> List<Id<watch_manager::FSEvent>> {
-    let result: List<Id<watch_manager::FSEvent>> = new_list::<Id<watch_manager::FSEvent>>();
-    for entry in self_.get().entries.values().walk() {
-        let kind = watch_manager::watch_manager_FSEventEntry_kind_since(entry, start);
-        if (kind != 0i64) {
-            result.push(alloc(watch_manager::FSEvent {
-                path: entry.get().path,
-                kind,
-                included_watch_root: entry.get().included_watch_root,
-            }));
-        }
-    }
-    result
+
+pub fn watch_manager_FSEventList_snapshot_since_locked(self_: Id<watch_manager::FSEventList>, start: Big) -> List<Id<watch_manager::FSEvent>> {
+let result: List<Id<watch_manager::FSEvent>> = new_list::<Id<watch_manager::FSEvent>>();
+for entry in self_.get().entries.values().walk() {
+let kind = watch_manager::watch_manager_FSEventEntry_kind_since(entry, start);
+if (kind != 0i64) {
+result.push(alloc(watch_manager::FSEvent { path: entry.get().path, kind, included_watch_root: entry.get().included_watch_root }));
 }
+}
+result
+}
+
 
 pub fn watch_manager_FSEventList_get_events(self_: Id<watch_manager::FSEventList>) -> List<Id<watch_manager::FSEvent>> {
-    watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
-    {
-        let mut _scope1_finish = || -> () {
-            {
-                watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
-            };
-        };
-        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
-        _scope1_node.enter();
-        let _scope1 = (|| -> Jump<List<Id<watch_manager::FSEvent>>, List<Id<watch_manager::FSEvent>>> {
-            Jump::Next(watch_manager::watch_manager_FSEventList_snapshot_since_locked(
-                self_,
-                Big(0i128),
-            ))
-        })();
-        _scope1_node.finish();
-        match _scope1 {
-            Jump::Next(v) => v,
-            Jump::Return(v) => return v,
-            Jump::Break => unreachable!(),
-            Jump::Continue => unreachable!(),
-        }
-    }
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
+{
+let mut _scope1_finish = || -> () { {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
+}; };
+let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+_scope1_node.enter();
+let _scope1 = (|| -> Jump<List<Id<watch_manager::FSEvent>>, List<Id<watch_manager::FSEvent>>> {
+Jump::Next(watch_manager::watch_manager_FSEventList_snapshot_since_locked(self_, Big(0i128)))
+})();
+_scope1_node.finish();
+match _scope1 {
+Jump::Next(v) => v,
+Jump::Return(v) => return v,
+Jump::Break => unreachable!(),
+Jump::Continue => unreachable!(),
 }
+}
+}
+
 
 pub fn watch_manager_FSEventList_drain(self_: Id<watch_manager::FSEventList>) -> Id<watch_manager::FSEventDrain> {
-    let batch = watch_manager::watch_manager_FSEventList_drain_for_sequences(self_, crate::list([Big(0i128)]));
-    alloc(watch_manager::FSEventDrain {
-        events: batch.get().events.item(0i64),
-        error: batch.get().error,
-    })
+let batch = watch_manager::watch_manager_FSEventList_drain_for_sequences(self_, crate::list([Big(0i128)]));
+alloc(watch_manager::FSEventDrain { events: batch.get().events.item(0i64), error: batch.get().error })
 }
 
-pub fn watch_manager_FSEventList_drain_for_sequences(
-    self_: Id<watch_manager::FSEventList>,
-    starts: List<Big>,
-) -> Id<watch_manager::FSSequenceDrain> {
-    watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
-    {
-        let mut _scope1_finish = || -> () {
-            {
-                watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
-            };
-        };
-        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
-        _scope1_node.enter();
-        let _scope1 = (|| -> Jump<Id<watch_manager::FSSequenceDrain>, Id<watch_manager::FSSequenceDrain>> {
-            let events: List<List<Id<watch_manager::FSEvent>>> = new_list::<List<Id<watch_manager::FSEvent>>>();
-            for start in starts.walk() {
-                events.push(watch_manager::watch_manager_FSEventList_snapshot_since_locked(
-                    self_, start,
-                ));
-            }
-            let result = alloc(watch_manager::FSSequenceDrain {
-                events,
-                error: self_.get().error,
-            });
-            put!(self_, entries, new_map::<Text, Id<watch_manager::FSEventEntry>>());
-            put!(self_, error, None);
-            Jump::Next(result)
-        })();
-        _scope1_node.finish();
-        match _scope1 {
-            Jump::Next(v) => v,
-            Jump::Return(v) => return v,
-            Jump::Break => unreachable!(),
-            Jump::Continue => unreachable!(),
-        }
-    }
+
+pub fn watch_manager_FSEventList_drain_for_sequences(self_: Id<watch_manager::FSEventList>, starts: List<Big>) -> Id<watch_manager::FSSequenceDrain> {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
+{
+let mut _scope1_finish = || -> () { {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
+}; };
+let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+_scope1_node.enter();
+let _scope1 = (|| -> Jump<Id<watch_manager::FSSequenceDrain>, Id<watch_manager::FSSequenceDrain>> {
+let events: List<List<Id<watch_manager::FSEvent>>> = new_list::<List<Id<watch_manager::FSEvent>>>();
+for start in starts.walk() {
+events.push(watch_manager::watch_manager_FSEventList_snapshot_since_locked(self_, start));
+}
+let result = alloc(watch_manager::FSSequenceDrain { events, error: self_.get().error });
+put!(self_, entries, new_map::<Text, Id<watch_manager::FSEventEntry>>());
+put!(self_, error, None);
+Jump::Next(result)
+})();
+_scope1_node.finish();
+match _scope1 {
+Jump::Next(v) => v,
+Jump::Return(v) => return v,
+Jump::Break => unreachable!(),
+Jump::Continue => unreachable!(),
+}
+}
 }
 
-pub fn watch_manager_FSEventList_set_error(
-    self_: Id<watch_manager::FSEventList>,
-    error: Option<Id<watch_manager::WatchError>>,
-) -> () {
-    watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
-    {
-        let mut _scope1_finish = || -> () {
-            {
-                watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
-            };
-        };
-        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
-        _scope1_node.enter();
-        let _scope1 = (|| -> Jump<(), ()> {
-            Jump::Next(if (self_.get().error).is_none() {
-                put!(self_, error, error);
-            })
-        })();
-        _scope1_node.finish();
-        match _scope1 {
-            Jump::Next(v) => v,
-            Jump::Return(v) => return v,
-            Jump::Break => unreachable!(),
-            Jump::Continue => unreachable!(),
-        }
-    }
+
+pub fn watch_manager_FSEventList_set_error(self_: Id<watch_manager::FSEventList>, error: Option<Id<watch_manager::WatchError>>) -> () {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
+{
+let mut _scope1_finish = || -> () { {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
+}; };
+let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+_scope1_node.enter();
+let _scope1 = (|| -> Jump<(), ()> {
+Jump::Next(if (self_.get().error).is_none() {
+put!(self_, error, error);
+})
+})();
+_scope1_node.finish();
+match _scope1 {
+Jump::Next(v) => v,
+Jump::Return(v) => return v,
+Jump::Break => unreachable!(),
+Jump::Continue => unreachable!(),
+}
+}
 }
 
-pub fn watch_manager_FSEventList_get_error(
-    self_: Id<watch_manager::FSEventList>,
-) -> Option<Id<watch_manager::WatchError>> {
-    watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
-    {
-        let mut _scope1_finish = || -> () {
-            {
-                watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
-            };
-        };
-        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
-        _scope1_node.enter();
-        let _scope1 = (|| -> Jump<Option<Id<watch_manager::WatchError>>, Option<Id<watch_manager::WatchError>>> {
-            Jump::Next(self_.get().error)
-        })();
-        _scope1_node.finish();
-        match _scope1 {
-            Jump::Next(v) => v,
-            Jump::Return(v) => return v,
-            Jump::Break => unreachable!(),
-            Jump::Continue => unreachable!(),
-        }
-    }
+
+pub fn watch_manager_FSEventList_get_error(self_: Id<watch_manager::FSEventList>) -> Option<Id<watch_manager::WatchError>> {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
+{
+let mut _scope1_finish = || -> () { {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
+}; };
+let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+_scope1_node.enter();
+let _scope1 = (|| -> Jump<Option<Id<watch_manager::WatchError>>, Option<Id<watch_manager::WatchError>>> {
+Jump::Next(self_.get().error)
+})();
+_scope1_node.finish();
+match _scope1 {
+Jump::Next(v) => v,
+Jump::Return(v) => return v,
+Jump::Break => unreachable!(),
+Jump::Continue => unreachable!(),
 }
+}
+}
+
 
 pub fn watch_manager_FSEventList_has_error(self_: Id<watch_manager::FSEventList>) -> bool {
-    (watch_manager::watch_manager_FSEventList_get_error(self_)).is_some()
+
+(watch_manager::watch_manager_FSEventList_get_error(self_)).is_some()
 }
+
 
 pub fn watch_manager_FSEventList_size(self_: Id<watch_manager::FSEventList>) -> i64 {
-    watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
-    {
-        let mut _scope1_finish = || -> () {
-            {
-                watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
-            };
-        };
-        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
-        _scope1_node.enter();
-        let _scope1 = (|| -> Jump<i64, i64> { Jump::Next(self_.get().entries.length()) })();
-        _scope1_node.finish();
-        match _scope1 {
-            Jump::Next(v) => v,
-            Jump::Return(v) => return v,
-            Jump::Break => unreachable!(),
-            Jump::Continue => unreachable!(),
-        }
-    }
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
+{
+let mut _scope1_finish = || -> () { {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
+}; };
+let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+_scope1_node.enter();
+let _scope1 = (|| -> Jump<i64, i64> {
+Jump::Next(self_.get().entries.length())
+})();
+_scope1_node.finish();
+match _scope1 {
+Jump::Next(v) => v,
+Jump::Return(v) => return v,
+Jump::Break => unreachable!(),
+Jump::Continue => unreachable!(),
+}
+}
 }
 
+
 pub fn watch_manager_FSEventList_sequence(self_: Id<watch_manager::FSEventList>) -> Big {
-    watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
-    {
-        let mut _scope1_finish = || -> () {
-            {
-                watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
-            };
-        };
-        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
-        _scope1_node.enter();
-        let _scope1 = (|| -> Jump<Big, Big> { Jump::Next(self_.get().seq) })();
-        _scope1_node.finish();
-        match _scope1 {
-            Jump::Next(v) => v,
-            Jump::Return(v) => return v,
-            Jump::Break => unreachable!(),
-            Jump::Continue => unreachable!(),
-        }
-    }
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_lock(self_.get().mutex);
+{
+let mut _scope1_finish = || -> () { {
+watch_host::watch_host_Mutex_watch_manager_WatchMutex_unlock(self_.get().mutex);
+}; };
+let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+_scope1_node.enter();
+let _scope1 = (|| -> Jump<Big, Big> {
+Jump::Next(self_.get().seq)
+})();
+_scope1_node.finish();
+match _scope1 {
+Jump::Next(v) => v,
+Jump::Return(v) => return v,
+Jump::Break => unreachable!(),
+Jump::Continue => unreachable!(),
+}
+}
 }
 
 pub fn new_fs_event_list(mutex: Id<watch_host::Mutex>) -> Id<watch_manager::FSEventList> {
-    alloc(watch_manager::FSEventList {
-        mutex,
-        entries: new_map::<Text, Id<watch_manager::FSEventEntry>>(),
-        error: None,
-        seq: Big(0i128),
-    })
+
+alloc(watch_manager::FSEventList { mutex, entries: new_map::<Text, Id<watch_manager::FSEventEntry>>(), error: None, seq: Big(0i128) })
 }

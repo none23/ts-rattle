@@ -4,367 +4,211 @@ use crate::*;
 // ls/diagnostics.go and ls/lsconv/converters.go. Both pull and project push
 // diagnostics use the canonical compiler; no diagnostic data comes from the shim.
 pub fn diagnostic_location(diagnostic: Id<diagnostics::Diagnostic>, encoding: i64) -> Id<project_documents::Range> {
-    let location = diagnostics::writer_location(diagnostic);
-    let file = location.get().file;
-    if ((file).is_none() || location.get().synthesized) {
-        return alloc(project_documents::Range {
-            start: alloc(project_documents::Position {
-                line: 0i64,
-                character: 0i64,
-            }),
-            end: alloc(project_documents::Position {
-                line: 0i64,
-                character: 0i64,
-            }),
-        });
-    };
-    project_documents::project_documents_LSPLineMap_range(
-        project_documents::compute_lsp_line_map((file).unwrap().get().text),
-        location.get().start,
-        location.get().end,
-        encoding,
-    )
+let location = diagnostics::writer_location(diagnostic);
+let file = location.get().file;
+if ((file).is_none() || location.get().synthesized) {
+return alloc(project_documents::Range { start: alloc(project_documents::Position { line: 0i64, character: 0i64 }), end: alloc(project_documents::Position { line: 0i64, character: 0i64 }) });
+
+};
+project_documents::project_documents_LSPLineMap_range(project_documents::compute_lsp_line_map((file).unwrap().get().text), location.get().start, location.get().end, encoding)
 }
 
 // lsconv.messageChainToString checks the raw AST chain before using the CLI
 // writer, which can add virtual-location context for content-mapped code.
 pub fn diagnostic_message_chain_to_string(diagnostic: Id<diagnostics::Diagnostic>, localizer: Variant) -> Bytes {
-    if (diagnostics::diagnostic_items(diagnostic.get().chain).length() == 0i64) {
-        return diagnostics::diagnostics_WriterLocalizer_localize(localizer, diagnostic);
-    };
-    diagnostics::flatten_diagnostic_message(diagnostic, bytes!(536887784, b"\n"), localizer)
+if (diagnostics::diagnostic_items(diagnostic.get().chain).length() == 0i64) {
+return diagnostics::diagnostics_WriterLocalizer_localize(localizer, diagnostic);
+
+};
+diagnostics::flatten_diagnostic_message(diagnostic, bytes!(536887784, b"\n"), localizer)
 }
 
-pub fn add_diagnostic_related(
-    server: Id<lsp_server::Server>,
-    diagnostic: Id<diagnostics::Diagnostic>,
-    value: Id<options::OptionObject>,
-    capabilities: Option<Variant>,
-) -> () {
-    if (!lsp_server::bool_value(
-        lsp_server::at(capabilities, crate::list([bytes!(536872383, b"relatedInformation")])),
-        false,
-    )) {
-        return ();
-    };
-    let related: List<Option<Variant>> = new_list::<Option<Variant>>();
-    for item in match diagnostic.get().related {
-        Some(_value1) => _value1,
-        None => new_list::<Id<diagnostics::Diagnostic>>(),
-    }
-    .walk()
-    {
-        let file = match item.get().file {
-            Some(_value2) => _value2,
-            None => panic_at(
-                text!(537385253, "lsp_server.add_diagnostic_related"),
-                text!(537385260, "Related diagnostic has no source file"),
-            ),
-        };
-        let location = api::record();
-        options::options_OptionObject_set(
-            location,
-            bytes!(536872842, b"uri").suffix(0),
-            Some(pack(document_uri::file_name_to_uri(ast::original_file_name(file)))),
-        );
-        options::options_OptionObject_set(
-            location,
-            bytes!(537353719, b"range").suffix(0),
-            Some(pack(lsp_server::range_json(lsp_server::diagnostic_location(
-                item,
-                server.get().encoding,
-            )))),
-        );
-        let row = api::record();
-        options::options_OptionObject_set(row, bytes!(536872805, b"location").suffix(0), Some(pack(location)));
-        options::options_OptionObject_set(
-            row,
-            bytes!(536871836, b"message").suffix(0),
-            Some(pack(diagnostics::diagnostics_WriterLocalizer_localize(
-                server.get().localizer,
-                item,
-            ))),
-        );
-        related.push(Some(pack(row)));
-    }
-    if (related.length() != 0i64) {
-        options::options_OptionObject_set(
-            value,
-            bytes!(536872383, b"relatedInformation").suffix(0),
-            Some(pack(api::array(related))),
-        );
-    }
+pub fn add_diagnostic_related(server: Id<lsp_server::Server>, diagnostic: Id<diagnostics::Diagnostic>, value: Id<options::OptionObject>, capabilities: Option<Variant>) -> () {
+if (!lsp_server::bool_value(lsp_server::at(capabilities, crate::list([bytes!(536872383, b"relatedInformation")])), false)) {
+return ();
+
+};
+let related: List<Option<Variant>> = new_list::<Option<Variant>>();
+for item in match diagnostic.get().related { Some(_value1) => _value1, None => new_list::<Id<diagnostics::Diagnostic>>() }.walk() {
+let file = match item.get().file { Some(_value2) => _value2, None => panic_at(text!(537385253, "lsp_server.add_diagnostic_related"), text!(537385260, "Related diagnostic has no source file")) };
+let location = api::record();
+options::options_OptionObject_set(location, bytes!(536872842, b"uri").suffix(0), Some(pack(document_uri::file_name_to_uri(ast::original_file_name(file)))));
+options::options_OptionObject_set(location, bytes!(537353719, b"range").suffix(0), Some(pack(lsp_server::range_json(lsp_server::diagnostic_location(item, server.get().encoding)))));
+let row = api::record();
+options::options_OptionObject_set(row, bytes!(536872805, b"location").suffix(0), Some(pack(location)));
+options::options_OptionObject_set(row, bytes!(536871836, b"message").suffix(0), Some(pack(diagnostics::diagnostics_WriterLocalizer_localize(server.get().localizer, item))));
+related.push(Some(pack(row)));
+}
+if (related.length() != 0i64) {
+options::options_OptionObject_set(value, bytes!(536872383, b"relatedInformation").suffix(0), Some(pack(api::array(related))));
+}
 }
 
-pub fn add_diagnostic_tags(
-    diagnostic: Id<diagnostics::Diagnostic>,
-    value: Id<options::OptionObject>,
-    capabilities: Option<Variant>,
-) -> () {
-    // The pinned SDK's array membership compares boxed bigints by identity.
-    // Native compares tag values, emitting each supported tag once in this order.
-    let mut supports_unnecessary = false;
-    let mut supports_deprecated = false;
-    for tag in api::items(lsp_server::at(
-        capabilities,
-        crate::list([bytes!(537385267, b"tagSupport"), bytes!(537385271, b"valueSet")]),
-    ))
-    .walk()
-    {
-        match tag {
-            _case1 if matches!(_case1, Some(it) if is::<Id<Big>>(it)) => {
-                if same_big((*unpack::<Id<Big>>((tag).unwrap()).get()), Big(1i128)) {
-                    supports_unnecessary = true;
-                };
-                if same_big((*unpack::<Id<Big>>((tag).unwrap()).get()), Big(2i128)) {
-                    supports_deprecated = true;
-                }
-            }
-            _case1 => {}
-        };
-    }
-    let tags: List<Option<Variant>> = new_list::<Option<Variant>>();
-    if (diagnostic.get().reports_unnecessary && supports_unnecessary) {
-        tags.push(Some(pack(alloc(Big(1i128)))));
-    };
-    if (diagnostic.get().reports_deprecated && supports_deprecated) {
-        tags.push(Some(pack(alloc(Big(2i128)))));
-    };
-    if (tags.length() != 0i64) {
-        options::options_OptionObject_set(
-            value,
-            bytes!(537354725, b"tags").suffix(0),
-            Some(pack(api::array(tags))),
-        );
-    }
+pub fn add_diagnostic_tags(diagnostic: Id<diagnostics::Diagnostic>, value: Id<options::OptionObject>, capabilities: Option<Variant>) -> () {
+// The pinned SDK's array membership compares boxed bigints by identity.
+// Native compares tag values, emitting each supported tag once in this order.
+let mut supports_unnecessary = false;
+let mut supports_deprecated = false;
+for tag in api::items(lsp_server::at(capabilities, crate::list([bytes!(537385267, b"tagSupport"), bytes!(537385271, b"valueSet")]))).walk() {
+match tag {
+_case1 if matches!(_case1, Some(it) if is::<Id<Big>>(it)) => {
+if same_big((*unpack::<Id<Big>>((tag).unwrap()).get()), Big(1i128)) {
+supports_unnecessary = true;
+};
+if same_big((*unpack::<Id<Big>>((tag).unwrap()).get()), Big(2i128)) {
+supports_deprecated = true;
+}
+},
+_case1 => {
+
+},
+};
+}
+let tags: List<Option<Variant>> = new_list::<Option<Variant>>();
+if (diagnostic.get().reports_unnecessary && supports_unnecessary) {
+tags.push(Some(pack(alloc(Big(1i128)))));
+};
+if (diagnostic.get().reports_deprecated && supports_deprecated) {
+tags.push(Some(pack(alloc(Big(2i128)))));
+};
+if (tags.length() != 0i64) {
+options::options_OptionObject_set(value, bytes!(537354725, b"tags").suffix(0), Some(pack(api::array(tags))));
+}
 }
 
-pub fn diagnostic_json(
-    server: Id<lsp_server::Server>,
-    diagnostic: Id<diagnostics::Diagnostic>,
-    pull: bool,
-) -> Id<options::OptionObject> {
-    let value = api::record();
-    options::options_OptionObject_set(
-        value,
-        bytes!(537353719, b"range").suffix(0),
-        Some(pack(lsp_server::range_json(lsp_server::diagnostic_location(
-            diagnostic,
-            server.get().encoding,
-        )))),
-    );
-    let mut severity = match diagnostic.get().category {
-        _case1 if (_case1 == 0i64) => 2i64,
-        _case1 if (_case1 == 2i64) => 4i64,
-        _case1 if (_case1 == 3i64) => 3i64,
-        _case1 => 1i64,
-    };
-    if (((pull && server.get().style_warnings) && (severity == 1i64))
-        && crate::list([6133i64, 6196i64, 6138i64, 6192i64, 7027i64, 7028i64, 7029i64, 7030i64])
-            .includes(diagnostic.get().code))
-    {
-        severity = 2i64;
-    };
-    options::options_OptionObject_set(value, bytes!(537385274, b"severity").suffix(0), api::number(severity));
-    options::options_OptionObject_set(
-        value,
-        bytes!(536871833, b"code").suffix(0),
-        if lsp_server::bool_value(
-            lsp_server::at(
-                Some(pack(server.get().capabilities)),
-                crate::list([bytes!(537385277, b"_vs_supportsVisualStudioExtensions")]),
-            ),
-            false,
-        ) {
-            Some(pack(
-                bytes!(537348410, b"TS").concat(crate::display(diagnostic.get().code).to_utf8()),
-            ))
-        } else {
-            api::number(diagnostic.get().code)
-        },
-    );
-    let mut source = diagnostic.get().source;
-    if (source.length() == 0i64) {
-        source = bytes!(536914829, b"ts");
-    };
-    options::options_OptionObject_set(value, bytes!(536872366, b"source").suffix(0), Some(pack(source)));
-    options::options_OptionObject_set(
-        value,
-        bytes!(536871836, b"message").suffix(0),
-        Some(pack(lsp_server::diagnostic_message_chain_to_string(
-            diagnostic,
-            server.get().localizer,
-        ))),
-    );
-    let mut channel: Bytes = bytes!(537385284, b"publishDiagnostics");
-    if pull {
-        channel = bytes!(537384719, b"diagnostic");
-    };
-    let capabilities = lsp_server::at(
-        Some(pack(server.get().capabilities)),
-        crate::list([bytes!(537384458, b"textDocument"), channel]),
-    );
-    lsp_server::add_diagnostic_related(server, diagnostic, value, capabilities);
-    lsp_server::add_diagnostic_tags(diagnostic, value, capabilities);
-    value
+pub fn diagnostic_json(server: Id<lsp_server::Server>, diagnostic: Id<diagnostics::Diagnostic>, pull: bool) -> Id<options::OptionObject> {
+let value = api::record();
+options::options_OptionObject_set(value, bytes!(537353719, b"range").suffix(0), Some(pack(lsp_server::range_json(lsp_server::diagnostic_location(diagnostic, server.get().encoding)))));
+let mut severity = match diagnostic.get().category {
+_case1 if (_case1 == 0i64) => 2i64,
+_case1 if (_case1 == 2i64) => 4i64,
+_case1 if (_case1 == 3i64) => 3i64,
+_case1 => 1i64,
+};
+if (((pull && server.get().style_warnings) && (severity == 1i64)) && crate::list([6133i64, 6196i64, 6138i64, 6192i64, 7027i64, 7028i64, 7029i64, 7030i64]).includes(diagnostic.get().code)) {
+severity = 2i64;
+};
+options::options_OptionObject_set(value, bytes!(537385274, b"severity").suffix(0), api::number(severity));
+options::options_OptionObject_set(value, bytes!(536871833, b"code").suffix(0), if lsp_server::bool_value(lsp_server::at(Some(pack(server.get().capabilities)), crate::list([bytes!(537385277, b"_vs_supportsVisualStudioExtensions")])), false) {
+Some(pack(bytes!(537348410, b"TS").concat(crate::display(diagnostic.get().code).to_utf8())))
+} else {
+api::number(diagnostic.get().code)
+});
+let mut source = diagnostic.get().source;
+if (source.length() == 0i64) {
+source = bytes!(536914829, b"ts");
+};
+options::options_OptionObject_set(value, bytes!(536872366, b"source").suffix(0), Some(pack(source)));
+options::options_OptionObject_set(value, bytes!(536871836, b"message").suffix(0), Some(pack(lsp_server::diagnostic_message_chain_to_string(diagnostic, server.get().localizer))));
+let mut channel: Bytes = bytes!(537385284, b"publishDiagnostics");
+if pull {
+channel = bytes!(537384719, b"diagnostic");
+};
+let capabilities = lsp_server::at(Some(pack(server.get().capabilities)), crate::list([bytes!(537384458, b"textDocument"), channel]));
+lsp_server::add_diagnostic_related(server, diagnostic, value, capabilities);
+lsp_server::add_diagnostic_tags(diagnostic, value, capabilities);
+value
 }
 
 // Aggregate virtual diagnostics at the original file, keeping the individual
 // messages as related information and giving errors priority over warnings.
-pub fn mapper_diagnostic(
-    file: Id<ast::SourceFile>,
-    related: List<Id<diagnostics::Diagnostic>>,
-) -> Id<diagnostics::Diagnostic> {
-    let info = match file.get().content_mapper_info {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537385289, "lsp_server.mapper_diagnostic"),
-            text!(537385295, "Synthesized diagnostic has no mapper"),
-        ),
-    };
-    let diagnostic = options::compiler_diagnostic(18080i64, crate::list([pack(info.get().content_mapper)]));
-    put!(diagnostic, file, Some(file));
-    put!(diagnostic, location, text::text_range(0i64, 0i64));
-    put!(diagnostic, related, Some(related));
-    put!(diagnostic, category, related.item(0i64).get().category);
-    for item in related.walk() {
-        if (item.get().category == 1i64) {
-            put!(diagnostic, category, 1i64);
-            break;
-        };
-        if ((item.get().category == 0i64) && (diagnostic.get().category != 1i64)) {
-            put!(diagnostic, category, 0i64);
-        }
-    }
-    diagnostic
+pub fn mapper_diagnostic(file: Id<ast::SourceFile>, related: List<Id<diagnostics::Diagnostic>>) -> Id<diagnostics::Diagnostic> {
+let info = match file.get().content_mapper_info { Some(_value1) => _value1, None => panic_at(text!(537385289, "lsp_server.mapper_diagnostic"), text!(537385295, "Synthesized diagnostic has no mapper")) };
+let diagnostic = options::compiler_diagnostic(18080i64, crate::list([pack(info.get().content_mapper)]));
+put!(diagnostic, file, Some(file));
+put!(diagnostic, location, text::text_range(0i64, 0i64));
+put!(diagnostic, related, Some(related));
+put!(diagnostic, category, related.item(0i64).get().category);
+for item in related.walk() {
+if (item.get().category == 1i64) {
+put!(diagnostic, category, 1i64);
+break;
+
+};
+if ((item.get().category == 0i64) && (diagnostic.get().category != 1i64)) {
+put!(diagnostic, category, 0i64);
+}
+}
+diagnostic
 }
 
-pub fn add_mapper_diagnostic(
-    files: List<Id<ast::SourceFile>>,
-    by_file: List<List<Id<diagnostics::Diagnostic>>>,
-    file: Id<ast::SourceFile>,
-    diagnostic: Id<diagnostics::Diagnostic>,
-) -> () {
-    {
-        let mut i = 0i64;
-        while (i < files.length()) {
-            {
-                if (file == files.item(i)) {
-                    by_file.item(i).push(diagnostic);
-                    return ();
-                }
-            };
-            i = (i).checked_add(1i64).unwrap();
-        }
-    }
-    files.push(file);
-    by_file.push(crate::list([diagnostic]));
-    ()
+pub fn add_mapper_diagnostic(files: List<Id<ast::SourceFile>>, by_file: List<List<Id<diagnostics::Diagnostic>>>, file: Id<ast::SourceFile>, diagnostic: Id<diagnostics::Diagnostic>) -> () {
+{
+let mut i = 0i64;
+while (i < files.length()) {
+{
+if (file == files.item(i)) {
+by_file.item(i).push(diagnostic);
+return ();
+
+}
+};
+i = (i).checked_add(1i64).unwrap();
+}
+}
+files.push(file);
+by_file.push(crate::list([diagnostic]));
+()
 }
 
-pub fn diagnostic_values(
-    server: Id<lsp_server::Server>,
-    diagnostics: List<Id<diagnostics::Diagnostic>>,
-    pull: bool,
-) -> Id<options::OptionArray> {
-    let result: List<Option<Variant>> = new_list::<Option<Variant>>();
-    let synthesized: List<Id<ast::SourceFile>> = new_list::<Id<ast::SourceFile>>();
-    let by_file: List<List<Id<diagnostics::Diagnostic>>> = new_list::<List<Id<diagnostics::Diagnostic>>>();
-    for diagnostic in diagnostics.walk() {
-        let file = diagnostic.get().file;
-        if ((((file).is_some() && (ast::source_span_map((file).unwrap())).is_some())
-            && (diagnostic.get().source.length() == 0i64))
-            && diagnostics::writer_location(diagnostic).get().synthesized)
-        {
-            lsp_server::add_mapper_diagnostic(synthesized, by_file, (file).unwrap(), diagnostic);
-        } else {
-            result.push(Some(pack(lsp_server::diagnostic_json(server, diagnostic, pull))));
-        }
-    }
-    {
-        let mut i = 0i64;
-        while (i < synthesized.length()) {
-            {
-                result.push(Some(pack(lsp_server::diagnostic_json(
-                    server,
-                    lsp_server::mapper_diagnostic(synthesized.item(i), by_file.item(i)),
-                    pull,
-                ))));
-            };
-            i = (i).checked_add(1i64).unwrap();
-        }
-    }
-    api::array(result)
+pub fn diagnostic_values(server: Id<lsp_server::Server>, diagnostics: List<Id<diagnostics::Diagnostic>>, pull: bool) -> Id<options::OptionArray> {
+let result: List<Option<Variant>> = new_list::<Option<Variant>>();
+let synthesized: List<Id<ast::SourceFile>> = new_list::<Id<ast::SourceFile>>();
+let by_file: List<List<Id<diagnostics::Diagnostic>>> = new_list::<List<Id<diagnostics::Diagnostic>>>();
+for diagnostic in diagnostics.walk() {
+let file = diagnostic.get().file;
+if ((((file).is_some() && (ast::source_span_map((file).unwrap())).is_some()) && (diagnostic.get().source.length() == 0i64)) && diagnostics::writer_location(diagnostic).get().synthesized) {
+lsp_server::add_mapper_diagnostic(synthesized, by_file, (file).unwrap(), diagnostic);
+} else {
+result.push(Some(pack(lsp_server::diagnostic_json(server, diagnostic, pull))));
+}
+}
+{
+let mut i = 0i64;
+while (i < synthesized.length()) {
+{
+result.push(Some(pack(lsp_server::diagnostic_json(server, lsp_server::mapper_diagnostic(synthesized.item(i), by_file.item(i)), pull))));
+};
+i = (i).checked_add(1i64).unwrap();
+}
+}
+api::array(result)
 }
 
-pub fn document_diagnostics(
-    server: Id<lsp_server::Server>,
-    uri: Bytes,
-    checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Id<options::OptionObject> {
-    let editor = match server.get().editor {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537385302, "lsp_server.document_diagnostics"),
-            text!(537384564, "Language server editor not initialized"),
-        ),
-    };
-    let snapshot = lsp_server::acquire_document_snapshot(server, uri);
-    {
-        let mut _scope3_finish = || -> () {
-            {
-                project_manager::project_manager_Manager_release(editor.get().projects, snapshot);
-            };
-        };
-        let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
-        _scope3_node.enter();
-        let _scope3 = (|| -> Jump<Id<options::OptionObject>, Id<options::OptionObject>> {
-            let project = lsp_server::requested_default_project(snapshot, uri, server.get().request_panic_scope);
-            let program = project.get().program;
-            if (program).is_none() {
-                raise(Fault::new(
-                    Reason::InvalidArgument,
-                    text!(537385308, "no project found for file"),
-                ));
-            };
-            let file = api::program_file((program).unwrap(), document_uri::file_name(uri));
-            if (file).is_none() {
-                raise(Fault::new(
-                    Reason::InvalidArgument,
-                    text!(537384539, "source file not found"),
-                ));
-            };
-            lsp_server::arm_request_panic_recovery(server);
-            let owner = match server.get().owner {
-                Some(_value2) => _value2,
-                None => panic_at(
-                    text!(537385302, "lsp_server.document_diagnostics"),
-                    text!(537384551, "Missing language server resource owner"),
-                ),
-            };
-            let host = compiler::compiler_host(
-                project_manager::context_for(owner, snapshot.get().resource.get().host),
-                owner.get().library,
-                None,
-                None,
-            );
-            let result = lsp_server::diagnostic_flake_track(
-                server,
-                (program).unwrap(),
-                (file).unwrap(),
-                pack(host),
-                server.get().flake_logging,
-                checker_request,
-            );
-            lsp_server::publish_global_diagnostics(server);
-            Jump::Next(result)
-        })();
-        _scope3_node.finish();
-        match _scope3 {
-            Jump::Next(v) => v,
-            Jump::Return(v) => return v,
-            Jump::Break => unreachable!(),
-            Jump::Continue => unreachable!(),
-        }
-    }
+pub fn document_diagnostics(server: Id<lsp_server::Server>, uri: Bytes, checker_request: Option<Id<compiler::ProgramCheckerRequest>>) -> Id<options::OptionObject> {
+let editor = match server.get().editor { Some(_value1) => _value1, None => panic_at(text!(537385302, "lsp_server.document_diagnostics"), text!(537384564, "Language server editor not initialized")) };
+let snapshot = lsp_server::acquire_document_snapshot(server, uri);
+{
+let mut _scope3_finish = || -> () { {
+project_manager::project_manager_Manager_release(editor.get().projects, snapshot);
+}; };
+let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
+_scope3_node.enter();
+let _scope3 = (|| -> Jump<Id<options::OptionObject>, Id<options::OptionObject>> {
+let project = lsp_server::requested_default_project(snapshot, uri, server.get().request_panic_scope);
+let program = project.get().program;
+if (program).is_none() {
+raise(Fault::new(Reason::InvalidArgument, text!(537385308, "no project found for file")));
+
+};
+let file = api::program_file((program).unwrap(), document_uri::file_name(uri));
+if (file).is_none() {
+raise(Fault::new(Reason::InvalidArgument, text!(537384539, "source file not found")));
+
+};
+lsp_server::arm_request_panic_recovery(server);
+let owner = match server.get().owner { Some(_value2) => _value2, None => panic_at(text!(537385302, "lsp_server.document_diagnostics"), text!(537384551, "Missing language server resource owner")) };
+let host = compiler::compiler_host(project_manager::context_for(owner, snapshot.get().resource.get().host), owner.get().library, None, None);
+let result = lsp_server::diagnostic_flake_track(server, (program).unwrap(), (file).unwrap(), pack(host), server.get().flake_logging, checker_request);
+lsp_server::publish_global_diagnostics(server);
+Jump::Next(result)
+})();
+_scope3_node.finish();
+match _scope3 {
+Jump::Next(v) => v,
+Jump::Return(v) => return v,
+Jump::Break => unreachable!(),
+Jump::Continue => unreachable!(),
+}
+}
 }
