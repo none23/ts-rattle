@@ -50,6 +50,8 @@ pub struct Root {
     once: [AtomicU32; 5],
     // Where the next local object goes.
     locals: usize,
+    // The system has given its pages up to here.
+    filled: usize,
     // The last key that a map with an index did not have.
     pub missed: Missed,
     // Storage that collections have outgrown, in chains by size in words.
@@ -93,7 +95,26 @@ pub fn storage<T>(count: usize) -> usize {
             }
         }
     }
-    reserve(words << 3)
+    let at = reserve(words << 3);
+    if !shared() && at + (words << 3) > unsafe { (*root()).filled } {
+        fill(at + (words << 3));
+    }
+    at
+}
+
+// Asking for pages in groups costs less than a fault for each. Not every allocation looks
+// at this: the few that get ahead of it take the fault.
+const FILL: usize = 512 << 10;
+
+#[cold]
+#[inline(never)]
+fn fill(end: usize) {
+    unsafe {
+        let from = ((*root()).filled).max(((*root()).top.load(Ordering::Relaxed) - 4096 * 16) & !4095);
+        let to = (end + 2 * FILL - 1) & !(FILL - 1);
+        ts_fill(from, to - from);
+        (*root()).filled = to;
+    }
 }
 
 #[inline(always)]
@@ -136,6 +157,7 @@ unsafe extern "C" {
     fn ts_map(at: usize, size: usize) -> i32;
     fn ts_literals(at: usize) -> usize;
     fn ts_image(at: usize) -> i32;
+    fn ts_fill(at: usize, size: usize);
 }
 
 pub fn start_heap() {
@@ -145,6 +167,7 @@ pub fn start_heap() {
             std::process::exit(1);
         }
         if ts_image(BASE) != 0 {
+            (*root()).filled = (*root()).top.load(Ordering::Relaxed);
             return;
         }
         let end = LITERALS + ts_literals(LITERALS);

@@ -92,6 +92,13 @@ size_t ts_literals(size_t at) {
     return size;
 }
 
+// Get the pages now that are about to be used. An older system does it one by one, later.
+void ts_fill(size_t at, size_t size) {
+#ifdef MADV_POPULATE_WRITE
+    madvise((void *)at, size, MADV_POPULATE_WRITE);
+#endif
+}
+
 // The build appends a first heap to the program: its pages, then a mark and their size.
 // Every process gets its own copy of the pages that it changes.
 int ts_image(size_t at) {
