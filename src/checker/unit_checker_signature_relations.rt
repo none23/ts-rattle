@@ -2,72 +2,423 @@
 use crate::*;
 
 // Microsoft TypeScript, Apache-2.0; see third_party/.
-// The ordinary comparer API and the structural relation scheduler share the
-// same Native signature steps, including custom callback and reporter effects.
+// Native compareSignaturesRelated, relater.go at fed0bf241.
+// Check modes: 1 bivariant callback, 2 strict callback, 4 ignore return types,
+// 8 strict arity, 16 strict top signature.
 pub fn checker_compare_signatures_related(
     checker: Id<checker::Checker>,
     original_source: Id<checker::Signature>,
     original_target: Id<checker::Signature>,
     check_mode: i64,
     report_errors: bool,
-    reporter: Option<Id<checker::CheckerSignatureRelaterReporter>>,
+    reporter: Option<Id<checker::CheckerStructuredRelater>>,
     compare_types: Variant,
     report_unreliable_markers: Option<Id<checker::TypeMapper>>,
 ) -> i64 {
-    checker::checker_signature_related_run(
-        checker,
-        checker::checker_signature_related_work(
-            original_source,
-            original_target,
-            check_mode,
+    let mut source = original_source;
+    let mut target = original_target;
+    if (source == target) {
+        return (1i64).checked_neg().unwrap();
+    };
+    let strict_top = ((check_mode & 16i64) != 0i64);
+    if (checker::checker_signature_relation_is_top(checker, target)
+        && (!(strict_top && checker::checker_signature_relation_is_top(checker, source))))
+    {
+        return (1i64).checked_neg().unwrap();
+    };
+    if ((strict_top && checker::checker_signature_relation_is_top(checker, source))
+        && (!checker::checker_signature_relation_is_top(checker, target)))
+    {
+        return 0i64;
+    };
+    // Keep the original target count for the parameter walk after canonicalization.
+    let arity = checker::checker_call_arity(checker);
+    let target_count = checker::checker_SignatureArity_parameter_count(arity, target);
+    if (!checker::checker_signature_related_arity_matches(
+        arity,
+        source,
+        target,
+        target_count,
+        ((check_mode & 8i64) != 0i64),
+        report_errors,
+        reporter,
+    )) {
+        return 0i64;
+    };
+    let type_parameters = source.get().type_parameters;
+    if (((type_parameters).is_some() && ((type_parameters).unwrap().length() != 0i64))
+        && (!checker::checker_structured_same_types(Some((type_parameters).unwrap()), target.get().type_parameters)))
+    {
+        target = checker::checker_signature_relation_canonical(checker, target);
+        source = checker::checker_signature_relation_instantiate_in_context(checker, source, target, compare_types);
+    };
+    let source_count = checker::checker_SignatureArity_parameter_count(arity, source);
+    let mut rest: Option<Id<checker::Type>> = None;
+    if (((source.get().flags | target.get().flags) & 1i64) != 0i64) {
+        let source_rest = checker::checker_call_non_array_rest_type(checker, source);
+        let target_rest = checker::checker_call_non_array_rest_type(checker, target);
+        rest = match source_rest {
+            Some(_value1) => Some(_value1),
+            None => target_rest,
+        };
+        if ((rest).is_some() && (report_unreliable_markers).is_some()) {
+            checker::checker_CheckerHost_checker_TypeInstantiator_instantiate_type(
+                checker.get().host,
+                (rest).unwrap(),
+                (report_unreliable_markers).unwrap(),
+            );
+        }
+    };
+    let kind = match (target.get().declaration).map(|it| it.get().kind) {
+        Some(_value2) => _value2,
+        None => ast::Kind::Unknown,
+    };
+    let callback = ((check_mode & 3i64) != 0i64);
+    let strict_variance = (((((!callback)
+        && options::strict_option_value(checker.get().options, checker.get().options.get().strict_function_types))
+        && (kind != ast::Kind::MethodDeclaration))
+        && (kind != ast::Kind::MethodSignature))
+        && (kind != ast::Kind::Constructor));
+    let mut result = (1i64).checked_neg().unwrap();
+    let source_this = checker::checker_signature_relation_this_type(checker, source);
+    if ((source_this).is_some()
+        && (!checker::same_type(Some((source_this).unwrap()), Some(checker.get().types.get().void_type))))
+    {
+        let target_this = checker::checker_signature_relation_this_type(checker, target);
+        if (target_this).is_some() {
+            // Void sources are assignable to anything.
+            let mut related = if strict_variance {
+                0i64
+            } else {
+                checker::checker_TypeRelationComparer_compare_types(
+                    compare_types,
+                    (source_this).unwrap(),
+                    (target_this).unwrap(),
+                    false,
+                )
+            };
+            if (related == 0i64) {
+                related = checker::checker_TypeRelationComparer_compare_types(
+                    compare_types,
+                    (target_this).unwrap(),
+                    (source_this).unwrap(),
+                    report_errors,
+                );
+            };
+            if (related == 0i64) {
+                if report_errors {
+                    checker::checker_signature_relation_report(reporter, 2685i64, new_list::<Variant>());
+                };
+                return 0i64;
+            };
+            result = (result & related);
+        }
+    };
+    let count = if (rest).is_some() {
+        (source_count).min(target_count)
+    } else {
+        (source_count).max(target_count)
+    };
+    let rest_index = if (rest).is_some() {
+        (count).checked_sub(1i64).unwrap()
+    } else {
+        (1i64).checked_neg().unwrap()
+    };
+    {
+        let mut i = 0i64;
+        while (i < count) {
+            {
+                // Read one source operand and then its target. Later operands can still be unresolved.
+                let source_type = if (i == rest_index) {
+                    Some({ checker::checker_signature_relation_rest_or_any(checker, source, i) })
+                } else {
+                    checker::checker_SignatureArity_try_type_at_position(arity, source, i)
+                };
+                let target_type = if (i == rest_index) {
+                    Some({ checker::checker_signature_relation_rest_or_any(checker, target, i) })
+                } else {
+                    checker::checker_SignatureArity_try_type_at_position(arity, target, i)
+                };
+                if (((source_type).is_none() || (target_type).is_none())
+                    || (checker::same_type(Some((source_type).unwrap()), Some((target_type).unwrap()))
+                        && ((check_mode & 8i64) == 0i64)))
+                {
+                    {
+                        i = (i).checked_add(1i64).unwrap();
+                        continue;
+                    };
+                };
+                // Compare parameters that are callbacks covariantly in their own parameters.
+                let mut related: Option<i64> = if callback {
+                    None
+                } else {
+                    checker::checker_signature_callbacks_related(
+                        checker,
+                        source,
+                        target,
+                        i,
+                        (source_type).unwrap(),
+                        (target_type).unwrap(),
+                        ((check_mode & 8i64) | if strict_variance { 2i64 } else { 1i64 }),
+                        report_errors,
+                        reporter,
+                        compare_types,
+                        report_unreliable_markers,
+                    )
+                };
+                if (related).is_none() {
+                    let compared = if (callback || strict_variance) {
+                        0i64
+                    } else {
+                        checker::checker_TypeRelationComparer_compare_types(
+                            compare_types,
+                            (source_type).unwrap(),
+                            (target_type).unwrap(),
+                            false,
+                        )
+                    };
+                    related = if (compared != 0i64) {
+                        Some(compared)
+                    } else {
+                        Some(checker::checker_TypeRelationComparer_compare_types(
+                            compare_types,
+                            (target_type).unwrap(),
+                            (source_type).unwrap(),
+                            report_errors,
+                        ))
+                    };
+                };
+                // An optional parameter of the source must not accept more than the required target.
+                if (((((related != Some(0i64)) && ((check_mode & 8i64) != 0i64))
+                    && (i >= checker::checker_SignatureArity_min_argument_count(arity, source, 0i64)))
+                    && (i < checker::checker_SignatureArity_min_argument_count(arity, target, 0i64)))
+                    && (checker::checker_TypeRelationComparer_compare_types(
+                        compare_types,
+                        (source_type).unwrap(),
+                        (target_type).unwrap(),
+                        false,
+                    ) != 0i64))
+                {
+                    related = Some(0i64);
+                };
+                if (related == Some(0i64)) {
+                    if report_errors {
+                        checker::checker_signature_relation_report(
+                            reporter,
+                            2328i64,
+                            crate::list([
+                                pack(checker::checker_signature_relation_parameter_name(checker, source, i)),
+                                pack(checker::checker_signature_relation_parameter_name(checker, target, i)),
+                            ]),
+                        );
+                    };
+                    return 0i64;
+                };
+                result = (result & (related).unwrap());
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    if ((check_mode & 4i64) != 0i64) {
+        return result;
+    };
+    (result
+        & checker::checker_signature_returns_related(
+            checker,
+            source,
+            target,
+            ((check_mode & 1i64) != 0i64),
             report_errors,
             reporter,
             compare_types,
-            report_unreliable_markers,
-        ),
+        ))
+}
+
+pub fn checker_signature_related_arity_matches(
+    arity: Id<checker::SignatureArity>,
+    source: Id<checker::Signature>,
+    target: Id<checker::Signature>,
+    target_count: i64,
+    strict: bool,
+    report_errors: bool,
+    reporter: Option<Id<checker::CheckerStructuredRelater>>,
+) -> bool {
+    if checker::checker_SignatureArity_has_effective_rest_parameter(arity, target) {
+        return true;
+    };
+    if strict {
+        return ((!checker::checker_SignatureArity_has_effective_rest_parameter(arity, source))
+            && (checker::checker_SignatureArity_parameter_count(arity, source) <= target_count));
+    };
+    let minimum = checker::checker_SignatureArity_min_argument_count(arity, source, 0i64);
+    if (minimum <= target_count) {
+        return true;
+    };
+    if report_errors {
+        checker::checker_signature_relation_report(
+            reporter,
+            2849i64,
+            crate::list([pack(crate::display(minimum)), pack(crate::display(target_count))]),
+        );
+    };
+    false
+}
+
+// Null when the two parameters are not both single-signature callbacks.
+pub fn checker_signature_callbacks_related(
+    checker: Id<checker::Checker>,
+    source: Id<checker::Signature>,
+    target: Id<checker::Signature>,
+    index: i64,
+    source_type: Id<checker::Type>,
+    target_type: Id<checker::Type>,
+    check_mode: i64,
+    report_errors: bool,
+    reporter: Option<Id<checker::CheckerStructuredRelater>>,
+    compare_types: Variant,
+    report_unreliable_markers: Option<Id<checker::TypeMapper>>,
+) -> Option<i64> {
+    let source_signature = checker::checker_signature_parameter_callback(checker, source, index, source_type);
+    let target_signature = checker::checker_signature_parameter_callback(checker, target, index, target_type);
+    if ((((source_signature).is_none() || (target_signature).is_none())
+        || (checker::checker_type_predicate_of_signature(checker, (source_signature).unwrap())).is_some())
+        || (checker::checker_type_predicate_of_signature(checker, (target_signature).unwrap())).is_some())
+    {
+        return None;
+    };
+    let nullable = 50331648i64;
+    if (checker::checker_call_type_facts(checker, source_type, nullable)
+        != checker::checker_call_type_facts(checker, target_type, nullable))
+    {
+        return None;
+    };
+    Some(checker::checker_compare_signatures_related(
+        checker,
+        (target_signature).unwrap(),
+        (source_signature).unwrap(),
+        check_mode,
+        report_errors,
+        reporter,
+        compare_types,
+        report_unreliable_markers,
+    ))
+}
+
+pub fn checker_signature_parameter_callback(
+    checker: Id<checker::Checker>,
+    signature: Id<checker::Signature>,
+    index: i64,
+    type_: Id<checker::Type>,
+) -> Option<Id<checker::Signature>> {
+    if checker::checker_signature_relation_instantiated_generic_parameter(checker, signature, index) {
+        return None;
+    };
+    checker::checker_get_single_signature(
+        checker,
+        checker::checker_call_non_nullable(checker, type_),
+        checker::SignatureKind::Call,
+        false,
     )
 }
 
-pub fn checker_signature_related_run(
+pub fn checker_signature_returns_related(
     checker: Id<checker::Checker>,
-    work: Id<checker::CheckerSignatureRelatedWork>,
+    source: Id<checker::Signature>,
+    target: Id<checker::Signature>,
+    bivariant: bool,
+    report_errors: bool,
+    reporter: Option<Id<checker::CheckerStructuredRelater>>,
+    compare_types: Variant,
 ) -> i64 {
-    while true {
-        {
-            let step = checker::checker_signature_related_step(checker, work);
-            match step {
-                _case1 if is::<i64>(_case1) => {
-                    return unpack::<i64>(step);
-                }
-                _case1 if is::<Id<checker::CheckerSignatureTypeComparison>>(_case1) => {
-                    put!(
-                        work,
-                        child,
-                        Some(checker::checker_TypeRelationComparer_compare_types(
-                            work.get().comparer,
-                            unpack::<Id<checker::CheckerSignatureTypeComparison>>(step).get().source,
-                            unpack::<Id<checker::CheckerSignatureTypeComparison>>(step).get().target,
-                            unpack::<Id<checker::CheckerSignatureTypeComparison>>(step)
-                                .get()
-                                .report_errors
-                        ))
-                    );
-                }
-                _case1 if is::<Id<checker::CheckerSignatureRelatedWork>>(_case1) => {
-                    // Callback bits on this child prevent another callback-special
-                    // signature child. Type-comparer callbacks keep their own owner.
-                    put!(
-                        work,
-                        child,
-                        Some(checker::checker_signature_related_run(
-                            checker,
-                            unpack::<Id<checker::CheckerSignatureRelatedWork>>(step)
-                        ))
-                    );
-                }
-                _ => unreachable!("non-exhaustive match"),
-            };
+    let target_return = checker::checker_signature_relation_non_circular_return(checker, target);
+    if (checker::same_type(Some(target_return), Some(checker.get().types.get().void_type))
+        || checker::same_type(Some(target_return), Some(checker.get().types.get().any_type)))
+    {
+        return (1i64).checked_neg().unwrap();
+    };
+    let source_return = checker::checker_signature_relation_non_circular_return(checker, source);
+    let target_predicate = checker::checker_type_predicate_of_signature(checker, target);
+    if (target_predicate).is_some() {
+        let source_predicate = checker::checker_type_predicate_of_signature(checker, source);
+        if (source_predicate).is_some() {
+            return checker::checker_signature_relation_predicates_related(
+                checker,
+                (source_predicate).unwrap(),
+                (target_predicate).unwrap(),
+                report_errors,
+                reporter,
+                compare_types,
+            );
         };
-    }
-    unreachable!()
+        if (((target_predicate).unwrap().get().kind == checker::TypePredicateKind::Identifier)
+            || ((target_predicate).unwrap().get().kind == checker::TypePredicateKind::This))
+        {
+            if report_errors {
+                checker::checker_signature_relation_report(
+                    reporter,
+                    1224i64,
+                    crate::list([pack(checker::checker_signature_to_string(checker, source))]),
+                );
+            };
+            return 0i64;
+        };
+        return (1i64).checked_neg().unwrap();
+    };
+    // Native relates callback returns both ways to keep methods bivariant.
+    let mut related = if bivariant {
+        checker::checker_TypeRelationComparer_compare_types(compare_types, target_return, source_return, false)
+    } else {
+        0i64
+    };
+    if (related == 0i64) {
+        related = checker::checker_TypeRelationComparer_compare_types(
+            compare_types,
+            source_return,
+            target_return,
+            report_errors,
+        );
+    };
+    if ((related == 0i64) && report_errors) {
+        checker::checker_signature_report_returns(checker, source, target, source_return, target_return, reporter);
+    };
+    related
+}
+
+pub fn checker_signature_report_returns(
+    checker: Id<checker::Checker>,
+    source: Id<checker::Signature>,
+    target: Id<checker::Signature>,
+    source_return: Id<checker::Type>,
+    target_return: Id<checker::Type>,
+    reporter: Option<Id<checker::CheckerStructuredRelater>>,
+) -> () {
+    let construct = ((source.get().flags & 4i64) != 0i64);
+    let empty = ((match match source.get().parameters {
+        Some(_it1) => Some(_it1.length()),
+        None => None,
+    } {
+        Some(_value2) => _value2,
+        None => 0i64,
+    } == 0i64)
+        && (match match target.get().parameters {
+            Some(_it3) => Some(_it3.length()),
+            None => None,
+        } {
+            Some(_value4) => _value4,
+            None => 0i64,
+        } == 0i64));
+    let code = if empty {
+        if construct { 2205i64 } else { 2204i64 }
+    } else {
+        if construct { 2203i64 } else { 2202i64 }
+    };
+    checker::checker_signature_relation_report(
+        reporter,
+        code,
+        crate::list([
+            pack(checker::type_to_string(checker, source_return)),
+            pack(checker::type_to_string(checker, target_return)),
+        ]),
+    );
+    ()
 }

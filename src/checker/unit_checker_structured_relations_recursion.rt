@@ -38,6 +38,7 @@ pub fn checker_structured_reset_maybe(
     ()
 }
 
+// Native recursiveTypeRelatedTo.
 pub fn checker_structured_recursive(
     r: Id<checker::CheckerStructuredRelater>,
     source: Id<checker::Type>,
@@ -46,104 +47,102 @@ pub fn checker_structured_recursive(
     intersection_state: i64,
     recursion_flags: i64,
 ) -> i64 {
-    checker::checker_relation_evaluate(
-        r,
-        crate::list([pack(checker::checker_recursive_frame(
-            source,
-            target,
-            report_errors,
-            intersection_state,
-            recursion_flags,
-        ))]),
-    )
-}
-
-pub fn checker_structured_recursive_enter(
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerRecursiveFrame>,
-) -> Option<i64> {
     if r.get().overflow {
-        return Some(0i64);
+        return 0i64;
     };
-    let source = frame.get().source;
-    let target = frame.get().target;
-    let state = frame.get().intersection_state;
+    let state = r.get().checker.get().structured_relations;
     let identity = (r.get().kind == checker::TypeRelationKind::Identity);
-    let key = checker::checker_structured_relation_key(r.get().checker, source, target, state, identity, false);
-    let cached = checker::checker_structured_cached_result(
-        r,
-        frame,
-        checker::checker_Relation_get(r.get().relation, key.get().key),
-    );
-    if (cached).is_some() {
-        return Some((cached).unwrap());
+    let key =
+        checker::checker_structured_relation_key(r.get().checker, source, target, intersection_state, identity, false);
+    let entry = checker::checker_Relation_get(r.get().relation, key);
+    // Retry a cached failure when we need its diagnostic, except for a complexity overflow.
+    if ((entry != 0i64) && (((!report_errors) || ((entry & 2i64) == 0i64)) || ((entry & 32i64) != 0i64))) {
+        put!(
+            state,
+            reliability_flags,
+            (state.get().reliability_flags | (entry & 24i64))
+        );
+        if (report_errors && ((entry & 32i64) != 0i64)) {
+            r.get().chain.push(alloc(checker::RelationMessage {
+                code: 2859i64,
+                arguments: crate::list([
+                    pack(checker::type_to_string(r.get().checker, source)),
+                    pack(checker::type_to_string(r.get().checker, target)),
+                ]),
+            }));
+        };
+        return if ((entry & 1i64) != 0i64) {
+            (1i64).checked_neg().unwrap()
+        } else {
+            0i64
+        };
     };
     if (r.get().relation_count <= 0i64) {
         put!(r, overflow, true);
-        return Some(0i64);
+        return 0i64;
     };
-    if (r.get().maybe_set.lookup(key.get().key) == Some(true)) {
-        return Some(3i64);
+    if (r.get().maybe_set.lookup(key) == Some(true)) {
+        return 3i64;
     };
-    if key.get().constrained {
-        let broadest = checker::checker_structured_relation_key(r.get().checker, source, target, state, identity, true);
-        if (r.get().maybe_set.lookup(broadest.get().key) == Some(true)) {
-            return Some(3i64);
+    if checker::checker_relation_key_constrained(key) {
+        let broadest = checker::checker_structured_relation_key(
+            r.get().checker,
+            source,
+            target,
+            intersection_state,
+            identity,
+            true,
+        );
+        if (r.get().maybe_set.lookup(broadest) == Some(true)) {
+            return 3i64;
         }
     };
     if ((r.get().source_stack.length() == 100i64) || (r.get().target_stack.length() == 100i64)) {
-        return Some(3i64);
+        return 3i64;
     };
-    put!(frame, start, r.get().maybe_keys.length());
-    r.get().maybe_keys.push(key.get().key);
-    r.get().maybe_set.insert(key.get().key, true);
-    put!(frame, expanding, r.get().expanding_flags);
-    if ((frame.get().recursion_flags & 1i64) != 0i64) {
+    let start = r.get().maybe_keys.length();
+    r.get().maybe_keys.push(key);
+    r.get().maybe_set.insert(key, true);
+    let expanding = r.get().expanding_flags;
+    if ((recursion_flags & 1i64) != 0i64) {
         checker::checker_structured_push_type(r, r.get().source_stack, source, 1i64);
     };
-    if ((frame.get().recursion_flags & 2i64) != 0i64) {
+    if ((recursion_flags & 2i64) != 0i64) {
         checker::checker_structured_push_type(r, r.get().target_stack, target, 2i64);
     };
-    put!(
-        frame,
-        reliability,
-        r.get().checker.get().structured_relations.get().reliability_flags
-    );
-    put!(r.get().checker.get().structured_relations, reliability_flags, 0i64);
-    let trace = checker::checker_structured_recursive_trace(r, frame);
-    put!(frame, key, key.get().key);
-    put!(frame, trace, trace);
-    None
-}
-
-pub fn checker_structured_cached_result(
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerRecursiveFrame>,
-    entry: i64,
-) -> Option<i64> {
-    // Retry a cached failure when we need its diagnostic, except for a complexity overflow.
-    if ((entry == 0i64) || ((frame.get().report_errors && ((entry & 2i64) != 0i64)) && ((entry & 32i64) == 0i64))) {
-        return None;
-    };
-    put!(
-        r.get().checker.get().structured_relations,
-        reliability_flags,
-        (r.get().checker.get().structured_relations.get().reliability_flags | (entry & 24i64))
-    );
-    if (frame.get().report_errors && ((entry & 32i64) != 0i64)) {
-        r.get().chain.push(alloc(checker::RelationMessage {
-            code: 2859i64,
-            arguments: crate::list([
-                pack(checker::type_to_string(r.get().checker, frame.get().source)),
-                pack(checker::type_to_string(r.get().checker, frame.get().target)),
-            ]),
-        }));
-    };
-    if ((entry & 1i64) != 0i64) {
-        Some((1i64).checked_neg().unwrap())
+    let reliability = state.get().reliability_flags;
+    put!(state, reliability_flags, 0i64);
+    let result = if (r.get().checker.get().tracing).is_some() {
+        checker::checker_structured_traced(r, source, target, report_errors, intersection_state)
+    } else if (r.get().expanding_flags == 3i64) {
+        3i64
     } else {
-        Some(0i64)
-    }
+        checker::checker_structured_type_related(r, source, target, report_errors, intersection_state)
+    };
+    let propagated = state.get().reliability_flags;
+    put!(state, reliability_flags, (state.get().reliability_flags | reliability));
+    if ((recursion_flags & 1i64) != 0i64) {
+        r.get().source_stack.pop();
+    };
+    if ((recursion_flags & 2i64) != 0i64) {
+        r.get().target_stack.pop();
+    };
+    put!(r, expanding_flags, expanding);
+    if (result == 0i64) {
+        checker::checker_Relation_set(r.get().relation, key, (2i64 | propagated));
+        put!(r, relation_count, (r.get().relation_count).checked_sub(1i64).unwrap());
+    };
+    if (((result == 0i64) || (result == (1i64).checked_neg().unwrap()))
+        || ((r.get().source_stack.length() == 0i64) && (r.get().target_stack.length() == 0i64)))
+    {
+        checker::checker_structured_reset_maybe(
+            r,
+            start,
+            propagated,
+            ((result == (1i64).checked_neg().unwrap()) || (result == 3i64)),
+        );
+    };
+    result
 }
 
 pub fn checker_structured_push_type(
@@ -162,129 +161,86 @@ pub fn checker_structured_push_type(
     }
 }
 
-pub fn checker_structured_recursive_trace(
+// The comparison with its trace events, when a trace is being recorded.
+pub fn checker_structured_traced(
     r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerRecursiveFrame>,
-) -> Option<Id<runtime_profiling::TraceBlock>> {
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    report_errors: bool,
+    intersection_state: i64,
+) -> i64 {
     let recorder = r.get().checker.get().tracing;
-    if (recorder).is_none() {
-        return None;
-    };
     let args = runtime_profiling::trace_values(
         crate::list([bytes!(536892867, b"sourceId"), bytes!(536892870, b"targetId")]),
         crate::list([
-            Some(pack(alloc(
-                Big(0i128).big_add(Big(frame.get().source.get().id as i128)),
-            ))),
-            Some(pack(alloc(
-                Big(0i128).big_add(Big(frame.get().target.get().id as i128)),
-            ))),
+            Some(pack(alloc(Big(0i128).big_add(Big(source.get().id as i128))))),
+            Some(pack(alloc(Big(0i128).big_add(Big(target.get().id as i128))))),
         ]),
     );
     if (r.get().expanding_flags == 3i64) {
         options::options_OptionObject_set(
             args,
-            bytes!(536904323, b"depth").suffix(0),
+            bytes!(536903990, b"depth").suffix(0),
             Some(pack(alloc(
                 Big(0i128).big_add(Big(r.get().source_stack.length() as i128)),
             ))),
         );
         options::options_OptionObject_set(
             args,
-            bytes!(536904326, b"targetDepth").suffix(0),
+            bytes!(536903993, b"targetDepth").suffix(0),
             Some(pack(alloc(
                 Big(0i128).big_add(Big(r.get().target_stack.length() as i128)),
             ))),
         );
-        runtime_profiling::trace_checker_instant(
-            Some((recorder).unwrap()),
-            bytes!(536892855, b"checkTypes"),
-            bytes!(536904607, b"recursiveTypeRelatedTo_DepthLimit"),
-            Some(args),
-        );
-        return None;
+        if (recorder).is_some() {
+            runtime_profiling::trace_checker_instant(
+                Some((recorder).unwrap()),
+                bytes!(536892855, b"checkTypes"),
+                bytes!(536904078, b"recursiveTypeRelatedTo_DepthLimit"),
+                Some(args),
+            );
+        };
+        return 3i64;
     };
-    Some(runtime_profiling::trace_checker_push(
-        Some((recorder).unwrap()),
-        bytes!(536892855, b"checkTypes"),
-        bytes!(536904614, b"structuredTypeRelatedTo"),
-        Some(args),
-        false,
-    ))
-}
-
-pub fn checker_structured_recursive_finish(
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerRecursiveFrame>,
-    result: i64,
-) -> i64 {
-    let propagated = r.get().checker.get().structured_relations.get().reliability_flags;
-    put!(
-        r.get().checker.get().structured_relations,
-        reliability_flags,
-        (r.get().checker.get().structured_relations.get().reliability_flags | frame.get().reliability)
-    );
-    if ((frame.get().recursion_flags & 1i64) != 0i64) {
-        r.get().source_stack.pop();
+    let trace = if (recorder).is_none() {
+        let _: Option<()> = { None };
+        None
+    } else {
+        Some({
+            runtime_profiling::trace_checker_push(
+                Some((recorder).unwrap()),
+                bytes!(536892855, b"checkTypes"),
+                bytes!(536904085, b"structuredTypeRelatedTo"),
+                Some(args),
+                false,
+            )
+        })
     };
-    if ((frame.get().recursion_flags & 2i64) != 0i64) {
-        r.get().target_stack.pop();
-    };
-    put!(r, expanding_flags, frame.get().expanding);
-    if (result == 0i64) {
-        checker::checker_Relation_set(r.get().relation, frame.get().key, (2i64 | propagated));
-        put!(r, relation_count, (r.get().relation_count).checked_sub(1i64).unwrap());
-    };
-    if (((result == 0i64) || (result == (1i64).checked_neg().unwrap()))
-        || ((r.get().source_stack.length() == 0i64) && (r.get().target_stack.length() == 0i64)))
     {
-        checker::checker_structured_reset_maybe(
-            r,
-            frame.get().start,
-            propagated,
-            ((result == (1i64).checked_neg().unwrap()) || (result == 3i64)),
-        );
-    };
-    let trace = frame.get().trace;
-    if (trace).is_some() {
-        runtime_profiling::runtime_profiling_TraceBlock_end((trace).unwrap());
-    };
-    put!(frame, trace, None);
-    result
-}
-
-pub fn checker_structured_union_related(
-    r: Id<checker::CheckerStructuredRelater>,
-    source: Id<checker::Type>,
-    target: Id<checker::Type>,
-    report_errors: bool,
-    intersection_state: i64,
-) -> i64 {
-    checker::checker_relation_evaluate(
-        r,
-        crate::list([pack(checker::checker_union_frame(
-            source,
-            target,
-            report_errors,
-            intersection_state,
-        ))]),
-    )
-}
-
-pub fn checker_structured_some_target(
-    r: Id<checker::CheckerStructuredRelater>,
-    source: Id<checker::Type>,
-    target: Id<checker::Type>,
-    report_errors: bool,
-    intersection_state: i64,
-) -> i64 {
-    checker::checker_relation_evaluate(
-        r,
-        crate::list([pack(checker::checker_some_target_frame(
-            source,
-            target,
-            report_errors,
-            intersection_state,
-        ))]),
-    )
+        let mut _scope1_finish = || -> () {
+            {
+                if (trace).is_some() {
+                    runtime_profiling::runtime_profiling_TraceBlock_end((trace).unwrap());
+                }
+            };
+        };
+        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+        _scope1_node.enter();
+        let _scope1 = (|| -> Jump<i64, i64> {
+            Jump::Next(checker::checker_structured_type_related(
+                r,
+                source,
+                target,
+                report_errors,
+                intersection_state,
+            ))
+        })();
+        _scope1_node.finish();
+        match _scope1 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
+        }
+    }
 }
