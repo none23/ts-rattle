@@ -92,6 +92,27 @@ size_t ts_literals(size_t at) {
     return size;
 }
 
+// The build appends a first heap to the program: its pages, then a mark and their size.
+// Every process gets its own copy of the pages that it changes.
+int ts_image(size_t at) {
+    struct { char mark[8]; uint64_t size; } last;
+    struct stat info;
+    int file = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    if (file < 0) return 0;
+    int found = 0;
+    if (!fstat(file, &info)
+        && pread(file, &last, sizeof last, info.st_size - (off_t)sizeof last) == sizeof last
+        && !memcmp(last.mark, "TSHEAP01", 8)) {
+        off_t from = info.st_size - (off_t)sizeof last - (off_t)last.size;
+        found = mmap((void *)at, last.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, file, from)
+            == (void *)at;
+        // The reservation is gone where the mapping failed.
+        if (!found) _exit(1);
+    }
+    close(file);
+    return found;
+}
+
 // Rattle has no unwinding. An error jumps back to the catch that handles it.
 int ts_protect(void (*call)(void *), void *data, void **place) {
     jmp_buf here;

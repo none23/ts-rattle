@@ -168,6 +168,7 @@ NATIVE = {
         ).split()
     },
     "checker.empty_member_list": "list_of_none",
+    "compiler.prebuilt_files": "prebuilt_files",
     "checker.push_key_word": "push_key_word",
     "checker.push_key_text": "push_key_text",
     "checker.cache_key_text": "cache_key_text",

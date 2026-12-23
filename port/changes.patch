@@ -607,10 +607,19 @@ index 3aa639f..c03e813 100644
          match (data) {
              SourceFile => {
 diff --git a/ns_ast/source_file.baml b/ns_ast/source_file.baml
-index bcd60d1..2a712e3 100644
+index bcd60d1..9bc571d 100644
 --- a/ns_ast/source_file.baml
 +++ b/ns_ast/source_file.baml
-@@ -12,6 +12,8 @@ class SourceFile {
+@@ -3,6 +3,8 @@ class SourceFile {
+     hash: SourceFileHash,
+     content_mapper_info: ContentMapperSourceFileInfo?,
+     is_bound: bool,
++    // The build of the program bound this file; is_bound follows when a compile asks for it.
++    is_prebound: bool,
+     symbol_count: int,
+     bind_diagnostics: root.diagnostics.Diagnostic[]?,
+     commonjs_module_indicator: Node?,
+@@ -12,6 +14,8 @@ class SourceFile {
      path_key: uint8array,
      module_options: ExternalModuleIndicatorOptions,
      text: uint8array,
@@ -619,7 +628,7 @@ index bcd60d1..2a712e3 100644
      statements: NodeList,
      eof: Node,
      script_kind: int,
-@@ -25,6 +27,10 @@ class SourceFile {
+@@ -25,6 +29,10 @@ class SourceFile {
      jsdoc_diagnostics: root.diagnostics.Diagnostic[]?,
      jsdoc_infos: JSDocInfo[],
      jsdoc_cache: map<string, JSDocInfo[]>,
@@ -630,7 +639,7 @@ index bcd60d1..2a712e3 100644
      jsdoc_admission: baml.sync.Semaphore,
      reparsed_clones: Node[],
      has_lazy_jsdoc: bool,
-@@ -41,6 +47,12 @@ class SourceFile {
+@@ -41,6 +49,12 @@ class SourceFile {
      uses_uri_style_node_core_modules: int,
  }
  
@@ -643,7 +652,15 @@ index bcd60d1..2a712e3 100644
  // Two unsigned 64-bit words supplied by the parse-cache host.
  class SourceFileHash {
      high: bigint,
-@@ -104,6 +116,7 @@ function source_file_data(
+@@ -95,6 +109,7 @@ function source_file_data(
+         hash: SourceFileHash { high: 0n, low: 0n },
+         content_mapper_info: null,
+         is_bound: false,
++        is_prebound: false,
+         symbol_count: 0,
+         bind_diagnostics: null,
+         commonjs_module_indicator: null,
+@@ -104,6 +119,7 @@ function source_file_data(
          path_key: options.path_key,
          module_options: options.module_options,
          text: source,
@@ -651,7 +668,7 @@ index bcd60d1..2a712e3 100644
          statements,
          eof,
          script_kind: 0,
-@@ -117,6 +130,8 @@ function source_file_data(
+@@ -117,6 +133,8 @@ function source_file_data(
          jsdoc_diagnostics: null,
          jsdoc_infos: [],
          jsdoc_cache: {},
@@ -807,10 +824,20 @@ index 2cd3eba..e9aeeea 100644
              let type = links.containing_type ?? baml.sys.panic("Mapped property value links have no containing type");
              let mapped = root.checker.first_declaration(type.symbol);
 diff --git a/ns_binder/bind.baml b/ns_binder/bind.baml
-index 05bdea2..cc82936 100644
+index 05bdea2..73bae11 100644
 --- a/ns_binder/bind.baml
 +++ b/ns_binder/bind.baml
-@@ -359,10 +359,6 @@ function bind_each(b: Binder, nodes: Node[]) -> void {
+@@ -11,6 +11,9 @@ function bind_source_file(
+                 return;
+             }
+             data.is_bound = true;
++            if (data.is_prebound) {
++                return;
++            }
+             let b = create_binder(file_node, context, tables);
+             bind(b, file_node);
+             bind_deferred_expando_assignments(b);
+@@ -359,10 +362,6 @@ function bind_each(b: Binder, nodes: Node[]) -> void {
      }
  }
  
@@ -22905,6 +22932,19 @@ index 6df1ea3..3cf5376 100644
          import_helpers_specifiers: files.import_helpers_specifiers,
          jsx_runtime_specifiers: files.jsx_runtime_specifiers,
          options: state.options(), cases: state.includes.cases,
+diff --git a/ns_compiler/default_host.baml b/ns_compiler/default_host.baml
+index 59d0e7e..60e37ed 100644
+--- a/ns_compiler/default_host.baml
++++ b/ns_compiler/default_host.baml
+@@ -42,6 +42,8 @@ implement CompilerHost for DefaultCompilerHost {
+     function get_source_file(self, options: root.ast.SourceFileParseOptions) -> root.ast.SourceFile? {
+         let text = self.context.host.read_file(options.file_name);
+         if (text == null) { return null; }
++        let prebuilt = take_prebuilt_file(options, text, self.context.characters);
++        if (prebuilt != null) { return prebuilt; }
+         root.contentmapper.parse_mapped_source(
+             options,
+             text,
 diff --git a/ns_compiler/files_parser.baml b/ns_compiler/files_parser.baml
 index fe033ae..c37ba72 100644
 --- a/ns_compiler/files_parser.baml
@@ -22986,6 +23026,70 @@ index a58932e..64a9495 100644
          }
          let work = QueuedParseTask { task, data: data ?? baml.sys.panic("Parse task registration missing"), existed, depth };
          let job = ParallelParseWork { owner, work, predecessor: owner.tails.get(key) };
+diff --git a/ns_compiler/prebuilt.baml b/ns_compiler/prebuilt.baml
+new file mode 100644
+index 0000000..15b7a6e
+--- /dev/null
++++ b/ns_compiler/prebuilt.baml
+@@ -0,0 +1,58 @@
++// Library files that the build of the program has parsed and bound. They come with its
++// initial memory, so a compile only has to see that the text on disk is the same.
++class PrebuiltFile {
++    text: uint8array,
++    // Null once a program has taken it. It may change the file from then on.
++    file: root.ast.SourceFile?,
++}
++
++// Written in Rattle: by base name, and empty in a program built without them.
++function prebuilt_files() -> map<uint8array, PrebuiltFile> throws never { {} }
++
++function prebuild_files(names: uint8array[], texts: uint8array[]) -> void {
++    let characters = root.scanner.character_tables();
++    let cases = root.text.case_tables();
++    let known = prebuilt_files();
++    for (let i = 0; i < names.length(); i += 1) {
++        let options = root.ast.SourceFileParseOptions {
++            file_name: names[i],
++            path_key: names[i],
++            module_options: root.ast.ExternalModuleIndicatorOptions { jsx: false, force: false },
++        };
++        let file = root.contentmapper.parse_mapped_source(options, texts[i], 3, characters, cases);
++        let context = root.binder.binding_context();
++        let node = file.node ?? baml.sys.panic("Library file has no node");
++        root.binder.bind_source_file(node, context, characters);
++        // Leave out a file that refers to the program's own binding context.
++        if (context.private_symbols.length() == 0 && context.pattern_nodes.length() == 0) {
++            file.is_bound = false;
++            file.is_prebound = true;
++            known[names[i]] = PrebuiltFile { text: texts[i], file };
++        }
++    }
++}
++
++function take_prebuilt_file(
++    options: root.ast.SourceFileParseOptions,
++    text: uint8array,
++    characters: root.scanner.CharacterTables,
++) -> root.ast.SourceFile? throws never {
++    if (options.module_options.jsx || options.module_options.force) {
++        return null;
++    }
++    let known = prebuilt_files().get(root.path.base_file_name(options.file_name));
++    if (known == null) {
++        return null;
++    }
++    let file = known.file;
++    if (file == null || known.text != text) {
++        return null;
++    }
++    known.file = null;
++    file.file_name = options.file_name;
++    file.path_key = options.path_key;
++    file.module_options = options.module_options;
++    file.characters = characters;
++    file.jsdoc_admission = root.ast.jsdoc_admission();
++    file
++}
 diff --git a/ns_compiler/processed_files.baml b/ns_compiler/processed_files.baml
 index 20c363d..3ca052e 100644
 --- a/ns_compiler/processed_files.baml
