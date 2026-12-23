@@ -286,35 +286,87 @@ void ts_exec(char *const args[], const char *self) {
     execvp(args[0], args);
 }
 
-// Whoever waits for a process also waits until the kernel has taken its memory apart, 4 ms
-// for 150 MB. A child that shares the memory and ends after this process does that instead.
-// It holds nothing open but the pipe that tells it.
-static int last_user(void *pipe) {
-    char none;
-    dup2((int)(intptr_t)pipe, 0);
-    syscall(SYS_close_range, 1, ~0U, 0);
-    while (read(0, &none, 1) < 0 && errno == EINTR) {}
+// Continue in a copy of this process too. Returns 0 there. The memory for its result, and the
+// pipe that says where in it the result is, are for both.
+int ts_start_worker(size_t at, size_t size, int *channel) {
+    int ends[2];
+    if (mmap((void *)at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0)
+        != (void *)at) return -1;
+    if (pipe2(ends, O_CLOEXEC)) return -1;
+    int pid = fork();
+    if (pid < 0) {
+        close(ends[0]);
+        close(ends[1]);
+        return -1;
+    }
+    close(ends[pid ? 1 : 0]);
+    *channel = ends[pid ? 0 : 1];
+    if (!pid) {
+        // The first process does the work of a worker that fails, and then reports the failure.
+        int none = open("/dev/null", O_RDWR | O_CLOEXEC);
+        for (int i = 0; i < 3; i++) dup2(none, i);
+    }
+    return pid;
+}
+
+// Nothing that somebody may wait for stays open while the kernel takes the memory apart.
+void ts_end_worker(void) {
+    syscall(SYS_close_range, 0, ~0U, 0);
     _exit(0);
 }
 
-// Call this right before the exit. The child becomes one of process 1, which in a container
-// can be a program that never collects it. So do this only for those known to.
-void ts_leave_memory(void) {
+// A second process with the same memory. It asks for the next pages of the heap before the
+// compiler gets to them: a page takes 0.5 us, and 150 MB have 38,000. It ends after this
+// process, so that the kernel takes the memory apart when nobody waits for it any more.
+struct pages { _Atomic size_t used, ready; };
+static struct { struct pages *heap; int end; pid_t id; } helper;
+
+static int stay_ahead(void *stack) {
+    (void)stack;
+    enum { AHEAD = 4 << 20, STEP = 512 << 10 };
+    // It holds nothing open but the pipe that ends with the compiler.
+    struct pollfd end = { .fd = 0 };
+    dup2(helper.end, 0);
+    syscall(SYS_close_range, 1, ~0U, 0);
+    size_t ready = helper.heap->ready;
+    do {
+        size_t used;
+        while (ready < (used = helper.heap->used) + AHEAD) {
+            if (ready < used) ready = used & ~(size_t)4095;
+            ts_fill(ready, STEP);
+            helper.heap->ready = ready += STEP;
+        }
+    } while (poll(&end, 1, 1) == 0 || errno == EINTR);
+    _exit(0);
+}
+
+int ts_start_helper(struct pages *heap) {
+    static char stack[16 << 10] __attribute__((aligned(16)));
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC)) return 0;
+    helper.heap = heap;
+    helper.end = ends[0];
+    // It has no thread data of its own, so no signal handler may run in it.
+    sigset_t all, before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &before);
+    helper.id = clone(stay_ahead, stack + sizeof stack, CLONE_VM, NULL);
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    // This end stays open until the exit.
+    close(helper.id < 0 ? ends[1] : ends[0]);
+    return helper.id > 0;
+}
+
+// Call this right before the exit. The helper becomes a child of process 1, which in a
+// container can be a program that never collects it. So only those known to get it.
+void ts_leave_helper(void) {
     static const char *const collect[] = {"systemd\n", "init\n", "docker-init\n", "tini\n", "dumb-init\n",
                                           "bash\n", "sh\n"};
-    static char stack[16 << 10] __attribute__((aligned(16)));
+    if (helper.id <= 0) return;
     char first[32] = "";
     int file = open("/proc/1/comm", O_RDONLY | O_CLOEXEC);
-    if (file < 0) return;
-    ssize_t size = read(file, first, sizeof first - 1);
-    close(file);
-    int known = 0;
-    for (size_t i = 0; size > 0 && i < sizeof collect / sizeof *collect; i++) known |= !strcmp(first, collect[i]);
-    int pipe[2];
-    if (!known || pipe2(pipe, O_CLOEXEC)) return;
-    // The child has no thread data of its own, so no signal handler may run in it.
-    sigset_t all;
-    sigfillset(&all);
-    pthread_sigmask(SIG_BLOCK, &all, NULL);
-    clone(last_user, stack + sizeof stack, CLONE_VM, (void *)(intptr_t)pipe[0]);
+    ssize_t size = file < 0 ? 0 : read(file, first, sizeof first - 1);
+    for (size_t i = 0; size > 0 && i < sizeof collect / sizeof *collect; i++) if (!strcmp(first, collect[i])) return;
+    kill(helper.id, SIGKILL);
+    waitpid(helper.id, NULL, __WALL);
 }

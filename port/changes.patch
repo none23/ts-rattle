@@ -1715,7 +1715,7 @@ index c20e3fc..0a6bf29 100644
  }
  function build_localized(host: BuildHost, code: int, args: (string | uint8array)[]) -> uint8array throws never {
 diff --git a/ns_build/build_task_statistics.baml b/ns_build/build_task_statistics.baml
-index 322e0d2..f1b5ff0 100644
+index 322e0d2..622193a 100644
 --- a/ns_build/build_task_statistics.baml
 +++ b/ns_build/build_task_statistics.baml
 @@ -28,7 +28,7 @@ function statistics_from_program(program: root.incremental.Program, times: Build
@@ -1727,6 +1727,19 @@ index 322e0d2..f1b5ff0 100644
          statistics.symbols += 0n + file.symbol_count;
      }
      let checker = program.current().checker;
+@@ -38,6 +38,12 @@ function statistics_from_program(program: root.incremental.Program, times: Build
+         statistics.types = 0n + checker.factory.type_count;
+         statistics.instantiations = 0n + root.checker.checker_type_services(checker).instantiation.total_instantiation_count;
+     }
++    let workers = program.current().worker_counts;
++    if (workers != null) {
++        statistics.symbols += 0n + workers.symbols;
++        statistics.types += 0n + workers.types;
++        statistics.instantiations += 0n + workers.instantiations;
++    }
+     statistics.symbols &= 4294967295n;
+     statistics.types &= 4294967295n;
+     statistics.instantiations &= 4294967295n;
 diff --git a/ns_checker/apparent_types.baml b/ns_checker/apparent_types.baml
 index f95a34e..7c17b35 100644
 --- a/ns_checker/apparent_types.baml
@@ -29475,7 +29488,7 @@ index e760f01..d8b8a14 100644
 +    plan.output = root.bytes.join(output, b"");
  }
 diff --git a/ns_cli/compile.baml b/ns_cli/compile.baml
-index a0de577..8c5ecbf 100644
+index a0de577..4b60477 100644
 --- a/ns_cli/compile.baml
 +++ b/ns_cli/compile.baml
 @@ -41,7 +41,7 @@ function append_diagnostics(
@@ -29487,6 +29500,184 @@ index a0de577..8c5ecbf 100644
                      diagnostic.location.start,
                  );
                  line = position.line + 1;
+@@ -335,6 +335,8 @@ function checked_program_diagnostics(state: root.compiler.ProgramFileState,
+ function compilation_semantic_diagnostics(state: root.compiler.ProgramFileState,
+     characters: root.scanner.CharacterTables, incremental: root.incremental.Program?,
+     diagnostics: root.diagnostics.Diagnostic[]) -> root.diagnostics.Diagnostic[] {
++    let checked = if (incremental == null) { root.compiler.checked_by_workers(state, characters) } else { null };
++    if (checked != null) { return diagnostics.concat(checked); }
+     for (let file in state.includes.files.files) {
+         diagnostics = diagnostics.concat(if (incremental == null) {
+             root.compiler.program_semantic_diagnostics(state, file, characters) ?? []
+diff --git a/ns_compiler/checker_associations.baml b/ns_compiler/checker_associations.baml
+new file mode 100644
+index 0000000..f422259
+--- /dev/null
++++ b/ns_compiler/checker_associations.baml
+@@ -0,0 +1,163 @@
++// Which checker checks which file when there are several, as compiler/checkerpool.go. The
++// types that a message names can depend on it, so this gives every file the checker that it
++// has in Go. The reasons for each constant are there.
++class CheckerAssociationWeights {
++    files: int[],
++    declaration: bool[],
++    // Imports of A by B count for both of them.
++    adjacent: int[][],
++    edges: int,
++}
++
++class CheckerAssociationOrder {
++    items: int[],
++    weights: CheckerAssociationWeights,
++}
++
++implement root.sort.Data for CheckerAssociationOrder {
++    function length(self) -> int throws never { self.items.length() }
++    // Source files first, then by weight from the largest.
++    function compare(self, a: int, b: int) -> int throws never {
++        let left = self.items[a];
++        let right = self.items[b];
++        let weights = self.weights;
++        if (weights.declaration[left] != weights.declaration[right]) {
++            return if (weights.declaration[left]) { 1 } else { -1 };
++        }
++        if (weights.files[left] != weights.files[right]) {
++            return weights.files[right] - weights.files[left];
++        }
++        left - right
++    }
++    function swap(self, a: int, b: int) -> void throws never {
++        let value = self.items[a];
++        self.items[a] = self.items[b];
++        self.items[b] = value;
++    }
++}
++
++// The number of the checker for each file.
++function checker_associations(state: ProgramFileState, count: int) -> int[] throws never {
++    let files = state.includes.files.files;
++    let declaration: bool[] = [];
++    let base: int[] = [];
++    let total = 0;
++    let declarations = 0;
++    let imports = 0;
++    for (let file in files) {
++        let weight = file.node_count + file.text.length() / 100;
++        if (weight < 1) { weight = 1; }
++        base.push(weight);
++        total += weight;
++        if (file.is_declaration_file) { declarations += weight; }
++        declaration.push(file.is_declaration_file);
++        imports += file.imports.length();
++    }
++    let sources_first = declarations * count * 2 <= total;
++    let source_weight = if (!sources_first && count >= 4) { 4 } else { 1 };
++    total = 0;
++    for (let i = 0; i < files.length(); i += 1) {
++        if (!declaration[i]) { base[i] *= source_weight; }
++        total += base[i];
++    }
++    let import_weight = 0;
++    if (imports > 0) {
++        import_weight = total / imports;
++        if (import_weight < 1) { import_weight = 1; }
++    }
++    for (let i = 0; i < files.length(); i += 1) { base[i] += files[i].imports.length() * import_weight; }
++    let weights = CheckerAssociationWeights { files: base, declaration, adjacent: [], edges: 0 };
++    checker_association_edges(state, weights);
++    let order: int[] = [];
++    for (let i = 0; i < files.length(); i += 1) { order.push(i); }
++    if (sources_first) { root.sort.sort(CheckerAssociationOrder { items: order, weights }); }
++    checker_associations_in_order(
++        weights, order, count,
++        if (sources_first) { 12.0 } else if (count >= 4) { 16.0 } else { 1.0 },
++    )
++}
++
++function checker_association_edges(state: ProgramFileState, weights: CheckerAssociationWeights) -> void throws never {
++    let files = state.includes.files.files;
++    let resolutions = state.includes.files.resolved_modules;
++    let program = checker_program(state);
++    let places: map<int, int> = {};
++    for (let i = 0; i < files.length(); i += 1) {
++        places[root.identity.key_of(files[i])] = i;
++        weights.adjacent.push([]);
++    }
++    for (let i = 0; i < files.length(); i += 1) {
++        let resolved_modules = resolutions.get(files[i].path_key.to_hex());
++        if (resolved_modules == null) { continue; }
++        for (let key in resolved_modules.keys().collect()) {
++            let resolved = resolved_modules.get(key);
++            if (resolved == null || !resolved.is_resolved()) { continue; }
++            let target = program.source_file_for_resolved_module(resolved);
++            if (target == null) { continue; }
++            let place = places.get(root.identity.key_of(target));
++            if (place == null || place == i) { continue; }
++            weights.adjacent[i].push(place);
++            weights.adjacent[place].push(i);
++            weights.edges += 1;
++        }
++    }
++}
++
++// Give each file to the checker that has most of its neighbors, less what its weight adds to
++// a load that costs more than in proportion. No checker gets more than 1% over the average
++// while another has room.
++function checker_associations_in_order(
++    weights: CheckerAssociationWeights,
++    order: int[],
++    count: int,
++    penalty_multiplier: float,
++) -> int[] throws never {
++    let result: int[] = [];
++    let total = 0;
++    let largest = 0;
++    for (let weight in weights.files) {
++        result.push(-1);
++        total += weight;
++        if (weight > largest) { largest = weight; }
++    }
++    let loads: int[] = [];
++    let neighbors: int[] = [];
++    for (let i = 0; i < count; i += 1) {
++        loads.push(0);
++        neighbors.push(0);
++    }
++    let average = (total + count - 1) / count;
++    let limit = average + average / 100;
++    if (largest > limit) { limit = largest; }
++    let whole = root.scanner.whole_number(total);
++    let alpha = penalty_multiplier * root.scanner.whole_number(weights.edges)
++        * root.scanner.whole_number(count).sqrt() / (whole * whole.sqrt());
++    for (let index in order) {
++        for (let i = 0; i < count; i += 1) { neighbors[i] = 0; }
++        for (let neighbor in weights.adjacent[index]) {
++            if (result[neighbor] >= 0) { neighbors[result[neighbor]] += 1; }
++        }
++        let best = -1;
++        let best_score = 0.0;
++        for (let i = 0; i < count; i += 1) {
++            if (loads[i] + weights.files[index] > limit) { continue; }
++            let before = root.scanner.whole_number(loads[i]);
++            let after = root.scanner.whole_number(loads[i] + weights.files[index]);
++            let penalty = alpha * (after * after.sqrt() - before * before.sqrt());
++            let score = root.scanner.whole_number(neighbors[i]) - penalty;
++            if (best < 0 || score > best_score || score == best_score && loads[i] < loads[best]) {
++                best = i;
++                best_score = score;
++            }
++        }
++        if (best < 0) {
++            best = 0;
++            for (let i = 1; i < count; i += 1) {
++                if (loads[i] < loads[best]) { best = i; }
++            }
++        }
++        result[index] = best;
++        loads[best] += weights.files[index];
++    }
++    result
++}
 diff --git a/ns_compiler/checker_program.baml b/ns_compiler/checker_program.baml
 index 6df1ea3..3cf5376 100644
 --- a/ns_compiler/checker_program.baml
@@ -29525,6 +29716,202 @@ index 6df1ea3..3cf5376 100644
          import_helpers_specifiers: files.import_helpers_specifiers,
          jsx_runtime_specifiers: files.jsx_runtime_specifiers,
          options: state.options(), cases: state.includes.cases,
+diff --git a/ns_compiler/checker_workers.baml b/ns_compiler/checker_workers.baml
+new file mode 100644
+index 0000000..b0db554
+--- /dev/null
++++ b/ns_compiler/checker_workers.baml
+@@ -0,0 +1,190 @@
++// Several checkers at once, each in a process of its own. A worker starts as a copy of this
++// process, so it has the bound program and a new checker, and nothing that it changes is
++// visible to another one. It hands back copies of its diagnostics.
++class CheckedPart {
++    // By the place of the file in the program.
++    places: int[],
++    diagnostics: root.diagnostics.Diagnostic[][],
++    globals: root.diagnostics.Diagnostic[],
++    counts: CheckerCounts,
++}
++
++// What the statistics add up over all checkers.
++class CheckerCounts {
++    symbols: int,
++    types: int,
++    instantiations: int,
++}
++
++// Written in Rattle.
++// How many processors this process may use.
++function processor_count() -> int throws never { 1 }
++// The number of this process: 0 where it was called, and one of 1 to count - 1 in each new
++// one. Null if it could start none.
++function start_workers(count: int) -> int? throws never { null }
++// Everything that a worker makes from now on is for the first process.
++function share_worker_memory() -> void throws never {}
++function finish_worker(part: CheckedPart) -> void throws never {}
++// Waits for a worker. Null if it failed.
++function finished_worker(number: int) -> CheckedPart? throws never { null }
++function copied_bytes(value: uint8array) -> uint8array throws never { value }
++
++// The diagnostics of all files, or null where one checker does as well: it has little to do,
++// or something else needs the state that it ends with.
++function checked_by_workers(
++    state: ProgramFileState,
++    characters: root.scanner.CharacterTables,
++) -> root.diagnostics.Diagnostic[]? {
++    let count = checker_worker_count(state);
++    if (count < 2) { return null; }
++    let owners = checker_associations(state, count);
++    let number = start_workers(count);
++    if (number == null) { return null; }
++    let own = checked_part(state, characters, owners, number);
++    if (number != 0) {
++        share_worker_memory();
++        finish_worker(copied_part(own));
++    }
++    let parts = [own];
++    let counts = CheckerCounts { symbols: 0, types: 0, instantiations: 0 };
++    for (let i = 1; i < count; i += 1) {
++        let part = finished_worker(i) ?? checked_part(state, characters, owners, i);
++        counts.symbols += part.counts.symbols;
++        counts.types += part.counts.types;
++        counts.instantiations += part.counts.instantiations;
++        parts.push(part);
++    }
++    state.worker_counts = counts;
++    // In the order of the files. Each part has its own in that order.
++    let result: root.diagnostics.Diagnostic[] = [];
++    let next: int[] = [];
++    for (let part in parts) { next.push(0); }
++    for (let i = 0; i < owners.length(); i += 1) {
++        let part = parts[owners[i]];
++        let place = next[owners[i]];
++        if (place < part.places.length() && part.places[place] == i) {
++            for (let diagnostic in part.diagnostics[place]) { result.push(diagnostic); }
++            next[owners[i]] = place + 1;
++        }
++    }
++    for (let part in parts) {
++        for (let diagnostic in part.globals) { result.push(diagnostic); }
++    }
++    result
++}
++
++function checker_worker_count(state: ProgramFileState) -> int throws never {
++    let options = state.options();
++    let checkers = options.checkers ?? 4n;
++    let count = if (options.single_threaded == 2 || checkers < 2n) { 1 } else if (checkers > 256n) { 256 } else { checkers.to_int() };
++    let files = state.includes.files.files;
++    if (count > files.length()) { count = files.length(); }
++    if (
++        count < 2 || count > processor_count() || state.tracing != null
++            // Emit asks the checker of the whole program.
++            || options.no_emit != 2 || root.options.emit_declarations(options)
++    ) {
++        return 1;
++    }
++    let text = 0;
++    for (let file in files) {
++        if (!state.skip_type_checking(file, false)) { text += file.text.length(); }
++    }
++    // Starting a process and making its types costs about as much as checking this.
++    if (text < 200000) { 1 } else { count }
++}
++
++function checked_part(
++    state: ProgramFileState,
++    characters: root.scanner.CharacterTables,
++    owners: int[],
++    number: int,
++) -> CheckedPart {
++    let places: int[] = [];
++    let diagnostics: root.diagnostics.Diagnostic[][] = [];
++    let files = state.includes.files.files;
++    for (let i = 0; i < files.length(); i += 1) {
++        if (owners[i] != number) { continue; }
++        let found = program_semantic_diagnostics(state, files[i], characters) ?? [];
++        if (found.length() != 0) {
++            places.push(i);
++            diagnostics.push(found);
++        }
++    }
++    let globals = if (number == 0) { [] } else { program_global_diagnostics(state, characters) ?? [] };
++    let checker = program_type_checker(state, characters);
++    CheckedPart {
++        places, diagnostics, globals,
++        counts: CheckerCounts {
++            symbols: checker.symbols.symbol_count,
++            types: checker.factory.type_count,
++            instantiations: root.checker.checker_type_services(checker).instantiation.total_instantiation_count,
++        },
++    }
++}
++
++function copied_part(part: CheckedPart) -> CheckedPart throws never {
++    let places: int[] = [];
++    let diagnostics: root.diagnostics.Diagnostic[][] = [];
++    for (let i = 0; i < part.places.length(); i += 1) {
++        places.push(part.places[i]);
++        diagnostics.push(copied_diagnostics(part.diagnostics[i]));
++    }
++    CheckedPart {
++        places, diagnostics, globals: copied_diagnostics(part.globals),
++        counts: CheckerCounts {
++            symbols: part.counts.symbols,
++            types: part.counts.types,
++            instantiations: part.counts.instantiations,
++        },
++    }
++}
++
++function copied_diagnostics(items: root.diagnostics.Diagnostic[]) -> root.diagnostics.Diagnostic[] throws never {
++    let result: root.diagnostics.Diagnostic[] = [];
++    for (let item in items) { result.push(copied_diagnostic(item)); }
++    result
++}
++
++// All of it but the source file, which the first process has.
++function copied_diagnostic(item: root.diagnostics.Diagnostic) -> root.diagnostics.Diagnostic throws never {
++    let message = item.message;
++    let arguments = item.arguments;
++    let chain = item.chain;
++    let related = item.related;
++    let repopulate = item.repopulate_info;
++    let texts: uint8array[] = [];
++    for (let text in arguments ?? []) { texts.push(copied_bytes(text)); }
++    root.diagnostics.Diagnostic {
++        file: item.file,
++        location: root.text.text_range(item.location.start, item.location.end),
++        code: item.code,
++        category: item.category,
++        source: copied_bytes(item.source),
++        message: if (message == null) { null } else {
++            root.diagnostics.Message {
++                code: message.code, category: message.category,
++                key: copied_bytes(message.key), text: copied_bytes(message.text),
++                reports_unnecessary: message.reports_unnecessary,
++                elided_in_compatibility_pyramid: message.elided_in_compatibility_pyramid,
++                reports_deprecated: message.reports_deprecated,
++            }
++        },
++        message_text: copied_bytes(item.message_text),
++        message_key: copied_bytes(item.message_key),
++        arguments: if (arguments == null) { null } else { texts },
++        chain: if (chain == null) { null } else { copied_diagnostics(chain) },
++        related: if (related == null) { null } else { copied_diagnostics(related) },
++        reports_unnecessary: item.reports_unnecessary,
++        reports_deprecated: item.reports_deprecated,
++        skipped_on_no_emit: item.skipped_on_no_emit,
++        repopulate_info: if (repopulate == null) { null } else {
++            root.diagnostics.RepopulateInfo {
++                kind: repopulate.kind,
++                module_reference: copied_bytes(repopulate.module_reference),
++                mode: repopulate.mode,
++                package_name: copied_bytes(repopulate.package_name),
++            }
++        },
++    }
++}
 diff --git a/ns_compiler/default_host.baml b/ns_compiler/default_host.baml
 index 59d0e7e..60e37ed 100644
 --- a/ns_compiler/default_host.baml
@@ -29923,6 +30310,17 @@ index 20c363d..3ca052e 100644
          if (data == null) {
              return baml.sys.panic("loaded task missing from parser");
          }
+diff --git a/ns_compiler/program_check.baml b/ns_compiler/program_check.baml
+index 698cc9c..c45b9e8 100644
+--- a/ns_compiler/program_check.baml
++++ b/ns_compiler/program_check.baml
+@@ -1,5 +1,5 @@
+ // Program-level semantic diagnostics, following native compiler/program.go.
+-// One checker serves the whole program, matching the default compiler checker pool.
++// One checker serves the whole program here. checked_by_workers has several, each in its own process.
+ 
+ // GetTypeChecker: checker creation binds every file first.
+ function program_type_checker(
 diff --git a/ns_compiler/program_diagnostics.baml b/ns_compiler/program_diagnostics.baml
 index 36c908a..c8377d1 100644
 --- a/ns_compiler/program_diagnostics.baml
@@ -29937,10 +30335,19 @@ index 36c908a..c8377d1 100644
      for (let directive in file.comment_directives) {
          let line = root.text.compute_line_of_position(starts, directive.start);
 diff --git a/ns_compiler/program_files.baml b/ns_compiler/program_files.baml
-index 8a5d939..a793928 100644
+index 8a5d939..6c7f5a1 100644
 --- a/ns_compiler/program_files.baml
 +++ b/ns_compiler/program_files.baml
-@@ -256,13 +256,13 @@ implement root.outputpaths.Host for ProgramFileState {
+@@ -21,6 +21,8 @@ class ProgramFileState {
+     emit_files: root.ast.SourceFile[]?,
+     // The program's single compiler checker, created on first semantic query.
+     checker: root.checker.Checker?,
++    // Of the checkers that ran in other processes.
++    worker_counts: CheckerCounts?,
+     declaration_diagnostics_cache: root.transformers.DeclarationDiagnosticCacheEntry[],
+ 
+     function get_syntactic_diagnostics(
+@@ -256,13 +258,13 @@ implement root.outputpaths.Host for ProgramFileState {
  
  function program_file_state(includes: IncludeProcessor, loading_host: CompilerHost? = null,
      resolution_data: root.module.ResolutionData? = null, resolution_error: string? = null,
@@ -29956,6 +30363,15 @@ index 8a5d939..a793928 100644
          diagnostics: null,
          mapper_option_diagnostics: null,
          options_verified: false,
+@@ -271,7 +273,7 @@ function program_file_state(includes: IncludeProcessor, loading_host: CompilerHo
+         common_directory: b"",
+         emit_files_initialized: false,
+         emit_files: null,
+-        checker: null,
++        checker: null, worker_counts: null,
+         declaration_diagnostics_cache: [],
+     };
+     if (loading_host != null && resolution_data != null) {
 diff --git a/ns_compiler/program_syntax.baml b/ns_compiler/program_syntax.baml
 index eccf083..e113fa1 100644
 --- a/ns_compiler/program_syntax.baml

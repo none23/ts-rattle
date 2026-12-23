@@ -19,6 +19,7 @@ mod scope;
 #[macro_use]
 mod strings;
 mod system;
+mod workers;
 pub use self::collections::*;
 pub use self::floats::*;
 pub use self::json::*;
@@ -26,6 +27,7 @@ pub use self::numbers::*;
 pub use self::scope::*;
 pub use self::strings::*;
 pub use self::system::*;
+pub use self::workers::*;
 
 pub const BASE: usize = 0x1_0000_0000;
 // A 32-bit handle reaches 32 GiB. The mapping reserves addresses, not memory.
@@ -36,6 +38,8 @@ pub const LITERALS: usize = BASE + 4096;
 #[repr(C)]
 pub struct Root {
     top: AtomicUsize,
+    // There are pages up to here. src/host.c has these two as `struct pages`.
+    ready: AtomicUsize,
     lock: AtomicBool,
     shared: bool,
     // Where the last concatenation stopped writing, and where its room ends.
@@ -53,7 +57,7 @@ pub struct Root {
     // Where the next object with a cache line of its own goes, and where their room ends.
     line: usize,
     line_end: usize,
-    // The system has given its pages up to here.
+    // Who gets past this has to ask for more pages.
     filled: usize,
     // Where the heap that comes with the program ends.
     image_end: usize,
@@ -124,14 +128,23 @@ pub fn storage<T>(count: usize) -> usize {
 const FILL: usize = 512 << 10;
 const AHEAD: usize = 32 << 10;
 
+// Below this a run is over before a helper is worth its start.
+const SMALL: usize = 4 << 20;
+
 #[cold]
 #[inline(never)]
 fn fill(end: usize) {
     unsafe {
-        let from = ((*root()).filled).max(((*root()).top.load(Ordering::Relaxed) - 4096 * 16) & !4095);
+        let root = &mut *root();
+        if loaded() > SMALL && processor_count() > 1 && ts_start_helper(&raw mut root.top) != 0 {
+            root.filled = usize::MAX;
+            return;
+        }
+        let from = (root.filled).max((root.top.load(Ordering::Relaxed) - 4096 * 16) & !4095);
         let to = (end + 2 * FILL - 1) & !(FILL - 1);
         ts_fill(from, to - from);
-        (*root()).filled = to;
+        root.filled = to;
+        root.ready.store(to, Ordering::Relaxed);
     }
 }
 
@@ -195,6 +208,7 @@ unsafe extern "C" {
     fn ts_literals(at: usize) -> usize;
     fn ts_image(at: usize, names: usize) -> i32;
     fn ts_fill(at: usize, size: usize);
+    fn ts_start_helper(top: *mut AtomicUsize) -> i32;
 }
 
 pub fn start_heap() {
@@ -278,6 +292,34 @@ pub fn reserve(size: usize) -> usize {
 #[inline(always)]
 pub fn rounded(size: usize) -> usize {
     (size + 7) & !7
+}
+
+// Continue at another place. Whatever is left of earlier ones stays unused.
+pub fn move_heap(to: usize) {
+    unsafe {
+        let root = &mut *root();
+        root.top.store(to, Ordering::Relaxed);
+        root.filled = to;
+        root.ready.store(to, Ordering::Relaxed);
+        root.spare = [0; SPARE];
+        root.outgrown = Outgrown { at: 0, size: 0 };
+        (root.line, root.line_end) = (0, 0);
+        (root.joined_end, root.joined_limit) = (0, 0);
+    }
+}
+
+// Go on after the pages that are there already. Another process has them too, and a write to
+// one would cost a copy.
+pub fn skip_ready() {
+    unsafe {
+        let ready = (*root()).ready.load(Ordering::Relaxed).max((heap_end() + 4095) & !4095);
+        (*root()).top.store(ready, Ordering::Relaxed);
+    }
+}
+
+// This process has no helper yet.
+pub fn without_helper() {
+    unsafe { (*root()).filled = heap_end() };
 }
 
 pub fn heap_end() -> usize {

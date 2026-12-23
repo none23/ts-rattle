@@ -1,0 +1,340 @@
+// Ported from ns_compiler/checker_associations.baml
+use crate::*;
+
+// Which checker checks which file when there are several, as compiler/checkerpool.go. The
+// types that a message names can depend on it, so this gives every file the checker that it
+// has in Go. The reasons for each constant are there.
+#[derive(Clone, Copy)]
+pub struct CheckerAssociationWeights {
+    pub files: List<i64>,
+    pub declaration: List<bool>,
+    pub adjacent: List<List<i64>>,
+    pub edges: i64,
+}
+#[derive(Clone, Copy)]
+pub struct CheckerAssociationOrder {
+    pub items: List<i64>,
+    pub weights: Id<compiler::CheckerAssociationWeights>,
+}
+pub fn compiler_CheckerAssociationOrder_sort_Data_length(self_: Id<compiler::CheckerAssociationOrder>) -> i64 {
+    self_.get().items.length()
+}
+
+pub fn compiler_CheckerAssociationOrder_sort_Data_compare(
+    self_: Id<compiler::CheckerAssociationOrder>,
+    a: i64,
+    b: i64,
+) -> i64 {
+    let left = self_.get().items.item(a);
+    let right = self_.get().items.item(b);
+    let weights = self_.get().weights;
+    if (weights.get().declaration.item(left) != weights.get().declaration.item(right)) {
+        return if weights.get().declaration.item(left) {
+            1i64
+        } else {
+            (1i64).checked_neg().unwrap()
+        };
+    };
+    if (weights.get().files.item(left) != weights.get().files.item(right)) {
+        return (weights.get().files.item(right))
+            .checked_sub(weights.get().files.item(left))
+            .unwrap();
+    };
+    (left).checked_sub(right).unwrap()
+}
+
+pub fn compiler_CheckerAssociationOrder_sort_Data_swap(
+    self_: Id<compiler::CheckerAssociationOrder>,
+    a: i64,
+    b: i64,
+) -> () {
+    let value = self_.get().items.item(a);
+    self_.get().items.replace(a, self_.get().items.item(b));
+    self_.get().items.replace(b, value);
+    ()
+}
+
+// The number of the checker for each file.
+pub fn checker_associations(state: Id<compiler::ProgramFileState>, count: i64) -> List<i64> {
+    let files = state.get().includes.get().files.get().files;
+    let declaration: List<bool> = list_to_push::<bool>();
+    let base: List<i64> = list_to_push::<i64>();
+    let mut total = 0i64;
+    let mut declarations = 0i64;
+    let mut imports = 0i64;
+    base.expect(files.length());
+    declaration.expect(files.length());
+    for file in files.walk() {
+        let mut weight = (file.get().node_count)
+            .checked_add((file.get().text.length()).checked_div(100i64).unwrap())
+            .unwrap();
+        if (weight < 1i64) {
+            weight = 1i64;
+        };
+        base.push(weight);
+        total = (total).checked_add(weight).unwrap();
+        if file.get().is_declaration_file {
+            declarations = (declarations).checked_add(weight).unwrap();
+        };
+        declaration.push(file.get().is_declaration_file);
+        imports = (imports).checked_add(file.get().imports.length()).unwrap();
+    }
+    let sources_first = (((declarations).checked_mul(count).unwrap()).checked_mul(2i64).unwrap() <= total);
+    let source_weight = if ((!sources_first) && (count >= 4i64)) {
+        4i64
+    } else {
+        1i64
+    };
+    total = 0i64;
+    {
+        let mut i = 0i64;
+        while (i < files.length()) {
+            {
+                if (!declaration.item(i)) {
+                    base.replace(i, (base.item(i)).checked_mul(source_weight).unwrap());
+                };
+                total = (total).checked_add(base.item(i)).unwrap();
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    let mut import_weight = 0i64;
+    if (imports > 0i64) {
+        import_weight = (total).checked_div(imports).unwrap();
+        if (import_weight < 1i64) {
+            import_weight = 1i64;
+        }
+    };
+    {
+        let mut i = 0i64;
+        while (i < files.length()) {
+            {
+                base.replace(
+                    i,
+                    (base.item(i))
+                        .checked_add(
+                            (files.item(i).get().imports.length())
+                                .checked_mul(import_weight)
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                );
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    let weights = alloc(compiler::CheckerAssociationWeights {
+        files: base,
+        declaration,
+        adjacent: new_list::<List<i64>>(),
+        edges: 0i64,
+    });
+    compiler::checker_association_edges(state, weights);
+    let order: List<i64> = list_to_push::<i64>();
+    {
+        let mut i = 0i64;
+        order.expect(files.length());
+        while (i < files.length()) {
+            {
+                order.push(i);
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    if sources_first {
+        sort::sort(pack(
+            crate::locals().hold(compiler::CheckerAssociationOrder { items: order, weights }),
+        ));
+    };
+    compiler::checker_associations_in_order(
+        weights,
+        order,
+        count,
+        if sources_first {
+            12.0f64
+        } else if (count >= 4i64) {
+            16.0f64
+        } else {
+            1.0f64
+        },
+    )
+}
+
+pub fn checker_association_edges(
+    state: Id<compiler::ProgramFileState>,
+    weights: Id<compiler::CheckerAssociationWeights>,
+) -> () {
+    let files = state.get().includes.get().files.get().files;
+    let resolutions = state.get().includes.get().files.get().resolved_modules;
+    let program = compiler::checker_program(state);
+    let _places_frame = crate::locals();
+    let places: Map<i64, i64> = _places_frame.map::<i64, i64>();
+    {
+        let mut i = 0i64;
+        while (i < files.length()) {
+            {
+                places.insert((files.item(i).slot() as i64), i);
+                weights.get().adjacent.push(new_list::<i64>());
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    {
+        let mut i = 0i64;
+        while (i < files.length()) {
+            {
+                let resolved_modules = resolutions.lookup(files.item(i).get().path_key.to_hex()).flatten();
+                if (resolved_modules).is_none() {
+                    {
+                        i = (i).checked_add(1i64).unwrap();
+                        continue;
+                    };
+                };
+                let _key_frame = crate::locals();
+                for key in _key_frame.keys((resolved_modules).unwrap()).walk() {
+                    let resolved = (resolved_modules).unwrap().lookup(key).flatten();
+                    if ((resolved).is_none() || (!module::module_ResolvedModule_is_resolved((resolved).unwrap()))) {
+                        continue;
+                    };
+                    let target =
+                        checker::checker_CheckerProgram_source_file_for_resolved_module(program, (resolved).unwrap());
+                    if (target).is_none() {
+                        continue;
+                    };
+                    let place = places.lookup(((target).unwrap().slot() as i64));
+                    if ((place).is_none() || ((place).unwrap() == i)) {
+                        continue;
+                    };
+                    weights.get().adjacent.item(i).push((place).unwrap());
+                    weights.get().adjacent.item((place).unwrap()).push(i);
+                    put!(weights, edges, (weights.get().edges).checked_add(1i64).unwrap());
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    ()
+}
+
+// Give each file to the checker that has most of its neighbors, less what its weight adds to
+// a load that costs more than in proportion. No checker gets more than 1% over the average
+// while another has room.
+pub fn checker_associations_in_order(
+    weights: Id<compiler::CheckerAssociationWeights>,
+    order: List<i64>,
+    count: i64,
+    penalty_multiplier: f64,
+) -> List<i64> {
+    let result: List<i64> = list_to_push::<i64>();
+    let mut total = 0i64;
+    let mut largest = 0i64;
+    result.expect(weights.get().files.length());
+    for weight in weights.get().files.walk() {
+        result.push((1i64).checked_neg().unwrap());
+        total = (total).checked_add(weight).unwrap();
+        if (weight > largest) {
+            largest = weight;
+        }
+    }
+    let _loads_frame = crate::locals();
+    let loads: List<i64> = _loads_frame.list::<i64>();
+    let _neighbors_frame = crate::locals();
+    let neighbors: List<i64> = _neighbors_frame.list::<i64>();
+    {
+        let mut i = 0i64;
+        while (i < count) {
+            {
+                loads.push(0i64);
+                neighbors.push(0i64);
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    let average = (((total).checked_add(count).unwrap()).checked_sub(1i64).unwrap())
+        .checked_div(count)
+        .unwrap();
+    let mut limit = (average).checked_add((average).checked_div(100i64).unwrap()).unwrap();
+    if (largest > limit) {
+        limit = largest;
+    };
+    let whole = scanner::whole_number(total);
+    let alpha = float_div(
+        float_mul(
+            float_mul(penalty_multiplier, scanner::whole_number(weights.get().edges)),
+            float_sqrt(scanner::whole_number(count)),
+        ),
+        float_mul(whole, float_sqrt(whole)),
+    );
+    for index in order.walk() {
+        {
+            let mut i = 0i64;
+            while (i < count) {
+                {
+                    neighbors.replace(i, 0i64);
+                };
+                i = (i).checked_add(1i64).unwrap();
+            }
+        }
+        for neighbor in weights.get().adjacent.item(index).walk() {
+            if (result.item(neighbor) >= 0i64) {
+                neighbors.replace(
+                    result.item(neighbor),
+                    (neighbors.item(result.item(neighbor))).checked_add(1i64).unwrap(),
+                );
+            }
+        }
+        let mut best = (1i64).checked_neg().unwrap();
+        let mut best_score = 0.0f64;
+        {
+            let mut i = 0i64;
+            while (i < count) {
+                {
+                    if ((loads.item(i)).checked_add(weights.get().files.item(index)).unwrap() > limit) {
+                        {
+                            i = (i).checked_add(1i64).unwrap();
+                            continue;
+                        };
+                    };
+                    let before = scanner::whole_number(loads.item(i));
+                    let after =
+                        scanner::whole_number((loads.item(i)).checked_add(weights.get().files.item(index)).unwrap());
+                    let penalty = float_mul(
+                        alpha,
+                        float_sub(
+                            float_mul(after, float_sqrt(after)),
+                            float_mul(before, float_sqrt(before)),
+                        ),
+                    );
+                    let score = float_sub(scanner::whole_number(neighbors.item(i)), penalty);
+                    if (((best < 0i64) || (score > best_score))
+                        || ((score == best_score) && (loads.item(i) < loads.item(best))))
+                    {
+                        best = i;
+                        best_score = score;
+                    }
+                };
+                i = (i).checked_add(1i64).unwrap();
+            }
+        }
+        if (best < 0i64) {
+            best = 0i64;
+            {
+                let mut i = 1i64;
+                while (i < count) {
+                    {
+                        if (loads.item(i) < loads.item(best)) {
+                            best = i;
+                        }
+                    };
+                    i = (i).checked_add(1i64).unwrap();
+                }
+            }
+        };
+        result.replace(index, best);
+        loads.replace(
+            best,
+            (loads.item(best)).checked_add(weights.get().files.item(index)).unwrap(),
+        );
+    }
+    result
+}
