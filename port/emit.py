@@ -213,6 +213,9 @@ LINES = {
     "checker.CheckerMemos": "member_orders property_names modules",
 }
 
+# The largest of them grow with the program. For each of their entries, it loads about so many bytes.
+SHARES = {"checker.TypeFactory": 512, "checker.Relation": 1024}
+
 # Tables that nothing changes. A process needs each of them once.
 ONCE = [
     "text.case_tables",
@@ -987,6 +990,8 @@ class Lower:
             else:
                 used.add(key)
                 val = self.port.storing(ty, key, self.value(item, schema[key], key))
+                if ty in SHARES and val.startswith("new_lines::"):
+                    val = val.replace("new_lines::", "lines_for::").replace("()", f"({SHARES[ty]})")
                 if FIRST.get(ty) == key:
                     val = re.fullmatch(r"(checker::\w+)_data(\(.*\))", val).expand(r"\1_record\2")
                 if key in RARE.get(ty, ()):
@@ -1673,7 +1678,11 @@ class Lower:
                 self.narrow(x[1], False)
             return code.code + ";"
         if mode == "assign":
-            return self.store(args[1], args[2], args[0])
+            code = self.store(args[1], args[2], args[0])
+            # The items that come next take the place of those that the copy leaves out.
+            if args[1][0] == "id" and args[1][1] in self.pushed and code.count(".slice(0i64, ") == 1:
+                code = code.replace(".slice(0i64, ", ".prefix(")
+            return code
         if mode == "return":
             val = self.make(args[0], self.result)
             if val.ty == "never":

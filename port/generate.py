@@ -56,6 +56,10 @@ def save():
     """Write the files that changed, after moving short-lived objects to the second stack."""
     units = {name: text for name, text in GENERATED.items() if "/unit_" in name}
     moved, count = keep(units, GENERATED["early.rt"])
+    # A list that gets room right after it is made can have it from the start.
+    roomy = re.compile(r"let (\w+)(: [^;=\n]+)? = (?:new_list|list_to_push)::<([^\n]+)>\(\);\n\1\.expect\(([^\n]*)\);")
+    for name, text in (units | moved).items():
+        moved[name] = roomy.sub(r"let \1\2 = crate::list_for::<\3>(\4);", text)
     for name, text in (GENERATED | moved).items():
         f = SRC / name
         f.parent.mkdir(parents=True, exist_ok=True)

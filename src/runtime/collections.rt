@@ -63,12 +63,24 @@ pub fn list_to_push<T>() -> List<T> {
     list_at(reserve(16 + rounded(size_of::<T>() * cap)), 0, cap)
 }
 
-// The first items of a list, with room for as many as it has.
+#[inline(always)]
 pub fn list_prefix<T: Copy>(items: List<T>, count: i64) -> List<T> {
-    let (from, count) = (items.get(), count as usize);
-    let head = reserve(16 + rounded(size_of::<T>() * from.len as usize));
-    unsafe { std::ptr::copy_nonoverlapping(row::<T>(from.data), (head + 16) as *mut T, count) };
-    list_at(head, count, from.len as usize)
+    items.prefix(count)
+}
+
+// A list with room for that many items after its header.
+#[inline(always)]
+pub fn list_for<T>(count: i64) -> List<T> {
+    let count = count as usize;
+    if count == 0 || align_of::<T>() > 8 {
+        return new_list();
+    }
+    if count == 1 && size_of::<T>() == 4 {
+        let head = reserve(16);
+        unsafe { *(head as *mut Array<T>) = array(own_item((head >> 3) as u32), 0, 1) };
+        return Id::from_address(head);
+    }
+    list_at(reserve(16 + rounded(size_of::<T>() * count)), 0, count)
 }
 
 // New pages and recycled storage differ, so this clears the items itself. A null handle is zero.
@@ -326,6 +338,14 @@ impl<T: Copy> Id<Array<T>> {
         let items = self.items();
         let (a, b) = bounds(start, end, items.len());
         list_of(items.get(a..b).unwrap())
+    }
+    // The first items, with room for as many as there are now.
+    pub fn prefix(self, count: i64) -> Self {
+        let from = self.get();
+        let count = (count as usize).min(from.len as usize);
+        let head = reserve(16 + rounded(size_of::<T>() * from.len as usize));
+        unsafe { std::ptr::copy_nonoverlapping(row::<T>(from.data), (head + 16) as *mut T, count) };
+        list_at(head, count, from.len as usize)
     }
     // Has room for a few items more.
     pub fn slice_to_push(self, start: i64, end: i64) -> Self {
@@ -677,10 +697,20 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
         }
     }
     fn resize(self, cap: u32) {
-        unsafe { (*root()).missed.table = 0 };
         let old = *self.get();
         let at = storage::<Entry<K, V>>(cap as usize);
         let entries = at as *mut Entry<K, V>;
+        if cap <= SMALL && old.live == old.used {
+            // The entries and the bits for their hashes stay as they are.
+            unsafe {
+                std::ptr::copy_nonoverlapping(row(old.entries), entries, old.used as usize);
+                (*self.ptr()).entries = (at >> 3) as u32;
+                (*self.ptr()).cap = cap;
+            }
+            release::<Entry<K, V>>(old.entries, old.cap as usize);
+            return;
+        }
+        unsafe { (*root()).missed.table = 0 };
         let mut used = 0u32;
         for i in 0..old.used {
             let entry = unsafe { *row::<Entry<K, V>>(old.entries).add(i as usize) };
@@ -871,6 +901,8 @@ pub struct Cache<V> {
     // Groups of places, less one.
     mask: u32,
     used: u32,
+    // How many groups to make, instead of a few more, once it turns out to be large.
+    likely: u32,
     marker: std::marker::PhantomData<fn() -> V>,
 }
 impl<V> Copy for Cache<V> {}
@@ -884,19 +916,26 @@ pub type Lines<V> = Id<Cache<V>>;
 type Group = Simd<u8, 16>;
 
 // New pages are zero, which stands for a place without a key.
-fn new_cache<V>(groups: usize, used: u32) -> Cache<V> {
+fn new_cache<V>(groups: usize, used: u32, likely: u32) -> Cache<V> {
     let at = (reserve(16 * groups + 56 + rounded(12 * 16 * groups)) + 63) & !63;
     Cache {
         tags: (at >> 3) as u32,
         places: ((at + 16 * groups) >> 3) as u32,
         mask: groups as u32 - 1,
         used,
+        likely,
         marker: std::marker::PhantomData,
     }
 }
 
 pub fn new_lines<V: Copy>() -> Lines<V> {
-    alloc(new_cache(2, 0))
+    alloc(new_cache(2, 0, 0))
+}
+
+// For a map that gets one more number for about each `share` bytes of the program.
+pub fn lines_for<V: Copy>(share: usize) -> Lines<V> {
+    let groups = (loaded() / share / 14).next_power_of_two().min(1 << 14);
+    alloc(new_cache(2, 0, groups as u32))
 }
 
 impl<V> Cache<V> {
@@ -974,7 +1013,8 @@ impl<V: Copy> Id<Cache<V>> {
             let table = *self.get();
             let groups = table.mask as usize + 1;
             if table.used as usize >= 14 * groups {
-                self.resize(if groups < 1024 { 4 * groups } else { 2 * groups });
+                let more = if groups < 1024 { 4 * groups } else { 2 * groups };
+                self.resize(if groups < 512 { more } else { more.max(table.likely as usize) });
                 (place, _) = self.get().free(key);
             }
             unsafe { (*self.ptr()).used += 1 };
@@ -985,7 +1025,7 @@ impl<V: Copy> Id<Cache<V>> {
     #[inline(never)]
     fn resize(self, groups: usize) {
         let old = *self.get();
-        let table = new_cache::<V>(groups, old.used);
+        let table = new_cache::<V>(groups, old.used, old.likely);
         for from in 0..(old.mask as usize + 1) * 16 {
             if unsafe { *row::<u8>(old.tags).add(from) } != 0 {
                 let key = old.key(from);
