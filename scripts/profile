@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Record port/profile.txt from a run of the current source on the packages below.
+
+The release build uses it to inline hot calls and to put the code that runs side by side. After a change to the
+source most of it still applies. This needs the checkouts of Rattle and of Theo's port that bench/README.md describes,
+and 20 GB of memory the first time, for a Rattle compiler that puts counters into the program.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bench"))
+from prepare import archive, unpack
+
+RATTLE = Path(os.environ.get("RATTLE", ROOT / ".tools/rattle-src/rattle/build/rattle")).resolve()
+UPSTREAM = Path(os.environ.get("RATTLE_ROOT", RATTLE.parent.parent)).resolve()
+TOOLS = ROOT / ".tools/theo/tools/profile"
+COUNTING = ROOT / ".tools/counting/build/rattle"
+OUT = ROOT / "target/profile"
+THREADS = min(8, len(os.sched_getaffinity(0)))
+# npm packages, none of which the benchmark uses: version, checksum, sources and whether to emit too.
+PACKAGES = {
+    "zod": ("4.6.7", "84efd155bed93270286e793fc951be270b536cbd5b0eeb111f0fa3967201d698", "src/**/*.ts", True),
+    "@tanstack/query-core": ("5.108.9", "4863585925a9490133e2237320322e5b7d947d1b3831984fa5c966de736e8e5a", "src/**/*.ts", True),
+    "rxjs": ("7.8.2", "2312f8ffd9726ffd7bd53ea12c5f13663d09a3dc3326f448c70b88f5ef6fac82", "src/**/*.ts", True),
+    "arktype": ("3.0.11", "e40d5f1b4bcbeba78c5be58c3ec4b912f70bae2e38613f946f0fd98f3d7a149f", "out/**/*.d.ts", False),
+    "@sinclair/typebox": ("0.34.52", "0f85fa02b60ff788ebe291eaea0eab510b618af60fc17f289b59f0bd9bba3af9", "build/esm/**/*.d.mts", False),
+    "drizzle-orm": ("0.45.4", "9d28e78c15fbd781001ad2da3f1dfe41561791cba0304b801a5bc5e73b5f4464", "**/*.d.ts", False),
+    "kysely": ("0.29.10", "a1835363314556e5340320ce231bf333cc9cdd7273a6236f2236a47190c22a48", "dist/**/*.d.ts", False),
+    "ts-pattern": ("5.9.2", "db294fe7642ebaa064a8432b442c6c9b821772bdb2f8fa22a13310126ee240f4", "dist/**/*.d.ts", False),
+    "type-fest": ("6.0.3", "f8a95f650789f180a96f2a0c87e4b6e4b919e7ee00403697508859f88aa074d2", "**/*.d.ts", False),
+}
+
+
+def packages():
+    for name, (version, digest, include, _) in PACKAGES.items():
+        base = name.split("/")[-1]
+        url = f"https://registry.npmjs.org/{name}/-/{base}-{version}.tgz"
+        with archive(f"{base}-{version}.tgz", url, digest) as tar:
+            unpack(tar, OUT / "packages" / base, lambda path: True)
+        options = {
+            "strict": True,
+            "module": "esnext",
+            "moduleResolution": "bundler",
+            "target": "esnext",
+            "declaration": True,
+            "sourceMap": True,
+            "types": [],
+        }
+        config = {"compilerOptions": options, "include": [include], "exclude": ["**/tests", "**/benchmarks"]}
+        (OUT / "packages" / base / "train.json").write_text(json.dumps(config))
+
+
+def counting_compiler():
+    """Rattle's compiler with Theo's version of its tools/profile/counting.patch, built by the unchanged one."""
+    copy, image = OUT / "rattle", "build/cargo/x86_64-unknown-linux-musl/release/image"
+    ignored = shutil.ignore_patterns("build", "tests", "examples", ".git")
+    top = lambda folder, names: ignored(folder, names) if Path(folder) == UPSTREAM else ()
+    shutil.copytree(UPSTREAM, copy, symlinks=True, ignore=top)
+    shutil.copytree(UPSTREAM / "build/compiler", copy / "build/compiler", symlinks=True)
+    (copy / image).parent.mkdir(parents=True)
+    shutil.copy(UPSTREAM / image, copy / image)
+    subprocess.run(["patch", "-p1", "-s", "-i", TOOLS / "counting.patch"], cwd=copy, check=True)
+    # Rattle's script asks for a sandbox. This is the compiler that scripts/build runs without one.
+    options = ("build/counting", "-O3", "--profile", "compiler/cli/rattle/profile.txt")
+    with (OUT / "rattle.log").open("w") as log:
+        subprocess.run(
+            ["tools/profile/build.sh", RATTLE, *options],
+            cwd=copy,
+            env=os.environ | {"RUN_UNDER": "env"},
+            stdout=log,
+            stderr=log,
+            check=True,
+        )
+    COUNTING.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(copy / "build/counting/rattle", COUNTING)
+    shutil.rmtree(copy)
+
+
+def count(name, compiler, layout, profile, kind):
+    """Build the program with counters, run the training set, and return what counts.py makes of the counts."""
+    folder = OUT / name
+    shutil.rmtree(folder, ignore_errors=True)
+    (folder / "counts").mkdir(parents=True)
+    env = os.environ | {
+        "RATTLE": str(compiler),
+        "RATTLE_ROOT": str(UPSTREAM),
+        "TARGET": str(folder),
+        "LAYOUT": layout,
+        "PROFILE": str(profile),
+        "CC": f"{os.environ.get('CC', 'cc')} -D_GNU_SOURCE= {TOOLS / 'counters.c'}",
+    }
+    with (folder / "build.log").open("w") as log:
+        subprocess.run([ROOT / "scripts/build", "--release", "--no-server"], env=env, stdout=log, stderr=log, check=True)
+    program = folder / "ts-rattle"
+    counts = lambda *args: subprocess.check_output([sys.executable, "-B", TOOLS / "counts.py", *args])
+    counters = counts("where", program).decode().strip()
+
+    def run(job):
+        package, *options = job
+        label = package + ("-emit" if options else "")
+        # One thread each, since a counter's addition isn't atomic.
+        command = [program, "-p", "train.json", "--singleThreaded", "--pretty", "false", *(options or ["--noEmit"])]
+        result = subprocess.run(
+            command,
+            cwd=OUT / "packages" / package,
+            env=os.environ | {"COUNTERS": f"{counters} {folder / 'counts' / label}"},
+            stdout=subprocess.DEVNULL,
+        )
+        # Some packages have errors here, for want of their dependencies.
+        if result.returncode not in (0, 1, 2):
+            raise SystemExit(f"{label}: exit {result.returncode}")
+
+    jobs = []
+    for package, (_, _, _, emit) in PACKAGES.items():
+        package = package.split("/")[-1]
+        jobs.append((package,))
+        if emit:
+            jobs.append((package, "--skipLibCheck", "--outDir", str(folder / "emit" / package)))
+    with ThreadPoolExecutor(THREADS) as pool:
+        list(pool.map(run, jobs))
+    return counts(kind, program, *sorted((folder / "counts").iterdir()))
+
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    packages()
+    if not COUNTING.is_file():
+        counting_compiler()
+    # Inlining the hot calls changes the blocks of the functions, so those are counted after it.
+    calls, blocks, order = OUT / "calls.txt", OUT / "blocks.txt", OUT / "order.sums"
+    calls.write_bytes(count("calls", COUNTING, "no", OUT / "none", "calls"))
+    blocks.write_bytes(calls.read_bytes() + count("functions", COUNTING, "no", calls, "functions"))
+    # The usual compiler makes other machine code of that. The order in which it runs is counted last.
+    order.write_bytes(count("order", RATTLE, "count", blocks, "sums"))
+    built = next((OUT / "order/rattle").glob("*/ts-rattle"))
+    plan = subprocess.check_output([built / "layout", "plan", built / "ts_rattle.rts", blocks, order])
+    (ROOT / "port/profile.txt").write_bytes(blocks.read_bytes() + plan)
+    print(ROOT / "port/profile.txt")
+
+
+if __name__ == "__main__":
+    main()

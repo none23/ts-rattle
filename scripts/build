@@ -11,10 +11,12 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 RATTLE = Path(os.environ.get("RATTLE", ROOT / ".tools/rattle-src/rattle/build/rattle")).resolve()
 LIBRARY = Path(os.environ.get("RATTLE_ROOT", RATTLE.parent.parent)) / "library"
-TARGET = ROOT / "target"
+TARGET = Path(os.environ.get("TARGET", ROOT / "target")).resolve()
 CRATE = "ts_rattle"
-# How often each block ran in training. It guides O3 and changes no behavior.
+# How often each block ran in training, and in what order. It guides O3 and changes no behavior. scripts/profile records it.
 PROFILE = Path(os.environ.get("PROFILE", ROOT / "port/profile.txt")).resolve()
+# What third_party/layout does with the machine code: "apply" the profile's order, add counters ("count"), or "no".
+LAYOUT = os.environ.get("LAYOUT", "apply")
 # The seven library crates and their direct dependencies at the pinned revision.
 DEPS = {
     "core": (),
@@ -30,7 +32,7 @@ LIBS = tuple(DEPS)[:-1]
 THREADS = os.environ.get("THREADS", str(min(4, len(os.sched_getaffinity(0)))))
 
 
-def step(action, name, output, *args):
+def step(action, name, output, *args, input=None):
     print(f"{action} {name}", flush=True)
     subprocess.run(
         [
@@ -51,6 +53,7 @@ def step(action, name, output, *args):
             *args,
         ],
         check=True,
+        input=input,
     )
 
 
@@ -80,6 +83,31 @@ def prebuild(executable, heap):
     with executable.open("ab") as file:
         file.write(bytes(-file.tell() % 4096))
         file.write(pages)
+
+
+def link(out, folder, executable, image, objects):
+    """Link the program. A release has one object, whose code first goes into the order in which it runs."""
+    options = ("--unproved", "--image", image)
+    if len(objects) > 1 or LAYOUT == "no" or not PROFILE.is_file():
+        step("link", CRATE, executable, *options, *objects)
+        return
+    layout, laid = folder / "layout", folder / "laid.rts"
+    source = ROOT / "third_party/layout"
+    step(
+        "build",
+        "layout",
+        layout,
+        "--unproved",
+        "-O3",
+        *(",".join((f"{d}={out / d}.rti", *DEPS[d])) for d in LIBS),
+        f"checked={source / 'checked/lib.rt'},core,std",
+        f"layout={source / 'main.rt'},core,std,checked",
+    )
+    subprocess.run([layout, LAYOUT, objects[0], PROFILE, laid], check=True)
+    # The new object has no listing. The linker accepts that only from a pipe.
+    step("link", CRATE, executable, *options, "/dev/stdin", input=laid.read_bytes())
+    if LAYOUT == "apply":
+        subprocess.run([layout, "check", laid, executable], check=True)
 
 
 def program(out, name, release, server, check):
@@ -146,7 +174,7 @@ def program(out, name, release, server, check):
         check=True,
     )
     executable = folder / "compiler"
-    step("link", CRATE, executable, "--unproved", "--image", image, *objects)
+    link(out, folder, executable, image, objects)
     executable.chmod(0o755)
     if release:
         prebuild(executable, folder / "heap")
