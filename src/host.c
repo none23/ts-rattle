@@ -99,20 +99,22 @@ void ts_fill(size_t at, size_t size) {
 #endif
 }
 
-// The build appends a first heap to the program: its pages, then a mark and their size.
-// Every process gets its own copy of the pages that it changes.
-int ts_image(size_t at) {
-    struct { char mark[8]; uint64_t size; } last;
+// The build appends a first heap to the program: its pages, those with its names, a mark
+// and both sizes. Every process gets its own copy of the pages that it changes.
+int ts_image(size_t at, size_t names_at) {
+    struct { char mark[8]; uint64_t size, names; } last;
     struct stat info;
     int file = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     if (file < 0) return 0;
     int found = 0;
     if (!fstat(file, &info)
         && pread(file, &last, sizeof last, info.st_size - (off_t)sizeof last) == sizeof last
-        && !memcmp(last.mark, "TSHEAP01", 8)) {
-        off_t from = info.st_size - (off_t)sizeof last - (off_t)last.size;
+        && !memcmp(last.mark, "TSHEAP02", 8)) {
+        off_t from = info.st_size - (off_t)sizeof last - (off_t)(last.size + last.names);
         found = mmap((void *)at, last.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, file, from)
-            == (void *)at;
+                == (void *)at
+            && mmap((void *)names_at, last.names, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, file,
+                    from + (off_t)last.size) == (void *)names_at;
         // The reservation is gone where the mapping failed.
         if (!found) _exit(1);
     }

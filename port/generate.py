@@ -12,6 +12,7 @@ import subprocess
 from local import keep
 from emit import (
     FIRST,
+    ORDER,
     Expr,
     LITERALS,
     Lower,
@@ -94,7 +95,7 @@ def schema(p, sym):
 
     def struct(title, names, derived="Clone, Copy"):
         out = [f"#[derive({derived})]", f"pub struct {title} {{"]
-        if sym in FIRST:
+        if sym in FIRST or sym in ORDER:
             out.insert(0, "#[repr(C)]")
         for name in names:
             ty = path(fields[name]) if FIRST.get(sym) == name else p.rt(fields[name])
@@ -103,7 +104,9 @@ def schema(p, sym):
         return out
 
     rare = RARE.get(sym, ())
-    out = struct(title, [name for name in fields if name not in rare])
+    first = ORDER.get(sym, "").split()
+    names = [*first, *(name for name in fields if name not in first)]
+    out = struct(title, [name for name in names if name not in rare])
     if rare:
         out.append(f"pub rare: Option<Id<{path(sym)}Rare>>,")
         out += ["}", *struct(title + "Rare", [n for n in fields if n in rare], "Clone, Copy, Default")]

@@ -230,6 +230,7 @@ EARLY = {
     "ast.Node.text": 2,
     "ast.combined_modifier_flags": 2,
     "ast.is_dynamic_name": 1,
+    "binder.bind": 2,
     "checker.ApparentTypes.get": 1,
     "checker.CheckerTypeNormalization.get": 1,
     "checker.GenericTypeQueries.is_generic_mapped_type": 1,
@@ -342,6 +343,15 @@ FIRST = {
     }.items()
     for owner in owners.split()
 }
+# The fields that most code reads come first in these, so that they share a cache line. The
+# others follow in the order of the source. A type fills one line and starts one (`alloc_line`).
+ORDER = {
+    "checker.Type": "flags object_flags alias data id symbol structured instantiated instantiated_by "
+    "instantiated_serial recursion_key permissive restrictive factory generic_arguments is_marker",
+    "ast.Node": "kind flags data parent flow_node symbol start end links",
+    "ast.Symbol": "flags check_flags links value_declaration name declarations members parent exports",
+}
+LINE = {"checker.Type"}
 
 
 class Port:
@@ -972,7 +982,7 @@ class Lower:
                     *(*tables).unwrap().get()
                 }}
             }}"""
-        return Expr(ty, f"alloc({record})")
+        return Expr(ty, f"alloc{"_line" if ty in LINE else ""}({record})")
 
     def method(self, ty, name):
         choices = self.c.methods.get(ty, {}).get(name)

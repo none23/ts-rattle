@@ -1,6 +1,7 @@
 use crate::*;
 use std::num::NonZeroU64;
 use std::simd::prelude::*;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 // Text never changes. Its bytes may belong to another text or buffer.
 #[repr(C)]
@@ -793,18 +794,41 @@ impl Bytes {
 }
 
 // Bytes as a map key. Nothing writes to a key while it is in a map.
+// A map holds the name with the bytes of its key. So a search compares handles and reads
+// nothing of the keys, and a key that isn't a name yet is in no map.
 impl Key for Bytes {
+    type Mark = ();
+    #[inline(always)]
+    fn known(self) -> Option<Self> {
+        if self.is_name() { Some(self) } else { self.name() }
+    }
+    #[inline(always)]
+    fn kept(self) -> Self {
+        if self.is_name() { self } else { self.make_name() }
+    }
     #[inline(always)]
     fn hashed(self) -> u32 {
-        let cap = self.0.get().cap;
-        if cap & SHARED != 0 && cap & !FLAGS != 0 {
-            return cap & !FLAGS;
-        }
-        self.compute_hash()
+        let mixed = self.0.slot().wrapping_mul(0x9e37_79b9);
+        mixed ^ mixed >> 15 | 1
     }
     #[inline(always)]
     fn same_key(self, other: Self) -> bool {
-        self.0 == other.0 || same_bytes(self, other)
+        self.0 == other.0
+    }
+    #[inline(always)]
+    fn mark(_hash: u32) {}
+    #[inline(always)]
+    fn may_match(_mark: (), held: Self, _hash: u32, key: Self) -> bool {
+        held.0 == key.0
+    }
+    #[inline(always)]
+    fn held_hash(_mark: (), held: Self) -> u32 {
+        if held.is_name() { held.hashed() } else { 0 }
+    }
+    #[inline(always)]
+    fn delete(_mark: &mut (), held: &mut Self) {
+        // No name is here.
+        *held = Bytes(Id::from_address(LITERALS));
     }
     #[inline(always)]
     fn bits(self) -> u64 {
@@ -813,6 +837,34 @@ impl Key for Bytes {
 }
 
 impl Bytes {
+    #[inline(always)]
+    fn is_name(self) -> bool {
+        self.0.slot() >= (NAMES >> 3) as u32
+    }
+    #[inline(always)]
+    fn hash(self) -> u32 {
+        let cap = self.0.get().cap;
+        if cap & SHARED != 0 && cap & !FLAGS != 0 {
+            return cap & !FLAGS;
+        }
+        self.compute_hash()
+    }
+    // The name with these bytes, if there is one.
+    #[inline(never)]
+    fn name(self) -> Option<Bytes> {
+        let s = self.0.get();
+        find_name(s.data, s.len as usize, self.hash()).ok()
+    }
+    #[inline(never)]
+    fn make_name(self) -> Bytes {
+        match self.name() {
+            Some(name) => name,
+            None => {
+                let s = self.0.get();
+                add_name(s.data, s.len as usize, self.hash())
+            }
+        }
+    }
     #[inline(never)]
     fn compute_hash(self) -> u32 {
         self.share();
@@ -1097,87 +1149,142 @@ pub fn source_range(source: Bytes, start: i64, end: i64) -> Bytes {
     Bytes::header(reserve(16), from, (end - start) as usize, SHARED)
 }
 
-// The same for a name, of which each has one object. `Root.names` is a table of their hashes
-// and handles. Threads that share the heap make an object each time, and long strings aren't
-// names.
+// The same for a name, of which each has one object. Long strings aren't names.
+#[inline(always)]
 pub fn name_range(source: Bytes, start: i64, end: i64) -> Bytes {
-    if shared() || end - start > 64 {
+    if end - start > 64 {
         return source_range(source, start, end);
     }
     let (from, len) = (source.0.get().data + start as usize, (end - start) as usize);
     let hash = hash_memory(from, len);
-    let names = unsafe { &raw mut (*root()).names };
-    let Names { table, mask, used } = unsafe { *names };
+    match find_name(from, len, hash) {
+        Ok(name) => name,
+        Err(_) => add_name(from, len, hash),
+    }
+}
+
+// All names are here and nothing else is, so the place of an object tells whether it is one.
+// Two that differ in their place differ.
+pub const NAMES: usize = BASE + (26 << 30);
+// The text of a name is this far from its object, and its kind is between.
+const NAME: usize = 24;
+
+// The table of all names has the hash of each and its handle. A search needs no lock: a place
+// gets its handle once, after the hash, and a larger table replaces the old one when it is ready.
+pub struct Names {
+    // The address of the table, and the logarithm of its size in the highest byte.
+    table: AtomicU64,
+    used: u32,
+    adding: AtomicBool,
+    pub top: usize,
+}
+
+#[inline(always)]
+fn name_slot(table: u64, slot: u32) -> &'static [AtomicU32; 2] {
+    let at = (table & (1 << 56) - 1) as usize;
+    unsafe { &*((at + 8 * slot as usize) as *const [AtomicU32; 2]) }
+}
+fn fill_name_slot(table: u64, slot: u32, hash: u32, name: u32) {
+    let place = name_slot(table, slot);
+    place[0].store(hash, Ordering::Relaxed);
+    place[1].store(name, Ordering::Release);
+}
+#[inline(always)]
+fn name_mask(table: u64) -> u32 {
+    (1u32 << (table >> 56)) - 1
+}
+
+// The object of a name, or the slot where the search for it ended.
+#[inline(always)]
+fn find_name(from: usize, len: usize, hash: u32) -> Result<Bytes, u32> {
+    let table = unsafe { (*root()).names.table.load(Ordering::Acquire) };
+    let mask = name_mask(table);
     let mut slot = hash >> 1 & mask;
     loop {
-        let entry = unsafe { *crate::runtime::collections::row::<[u32; 2]>(table).add(slot as usize) };
-        if entry[1] == 0 {
-            break;
+        let place = name_slot(table, slot);
+        let name = place[1].load(Ordering::Acquire);
+        if name == 0 {
+            return Err(slot);
         }
-        if entry[0] == hash {
-            let known = Bytes(Id::from_slot(entry[1]));
+        if place[0].load(Ordering::Relaxed) == hash {
+            let known = Bytes(Id::from_slot(name));
             let s = known.0.get();
             if s.len as usize == len && same_memory(s.data, from, len) {
-                return known;
+                return Ok(known);
             }
         }
         slot = slot + 1 & mask;
     }
-    // Its text follows it, so that a comparison finds both in one place.
-    let at = reserve(NAME + len + 7 & !7);
-    copy_to(from, at + NAME, len);
-    let name = Bytes::header(at, at + NAME, len, SHARED | hash);
-    unsafe { *((at + 16) as *mut ast::Kind) = scanner::identifier_kind_bytes(name) };
-    unsafe {
-        *crate::runtime::collections::row::<[u32; 2]>(table).add(slot as usize) = [hash, name.0.slot()];
-        (*names).used = used + 1;
+}
+
+#[inline(never)]
+fn add_name(from: usize, len: usize, hash: u32) -> Bytes {
+    let names = unsafe { &mut (*root()).names };
+    if shared() {
+        while names.adding.swap(true, Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
     }
-    if 2 * used >= mask {
-        more_names();
+    // Another thread may have added it.
+    let name = find_name(from, len, hash).unwrap_or_else(|slot| {
+        // Its text follows it, so that a comparison finds both in one place.
+        let at = names.top;
+        names.top = at + (NAME + len + 7 & !7);
+        copy_to(from, at + NAME, len);
+        let name = Bytes::header(at, at + NAME, len, SHARED | hash);
+        unsafe { *((at + 16) as *mut ast::Kind) = scanner::identifier_kind_bytes(name) };
+        let table = names.table.load(Ordering::Relaxed);
+        fill_name_slot(table, slot, hash, name.0.slot());
+        names.used += 1;
+        if 2 * names.used >= name_mask(table) {
+            more_names();
+        }
+        name
+    });
+    if shared() {
+        names.adding.store(false, Ordering::Release);
     }
     name
-}
-
-// The text of an object that name_range made is this far from it, and its kind is between.
-const NAME: usize = 24;
-
-#[inline(always)]
-pub fn name_kind(name: Bytes) -> ast::Kind {
-    let at = (name.0.slot() as usize) << 3;
-    if name.0.get().data == at + NAME {
-        return unsafe { *((at + 16) as *const ast::Kind) };
-    }
-    scanner::identifier_kind_bytes(name)
-}
-
-#[derive(Clone, Copy)]
-pub struct Names {
-    pub table: u32,
-    pub mask: u32,
-    pub used: u32,
 }
 
 // New pages are zero, which stands for a place without a name.
 #[cold]
 #[inline(never)]
 pub fn more_names() {
-    unsafe {
-        let names = &raw mut (*root()).names;
-        let Names { table, mask, used } = *names;
-        let slots = if table == 0 { 4096 } else { 2 * (mask + 1) };
-        let to = crate::runtime::collections::row::<[u32; 2]>((reserve(8 * slots as usize) >> 3) as u32);
-        for i in 0..if table == 0 { 0 } else { mask + 1 } {
-            let entry = *crate::runtime::collections::row::<[u32; 2]>(table).add(i as usize);
-            if entry[1] != 0 {
-                let mut slot = entry[0] >> 1 & slots - 1;
-                while (*to.add(slot as usize))[1] != 0 {
-                    slot = slot + 1 & slots - 1;
-                }
-                *to.add(slot as usize) = entry;
-            }
-        }
-        *names = Names { table: (to as usize >> 3) as u32, mask: slots - 1, used };
+    let names = unsafe { &mut (*root()).names };
+    let old = names.table.load(Ordering::Relaxed);
+    let bits = if old == 0 { 12 } else { (old >> 56) + 1 };
+    let slots = 1u32 << bits;
+    if old == 0 {
+        names.top = NAMES;
     }
+    let table = reserve(8 * slots as usize) as u64 | bits << 56;
+    for i in 0..if old == 0 { 0 } else { slots / 2 } {
+        let place = name_slot(old, i);
+        let (hash, name) = (place[0].load(Ordering::Relaxed), place[1].load(Ordering::Relaxed));
+        if name != 0 {
+            let mut slot = hash >> 1 & slots - 1;
+            while name_slot(table, slot)[1].load(Ordering::Relaxed) != 0 {
+                slot = slot + 1 & slots - 1;
+            }
+            fill_name_slot(table, slot, hash, name);
+        }
+    }
+    names.table.store(table, Ordering::Release);
+}
+
+// The pages with all names so far.
+pub fn name_pages() -> &'static [u8] {
+    let size = unsafe { (*root()).names.top } - NAMES + 4095 & !4095;
+    unsafe { std::slice::from_raw_parts(NAMES as *const u8, size) }
+}
+
+#[inline(always)]
+pub fn name_kind(name: Bytes) -> ast::Kind {
+    if name.is_name() {
+        return unsafe { *((((name.0.slot() as usize) << 3) + 16) as *const ast::Kind) };
+    }
+    scanner::identifier_kind_bytes(name)
 }
 
 // The kinds are declared in the order of their numbers; the generator checks it.

@@ -677,20 +677,22 @@ index 3aa639f..639764f 100644
          match (data) {
              SourceFile => {
 diff --git a/ns_ast/source_file.baml b/ns_ast/source_file.baml
-index bcd60d1..2b87eb6 100644
+index bcd60d1..b45b0cc 100644
 --- a/ns_ast/source_file.baml
 +++ b/ns_ast/source_file.baml
-@@ -3,6 +3,9 @@ class SourceFile {
+@@ -3,6 +3,11 @@ class SourceFile {
      hash: SourceFileHash,
      content_mapper_info: ContentMapperSourceFileInfo?,
      is_bound: bool,
 +    // The build of the program or the loader bound this file; is_bound follows when a compile
 +    // asks for it.
 +    is_prebound: bool,
++    // The loader left the binding for bind_deferred. Until then the file has no symbol.
++    deferred_binding: root.binder.BindingContext?,
      symbol_count: int,
      bind_diagnostics: root.diagnostics.Diagnostic[]?,
      commonjs_module_indicator: Node?,
-@@ -12,6 +15,8 @@ class SourceFile {
+@@ -12,6 +17,8 @@ class SourceFile {
      path_key: uint8array,
      module_options: ExternalModuleIndicatorOptions,
      text: uint8array,
@@ -699,7 +701,7 @@ index bcd60d1..2b87eb6 100644
      statements: NodeList,
      eof: Node,
      script_kind: int,
-@@ -25,6 +30,10 @@ class SourceFile {
+@@ -25,6 +32,10 @@ class SourceFile {
      jsdoc_diagnostics: root.diagnostics.Diagnostic[]?,
      jsdoc_infos: JSDocInfo[],
      jsdoc_cache: map<string, JSDocInfo[]>,
@@ -710,7 +712,7 @@ index bcd60d1..2b87eb6 100644
      jsdoc_admission: baml.sync.Semaphore,
      reparsed_clones: Node[],
      has_lazy_jsdoc: bool,
-@@ -41,6 +50,12 @@ class SourceFile {
+@@ -41,6 +52,12 @@ class SourceFile {
      uses_uri_style_node_core_modules: int,
  }
  
@@ -723,15 +725,16 @@ index bcd60d1..2b87eb6 100644
  // Two unsigned 64-bit words supplied by the parse-cache host.
  class SourceFileHash {
      high: bigint,
-@@ -95,6 +110,7 @@ function source_file_data(
+@@ -95,6 +112,8 @@ function source_file_data(
          hash: SourceFileHash { high: 0n, low: 0n },
          content_mapper_info: null,
          is_bound: false,
 +        is_prebound: false,
++        deferred_binding: null,
          symbol_count: 0,
          bind_diagnostics: null,
          commonjs_module_indicator: null,
-@@ -104,6 +120,7 @@ function source_file_data(
+@@ -104,6 +123,7 @@ function source_file_data(
          path_key: options.path_key,
          module_options: options.module_options,
          text: source,
@@ -739,7 +742,7 @@ index bcd60d1..2b87eb6 100644
          statements,
          eof,
          script_kind: 0,
-@@ -117,6 +134,8 @@ function source_file_data(
+@@ -117,6 +137,8 @@ function source_file_data(
          jsdoc_diagnostics: null,
          jsdoc_infos: [],
          jsdoc_cache: {},
@@ -963,20 +966,144 @@ index 2cd3eba..e9aeeea 100644
              let type = links.containing_type ?? baml.sys.panic("Mapped property value links have no containing type");
              let mapped = root.checker.first_declaration(type.symbol);
 diff --git a/ns_binder/bind.baml b/ns_binder/bind.baml
-index 05bdea2..73bae11 100644
+index 05bdea2..7f1bb5b 100644
 --- a/ns_binder/bind.baml
 +++ b/ns_binder/bind.baml
-@@ -11,6 +11,9 @@ function bind_source_file(
+@@ -11,10 +11,10 @@ function bind_source_file(
                  return;
              }
              data.is_bound = true;
+-            let b = create_binder(file_node, context, tables);
+-            bind(b, file_node);
+-            bind_deferred_expando_assignments(b);
+-            data.symbol_count = b.symbol_count;
 +            if (data.is_prebound) {
 +                return;
 +            }
-             let b = create_binder(file_node, context, tables);
-             bind(b, file_node);
-             bind_deferred_expando_assignments(b);
-@@ -359,10 +362,6 @@ function bind_each(b: Binder, nodes: Node[]) -> void {
++            bind_file(data, file_node, context, tables);
+         },
+         _ => {
+             baml.sys.panic("Expected SourceFile payload");
+@@ -22,24 +22,67 @@ function bind_source_file(
+     };
+ }
+ 
++function bind_file(
++    data: root.ast.SourceFile,
++    file_node: Node,
++    context: BindingContext,
++    tables: root.scanner.CharacterTables,
++) -> void {
++    let b = create_binder(file_node, context, tables);
++    bind(b, file_node);
++    bind_deferred_expando_assignments(b);
++    data.symbol_count = b.symbol_count;
++}
++
++// Call this before the first look at the symbol of a file that nothing in the file led to.
++function bind_deferred(file: root.ast.SourceFile) -> void {
++    let context = file.deferred_binding;
++    if (context == null) {
++        return;
++    }
++    file.deferred_binding = null;
++    bind_file(
++        file,
++        file.node ?? baml.sys.panic("SourceFile node is missing"),
++        context,
++        file.characters ?? baml.sys.panic("SourceFile has no character tables"),
++    );
++}
++
+ function bind(b: Binder, node: Node?) -> void {
+     if (node == null) {
+         return;
+     }
+-    if (iterative_expression(node)) {
+-        bind_expression_iterative(b, node);
++    if (
++        root.ast.kind_value(node.kind) <= root.ast.kind_value(root.ast.Kind.SourceKeyword)
++            && (node.flags & root.ast.node_bit(root.ast.NodeFlag.ThisNodeHasError)) == 0
++    ) {
++        bind_token(b, node);
+         return;
+     }
+-    bind_worker(b, node);
++    let only_children = has_only_children(node.kind)
++        && !b.in_assignment_pattern
++        && !root.ast.same_flow(b.current_flow, b.unreachable_flow);
++    if (!only_children) {
++        if (iterative_expression(node)) {
++            bind_expression_iterative(b, node);
++            return;
++        }
++        bind_worker(b, node);
++    }
+     let subtree_has_error = (node.flags & root.ast.node_bit(root.ast.NodeFlag.ThisNodeHasError)) != 0;
+     if (root.ast.kind_value(node.kind) > root.ast.kind_value(root.ast.Kind.SourceKeyword)) {
+         let saved = b.seen_parse_error;
+         b.seen_parse_error = false;
+-        let flags = container_flags(node);
+-        if (flags == 0) {
+-            bind_children(b, node);
++        if (only_children) {
++            bind_each_child(b, node);
+         } else {
+-            bind_container(b, node, flags);
++            let flags = container_flags(node);
++            if (flags == 0) {
++                bind_children(b, node);
++            } else {
++                bind_container(b, node, flags);
++            }
+         }
+         if (b.seen_parse_error) {
+             subtree_has_error = true;
+@@ -52,6 +95,43 @@ function bind(b: Binder, node: Node?) -> void {
+     }
+ }
+ 
++// What bind_worker does for a token.
++function bind_token(b: Binder, node: Node) -> void {
++    if (node.kind == root.ast.Kind.Identifier) {
++        node.flow_node = b.current_flow;
++        check_contextual_identifier(b, node);
++    } else if (
++        node.kind == root.ast.Kind.ThisKeyword
++            || node.kind == root.ast.Kind.SuperKeyword
++            || node.kind == root.ast.Kind.PrivateIdentifier
++    ) {
++        bind_worker(b, node);
++    }
++}
++
++// The type nodes that need nothing from bind_worker, container_flags and bind_children but a
++// visit to their children.
++function has_only_children(kind: root.ast.Kind) -> bool throws never {
++    match (kind) {
++        root.ast.Kind.TypeReference
++            | root.ast.Kind.UnionType
++            | root.ast.Kind.IntersectionType
++            | root.ast.Kind.LiteralType
++            | root.ast.Kind.TypeOperator
++            | root.ast.Kind.IndexedAccessType
++            | root.ast.Kind.TupleType
++            | root.ast.Kind.NamedTupleMember
++            | root.ast.Kind.OptionalType
++            | root.ast.Kind.RestType
++            | root.ast.Kind.TypeQuery
++            | root.ast.Kind.TypePredicate
++            | root.ast.Kind.ExpressionWithTypeArguments
++            | root.ast.Kind.HeritageClause
++            | root.ast.Kind.ComputedPropertyName => true,
++        _ => false,
++    }
++}
++
+ function bind_binary_expression(b: Binder, node: Node) -> void {
+     match (root.ast.assignment_declaration_kind(node)) {
+         1 => {
+@@ -359,10 +439,6 @@ function bind_each(b: Binder, nodes: Node[]) -> void {
      }
  }
  
@@ -1522,7 +1649,7 @@ index 2fb1f4d..45e9808 100644
              return null;
          }
 diff --git a/ns_binder/strict_mode.baml b/ns_binder/strict_mode.baml
-index d2a99b0..3faa01e 100644
+index d2a99b0..6914c20 100644
 --- a/ns_binder/strict_mode.baml
 +++ b/ns_binder/strict_mode.baml
 @@ -13,7 +13,7 @@ function check_contextual_identifier(b: Binder, node: Node) -> void {
@@ -1530,7 +1657,7 @@ index d2a99b0..3faa01e 100644
          return;
      }
 -    let keyword = root.scanner.identifier_kind(node.text().to_string());
-+    let keyword = root.scanner.identifier_kind_bytes(node.text());
++    let keyword = root.scanner.name_kind(node.text());
      if (keyword == root.ast.Kind.Identifier) {
          return;
      }
@@ -7585,7 +7712,7 @@ index 1f7a20f..80a13d1 100644
      );
      resolved
 diff --git a/ns_checker/checker_module_lookup.baml b/ns_checker/checker_module_lookup.baml
-index cb4a340..0f5ece5 100644
+index cb4a340..39b81da 100644
 --- a/ns_checker/checker_module_lookup.baml
 +++ b/ns_checker/checker_module_lookup.baml
 @@ -97,6 +97,12 @@ function checker_resolve_external_module_name_worker(
@@ -7609,7 +7736,15 @@ index cb4a340..0f5ece5 100644
          if (error_node != null) {
              if (diagnostic != 0) {
                  self.checker.error(error_node, diagnostic, arguments = [
-@@ -283,12 +290,24 @@ class ExternalModuleLookup {
+@@ -253,6 +260,7 @@ class ExternalModuleLookup {
+                 self.check_import_extension(source, resolved, error_node);
+             }
+         }
++        root.binder.bind_deferred(source);
+         let symbol = (source.node ?? baml.sys.panic("SourceFile has no node")).symbol;
+         if (symbol == null) {
+             let pattern =
+@@ -283,12 +291,24 @@ class ExternalModuleLookup {
              }
              self.check_sync_import(source, error_node);
          }
@@ -15763,10 +15898,26 @@ index e430f14..b3ff1c3 100644
      if (cached != null) {
          return cached;
 diff --git a/ns_checker/checker_symbol_accessibility_containers.baml b/ns_checker/checker_symbol_accessibility_containers.baml
-index f0762f1..70d2772 100644
+index f0762f1..f01c3f7 100644
 --- a/ns_checker/checker_symbol_accessibility_containers.baml
 +++ b/ns_checker/checker_symbol_accessibility_containers.baml
-@@ -396,7 +396,7 @@ function checker_accessibility_class_assignment_container(
+@@ -169,6 +169,7 @@ function checker_accessibility_build_module_index(
+         if (file.external_module_indicator == null) {
+             continue;
+         }
++        root.binder.bind_deferred(file);
+         let container = checker_symbol_of_declaration(
+             checker,
+             file.node ?? baml.sys.panic("Module file has no node"),
+@@ -189,6 +190,7 @@ function checker_accessibility_scan_module_containers(
+         if (file.external_module_indicator == null) {
+             continue;
+         }
++        root.binder.bind_deferred(file);
+         let container = checker_symbol_of_declaration(
+             checker,
+             file.node ?? baml.sys.panic("Module file has no node"),
+@@ -396,7 +398,7 @@ function checker_accessibility_class_assignment_container(
          );
      }
      check_expression_cached(checker, expression);
@@ -27018,7 +27169,7 @@ index 59d0e7e..60e37ed 100644
              options,
              text,
 diff --git a/ns_compiler/file_loader.baml b/ns_compiler/file_loader.baml
-index 029b023..269ee36 100644
+index 029b023..14f73ab 100644
 --- a/ns_compiler/file_loader.baml
 +++ b/ns_compiler/file_loader.baml
 @@ -18,6 +18,8 @@ class FileLoader {
@@ -27030,7 +27181,7 @@ index 029b023..269ee36 100644
  
      function explain(
          self,
-@@ -170,6 +172,18 @@ class FileLoader {
+@@ -170,6 +172,44 @@ class FileLoader {
          self.host.get_source_file(parse_options)
      }
  
@@ -27041,15 +27192,41 @@ index 029b023..269ee36 100644
 +        if (binding == null || file.is_bound || file.is_prebound || file.content_mapper_info != null) {
 +            return;
 +        }
-+        root.binder.bind_source_file(file.node ?? baml.sys.panic("SourceFile node is missing"), binding, self.characters);
-+        file.is_bound = false;
++        if (self.can_bind_later(file)) {
++            file.deferred_binding = binding;
++        } else {
++            root.binder.bind_source_file(file.node ?? baml.sys.panic("SourceFile node is missing"), binding, self.characters);
++            file.is_bound = false;
++        }
 +        file.is_prebound = true;
++    }
++
++    // An unchecked declaration file needs no symbols before something imports from it, unless
++    // it adds to the globals or to another module. Checkers on several threads would race to
++    // bind it.
++    function can_bind_later(self, file: root.ast.SourceFile) -> bool throws never {
++        if (
++            !file.is_declaration_file
++                || self.options.config.parsed_config.compiler_options.skip_lib_check != 2
++                || !program_files_single_threaded(self.options)
++                || file.external_module_indicator == null
++                || file.commonjs_module_indicator != null
++                || file.module_augmentations.length() != 0
++        ) {
++            return false;
++        }
++        for (let statement in file.statements.nodes) {
++            if (statement.kind == root.ast.Kind.NamespaceExportDeclaration) {
++                return false;
++            }
++        }
++        true
 +    }
 +
      function resolve_type_references(self, task: ParseTask, file: root.ast.SourceFile) -> void {
          if (file.type_references.length() == 0) {
              return;
-@@ -524,6 +538,7 @@ implement FileTaskLoader for FileLoader {
+@@ -524,6 +564,7 @@ implement FileTaskLoader for FileLoader {
          if (file == null) { file = self.parse_source_file(task); }
          if (file == null) { return; }
          task.file = file;
@@ -27057,7 +27234,7 @@ index 029b023..269ee36 100644
          self.load_dependencies(task, file, options);
      }
  }
-@@ -574,6 +589,7 @@ function file_loader(
+@@ -574,6 +615,7 @@ function file_loader(
      resolver_factory: root.module.ResolverFactory?,
      characters: root.scanner.CharacterTables,
      catalog: root.diagnostics.MessageCatalog, tracing: root.runtime_profiling.Tracing? = null,
@@ -27065,7 +27242,7 @@ index 029b023..269ee36 100644
  ) -> FileLoader {
      let config = options.config;
      let compiler_options = config.parsed_config.compiler_options;
-@@ -634,6 +650,7 @@ function file_loader(
+@@ -634,6 +676,7 @@ function file_loader(
          resolution_error: null,
          total_file_count: 0,
          lib_file_count: 0,
@@ -27073,7 +27250,7 @@ index 029b023..269ee36 100644
      };
      let roots = config.parsed_config.file_names;
      loader.root_trace = root.runtime_profiling.trace_argument_push(tracing, b"program", b"processRootFiles", b"count", 0n + roots.length());
-@@ -663,8 +680,9 @@ function process_all_program_files(
+@@ -663,8 +706,9 @@ function process_all_program_files(
      resolver_factory: root.module.ResolverFactory?,
      characters: root.scanner.CharacterTables,
      catalog: root.diagnostics.MessageCatalog, tracing: root.runtime_profiling.Tracing? = null,
@@ -27541,6 +27718,18 @@ index 0ebc4c4..584ca1e 100644
 +    let links = checker.existing_links(symbol)?.alias;
      links != null && root.ast.same_symbol(links.alias_target, checker.unknown_symbol)
  }
+diff --git a/ns_effect_typeparser/error_types.baml b/ns_effect_typeparser/error_types.baml
+index bb2fc35..36f6bc7 100644
+--- a/ns_effect_typeparser/error_types.baml
++++ b/ns_effect_typeparser/error_types.baml
+@@ -67,6 +67,7 @@ function is_yieldable_error_type_uncached(tp: TypeParser, type: Type) -> bool {
+         if (node == null || !is_source_file_in_package(tp, node, "effect".to_utf8())) {
+             continue;
+         }
++        root.binder.bind_deferred(file);
+         if (node.symbol == null) {
+             continue;
+         }
 diff --git a/ns_identity/reference.baml b/ns_identity/reference.baml
 index e826174..e610485 100644
 --- a/ns_identity/reference.baml

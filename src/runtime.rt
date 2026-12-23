@@ -50,6 +50,9 @@ pub struct Root {
     once: [AtomicU32; 5],
     // Where the next local object goes.
     locals: usize,
+    // Where the next object with a cache line of its own goes, and where their room ends.
+    line: usize,
+    line_end: usize,
     // The system has given its pages up to here.
     filled: usize,
     pub names: strings::Names,
@@ -157,7 +160,7 @@ pub fn shared() -> bool {
 unsafe extern "C" {
     fn ts_map(at: usize, size: usize) -> i32;
     fn ts_literals(at: usize) -> usize;
-    fn ts_image(at: usize) -> i32;
+    fn ts_image(at: usize, names: usize) -> i32;
     fn ts_fill(at: usize, size: usize);
 }
 
@@ -167,7 +170,7 @@ pub fn start_heap() {
             eprintln!("ts-rattle: could not reserve the compiler heap");
             std::process::exit(1);
         }
-        if ts_image(BASE) != 0 {
+        if ts_image(BASE, strings::NAMES) != 0 {
             (*root()).filled = (*root()).top.load(Ordering::Relaxed);
             return;
         }
@@ -195,7 +198,13 @@ pub fn heap_image() -> Vec<u8> {
         let top = ((*root()).top.load(Ordering::Relaxed) + 4095) & !4095;
         (*root()).top.store(top, Ordering::Relaxed);
         std::ptr::write_bytes(&raw mut (*root()).context, 0, 1);
-        std::slice::from_raw_parts(BASE as *const u8, top - BASE).to_vec()
+        let mut image = std::slice::from_raw_parts(BASE as *const u8, top - BASE).to_vec();
+        let names = strings::name_pages();
+        image.extend_from_slice(names);
+        image.extend_from_slice(b"TSHEAP02");
+        image.extend_from_slice(&(top - BASE).to_le_bytes());
+        image.extend_from_slice(&names.len().to_le_bytes());
+        image
     }
 }
 
@@ -332,6 +341,28 @@ pub fn alloc<T: Copy>(value: T) -> Id<T> {
     unsafe { *(at as *mut T) = value };
     Id::from_address(at)
 }
+
+// An object that takes one cache line, at the start of one. They get their room in groups.
+#[inline(always)]
+pub fn alloc_line<T: Copy>(value: T) -> Id<T> {
+    assert!(size_of::<T>() == LINE);
+    let at = if shared() {
+        (reserve(2 * LINE) + LINE - 1) & !(LINE - 1)
+    } else {
+        unsafe {
+            if (*root()).line == (*root()).line_end {
+                (*root()).line = (reserve(65 * LINE) + LINE - 1) & !(LINE - 1);
+                (*root()).line_end = (*root()).line + 64 * LINE;
+            }
+            let at = (*root()).line;
+            (*root()).line = at + LINE;
+            at
+        }
+    };
+    unsafe { *(at as *mut T) = value };
+    Id::from_address(at)
+}
+const LINE: usize = 64;
 
 // A second stack, for objects that nothing refers to once the block that makes them ends.
 // port/local.py finds them. The block's `Locals` gives their room back, and `protect` does
