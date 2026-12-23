@@ -1,0 +1,229 @@
+// A source function that throws leaves through here, so its callers need no
+// result to test. Each catch and defer block is a node on the thread's stack.
+// Raising an error runs the deferred blocks while their frames still exist,
+// and then returns to the nearest catch.
+use crate::*;
+use std::lang::rust::sync::Mutex;
+use std::ptr::null_mut;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    InvalidArgument,
+    ParseError,
+    Io,
+    Cancelled,
+    Exit,
+    Timeout,
+    DecodeError,
+    SerializationError,
+    UserPanic,
+    AssertionFailed,
+    Error,
+}
+
+#[derive(Clone, Copy)]
+pub struct Fault {
+    pub reason: Reason,
+    pub message: Text,
+    origin: Option<Text>,
+}
+
+impl Fault {
+    pub fn new(reason: Reason, message: Text) -> Self {
+        Self {
+            reason,
+            message,
+            origin: None,
+        }
+    }
+    // A captured location may be sent to telemetry. The error text can
+    // contain source code or paths and must never stand in for a frame.
+    pub fn trace(self) -> List<Text> {
+        match self.origin {
+            Some(name) => list([name]),
+            None => new_list(),
+        }
+    }
+    pub fn is_panic(self) -> bool {
+        self.reason == Reason::UserPanic
+    }
+}
+
+pub fn error(reason: Reason, message: &str) -> Fault {
+    Fault::new(reason, text_of(message))
+}
+
+// Runtime helpers return a result where one of them can fail. The generated
+// code raises it at the call.
+pub type Res<T> = Result<T, Fault>;
+
+#[inline(always)]
+pub fn ok<T>(result: Res<T>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(fault) => raise(fault),
+    }
+}
+
+// A catch or cleanup scope can also transfer control to its enclosing loop.
+#[derive(Clone, Copy)]
+pub enum Jump<A, B> {
+    Return(A),
+    Next(B),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Context {
+    scopes: *mut Scope,
+    pub cancel: *const Mutex<bool>,
+}
+
+unsafe extern "C" {
+    fn ts_context() -> *mut Context;
+    fn ts_protect(call: extern "C" fn(*mut u8), data: *mut u8, place: *mut *mut u8) -> i32;
+    fn ts_leave(place: *mut u8);
+}
+
+#[inline(always)]
+pub fn context() -> *mut Context {
+    if shared() {
+        return unsafe { ts_context() };
+    }
+    unsafe { &raw mut (*root()).context }
+}
+
+#[derive(Drop)]
+pub struct Scope {
+    outer: *mut Scope,
+    // The deferred block, or nothing at a catch.
+    finish: Option<fn(*mut u8)>,
+    block: *mut u8,
+    place: *mut u8,
+    fault: Option<Fault>,
+}
+
+fn run<F: FnMut()>(block: *mut u8) {
+    unsafe { (*(block as *mut F))() }
+}
+
+impl Scope {
+    // The frame that owns the block enters and finishes the scope, so the
+    // block outlives this pointer to it.
+    #[inline(always)]
+    pub fn deferred<F: FnMut()>(block: &mut F) -> Self {
+        Self {
+            outer: null_mut(),
+            finish: Some(run::<F>),
+            block: (&raw mut *block) as *mut u8,
+            place: null_mut(),
+            fault: None,
+        }
+    }
+    #[inline(always)]
+    pub fn enter(&mut self) {
+        unsafe {
+            let context = context();
+            self.outer = (*context).scopes;
+            (*context).scopes = self;
+        }
+    }
+    // The source runtime masks cancellation during a defer block. A worker
+    // still needs to publish an acquired checker lease and run its cleanup.
+    #[inline(always)]
+    pub fn finish(&mut self) {
+        unsafe {
+            let context = context();
+            (*context).scopes = self.outer;
+            let cancel = (*context).cancel;
+            (*context).cancel = std::ptr::null();
+            (self.finish.unwrap())(self.block);
+            (*context).cancel = cancel;
+            if !cancel.is_null() {
+                check_cancelled();
+            }
+        }
+    }
+}
+
+pub fn cancelled() -> bool {
+    unsafe {
+        let flag = (*context()).cancel;
+        !flag.is_null() && *(*flag).lock().unwrap()
+    }
+}
+
+#[inline(never)]
+pub fn check_cancelled() {
+    if cancelled() {
+        raise(error(Reason::Cancelled, "cancelled"));
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn raise(fault: Fault) -> ! {
+    unsafe {
+        let context = context();
+        while !(*context).scopes.is_null() {
+            let scope = (*context).scopes;
+            (*context).scopes = (*scope).outer;
+            match (*scope).finish {
+                Some(finish) => {
+                    let cancel = (*context).cancel;
+                    (*context).cancel = std::ptr::null();
+                    finish((*scope).block);
+                    (*context).cancel = cancel;
+                }
+                None => {
+                    (*scope).fault = Some(fault);
+                    ts_leave((*scope).place);
+                }
+            }
+        }
+    }
+    eprintln!("ts-rattle: {}", fault.message.string());
+    std::process::exit(1)
+}
+
+#[cold]
+#[inline(never)]
+pub fn panic_at(name: Text, message: Text) -> ! {
+    raise(Fault {
+        reason: Reason::UserPanic,
+        message,
+        origin: Some(name),
+    })
+}
+
+extern "C" fn call(data: *mut u8) {
+    let f = unsafe { &mut *(data as *mut &mut dyn FnMut()) };
+    f();
+}
+
+// Run a block whose error the caller handles. The frames that an error leaves
+// behind hold handles and other plain values, so nothing in them needs a drop.
+#[inline(never)]
+pub fn protect<T: Copy, F: FnOnce() -> T + Drop>(f: F) -> Res<T> {
+    let mut body = Some(f);
+    let mut result: Option<T> = None;
+    let mut run = || result = Some((body.take().unwrap())());
+    let mut run: &mut dyn FnMut() = &mut run;
+    let mut scope = Scope {
+        outer: null_mut(),
+        finish: None,
+        block: null_mut(),
+        place: null_mut(),
+        fault: None,
+    };
+    scope.enter();
+    let place = &raw mut scope.place;
+    let left = unsafe { ts_protect(call, (&raw mut run) as *mut u8, place) };
+    if left != 0 {
+        return Err(unsafe { (*(&raw const scope.fault)).unwrap() });
+    }
+    unsafe { (*context()).scopes = scope.outer };
+    Ok(result.unwrap())
+}

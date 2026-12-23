@@ -5,102 +5,87 @@ use crate::*;
 // it returns the encountered output list even for real deletions, invalidates
 // state only after a successful deletion, and does not raise task exit status.
 pub fn clean_build_output(
-    h: &Heap,
     host: Id<build::BuildHost>,
     file: Bytes,
     inputs: Map<Text, bool>,
     dry: bool,
     result: Id<build::BuildResult>,
-) -> Res<bool> {
-    if (((file.length(h) == 0i64)
-        || inputs.has(
-            h,
-            path::path_key(h, file, build::host_graph(h, host)?.read(h).cases)?.to_hex(h),
-        ))
+) -> bool {
+    if (((file.length() == 0i64) || inputs.has(path::path_key(file, build::host_graph(host).get().cases).to_hex()))
         || (!vfs::vfs_ResolutionHost_file_exists(
-            h,
-            compiler::compiler_DefaultCompilerHost_compiler_CompilerHost_fs(h, host.read(h).base)?,
+            compiler::compiler_DefaultCompilerHost_compiler_CompilerHost_fs(host.get().base),
             file,
-        )?))
+        )))
     {
-        return Ok(false);
+        return false;
     };
-    result.read(h).files_to_delete.push(h, file);
+    result.get().files_to_delete.push(file);
     if dry {
-        return Ok(false);
+        return false;
     };
-    if (build::build_BuildSystem_remove_file(h, host.read(h).system, file)?).is_some() {
-        let text = build::render_build_diagnostic(
-            h,
-            host,
-            options::compiler_diagnostic(h, 6353i64, crate::list(h, vec![pack(file)]))?,
-        )?;
-        result.read(h).reports.push(h, text);
-        build::build_BuildSystem_write_console(h, host.read(h).system, text)?;
-        return Ok(false);
+    if (build::build_BuildSystem_remove_file(host.get().system, file)).is_some() {
+        let text =
+            build::render_build_diagnostic(host, options::compiler_diagnostic(6353i64, crate::list([pack(file)])));
+        result.get().reports.push(text);
+        build::build_BuildSystem_write_console(host.get().system, text);
+        return false;
     };
-    Ok(true)
+    true
 }
 
-pub fn clean_build(
-    h: &Heap,
-    host: Id<build::BuildHost>,
-    project: Bytes,
-    only_references: bool,
-) -> Res<Id<build::BuildResult>> {
-    let graph = build::host_graph(h, host)?;
-    if (!graph.read(h).generated) {
-        build::generate_build_graph(h, host)?;
+pub fn clean_build(host: Id<build::BuildHost>, project: Bytes, only_references: bool) -> Id<build::BuildResult> {
+    let graph = build::host_graph(host);
+    if (!graph.get().generated) {
+        build::generate_build_graph(host);
     };
-    let result = build::new_build_result(h)?;
-    if (graph.read(h).errors.length(h) != 0i64) {
-        put!(h, result, exit_status, 4i64);
-        put!(h, result, errors, graph.read(h).errors);
-        build::report_build_result(h, host, result, true)?;
-        return Ok(result);
+    let result = build::new_build_result();
+    if (graph.get().errors.length() != 0i64) {
+        put!(result, exit_status, 4i64);
+        put!(result, errors, graph.get().errors);
+        build::report_build_result(host, result, true);
+        return result;
     };
-    let selected = build::build_order_for(h, graph, project)?;
-    if (!selected.read(h).found) {
-        put!(h, result, exit_status, 3i64);
-        return Ok(result);
+    let selected = build::build_order_for(graph, project);
+    if (!selected.get().found) {
+        put!(result, exit_status, 3i64);
+        return result;
     };
-    let mut order = selected.read(h).tasks;
+    let mut order = selected.get().tasks;
     if only_references {
-        order = order.slice(h, 0i64, (order.length(h)).checked_sub(1i64).unwrap());
+        order = order.slice(0i64, (order.length()).checked_sub(1i64).unwrap());
     };
-    put!(h, result.read(h).statistics, projects, order.length(h));
-    let dry = (graph.read(h).command.read(h).build_options.read(h).dry == 2i64);
-    for task in order.walk(h) {
-        let config = task.read(h).resolved;
+    put!(result.get().statistics, projects, order.length());
+    let dry = (graph.get().command.get().build_options.get().dry == 2i64);
+    for task in order.walk() {
+        let config = task.get().resolved;
         if (config).is_none() {
-            let diagnostic = options::compiler_diagnostic(h, 6053i64, crate::list(h, vec![pack(task.read(h).config)]))?;
-            result.read(h).errors.push(h, diagnostic);
-            let text = build::render_build_diagnostic(h, host, diagnostic)?;
-            result.read(h).reports.push(h, text);
-            build::build_BuildSystem_write_console(h, host.read(h).system, text)?;
+            let diagnostic = options::compiler_diagnostic(6053i64, crate::list([pack(task.get().config)]));
+            result.get().errors.push(diagnostic);
+            let text = build::render_build_diagnostic(host, diagnostic);
+            result.get().reports.push(text);
+            build::build_BuildSystem_write_console(host.get().system, text);
             continue;
         };
-        let inputs: Map<Text, bool> = new_map::<Text, bool>(h);
-        for file in (config).unwrap().read(h).parsed_config.read(h).file_names.walk(h) {
-            inputs.insert(h, path::path_key(h, file, graph.read(h).cases)?.to_hex(h), true);
+        let inputs: Map<Text, bool> = new_map::<Text, bool>();
+        for file in (config).unwrap().get().parsed_config.get().file_names.walk() {
+            inputs.insert(path::path_key(file, graph.get().cases).to_hex(), true);
         }
         let mut deleted = false;
-        for output in options::options_ParsedCommandLine_output_file_names(h, (config).unwrap())?.walk(h) {
-            deleted = (build::clean_build_output(h, host, output, inputs, dry, result)? || deleted);
+        for output in options::options_ParsedCommandLine_output_file_names((config).unwrap()).walk() {
+            deleted = (build::clean_build_output(host, output, inputs, dry, result) || deleted);
         }
         deleted = (build::clean_build_output(
-            h,
             host,
-            options::options_ParsedCommandLine_build_info_file_name(h, (config).unwrap())?,
+            options::options_ParsedCommandLine_build_info_file_name((config).unwrap()),
             inputs,
             dry,
             result,
-        )? || deleted);
+        ) || deleted);
         if deleted {
-            build::reset_task_status(h, task)?;
-            put!(h, task, build_info, None);
+            build::reset_task_status(task);
+            put!(task, build_info, None);
         }
     }
-    build::report_build_result(h, host, result, dry)?;
-    Ok(result)
+    build::report_build_result(host, result, dry);
+    result
 }

@@ -22,18 +22,16 @@ pub struct CacheProduced {
     pub failure: Option<Id<contentmapper::SourceFilesResult>>,
 }
 pub fn api_cache_CacheProducer_produce(
-    h: &Heap,
     self_: Variant,
     cache: Id<api_cache::Store>,
     owner: Id<api_cache::CacheKeyOwner>,
-) -> Res<Id<api_cache::CacheProduced>> {
+) -> Id<api_cache::CacheProduced> {
     match self_.tag.get() {
         <api_cache::OrdinaryCacheProducer as Stored>::TAG => {
-            api_cache::api_cache_OrdinaryCacheProducer_api_cache_CacheProducer_produce(h, unpack(self_), cache, owner)
+            api_cache::api_cache_OrdinaryCacheProducer_api_cache_CacheProducer_produce(unpack(self_), cache, owner)
         }
         <contentmapper_project::MappedCacheProducer as Stored>::TAG => {
             contentmapper_project::contentmapper_project_MappedCacheProducer_api_cache_CacheProducer_produce(
-                h,
                 unpack(self_),
                 cache,
                 owner,
@@ -42,378 +40,360 @@ pub fn api_cache_CacheProducer_produce(
         _ => unreachable!("invalid receiver for api_cache.CacheProducer.produce"),
     }
 }
-pub fn cache_claim(h: &Heap) -> Res<Id<api_cache::CacheClaim>> {
-    Ok(alloc(
-        h,
-        api_cache::CacheClaim {
-            entry: None,
-            key_owner: None,
-            closed: false,
-        },
-    ))
+pub fn cache_claim() -> Id<api_cache::CacheClaim> {
+    alloc(api_cache::CacheClaim {
+        entry: None,
+        key_owner: None,
+        closed: false,
+    })
 }
 
-pub fn claim_lookup(
-    h: &Heap,
-    cache: Id<api_cache::Store>,
-    claim: Id<api_cache::CacheClaim>,
-    key: Text,
-    create: bool,
-) -> Res<()> {
-    let limit = cache.read(h).state_admission;
-    let checked = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
+pub fn claim_lookup(cache: Id<api_cache::Store>, claim: Id<api_cache::CacheClaim>, key: Text, create: bool) -> () {
+    let limit = cache.get().state_admission;
+    let checked = spawn(Some(limit), move || -> () {
+        {
             {
-                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    api_cache::claim_lookup_step(h, cache, claim, key, create)?;
+                let mut _scope1_finish = || -> () {
+                    {
+                        api_cache::claim_lookup_step(cache, claim, key, create);
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(v),
-                    Ok(Jump::Break) => unreachable!(),
-                    Ok(Jump::Continue) => unreachable!(),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return v,
+                    Jump::Break => unreachable!(),
+                    Jump::Continue => unreachable!(),
                 }
             }
-        })
+        }
     });
-    checked.wait(h)?;
-    Ok(())
+    checked.wait();
+    ()
 }
 
 // All *_step helpers require Store.state_admission and never reacquire it.
-pub fn claim_lookup_step(
-    h: &Heap,
-    cache: Id<api_cache::Store>,
-    claim: Id<api_cache::CacheClaim>,
-    key: Text,
-    create: bool,
-) -> Res<()> {
-    if (claim.read(h).closed || (claim.read(h).entry).is_some()) {
-        return Ok(());
+pub fn claim_lookup_step(cache: Id<api_cache::Store>, claim: Id<api_cache::CacheClaim>, key: Text, create: bool) -> () {
+    if (claim.get().closed || (claim.get().entry).is_some()) {
+        return ();
     };
-    let entry = cache.read(h).entries.lookup(h, key);
-    if ((entry).is_some() && ((entry).unwrap().read(h).references > 0i64)) {
+    let entry = cache.get().entries.lookup(key);
+    if ((entry).is_some() && ((entry).unwrap().get().references > 0i64)) {
         put!(
-            h,
             (entry).unwrap(),
             references,
-            ((entry).unwrap().read(h).references).checked_add(1i64).unwrap()
+            ((entry).unwrap().get().references).checked_add(1i64).unwrap()
         );
-        if (create && ((entry).unwrap().read(h).mapped_files).is_none()) {
-            put!(h, cache, hits, (cache.read(h).hits).checked_add(1i64).unwrap());
+        if (create && ((entry).unwrap().get().mapped_files).is_none()) {
+            put!(cache, hits, (cache.get().hits).checked_add(1i64).unwrap());
         };
-        put!(h, claim, entry, Some((entry).unwrap()));
-        put!(h, claim, key_owner, cache.read(h).key_owners.lookup(h, key));
-        return Ok(());
+        put!(claim, entry, Some((entry).unwrap()));
+        put!(claim, key_owner, cache.get().key_owners.lookup(key));
+        return ();
     };
-    let mut owner = cache.read(h).key_owners.lookup(h, key);
+    let mut owner = cache.get().key_owners.lookup(key);
     if ((owner).is_none() && create) {
-        owner = Some(alloc(
-            h,
-            api_cache::CacheKeyOwner {
-                key,
-                admission: api_cache::cache_admission(h)?,
-                producing: false,
-                pending_files: new_list::<Id<ast::SourceFile>>(h),
-            },
-        ));
-        cache.read(h).key_owners.insert(h, key, (owner).unwrap());
+        owner = Some(alloc(api_cache::CacheKeyOwner {
+            key,
+            admission: api_cache::cache_admission(),
+            producing: false,
+            pending_files: new_list::<Id<ast::SourceFile>>(),
+        }));
+        cache.get().key_owners.insert(key, (owner).unwrap());
     };
-    put!(h, claim, key_owner, owner);
-    Ok(())
+    put!(claim, key_owner, owner);
+    ()
 }
 
-pub fn remove_idle_key_step(
-    h: &Heap,
-    cache: Id<api_cache::Store>,
-    owner: Option<Id<api_cache::CacheKeyOwner>>,
-) -> Res<()> {
-    if ((((owner).is_none() || (owner).unwrap().read(h).producing)
-        || ((owner).unwrap().read(h).pending_files.length(h) != 0i64))
-        || cache.read(h).entries.has(h, (owner).unwrap().read(h).key))
+pub fn remove_idle_key_step(cache: Id<api_cache::Store>, owner: Option<Id<api_cache::CacheKeyOwner>>) -> () {
+    if ((((owner).is_none() || (owner).unwrap().get().producing)
+        || ((owner).unwrap().get().pending_files.length() != 0i64))
+        || cache.get().entries.has((owner).unwrap().get().key))
     {
-        return Ok(());
+        return ();
     };
-    Ok(
-        if (cache.read(h).key_owners.lookup(h, (owner).unwrap().read(h).key) == Some((owner).unwrap())) {
-            cache.read(h).key_owners.delete(h, (owner).unwrap().read(h).key);
-        },
-    )
+    if (cache.get().key_owners.lookup((owner).unwrap().get().key) == Some((owner).unwrap())) {
+        cache.get().key_owners.delete((owner).unwrap().get().key);
+    }
 }
 
-pub fn deref_step(h: &Heap, cache: Id<api_cache::Store>, key: Text) -> Res<bool> {
-    let entry = cache.read(h).entries.lookup(h, key);
+pub fn deref_step(cache: Id<api_cache::Store>, key: Text) -> bool {
+    let entry = cache.get().entries.lookup(key);
     if (entry).is_none() {
-        return Ok(false);
+        return false;
     };
     put!(
-        h,
         (entry).unwrap(),
         references,
-        ((entry).unwrap().read(h).references).checked_sub(1i64).unwrap()
+        ((entry).unwrap().get().references).checked_sub(1i64).unwrap()
     );
-    if ((entry).unwrap().read(h).references <= 0i64) {
-        cache.read(h).entries.delete(h, key);
-        api_cache::remove_idle_key_step(h, cache, cache.read(h).key_owners.lookup(h, key))?;
-        return Ok(true);
+    if ((entry).unwrap().get().references <= 0i64) {
+        cache.get().entries.delete(key);
+        api_cache::remove_idle_key_step(cache, cache.get().key_owners.lookup(key));
+        return true;
     };
-    Ok(false)
+    false
 }
 
-pub fn close_claim(h: &Heap, cache: Id<api_cache::Store>, claim: Id<api_cache::CacheClaim>) -> Res<()> {
-    let limit = cache.read(h).state_admission;
-    let released = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
+pub fn close_claim(cache: Id<api_cache::Store>, claim: Id<api_cache::CacheClaim>) -> () {
+    let limit = cache.get().state_admission;
+    let released = spawn(Some(limit), move || -> () {
+        {
             {
-                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    if (!claim.read(h).closed) {
-                        put!(h, claim, closed, true);
-                        let entry = claim.read(h).entry;
-                        put!(h, claim, entry, None);
-                        if ((entry).is_some() && api_cache::deref_step(h, cache, (entry).unwrap().read(h).key)?) {
-                            api_cache::prune_binding_step(h, cache)?;
-                        };
-                        api_cache::remove_idle_key_step(h, cache, claim.read(h).key_owner)?;
-                        put!(h, claim, key_owner, None);
-                    }
+                let mut _scope1_finish = || -> () {
+                    {
+                        if (!claim.get().closed) {
+                            put!(claim, closed, true);
+                            let entry = claim.get().entry;
+                            put!(claim, entry, None);
+                            if ((entry).is_some() && api_cache::deref_step(cache, (entry).unwrap().get().key)) {
+                                api_cache::prune_binding_step(cache);
+                            };
+                            api_cache::remove_idle_key_step(cache, claim.get().key_owner);
+                            put!(claim, key_owner, None);
+                        }
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(v),
-                    Ok(Jump::Break) => unreachable!(),
-                    Ok(Jump::Continue) => unreachable!(),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return v,
+                    Jump::Break => unreachable!(),
+                    Jump::Continue => unreachable!(),
                 }
             }
-        })
+        }
     });
-    released.wait(h)?;
-    Ok(())
+    released.wait();
+    ()
 }
 
 pub fn begin_production(
-    h: &Heap,
     cache: Id<api_cache::Store>,
     claim: Id<api_cache::CacheClaim>,
     owner: Id<api_cache::CacheKeyOwner>,
-) -> Res<()> {
-    let limit = cache.read(h).state_admission;
-    let begun = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
+) -> () {
+    let limit = cache.get().state_admission;
+    let begun = spawn(Some(limit), move || -> () {
+        {
             {
-                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    if (!claim.read(h).closed) {
-                        let entry = cache.read(h).entries.lookup(h, owner.read(h).key);
-                        if ((entry).is_some() && ((entry).unwrap().read(h).references > 0i64)) {
-                            put!(
-                                h,
-                                (entry).unwrap(),
-                                references,
-                                ((entry).unwrap().read(h).references).checked_add(1i64).unwrap()
-                            );
-                            if ((entry).unwrap().read(h).mapped_files).is_none() {
-                                put!(h, cache, hits, (cache.read(h).hits).checked_add(1i64).unwrap());
-                            };
-                            put!(h, claim, entry, Some((entry).unwrap()));
-                        } else if (cache.read(h).key_owners.lookup(h, owner.read(h).key) == Some(owner)) {
-                            put!(h, owner, producing, true);
-                        } else {
-                            put!(h, claim, key_owner, None);
+                let mut _scope1_finish = || -> () {
+                    {
+                        if (!claim.get().closed) {
+                            let entry = cache.get().entries.lookup(owner.get().key);
+                            if ((entry).is_some() && ((entry).unwrap().get().references > 0i64)) {
+                                put!(
+                                    (entry).unwrap(),
+                                    references,
+                                    ((entry).unwrap().get().references).checked_add(1i64).unwrap()
+                                );
+                                if ((entry).unwrap().get().mapped_files).is_none() {
+                                    put!(cache, hits, (cache.get().hits).checked_add(1i64).unwrap());
+                                };
+                                put!(claim, entry, Some((entry).unwrap()));
+                            } else if (cache.get().key_owners.lookup(owner.get().key) == Some(owner)) {
+                                put!(owner, producing, true);
+                            } else {
+                                put!(claim, key_owner, None);
+                            }
                         }
-                    }
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(v),
-                    Ok(Jump::Break) => unreachable!(),
-                    Ok(Jump::Continue) => unreachable!(),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return v,
+                    Jump::Break => unreachable!(),
+                    Jump::Continue => unreachable!(),
                 }
             }
-        })
+        }
     });
-    begun.wait(h)?;
-    Ok(())
+    begun.wait();
+    ()
 }
 
 pub fn pending_files(
-    h: &Heap,
     cache: Id<api_cache::Store>,
     owner: Id<api_cache::CacheKeyOwner>,
     files: List<Id<ast::SourceFile>>,
-) -> Res<()> {
-    let limit = cache.read(h).state_admission;
-    let rooted = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
+) -> () {
+    let limit = cache.get().state_admission;
+    let rooted = spawn(Some(limit), move || -> () {
+        {
             {
-                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    put!(h, owner, pending_files, files);
+                let mut _scope1_finish = || -> () {
+                    {
+                        put!(owner, pending_files, files);
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(v),
-                    Ok(Jump::Break) => unreachable!(),
-                    Ok(Jump::Continue) => unreachable!(),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return v,
+                    Jump::Break => unreachable!(),
+                    Jump::Continue => unreachable!(),
                 }
             }
-        })
+        }
     });
-    rooted.wait(h)?;
-    Ok(())
+    rooted.wait();
+    ()
 }
 
 pub fn finish_production(
-    h: &Heap,
     cache: Id<api_cache::Store>,
     claim: Id<api_cache::CacheClaim>,
     owner: Id<api_cache::CacheKeyOwner>,
     entry: Id<api_cache::Entry>,
-) -> Res<()> {
-    let limit = cache.read(h).state_admission;
-    let published = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
+) -> () {
+    let limit = cache.get().state_admission;
+    let published = spawn(Some(limit), move || -> () {
+        {
             {
-                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    if (!claim.read(h).closed) {
-                        if ((!(cache.read(h).key_owners.lookup(h, owner.read(h).key) == Some(owner)))
-                            || cache.read(h).entries.has(h, owner.read(h).key))
-                        {
-                            return Err(h.panic_at(
-                                "api_cache.finish_production",
-                                h.text("Cache producer lost its key reservation"),
-                            ));
-                        };
-                        put!(h, entry, references, 1i64);
-                        cache.read(h).entries.insert(h, owner.read(h).key, entry);
-                        if (entry.read(h).mapped_files).is_none() {
-                            put!(h, cache, parses, (cache.read(h).parses).checked_add(1i64).unwrap());
-                        };
-                        put!(h, claim, entry, Some(entry));
-                    }
+                let mut _scope1_finish = || -> () {
+                    {
+                        if (!claim.get().closed) {
+                            if ((!(cache.get().key_owners.lookup(owner.get().key) == Some(owner)))
+                                || cache.get().entries.has(owner.get().key))
+                            {
+                                panic_at(
+                                    text!(536880053, "api_cache.finish_production"),
+                                    text!(536880059, "Cache producer lost its key reservation"),
+                                );
+                            };
+                            put!(entry, references, 1i64);
+                            cache.get().entries.insert(owner.get().key, entry);
+                            if (entry.get().mapped_files).is_none() {
+                                put!(cache, parses, (cache.get().parses).checked_add(1i64).unwrap());
+                            };
+                            put!(claim, entry, Some(entry));
+                        }
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(v),
-                    Ok(Jump::Break) => unreachable!(),
-                    Ok(Jump::Continue) => unreachable!(),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return v,
+                    Jump::Break => unreachable!(),
+                    Jump::Continue => unreachable!(),
                 }
             }
-        })
+        }
     });
-    published.wait(h)?;
-    Ok(())
+    published.wait();
+    ()
 }
 
-pub fn end_production(h: &Heap, cache: Id<api_cache::Store>, owner: Id<api_cache::CacheKeyOwner>) -> Res<()> {
-    let limit = cache.read(h).state_admission;
-    let ended = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
+pub fn end_production(cache: Id<api_cache::Store>, owner: Id<api_cache::CacheKeyOwner>) -> () {
+    let limit = cache.get().state_admission;
+    let ended = spawn(Some(limit), move || -> () {
+        {
             {
-                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    let abandoned = ((owner.read(h).pending_files.length(h) != 0i64)
-                        && (!cache.read(h).entries.has(h, owner.read(h).key)));
-                    put!(h, owner, pending_files, new_list::<Id<ast::SourceFile>>(h));
-                    put!(h, owner, producing, false);
-                    api_cache::remove_idle_key_step(h, cache, Some(owner))?;
-                    if abandoned {
-                        api_cache::prune_binding_step(h, cache)?;
-                    }
+                let mut _scope1_finish = || -> () {
+                    {
+                        let abandoned = ((owner.get().pending_files.length() != 0i64)
+                            && (!cache.get().entries.has(owner.get().key)));
+                        put!(owner, pending_files, new_list::<Id<ast::SourceFile>>());
+                        put!(owner, producing, false);
+                        api_cache::remove_idle_key_step(cache, Some(owner));
+                        if abandoned {
+                            api_cache::prune_binding_step(cache);
+                        }
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(v),
-                    Ok(Jump::Break) => unreachable!(),
-                    Ok(Jump::Continue) => unreachable!(),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return v,
+                    Jump::Break => unreachable!(),
+                    Jump::Continue => unreachable!(),
                 }
             }
-        })
+        }
     });
-    ended.wait(h)?;
-    Ok(())
+    ended.wait();
+    ()
 }
 
 pub fn acquire_produced(
-    h: &Heap,
     cache: Id<api_cache::Store>,
     claim: Id<api_cache::CacheClaim>,
     key: Text,
     producer: Variant,
-) -> Res<Option<Id<contentmapper::SourceFilesResult>>> {
-    while ((!claim.read(h).closed) && (claim.read(h).entry).is_none()) {
+) -> Option<Id<contentmapper::SourceFilesResult>> {
+    while ((!claim.get().closed) && (claim.get().entry).is_none()) {
         {
-            api_cache::claim_lookup(h, cache, claim, key, true)?;
-            if (claim.read(h).closed || (claim.read(h).entry).is_some()) {
+            api_cache::claim_lookup(cache, claim, key, true);
+            if (claim.get().closed || (claim.get().entry).is_some()) {
                 break;
             };
-            let owner = match claim.read(h).key_owner {
+            let owner = match claim.get().key_owner {
                 Some(_value1) => _value1,
-                None => return Err(h.panic_at("api_cache.acquire_produced", h.text("Missing reserved cache key"))),
+                None => panic_at(
+                    text!(536880066, "api_cache.acquire_produced"),
+                    text!(536880072, "Missing reserved cache key"),
+                ),
             };
-            let limit = owner.read(h).admission;
-            let produced = spawn(
-                h,
-                Some(limit),
-                move |h| -> Res<Option<Id<contentmapper::SourceFilesResult>>> {
-                    Ok({
-                        {
-                            let _scope3 = (|| -> Res<Jump<Option<Id<contentmapper::SourceFilesResult>>, Option<Id<contentmapper::SourceFilesResult>>>> {
-api_cache::begin_production(h, cache, claim, owner)?;
-let mut failure: Option<Id<contentmapper::SourceFilesResult>> = None;
-if (((!claim.read(h).closed) && (claim.read(h).entry).is_none()) && (claim.read(h).key_owner == Some(owner))) {
-let result = api_cache::api_cache_CacheProducer_produce(h, producer, cache, owner)?;
-let entry = result.read(h).entry;
-if (entry).is_some() {
-api_cache::finish_production(h, cache, claim, owner, (entry).unwrap())?;
-};
-failure = result.read(h).failure;
-};
-Ok(Jump::Next(failure))
-})();
+            let limit = owner.get().admission;
+            let produced = spawn(Some(limit), move || -> Option<Id<contentmapper::SourceFilesResult>> {
+                {
+                    {
+                        let mut _scope3_finish = || -> () {
                             {
-                                let _cleanup = h.deferred();
-                                let h = _cleanup.as_ref().unwrap_or(h);
-                                api_cache::end_production(h, cache, owner)?;
+                                api_cache::end_production(cache, owner);
                             };
-                            match h.after_defer(_scope3) {
-                                Ok(Jump::Next(v)) => v,
-                                Ok(Jump::Return(v)) => return Ok(v),
-                                Ok(Jump::Break) => unreachable!(),
-                                Ok(Jump::Continue) => unreachable!(),
-                                Err(e) => return Err(e),
-                            }
+                        };
+                        let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
+                        _scope3_node.enter();
+                        let _scope3 = (|| -> Jump<Option<Id<contentmapper::SourceFilesResult>>, Option<Id<contentmapper::SourceFilesResult>>> {
+api_cache::begin_production(cache, claim, owner);
+let mut failure: Option<Id<contentmapper::SourceFilesResult>> = None;
+if (((!claim.get().closed) && (claim.get().entry).is_none()) && (claim.get().key_owner == Some(owner))) {
+let result = api_cache::api_cache_CacheProducer_produce(producer, cache, owner);
+let entry = result.get().entry;
+if (entry).is_some() {
+api_cache::finish_production(cache, claim, owner, (entry).unwrap());
+};
+failure = result.get().failure;
+};
+Jump::Next(failure)
+})();
+                        _scope3_node.finish();
+                        match _scope3 {
+                            Jump::Next(v) => v,
+                            Jump::Return(v) => return v,
+                            Jump::Break => unreachable!(),
+                            Jump::Continue => unreachable!(),
                         }
-                    })
-                },
-            );
-            let mut failure = produced.wait(h)?;
+                    }
+                }
+            });
+            let mut failure = produced.wait();
             if (failure).is_some() {
-                return Ok(Some((failure).unwrap()));
+                return Some((failure).unwrap());
             }
         };
     }
-    Ok(None)
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -424,171 +404,131 @@ pub struct OrdinaryCacheProducer {
     pub script_kind: i64,
 }
 pub fn api_cache_OrdinaryCacheProducer_api_cache_CacheProducer_produce(
-    h: &Heap,
     self_: Id<api_cache::OrdinaryCacheProducer>,
     cache: Id<api_cache::Store>,
     owner: Id<api_cache::CacheKeyOwner>,
-) -> Res<Id<api_cache::CacheProduced>> {
+) -> Id<api_cache::CacheProduced> {
     let node = parser::parse_source_file(
-        h,
-        self_.read(h).text,
-        self_.read(h).script_kind,
-        cache.read(h).characters,
-        cache.read(h).cases,
-        self_.read(h).options,
-    )?;
-    let data = node.read(h).data;
+        self_.get().text,
+        self_.get().script_kind,
+        cache.get().characters,
+        cache.get().cases,
+        self_.get().options,
+    );
+    let data = node.get().data;
     let file = match data {
         _case1 if is::<Id<ast::SourceFile>>(_case1) => unpack::<Id<ast::SourceFile>>(data),
-        _case1 => {
-            return Err(h.panic_at(
-                "api_cache.OrdinaryCacheProducer.produce",
-                h.text("Parsed source has no SourceFile payload"),
-            ));
-        }
+        _case1 => panic_at(
+            text!(536880078, "api_cache.OrdinaryCacheProducer.produce"),
+            text!(536880085, "Parsed source has no SourceFile payload"),
+        ),
     };
     put!(
-        h,
         file,
         hash,
-        alloc(
-            h,
-            ast::SourceFileHash {
-                high: self_.read(h).hash.read(h).high,
-                low: self_.read(h).hash.read(h).low
-            }
-        )
+        alloc(ast::SourceFileHash {
+            high: self_.get().hash.get().high,
+            low: self_.get().hash.get().low
+        })
     );
-    api_cache::pending_files(h, cache, owner, crate::list(h, vec![file]))?;
-    binder::bind_source_file(h, node, cache.read(h).binding, cache.read(h).characters)?;
-    Ok(alloc(
-        h,
-        api_cache::CacheProduced {
-            entry: Some(alloc(
-                h,
-                api_cache::Entry {
-                    key: owner.read(h).key,
-                    file,
-                    references: 0i64,
-                    mapped_files: None,
-                },
-            )),
-            failure: None,
-        },
-    ))
+    api_cache::pending_files(cache, owner, crate::list([file]));
+    binder::bind_source_file(node, cache.get().binding, cache.get().characters);
+    alloc(api_cache::CacheProduced {
+        entry: Some(alloc(api_cache::Entry {
+            key: owner.get().key,
+            file,
+            references: 0i64,
+            mapped_files: None,
+        })),
+        failure: None,
+    })
 }
 
-pub fn owns_file_step(h: &Heap, cache: Id<api_cache::Store>, file: Option<Id<ast::Node>>) -> Res<bool> {
+pub fn owns_file_step(cache: Id<api_cache::Store>, file: Option<Id<ast::Node>>) -> bool {
     if (file).is_none() {
-        return Ok(false);
+        return false;
     };
-    for key in cache.read(h).entries.keys(h).walk(h) {
-        let entry = cache.read(h).entries.lookup(h, key).unwrap();
-        if ((entry.read(h).references > 0i64) && contentmapper_project::cache_entry_owns(h, entry, (file).unwrap())?) {
-            return Ok(true);
+    for key in cache.get().entries.keys().walk() {
+        let entry = cache.get().entries.lookup(key).unwrap();
+        if ((entry.get().references > 0i64) && contentmapper_project::cache_entry_owns(entry, (file).unwrap())) {
+            return true;
         }
     }
-    for key in cache.read(h).key_owners.keys(h).walk(h) {
-        for pending in cache
-            .read(h)
-            .key_owners
-            .lookup(h, key)
-            .unwrap()
-            .read(h)
-            .pending_files
-            .walk(h)
-        {
-            if ast::same_node(h, pending.read(h).node, Some((file).unwrap()))? {
-                return Ok(true);
+    for key in cache.get().key_owners.keys().walk() {
+        for pending in cache.get().key_owners.lookup(key).unwrap().get().pending_files.walk() {
+            if ast::same_node(pending.get().node, Some((file).unwrap())) {
+                return true;
             }
         }
     }
     // Captured Program graphs remain usable after final Snapshot release, but
     // these roots never populate cache.entries or increment Entry.references.
-    for query in cache.read(h).query_roots.walk(h) {
-        if api_cache::query_owns_file_step(h, query, (file).unwrap())? {
-            return Ok(true);
+    for query in cache.get().query_roots.walk() {
+        if api_cache::query_owns_file_step(query, (file).unwrap()) {
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
-pub fn query_owns_file_step(h: &Heap, query: Id<api::APIQueryRoot>, file: Id<ast::Node>) -> Res<bool> {
-    for program in query.read(h).programs.walk(h) {
-        for entry in program.read(h).cache_entries.walk(h) {
-            if contentmapper_project::cache_entry_owns(h, entry, file)? {
-                return Ok(true);
+pub fn query_owns_file_step(query: Id<api::APIQueryRoot>, file: Id<ast::Node>) -> bool {
+    for program in query.get().programs.walk() {
+        for entry in program.get().cache_entries.walk() {
+            if contentmapper_project::cache_entry_owns(entry, file) {
+                return true;
             }
         }
-        for source in program
-            .read(h)
-            .state
-            .read(h)
-            .includes
-            .read(h)
-            .files
-            .read(h)
-            .files
-            .walk(h)
-        {
-            if ast::same_node(h, source.read(h).node, Some(file))? {
-                return Ok(true);
+        for source in program.get().state.get().includes.get().files.get().files.walk() {
+            if ast::same_node(source.get().node, Some(file)) {
+                return true;
             }
         }
-        let config = program.read(h).config.read(h).config_file;
-        if ((config).is_some() && ast::same_node(h, (config).unwrap().read(h).source.read(h).node, Some(file))?) {
-            return Ok(true);
+        let config = program.get().config.get().config_file;
+        if ((config).is_some() && ast::same_node((config).unwrap().get().source.get().node, Some(file))) {
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
-pub fn acquisition_owns_source_step(h: &Heap, cache: Id<api_cache::Store>, file: Id<ast::SourceFile>) -> Res<bool> {
-    if api_cache::owns_file_step(h, cache, file.read(h).node)? {
-        return Ok(true);
+pub fn acquisition_owns_source_step(cache: Id<api_cache::Store>, file: Id<ast::SourceFile>) -> bool {
+    if api_cache::owns_file_step(cache, file.get().node) {
+        return true;
     };
-    for acquisition in cache.read(h).program_owners.walk(h) {
-        let config = acquisition
-            .read(h)
-            .state
-            .read(h)
-            .includes
-            .read(h)
-            .config
-            .read(h)
-            .config_file;
-        if ((config).is_some() && ((config).unwrap().read(h).source == file)) {
-            return Ok(true);
+    for acquisition in cache.get().program_owners.walk() {
+        let config = acquisition.get().state.get().includes.get().config.get().config_file;
+        if ((config).is_some() && ((config).unwrap().get().source == file)) {
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
-pub fn prune_binding_step(h: &Heap, cache: Id<api_cache::Store>) -> Res<()> {
+pub fn prune_binding_step(cache: Id<api_cache::Store>) -> () {
     // IDs are embedded in names. Dead references become holes, never reuse.
     {
         let mut i = 0i64;
-        while (i < cache.read(h).binding.read(h).private_symbols.length(h)) {
+        while (i < cache.get().binding.get().private_symbols.length()) {
             {
-                let symbol = cache.read(h).binding.read(h).private_symbols.item(h, i);
+                let symbol = cache.get().binding.get().private_symbols.item(i);
                 if (symbol).is_none() {
                     {
                         i = (i).checked_add(1i64).unwrap();
                         continue;
                     };
                 };
-                let declarations = match (symbol).unwrap().read(h).declarations {
+                let declarations = match (symbol).unwrap().get().declarations {
                     Some(_value1) => _value1,
-                    None => new_list::<Id<ast::Node>>(h),
+                    None => new_list::<Id<ast::Node>>(),
                 };
-                if (declarations.length(h) == 0i64) {
+                if (declarations.length() == 0i64) {
                     {
                         i = (i).checked_add(1i64).unwrap();
                         continue;
                     };
                 };
-                if (!api_cache::owns_file_step(h, cache, ast::source_file_of_node(h, declarations.item(h, 0i64))?)?) {
-                    cache.read(h).binding.read(h).private_symbols.replace(h, i, None);
+                if (!api_cache::owns_file_step(cache, ast::source_file_of_node(declarations.item(0i64)))) {
+                    cache.get().binding.get().private_symbols.replace(i, None);
                 }
             };
             i = (i).checked_add(1i64).unwrap();
@@ -596,22 +536,22 @@ pub fn prune_binding_step(h: &Heap, cache: Id<api_cache::Store>) -> Res<()> {
     }
     {
         let mut i = 0i64;
-        while (i < cache.read(h).binding.read(h).pattern_nodes.length(h)) {
+        while (i < cache.get().binding.get().pattern_nodes.length()) {
             {
-                let node = cache.read(h).binding.read(h).pattern_nodes.item(h, i);
+                let node = cache.get().binding.get().pattern_nodes.item(i);
                 if (node).is_none() {
                     {
                         i = (i).checked_add(1i64).unwrap();
                         continue;
                     };
                 };
-                let file = ast::source_file_of_node(h, (node).unwrap())?;
-                if ((file).is_some() && (!api_cache::owns_file_step(h, cache, Some((file).unwrap()))?)) {
-                    cache.read(h).binding.read(h).pattern_nodes.replace(h, i, None);
+                let file = ast::source_file_of_node((node).unwrap());
+                if ((file).is_some() && (!api_cache::owns_file_step(cache, Some((file).unwrap())))) {
+                    cache.get().binding.get().pattern_nodes.replace(i, None);
                 }
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    Ok(())
+    ()
 }

@@ -2,360 +2,307 @@
 use crate::*;
 
 // Native ls/change/trackerimpl.go trivia ownership. Positions remain byte offsets.
-pub fn skip(h: &Heap, text: Bytes, position: i64, line_break: bool, comments: bool) -> Res<i64> {
+pub fn skip(text: Bytes, position: i64, line_break: bool, comments: bool) -> i64 {
     scanner::skip_trivia(
-        h,
         text,
         position,
-        Some(alloc(
-            h,
-            scanner::SkipTriviaOptions {
-                stop_after_line_break: line_break,
-                stop_at_comments: comments,
-                in_jsdoc: false,
-            },
-        )),
+        Some(alloc(scanner::SkipTriviaOptions {
+            stop_after_line_break: line_break,
+            stop_at_comments: comments,
+            in_jsdoc: false,
+        })),
         (1i64).checked_neg().unwrap(),
     )
 }
 
-pub fn same_line(
-    h: &Heap,
-    tracker: Id<lsp_change::Tracker>,
-    file: Id<ast::SourceFile>,
-    left: i64,
-    right: i64,
-) -> Res<bool> {
-    ast_navigation::ast_navigation_Context_same_line(h, tracker.read(h).runtime.read(h).navigation, file, left, right)
+pub fn same_line(tracker: Id<lsp_change::Tracker>, file: Id<ast::SourceFile>, left: i64, right: i64) -> bool {
+    ast_navigation::ast_navigation_Context_same_line(tracker.get().runtime.get().navigation, file, left, right)
 }
 
-pub fn after_trailing_comment(h: &Heap, text: Bytes, position: i64) -> Res<Option<i64>> {
-    let mut comments = scanner::comment_ranges(h, text, position, false, (1i64).checked_neg().unwrap())?;
-    if (comments.length(h) == 0i64) {
-        comments = scanner::comment_ranges(h, text, position, true, (1i64).checked_neg().unwrap())?;
+pub fn after_trailing_comment(text: Bytes, position: i64) -> Option<i64> {
+    let mut comments = scanner::comment_ranges(text, position, false, (1i64).checked_neg().unwrap());
+    if (comments.length() == 0i64) {
+        comments = scanner::comment_ranges(text, position, true, (1i64).checked_neg().unwrap());
     };
-    if (comments.length(h) == 0i64) {
-        return Ok(None);
+    if (comments.length() == 0i64) {
+        return None;
     };
-    Ok(Some(lsp_change::skip(
-        h,
-        text,
-        comments.item(h, 0i64).read(h).end,
-        true,
-        true,
-    )?))
+    Some(lsp_change::skip(text, comments.item(0i64).get().end, true, true))
 }
 
 pub fn jsdoc_start_line(
-    h: &Heap,
     tracker: Id<lsp_change::Tracker>,
     file: Id<ast::SourceFile>,
     node: Id<ast::Node>,
-) -> Res<Option<i64>> {
-    let comments = parser::jsdoc_comment_ranges(h, file.read(h).text, node, (1i64).checked_neg().unwrap())?;
-    if (comments.length(h) == 0i64) {
-        return Ok(None);
+) -> Option<i64> {
+    let comments = parser::jsdoc_comment_ranges(file.get().text, node, (1i64).checked_neg().unwrap());
+    if (comments.length() == 0i64) {
+        return None;
     };
-    Ok(Some(formatter::line_start(
-        h,
-        tracker.read(h).runtime,
+    Some(formatter::line_start(
+        tracker.get().runtime,
         file,
-        comments.item(h, 0i64).read(h).start,
-    )?))
+        comments.item(0i64).get().start,
+    ))
 }
 
 pub fn adjusted_start(
-    h: &Heap,
     tracker: Id<lsp_change::Tracker>,
     file: Id<ast::SourceFile>,
     node: Id<ast::Node>,
     option: i64,
     trailing_comment: bool,
-) -> Res<i64> {
+) -> i64 {
     if (option == 3i64) {
-        let start_line = lsp_change::jsdoc_start_line(h, tracker, file, node)?;
+        let start_line = lsp_change::jsdoc_start_line(tracker, file, node);
         if (start_line).is_some() {
-            return Ok((start_line).unwrap());
+            return (start_line).unwrap();
         }
     };
-    let token_start = lsp_change::start(h, tracker, file, node)?;
-    let line = formatter::line_start(h, tracker.read(h).runtime, file, token_start)?;
+    let token_start = lsp_change::start(tracker, file, node);
+    let line = formatter::line_start(tracker.get().runtime, file, token_start);
     if (option == 1i64) {
-        return Ok(token_start);
+        return token_start;
     };
     if (option == 4i64) {
-        return Ok(if ((node.read(h).start <= line) && (line <= node.read(h).end)) {
+        return if ((node.get().start <= line) && (line <= node.get().end)) {
             line
         } else {
             token_start
-        });
+        };
     };
-    let full_start = text::signed_position(h, node.read(h).start)?;
+    let full_start = text::signed_position(node.get().start);
     if (full_start == token_start) {
-        return Ok(token_start);
+        return token_start;
     };
-    let lines = formatter::line_starts(h, tracker.read(h).runtime, file)?;
-    let index = text::compute_line_of_position(h, lines, full_start)?;
-    if (line == lines.item(h, index)) {
-        return Ok(if (option == 2i64) { full_start } else { token_start });
+    let lines = formatter::line_starts(tracker.get().runtime, file);
+    let index = text::compute_line_of_position(lines, full_start);
+    if (line == lines.item(index)) {
+        return if (option == 2i64) { full_start } else { token_start };
     };
-    lsp_change::multiline_trivia_start(h, file.read(h).text, lines, full_start, index, trailing_comment)
+    lsp_change::multiline_trivia_start(file.get().text, lines, full_start, index, trailing_comment)
 }
 
 pub fn multiline_trivia_start(
-    h: &Heap,
     text: Bytes,
     lines: List<i64>,
     full_start: i64,
     index: i64,
     trailing_comment: bool,
-) -> Res<i64> {
+) -> i64 {
     let end = if trailing_comment {
-        lsp_change::after_trailing_comment(h, text, full_start)?
+        lsp_change::after_trailing_comment(text, full_start)
     } else {
         let _: Option<()> = { None };
         None
     };
     if (end).is_some() {
-        return Ok((end).unwrap());
+        return (end).unwrap();
     };
     let mut next = index;
     if (full_start > 0i64) {
         next = (next).checked_add(1i64).unwrap();
     };
-    let adjusted = lsp_change::skip(h, text, lines.item(h, next), false, true)?;
-    Ok(lines.item(h, text::compute_line_of_position(h, lines, adjusted)?))
+    let adjusted = lsp_change::skip(text, lines.item(next), false, true);
+    lines.item(text::compute_line_of_position(lines, adjusted))
 }
 
 pub fn multiline_comment_end(
-    h: &Heap,
     tracker: Id<lsp_change::Tracker>,
     file: Id<ast::SourceFile>,
     node: Id<ast::Node>,
     option: i64,
-) -> Res<i64> {
+) -> i64 {
     if (option != 3i64) {
-        return Ok(0i64);
+        return 0i64;
     };
-    let line = formatter::line_of(h, tracker.read(h).runtime, file, node.read(h).end)?;
-    for comment in scanner::comment_ranges(
-        h,
-        file.read(h).text,
-        node.read(h).end,
-        true,
-        (1i64).checked_neg().unwrap(),
-    )?
-    .walk(h)
+    let line = formatter::line_of(tracker.get().runtime, file, node.get().end);
+    for comment in scanner::comment_ranges(file.get().text, node.get().end, true, (1i64).checked_neg().unwrap()).walk()
     {
-        if ((comment.read(h).kind == ast::Kind::SingleLineCommentTrivia)
-            || (formatter::line_of(h, tracker.read(h).runtime, file, comment.read(h).start)? > line))
+        if ((comment.get().kind == ast::Kind::SingleLineCommentTrivia)
+            || (formatter::line_of(tracker.get().runtime, file, comment.get().start) > line))
         {
             break;
         };
-        if (formatter::line_of(h, tracker.read(h).runtime, file, comment.read(h).end)? > line) {
-            return lsp_change::skip(h, file.read(h).text, comment.read(h).end, true, true);
+        if (formatter::line_of(tracker.get().runtime, file, comment.get().end) > line) {
+            return lsp_change::skip(file.get().text, comment.get().end, true, true);
         }
     }
-    Ok(0i64)
+    0i64
 }
 
 pub fn adjusted_end(
-    h: &Heap,
     tracker: Id<lsp_change::Tracker>,
     file: Id<ast::SourceFile>,
     node: Id<ast::Node>,
     option: i64,
-) -> Res<i64> {
+) -> i64 {
     if (option == 1i64) {
-        return Ok(node.read(h).end);
+        return node.get().end;
     };
     if (option == 2i64) {
-        let comments = scanner::comment_ranges(
-            h,
-            file.read(h).text,
-            node.read(h).end,
-            true,
-            (1i64).checked_neg().unwrap(),
-        )?
-        .concat(
-            h,
-            scanner::comment_ranges(
-                h,
-                file.read(h).text,
-                node.read(h).end,
-                false,
-                (1i64).checked_neg().unwrap(),
-            )?,
-        );
-        if (comments.length(h) != 0i64) {
-            let end = comments
-                .item(h, (comments.length(h)).checked_sub(1i64).unwrap())
-                .read(h)
-                .end;
+        let comments =
+            scanner::comment_ranges(file.get().text, node.get().end, true, (1i64).checked_neg().unwrap()).concat(
+                scanner::comment_ranges(file.get().text, node.get().end, false, (1i64).checked_neg().unwrap()),
+            );
+        if (comments.length() != 0i64) {
+            let end = comments.item((comments.length()).checked_sub(1i64).unwrap()).get().end;
             if (end != 0i64) {
-                return Ok(end);
+                return end;
             }
         };
-        return Ok(node.read(h).end);
+        return node.get().end;
     };
-    let multiline = lsp_change::multiline_comment_end(h, tracker, file, node, option)?;
+    let multiline = lsp_change::multiline_comment_end(tracker, file, node, option);
     if (multiline != 0i64) {
-        return Ok(multiline);
+        return multiline;
     };
-    let next = lsp_change::skip(h, file.read(h).text, node.read(h).end, true, false)?;
-    if ((next != node.read(h).end)
-        && ((option == 3i64) || scanner::line_break(h, file.read(h).text.byte(h, (next).checked_sub(1i64).unwrap()))?))
+    let next = lsp_change::skip(file.get().text, node.get().end, true, false);
+    if ((next != node.get().end)
+        && ((option == 3i64) || scanner::line_break(file.get().text.byte((next).checked_sub(1i64).unwrap()))))
     {
-        return Ok(next);
+        return next;
     };
-    Ok(node.read(h).end)
+    node.get().end
 }
 
-pub fn comments_before_line_break(h: &Heap, text: Bytes, mut position: i64) -> Res<bool> {
-    while (position < text.length(h)) {
+pub fn comments_before_line_break(text: Bytes, mut position: i64) -> bool {
+    while (position < text.length()) {
         {
-            let rune = text::decode_rune(h, text, position, text.length(h))?;
-            if ((!scanner::whitespace(h, rune.code_point)?) || scanner::line_break(h, rune.code_point)?) {
-                return Ok((rune.code_point == 47i64));
+            let rune = text::decode_rune(text, position, text.length());
+            if ((!scanner::whitespace(rune.code_point)) || scanner::line_break(rune.code_point)) {
+                return (rune.code_point == 47i64);
             };
             position = (position).checked_add(rune.width).unwrap();
         };
     }
-    Ok(false)
+    false
 }
 
-pub fn leading_indentation(h: &Heap, text: Bytes) -> Res<Bytes> {
+pub fn leading_indentation(text: Bytes) -> Bytes {
     let mut end = 0i64;
-    while ((end < text.length(h)) && ((text.byte(h, end) == 32i64) || (text.byte(h, end) == 9i64))) {
+    while ((end < text.length()) && ((text.byte(end) == 32i64) || (text.byte(end) == 9i64))) {
         {
             end = (end).checked_add(1i64).unwrap();
         };
     }
-    Ok(text.slice(h, 0i64, end))
+    text.slice(0i64, end)
 }
 
-pub fn indentation_column(h: &Heap, text: Bytes, line_start: i64, end: i64, tab_size: Big) -> Res<Big> {
+pub fn indentation_column(text: Bytes, line_start: i64, end: i64, tab_size: Big) -> Big {
     let mut column = Big(0i128);
     {
         let mut i = line_start;
-        while ((i < end) && (i < text.length(h))) {
+        while ((i < end) && (i < text.length())) {
             {
-                let char = text.byte(h, i);
-                if scanner::line_break(h, char)? {
-                    return Ok(Big(1i128).negated(h));
+                let char = text.byte(i);
+                if scanner::line_break(char) {
+                    return Big(1i128).negated();
                 };
-                if (!scanner::whitespace(h, char)?) {
-                    return Ok(column);
+                if (!scanner::whitespace(char)) {
+                    return column;
                 };
                 if (char == 9i64) {
-                    column = column.big_add(h, tab_size.big_sub(h, column.big_rem(h, tab_size)));
+                    column = column.big_add(tab_size.big_sub(column.big_rem(tab_size)));
                 } else {
-                    column = column.big_add(h, Big(1i128));
+                    column = column.big_add(Big(1i128));
                 }
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    Ok(column)
+    column
 }
 
-pub fn is_separator(h: &Heap, node: Id<ast::Node>, token: Option<Id<ast::Node>>) -> Res<bool> {
-    let parent = node.read(h).parent;
-    Ok((((token).is_some() && (parent).is_some())
-        && (((token).unwrap().read(h).kind == ast::Kind::CommaToken)
-            || (((token).unwrap().read(h).kind == ast::Kind::SemicolonToken)
-                && ((parent).unwrap().read(h).kind == ast::Kind::ObjectLiteralExpression)))))
+pub fn is_separator(node: Id<ast::Node>, token: Option<Id<ast::Node>>) -> bool {
+    let parent = node.get().parent;
+    (((token).is_some() && (parent).is_some())
+        && (((token).unwrap().get().kind == ast::Kind::CommaToken)
+            || (((token).unwrap().get().kind == ast::Kind::SemicolonToken)
+                && ((parent).unwrap().get().kind == ast::Kind::ObjectLiteralExpression))))
 }
 
-pub fn has_jsdoc(
-    h: &Heap,
-    tracker: Id<lsp_change::Tracker>,
-    file: Id<ast::SourceFile>,
-    node: Id<ast::Node>,
-) -> Res<bool> {
-    Ok((parser::resolve_jsdoc(h, file, node, tracker.read(h).runtime.read(h).characters)?.length(h) != 0i64))
+pub fn has_jsdoc(tracker: Id<lsp_change::Tracker>, file: Id<ast::SourceFile>, node: Id<ast::Node>) -> bool {
+    (parser::resolve_jsdoc(file, node, tracker.get().runtime.get().characters).length() != 0i64)
 }
 
-pub fn advance_line_break(h: &Heap, text: Bytes, mut position: i64) -> Res<i64> {
-    if ((position < text.length(h)) && scanner::line_break(h, text.byte(h, position))?) {
-        let char = text.byte(h, position);
+pub fn advance_line_break(text: Bytes, mut position: i64) -> i64 {
+    if ((position < text.length()) && scanner::line_break(text.byte(position))) {
+        let char = text.byte(position);
         position = (position).checked_add(1i64).unwrap();
-        if (((position < text.length(h)) && (char == 13i64)) && (text.byte(h, position) == 10i64)) {
+        if (((position < text.length()) && (char == 13i64)) && (text.byte(position) == 10i64)) {
             position = (position).checked_add(1i64).unwrap();
         }
     };
-    Ok(position)
+    position
 }
 
-pub fn last_prologue(h: &Heap, file: Id<ast::SourceFile>) -> Res<Option<Id<ast::Node>>> {
+pub fn last_prologue(file: Id<ast::SourceFile>) -> Option<Id<ast::Node>> {
     let mut last: Option<Id<ast::Node>> = None;
-    for statement in file.read(h).statements.read(h).nodes.walk(h) {
-        let expression = ast::node_expression(h, statement)?;
-        let prologue = (((statement.read(h).kind == ast::Kind::ExpressionStatement) && (expression).is_some())
-            && ((expression).unwrap().read(h).kind == ast::Kind::StringLiteral));
+    for statement in file.get().statements.get().nodes.walk() {
+        let expression = ast::node_expression(statement);
+        let prologue = (((statement.get().kind == ast::Kind::ExpressionStatement) && (expression).is_some())
+            && ((expression).unwrap().get().kind == ast::Kind::StringLiteral));
         if (!prologue) {
             break;
         };
         last = Some(statement);
     }
-    Ok(last)
+    last
 }
 
 pub fn ends_header_comments(
-    h: &Heap,
     tracker: Id<lsp_change::Tracker>,
     file: Id<ast::SourceFile>,
     prior: Option<Id<scanner::CommentRange>>,
     pinned: bool,
     next: Id<scanner::CommentRange>,
-) -> Res<bool> {
+) -> bool {
     if (prior).is_none() {
-        return Ok(false);
+        return false;
     };
-    Ok((pinned
-        || (formatter::line_of(h, tracker.read(h).runtime, file, next.read(h).start)?
-            >= (formatter::line_of(h, tracker.read(h).runtime, file, (prior).unwrap().read(h).end)?)
+    (pinned
+        || (formatter::line_of(tracker.get().runtime, file, next.get().start)
+            >= (formatter::line_of(tracker.get().runtime, file, (prior).unwrap().get().end))
                 .checked_add(2i64)
-                .unwrap())))
+                .unwrap()))
 }
 
-pub fn insertion_at_top(h: &Heap, tracker: Id<lsp_change::Tracker>, file: Id<ast::SourceFile>) -> Res<i64> {
-    let last = lsp_change::last_prologue(h, file)?;
+pub fn insertion_at_top(tracker: Id<lsp_change::Tracker>, file: Id<ast::SourceFile>) -> i64 {
+    let last = lsp_change::last_prologue(file);
     if (last).is_some() {
-        return lsp_change::advance_line_break(h, file.read(h).text, (last).unwrap().read(h).end);
+        return lsp_change::advance_line_break(file.get().text, (last).unwrap().get().end);
     };
     let mut pos = 0i64;
-    let shebang = scanner::shebang(h, file.read(h).text)?;
-    if (shebang.length(h) != 0i64) {
-        pos = lsp_change::advance_line_break(h, file.read(h).text, shebang.length(h))?;
+    let shebang = scanner::shebang(file.get().text);
+    if (shebang.length() != 0i64) {
+        pos = lsp_change::advance_line_break(file.get().text, shebang.length());
     };
-    let ranges = scanner::comment_ranges(h, file.read(h).text, pos, false, (1i64).checked_neg().unwrap())?;
+    let ranges = scanner::comment_ranges(file.get().text, pos, false, (1i64).checked_neg().unwrap());
     let mut previous: Option<Id<scanner::CommentRange>> = None;
     let mut pinned = false;
     let mut first_line = (1i64).checked_neg().unwrap();
-    for range in ranges.walk(h) {
-        if (printer::is_pinned_comment(h, file.read(h).text, range)?
-            || printer::is_recognized_triple_slash_comment(h, file.read(h).text, range)?)
+    for range in ranges.walk() {
+        if (printer::is_pinned_comment(file.get().text, range)
+            || printer::is_recognized_triple_slash_comment(file.get().text, range))
         {
             previous = Some(range);
             pinned = true;
             continue;
         };
-        if lsp_change::ends_header_comments(h, tracker, file, previous, pinned, range)? {
+        if lsp_change::ends_header_comments(tracker, file, previous, pinned, range) {
             break;
         };
-        if ((first_line == (1i64).checked_neg().unwrap()) && (file.read(h).statements.read(h).nodes.length(h) != 0i64))
-        {
+        if ((first_line == (1i64).checked_neg().unwrap()) && (file.get().statements.get().nodes.length() != 0i64)) {
             first_line = formatter::line_of(
-                h,
-                tracker.read(h).runtime,
+                tracker.get().runtime,
                 file,
-                lsp_change::start(h, tracker, file, file.read(h).statements.read(h).nodes.item(h, 0i64))?,
-            )?;
+                lsp_change::start(tracker, file, file.get().statements.get().nodes.item(0i64)),
+            );
         };
-        if ((file.read(h).statements.read(h).nodes.length(h) != 0i64)
+        if ((file.get().statements.get().nodes.length() != 0i64)
             && (first_line
-                < (formatter::line_of(h, tracker.read(h).runtime, file, range.read(h).end)?)
+                < (formatter::line_of(tracker.get().runtime, file, range.get().end))
                     .checked_add(2i64)
                     .unwrap()))
         {
@@ -365,7 +312,7 @@ pub fn insertion_at_top(h: &Heap, tracker: Id<lsp_change::Tracker>, file: Id<ast
         pinned = false;
     }
     if (previous).is_some() {
-        pos = lsp_change::advance_line_break(h, file.read(h).text, (previous).unwrap().read(h).end)?;
+        pos = lsp_change::advance_line_break(file.get().text, (previous).unwrap().get().end);
     };
-    Ok(pos)
+    pos
 }

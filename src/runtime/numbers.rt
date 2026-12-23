@@ -1,32 +1,32 @@
 use crate::*;
 use std::cmp::Ordering;
 
-pub fn parse_int(h: &Heap, value: Text) -> Res<i64> {
+pub fn parse_int(value: Text) -> Res<i64> {
     value
-        .string(h)
+        .as_str()
         .parse()
-        .map_err(|_| h.error(Reason::ParseError, "invalid integer"))
+        .map_err(|_| error(Reason::ParseError, "invalid integer"))
 }
 
-pub fn parse_float(h: &Heap, value: Text) -> Res<f64> {
+pub fn parse_float(value: Text) -> Res<f64> {
     value
-        .string(h)
+        .as_str()
         .parse()
-        .map_err(|_| h.error(Reason::ParseError, "invalid float"))
+        .map_err(|_| error(Reason::ParseError, "invalid float"))
 }
 
-pub fn to_int(h: &Heap, n: Big) -> Res<i64> {
+pub fn to_int(n: Big) -> Res<i64> {
     if n.0 < -(1i128 << 62) || n.0 >= 1i128 << 62 {
-        Err(h.error(Reason::InvalidArgument, "integer overflow"))
+        Err(error(Reason::InvalidArgument, "integer overflow"))
     } else {
         Ok(n.0 as i64)
     }
 }
 
 // Times, identifiers, hash halves and most numeric literals fit inline.
-// The bottom 2^32 signed values are indexes into immutable large integers.
+// The bottom 2^48 signed values are addresses of immutable large integers.
 // Parsing exact JS powers and fused multiply-add can use thousands of bits.
-const LIMIT: i128 = i128::MIN + (1i128 << 32);
+const LIMIT: i128 = i128::MIN + (1i128 << 48);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Big(pub i128);
@@ -55,7 +55,7 @@ impl Wide {
             self.negative = false;
         }
     }
-    fn store(mut self, h: &Heap) -> Big {
+    fn store(mut self) -> Big {
         self.trim();
         if self.words.len() <= 4 && self.words.last().copied().unwrap_or(0) <= 0x7fff_ffff || self.words.len() < 4 {
             let mut n = 0i128;
@@ -69,11 +69,7 @@ impl Wide {
                 return Big(n);
             }
         }
-        let mut pool = h.wide().access();
-        assert!(pool.len() <= u32::MAX as usize);
-        let i = pool.len();
-        pool.push(self);
-        Big(i128::MIN + i as i128)
+        Big(i128::MIN + Box::into_raw(Box::new(self)) as usize as i128)
     }
     fn bits(&self) -> usize {
         match self.words.last() {
@@ -262,43 +258,43 @@ impl Big {
         Self(i128::from_ne_bytes(bits.to_ne_bytes()))
     }
 
-    fn wide(self, h: &Heap) -> Wide {
+    fn wide(self) -> Wide {
         if self.0 >= LIMIT {
             Wide::from_small(self.0)
         } else {
-            h.wide().access().get((self.0 - i128::MIN) as usize).unwrap().clone()
+            unsafe { (*((self.0 - i128::MIN) as usize as *const Wide)).clone() }
         }
     }
-    pub fn compare(self, h: &Heap, other: Self) -> i64 {
+    pub fn compare(self, other: Self) -> i64 {
         if self.0 >= LIMIT && other.0 >= LIMIT {
             return self.0.cmp(&other.0) as i64;
         }
-        let (a, b) = (self.wide(h), other.wide(h));
+        let (a, b) = (self.wide(), other.wide());
         if a.negative != b.negative {
             return if a.negative { -1 } else { 1 };
         }
         let sign = if a.negative { -1 } else { 1 };
         sign * (a.abs_cmp(&b) as i64)
     }
-    pub fn big_abs(self, h: &Heap) -> Self {
-        if self.compare(h, Big(0)) < 0 {
-            self.negated(h)
+    pub fn big_abs(self) -> Self {
+        if self.compare(Big(0)) < 0 {
+            self.negated()
         } else {
             self
         }
     }
-    pub fn big_max(self, h: &Heap, other: Self) -> Self {
-        if self.compare(h, other) < 0 { other } else { self }
+    pub fn big_max(self, other: Self) -> Self {
+        if self.compare(other) < 0 { other } else { self }
     }
-    pub fn negated(self, h: &Heap) -> Self {
+    pub fn negated(self) -> Self {
         if self.0 >= LIMIT && -self.0 >= LIMIT {
             return Big(-self.0);
         }
-        let mut v = self.wide(h);
+        let mut v = self.wide();
         v.negative = !v.negative;
-        v.store(h)
+        v.store()
     }
-    pub fn big_add(self, h: &Heap, other: Self) -> Self {
+    pub fn big_add(self, other: Self) -> Self {
         if self.0 >= LIMIT && other.0 >= LIMIT {
             if let Some(v) = self.0.checked_add(other.0) {
                 if v >= LIMIT {
@@ -306,12 +302,12 @@ impl Big {
                 }
             }
         }
-        self.wide(h).add(&other.wide(h)).store(h)
+        self.wide().add(&other.wide()).store()
     }
-    pub fn big_sub(self, h: &Heap, other: Self) -> Self {
-        self.big_add(h, other.negated(h))
+    pub fn big_sub(self, other: Self) -> Self {
+        self.big_add(other.negated())
     }
-    pub fn big_mul(self, h: &Heap, other: Self) -> Self {
+    pub fn big_mul(self, other: Self) -> Self {
         if self.0 >= LIMIT && other.0 >= LIMIT {
             if let Some(v) = self.0.checked_mul(other.0) {
                 if v >= LIMIT {
@@ -319,9 +315,9 @@ impl Big {
                 }
             }
         }
-        self.wide(h).mul(&other.wide(h)).store(h)
+        self.wide().mul(&other.wide()).store()
     }
-    pub fn big_shl(self, h: &Heap, n: Self) -> Self {
+    pub fn big_shl(self, n: Self) -> Self {
         assert!(n.0 >= 0 && n.0 <= u32::MAX as i128);
         if self.0 == 0 {
             return self;
@@ -332,93 +328,93 @@ impl Big {
                 return Big(v);
             }
         }
-        self.wide(h).left(n.0 as usize).store(h)
+        self.wide().left(n.0 as usize).store()
     }
-    pub fn big_shr(self, h: &Heap, n: Self) -> Self {
+    pub fn big_shr(self, n: Self) -> Self {
         assert!(n.0 >= 0 && n.0 <= u32::MAX as i128);
         if self.0 >= LIMIT {
             Big(self.0 >> n.0.min(127))
         } else {
-            self.wide(h).right(n.0 as usize).store(h)
+            self.wide().right(n.0 as usize).store()
         }
     }
-    pub fn big_div(self, h: &Heap, other: Self) -> Self {
+    pub fn big_div(self, other: Self) -> Self {
         if self.0 >= LIMIT && other.0 >= LIMIT {
             let quotient = self.0.checked_div(other.0).unwrap();
             if quotient >= LIMIT {
                 return Big(quotient);
             }
         }
-        self.wide(h).divmod(other.wide(h)).0.store(h)
+        self.wide().divmod(other.wide()).0.store()
     }
-    pub fn big_rem(self, h: &Heap, other: Self) -> Self {
+    pub fn big_rem(self, other: Self) -> Self {
         if self.0 >= LIMIT && other.0 >= LIMIT {
             return Big(self.0.checked_rem(other.0).unwrap());
         }
-        self.wide(h).divmod(other.wide(h)).1.store(h)
+        self.wide().divmod(other.wide()).1.store()
     }
-    pub fn big_and(self, h: &Heap, other: Self) -> Self {
+    pub fn big_and(self, other: Self) -> Self {
         let result = self.0 & other.0;
         if self.0 >= LIMIT && other.0 >= LIMIT && result >= LIMIT {
             return Big(result);
         }
-        self.wide(h).bitwise(other.wide(h), b'&').store(h)
+        self.wide().bitwise(other.wide(), b'&').store()
     }
-    pub fn big_or(self, h: &Heap, other: Self) -> Self {
+    pub fn big_or(self, other: Self) -> Self {
         if self.0 >= LIMIT && other.0 >= LIMIT {
             return Big(self.0 | other.0);
         }
-        self.wide(h).bitwise(other.wide(h), b'|').store(h)
+        self.wide().bitwise(other.wide(), b'|').store()
     }
-    pub fn big_xor(self, h: &Heap, other: Self) -> Self {
+    pub fn big_xor(self, other: Self) -> Self {
         let result = self.0 ^ other.0;
         if self.0 >= LIMIT && other.0 >= LIMIT && result >= LIMIT {
             return Big(result);
         }
-        self.wide(h).bitwise(other.wide(h), b'^').store(h)
+        self.wide().bitwise(other.wide(), b'^').store()
     }
-    pub fn big_pow(self, h: &Heap, exponent: Self) -> Res<Self> {
+    pub fn big_pow(self, exponent: Self) -> Res<Self> {
         if exponent.0 < 0 || exponent.0 > u32::MAX as i128 {
-            return Err(h.error(Reason::InvalidArgument, "invalid power"));
+            return Err(error(Reason::InvalidArgument, "invalid power"));
         }
         let mut n = exponent.0;
         let mut x = self;
         let mut result = Big(1);
         while n != 0 {
             if n & 1 != 0 {
-                result = result.big_mul(h, x);
+                result = result.big_mul(x);
             }
             n >>= 1;
             if n != 0 {
-                x = x.big_mul(h, x);
+                x = x.big_mul(x);
             }
         }
         Ok(result)
     }
-    pub fn big_ilog(self, h: &Heap, base: Self) -> Res<Self> {
-        if self.compare(h, Big(0)) <= 0 || base.0 != 2 {
-            return Err(h.error(Reason::InvalidArgument, "expected a positive value and base 2"));
+    pub fn big_ilog(self, base: Self) -> Res<Self> {
+        if self.compare(Big(0)) <= 0 || base.0 != 2 {
+            return Err(error(Reason::InvalidArgument, "expected a positive value and base 2"));
         }
-        Ok(Big(self.wide(h).bits() as i128 - 1))
+        Ok(Big(self.wide().bits() as i128 - 1))
     }
-    fn decimal(self, h: &Heap) -> String {
+    fn decimal(self) -> String {
         if self.0 >= LIMIT {
             self.0.to_string()
         } else {
-            self.wide(h).decimal()
+            self.wide().decimal()
         }
     }
 }
 
-pub fn same_big<T: Into<Option<Big>>>(h: &Heap, a: T, b: T) -> bool {
+pub fn same_big<T: Into<Option<Big>>>(a: T, b: T) -> bool {
     match (a.into(), b.into()) {
-        (Some(x), Some(y)) => x.compare(h, y) == 0,
+        (Some(x), Some(y)) => x.compare(y) == 0,
         (x, y) => x == y,
     }
 }
 
-pub fn parse_bigint(h: &Heap, text: Text) -> Res<Big> {
-    let s = text.string(h);
+pub fn parse_bigint(text: Text) -> Res<Big> {
+    let s = text.as_str();
     if let Ok(n) = s.parse::<i128>() {
         if n >= LIMIT {
             return Ok(Big(n));
@@ -427,12 +423,12 @@ pub fn parse_bigint(h: &Heap, text: Text) -> Res<Big> {
     let negative = s.starts_with('-');
     let begin = if negative || s.starts_with('+') { 1 } else { 0 };
     if begin == s.len() {
-        return Err(h.error(Reason::ParseError, "invalid bigint"));
+        return Err(error(Reason::ParseError, "invalid bigint"));
     }
     let mut value = Wide::from_small(0);
     for &byte in s.as_bytes().get(begin..).unwrap() {
         if !byte.is_ascii_digit() {
-            return Err(h.error(Reason::ParseError, "invalid bigint"));
+            return Err(error(Reason::ParseError, "invalid bigint"));
         }
         let mut carry = (byte - b'0') as u64;
         for word in &mut value.words {
@@ -445,24 +441,24 @@ pub fn parse_bigint(h: &Heap, text: Text) -> Res<Big> {
         }
     }
     value.negative = negative;
-    Ok(value.store(h))
+    Ok(value.store())
 }
 
 impl Show for Big {
-    fn show(self, h: &Heap) -> Text {
-        h.text(&self.decimal(h))
+    fn show(self) -> Text {
+        text_of(&self.decimal())
     }
 }
 impl FromJson for Big {
-    fn from_json(h: &Heap, value: &Json) -> Res<Self> {
+    fn from_json(value: &Json) -> Res<Self> {
         match value {
-            Json::Number(n) => parse_bigint(h, h.text(n)),
-            _ => Err(h.error(Reason::DecodeError, "expected JSON integer")),
+            Json::Number(n) => parse_bigint(text_of(n)),
+            _ => Err(error(Reason::DecodeError, "expected JSON integer")),
         }
     }
 }
 impl ToJson for Big {
-    fn to_json(self, h: &Heap) -> Json {
-        Json::Number(self.decimal(h))
+    fn to_json(self) -> Json {
+        Json::Number(self.decimal())
     }
 }

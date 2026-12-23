@@ -1,192 +1,145 @@
-// One compiler invocation owns the cells behind its mutable BAML objects.
-// A handle is an index. Growing a pool never moves a handle or invalidates a
-// reference, and we release the borrow before evaluating another expression.
-use crate::Pools;
-use std::cell::{RefCell, RefMut};
-use std::lang::rust::sync::{Mutex, MutexGuard};
+// The compiler's objects live in one mapping at a fixed address. A handle is
+// the object's address divided by eight, so following one is a single load.
+// Allocation bumps a pointer and nothing is freed before the process exits.
+//
+// Batch compilation uses one thread. Watch and editor sessions set `shared`.
+// They allocate atomically and serialize changes to a collection's shape.
+// Readers then need no lock: a grown collection publishes its new storage
+// before its new length, and x86 keeps both the stores and the loads in order.
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod collections;
 mod floats;
 mod json;
 mod numbers;
+mod scope;
+#[macro_use]
 mod strings;
 mod system;
 pub use self::collections::*;
 pub use self::floats::*;
 pub use self::json::*;
 pub use self::numbers::*;
+pub use self::scope::*;
 pub use self::strings::*;
 pub use self::system::*;
 
-// Batch compilation never shares its heap with a worker. The same arena
-// layout can instead use mutexes for concurrent watch and editor sessions.
-pub trait Backing: Drop {
-    type Cell<T: Drop>: Drop;
-    fn new_cell<T: Drop>(value: T) -> Self::Cell<T>;
+pub const BASE: usize = 0x1_0000_0000;
+// A 32-bit handle reaches 32 GiB. The mapping reserves addresses, not memory.
+const SIZE: usize = 28 << 30;
+// Literals follow the root at addresses that the generator computes.
+pub const LITERALS: usize = BASE + 4096;
+
+#[repr(C)]
+pub struct Root {
+    top: AtomicUsize,
+    lock: AtomicBool,
+    shared: bool,
+    // Where the last concatenation stopped writing, and where its room ends.
+    pub joined_end: usize,
+    pub joined_limit: usize,
+    pub context: Context,
+    pub case_tables: Option<Id<crate::text::JSCaseTables>>,
 }
 
-#[derive(Drop)]
-pub struct Local;
-#[derive(Drop)]
-pub struct Shared;
-
-impl Backing for Local {
-    type Cell<T: Drop> = RefCell<T>;
-    fn new_cell<T: Drop>(value: T) -> Self::Cell<T> {
-        RefCell::new(value)
-    }
+#[inline(always)]
+pub fn root() -> *mut Root {
+    BASE as *mut Root
 }
 
-impl Backing for Shared {
-    type Cell<T: Drop> = Mutex<T>;
-    fn new_cell<T: Drop>(value: T) -> Self::Cell<T> {
-        Mutex::new(value)
-    }
+#[inline(always)]
+pub fn shared() -> bool {
+    unsafe { (*root()).shared }
 }
 
-#[derive(Drop)]
-pub enum Storage {
-    Local(Box<Pools<Local>>),
-    Shared(Arc<Pools<Shared>>),
+unsafe extern "C" {
+    fn ts_map(at: usize, size: usize) -> i32;
+    fn ts_literals(at: usize) -> usize;
 }
 
-#[derive(Drop)]
-pub struct Heap {
-    pub inner: Storage,
-    pub cancel: Option<Arc<Mutex<bool>>>,
-}
-
-impl Heap {
-    pub fn new(parallel: bool) -> Self {
-        let inner = if parallel {
-            Storage::Shared(Arc::new(Pools::new()))
-        } else {
-            Storage::Local(Box::new(Pools::new()))
-        };
-        Self { inner, cancel: None }
-    }
-}
-
-#[derive(Drop)]
-pub enum Slot<'a, T> {
-    Local(&'a RefCell<T>),
-    Shared(&'a Mutex<T>),
-}
-
-#[derive(Drop)]
-pub enum Access<'a, T> {
-    Local(RefMut<'a, T>),
-    Shared(MutexGuard<'a, T>),
-}
-
-impl<'a, T> Slot<'a, T> {
-    #[inline(always)]
-    pub fn access(self) -> Access<'a, T> {
-        match self {
-            Self::Local(cell) => Access::Local(cell.borrow_mut()),
-            Self::Shared(cell) => Access::Shared(cell.lock().unwrap()),
+pub fn start_heap() {
+    unsafe {
+        if ts_map(BASE, SIZE) != 0 {
+            eprintln!("ts-rattle: could not reserve the compiler heap");
+            std::process::exit(1);
         }
+        let end = LITERALS + ts_literals(LITERALS);
+        (*root()).top.store((end + 15) & !15, Ordering::Relaxed);
     }
 }
 
-impl<T> Deref for Access<'_, T> {
-    type Target = T;
-    #[inline(always)]
-    fn deref(&self) -> &T {
-        match self {
-            Self::Local(value) => value,
-            Self::Shared(value) => value,
-        }
+// Set this before any object is visible to a second thread.
+pub fn share_heap() {
+    unsafe { (*root()).shared = true };
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_shared(size: usize) -> usize {
+    unsafe { (*root()).top.fetch_add(size, Ordering::Relaxed) }
+}
+
+#[inline(always)]
+pub fn reserve(size: usize) -> usize {
+    if shared() {
+        return reserve_shared(size);
+    }
+    unsafe {
+        let top = root() as *mut usize;
+        let at = *top;
+        *top = at + size;
+        at
     }
 }
 
-impl<T> DerefMut for Access<'_, T> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut T {
-        match self {
-            Self::Local(value) => value,
-            Self::Shared(value) => value,
-        }
+#[inline(always)]
+fn rounded(size: usize) -> usize {
+    (size + 7) & !7
+}
+
+// Only 128-bit integers need more than eight bytes. Reserve room to move one
+// up rather than keep the whole heap aligned for them.
+#[inline(always)]
+pub fn room<T>(count: usize) -> usize {
+    if align_of::<T>() > 8 {
+        (reserve(size_of::<T>() * count + 8) + 15) & !15
+    } else {
+        reserve(rounded(size_of::<T>() * count))
     }
 }
 
-pub type Files = Vec<Arc<Mutex<Option<std::fs::File>>>>;
-pub type Permits = Vec<Arc<Gate>>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Reason {
-    InvalidArgument,
-    ParseError,
-    Io,
-    Cancelled,
-    Exit,
-    Timeout,
-    DecodeError,
-    SerializationError,
-    UserPanic,
-    AssertionFailed,
-    Error,
-}
-
+// Serialize a change to the shape of a list or a map in a shared session.
 #[derive(Clone, Copy)]
-pub struct Fault {
-    pub reason: Reason,
-    pub message: Text,
-    origin: Option<Text>,
+pub struct Change(bool);
+
+#[inline(always)]
+pub fn change() -> Change {
+    if shared() {
+        lock_changes();
+        return Change(true);
+    }
+    Change(false)
 }
 
-impl Fault {
-    pub fn new(reason: Reason, message: Text) -> Self {
-        Self {
-            reason,
-            message,
-            origin: None,
+#[cold]
+#[inline(never)]
+fn lock_changes() {
+    unsafe {
+        while (*root()).lock.swap(true, Ordering::Acquire) {
+            std::hint::spin_loop();
         }
     }
-    // A captured location may be sent to telemetry. The error text can
-    // contain source code or paths and must never stand in for a frame.
-    pub fn trace(self, h: &Heap) -> List<Text> {
-        match self.origin {
-            Some(name) => list(h, vec![name]),
-            None => new_list(h),
+}
+
+impl Change {
+    #[inline(always)]
+    pub fn done(self) {
+        if self.0 {
+            unsafe { (*root()).lock.store(false, Ordering::Release) };
         }
     }
-    pub fn is_panic(self) -> bool {
-        self.reason == Reason::UserPanic
-    }
-}
-
-impl Heap {
-    pub fn panic_at(&self, name: &str, message: Text) -> Fault {
-        Fault {
-            reason: Reason::UserPanic,
-            message,
-            origin: Some(self.text(name)),
-        }
-    }
-    pub fn error(&self, reason: Reason, message: &str) -> Fault {
-        Fault::new(reason, self.text(message))
-    }
-}
-
-pub type Res<T> = Result<T, Fault>;
-
-// A catch or cleanup scope can also transfer control to its enclosing loop.
-#[derive(Drop)]
-pub enum Jump<A, B> {
-    Return(A),
-    Next(B),
-    Break,
-    Continue,
-}
-
-pub trait Stored: Drop {
-    const TAG: u32;
-    fn pool(h: &Heap) -> Slot<'_, Vec<Self>>;
 }
 
 pub struct Id<T> {
@@ -196,160 +149,224 @@ pub struct Id<T> {
 
 impl<T> Copy for Id<T> {}
 impl<T> Clone for Id<T> {
+    #[inline(always)]
     fn clone(&self) -> Self {
         *self
     }
 }
 impl<T> PartialEq for Id<T> {
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
         self.slot == other.slot
     }
 }
 impl<T> Eq for Id<T> {}
 
-impl<T: Stored> Id<T> {
-    fn from_slot(slot: u32) -> Self {
+impl<T> Id<T> {
+    #[inline(always)]
+    pub fn from_address(address: usize) -> Self {
+        Self::from_slot((address >> 3) as u32)
+    }
+    #[inline(always)]
+    pub const fn from_slot(slot: u32) -> Self {
         Self {
-            slot: NonZeroU32::new(slot).unwrap(),
+            slot: unsafe { NonZeroU32::new_unchecked(slot) },
             marker: PhantomData,
         }
     }
     #[inline(always)]
-    pub fn index(self) -> usize {
-        self.slot.get() as usize - 1
+    pub fn slot(self) -> u32 {
+        self.slot.get()
     }
     #[inline(always)]
-    pub fn storage(self, h: &Heap) -> Slot<'_, Vec<T>> {
-        T::pool(h)
+    pub fn ptr(self) -> *mut T {
+        ((self.slot.get() as usize) << 3) as *mut T
     }
     #[inline(always)]
-    pub(crate) fn in_pool(self, pool: &[T]) -> &T {
-        pool.get(self.index()).unwrap()
-    }
-    #[inline(always)]
-    pub(crate) fn in_pool_mut(self, pool: &mut [T]) -> &mut T {
-        pool.get_mut(self.index()).unwrap()
+    pub fn get<'a>(self) -> &'a T
+    where
+        T: 'a,
+    {
+        unsafe { &*self.ptr() }
     }
 }
 
-impl<T: Stored + Copy> Id<T> {
-    #[inline(always)]
-    pub fn read(self, h: &Heap) -> T {
-        *self.in_pool(&T::pool(h).access())
-    }
-}
-
-pub fn alloc<T: Stored>(h: &Heap, value: T) -> Id<T> {
-    let mut data = T::pool(h).access();
-    data.push(value);
-    Id::from_slot(u32::try_from(data.len()).expect("object pool exhausted"))
+#[inline(always)]
+pub fn alloc<T: Copy>(value: T) -> Id<T> {
+    let at = room::<T>(1);
+    unsafe { *(at as *mut T) = value };
+    Id::from_address(at)
 }
 
 macro_rules! put {
-    ($h:expr, $id:expr, $key:ident, $value:expr) => {{
+    ($id:expr, $key:ident, $value:expr) => {{
         let target = $id;
         let new_value = $value;
-        target.in_pool_mut(&mut target.storage($h).access()).$key = new_value;
+        unsafe { (*target.ptr()).$key = new_value };
     }};
 }
 
-// A tag is needed only across a union or an interface boundary. Even an
-// optional variant takes two words. Only the rare Big carried by a union
-// needs a handle, so a literal never widens every AST and checker frame.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// A tag is needed only across a union or an interface boundary. A value that
+// doesn't fit beside the tag moves to the heap.
+#[derive(Clone, Copy)]
 pub struct Variant {
     pub tag: NonZeroU32,
-    bits: u64,
+    bits: u32,
 }
+
+const fn kind(tag: u32) -> NonZeroU32 {
+    unsafe { NonZeroU32::new_unchecked(tag) }
+}
+
+pub const WIDE_INT: u32 = 100007;
 
 impl Variant {
     pub const NULL: Self = Self {
-        tag: NonZeroU32::MAX,
+        tag: kind(u32::MAX),
         bits: 0,
     };
 }
 
-pub trait Pack: Drop {
+// A reference to a class. The generator numbers the classes and collections.
+pub trait Stored {
+    const TAG: u32;
+}
+
+pub trait Pack: Copy {
     const KIND: u32;
-    fn bits(self) -> u64;
-    fn from_bits(bits: u64) -> Self;
+    fn variant(self) -> Variant;
+    fn from_variant(value: Variant) -> Self;
+    #[inline(always)]
+    fn matches(value: Variant) -> bool {
+        value.tag.get() == Self::KIND
+    }
+}
+
+#[inline(always)]
+pub fn tagged(tag: u32, bits: u32) -> Variant {
+    Variant { tag: kind(tag), bits }
 }
 
 impl<T: Stored> Pack for Id<T> {
     const KIND: u32 = T::TAG;
-    fn bits(self) -> u64 {
-        self.slot.get() as u64
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        tagged(T::TAG, self.slot.get())
     }
-    fn from_bits(bits: u64) -> Self {
-        Self::from_slot(u32::try_from(bits).unwrap())
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        Self::from_slot(value.bits)
     }
 }
 
 impl Pack for i64 {
     const KIND: u32 = 100001;
-    fn bits(self) -> u64 {
-        self.cast_unsigned()
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        if self >= 0 && self <= 0xffff_ffff {
+            return tagged(Self::KIND, self as u32);
+        }
+        tagged(WIDE_INT, alloc(self).slot())
     }
-    fn from_bits(bits: u64) -> Self {
-        i64::from_ne_bytes(bits.to_ne_bytes())
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        if value.tag.get() == WIDE_INT {
+            return *Id::<i64>::from_slot(value.bits).get();
+        }
+        value.bits as i64
+    }
+    #[inline(always)]
+    fn matches(value: Variant) -> bool {
+        value.tag.get() == Self::KIND || value.tag.get() == WIDE_INT
     }
 }
 
 impl Pack for bool {
     const KIND: u32 = 100002;
-    fn bits(self) -> u64 {
-        self as u64
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        tagged(Self::KIND, self as u32)
     }
-    fn from_bits(bits: u64) -> Self {
-        bits != 0
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        value.bits != 0
     }
 }
 
 impl Pack for f64 {
     const KIND: u32 = 100003;
-    fn bits(self) -> u64 {
-        self.to_bits()
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        tagged(Self::KIND, alloc(self).slot())
     }
-    fn from_bits(bits: u64) -> Self {
-        f64::from_bits(bits)
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        *Id::<f64>::from_slot(value.bits).get()
     }
+}
+
+#[inline(always)]
+pub fn enum_bits(value: Variant) -> u32 {
+    value.bits
 }
 
 #[inline(always)]
 pub fn pack<T: Pack>(value: T) -> Variant {
-    Variant {
-        tag: NonZeroU32::new(T::KIND).unwrap(),
-        bits: value.bits(),
-    }
+    value.variant()
 }
 
 #[inline(always)]
 pub fn is<T: Pack>(value: Variant) -> bool {
-    value.tag.get() == T::KIND
+    T::matches(value)
+}
+
+#[cold]
+#[inline(never)]
+fn wrong_variant() -> ! {
+    raise(Fault::new(Reason::Error, text_of("value has another type")))
 }
 
 #[inline(always)]
 pub fn unpack<T: Pack>(value: Variant) -> T {
-    assert!(is::<T>(value));
-    T::from_bits(value.bits)
+    if !is::<T>(value) {
+        wrong_variant();
+    }
+    T::from_variant(value)
+}
+
+impl PartialEq for Variant {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.tag == other.tag && (self.bits == other.bits || same_boxed(*self, *other))
+    }
+}
+
+#[inline(never)]
+fn same_boxed(a: Variant, b: Variant) -> bool {
+    match a.tag.get() {
+        <Text as Pack>::KIND => Text::from_variant(a) == Text::from_variant(b),
+        <f64 as Pack>::KIND => f64::from_variant(a) == f64::from_variant(b),
+        WIDE_INT => i64::from_variant(a) == i64::from_variant(b),
+        _ => false,
+    }
 }
 
 // Explicit identity.same in the source uses the handle. Ordinary == asks
 // for the contents of the handful of data types actually compared.
-pub type Compared = std::collections::HashSet<(u32, usize, usize)>;
+pub type Compared = std::collections::HashSet<(u32, u32, u32)>;
 
 pub trait Equivalent: Copy {
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool;
+    fn equivalent(self, other: Self, seen: &mut Compared) -> bool;
 }
 
-pub fn equivalent<T: Equivalent>(h: &Heap, a: T, b: T) -> bool {
-    a.equivalent(h, b, &mut Compared::new())
+pub fn equivalent<T: Equivalent>(a: T, b: T) -> bool {
+    a.equivalent(b, &mut Compared::new())
 }
 
 impl<T: Equivalent> Equivalent for Option<T> {
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {
+    fn equivalent(self, other: Self, seen: &mut Compared) -> bool {
         match (self, other) {
-            (Some(a), Some(b)) => a.equivalent(h, b, seen),
+            (Some(a), Some(b)) => a.equivalent(b, seen),
             (None, None) => true,
             _ => false,
         }
@@ -357,19 +374,19 @@ impl<T: Equivalent> Equivalent for Option<T> {
 }
 
 impl Equivalent for Bytes {
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {
-        same_bytes(h, self, other)
+    fn equivalent(self, other: Self, _seen: &mut Compared) -> bool {
+        same_bytes(self, other)
     }
 }
 
 impl Equivalent for Big {
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {
-        same_big(h, self, other)
+    fn equivalent(self, other: Self, _seen: &mut Compared) -> bool {
+        same_big(self, other)
     }
 }
 
 impl Equivalent for Id<Big> {
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {
-        same_big(h, self.read(h), other.read(h))
+    fn equivalent(self, other: Self, _seen: &mut Compared) -> bool {
+        same_big(*self.get(), *other.get())
     }
 }

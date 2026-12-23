@@ -2,344 +2,290 @@
 use crate::*;
 
 pub fn call_hierarchy_text(
-    h: &Heap,
     owner: Id<api::Session>,
     program: Id<api::Program>,
     source_node: Id<ast::Node>,
     name: Id<ast::Node>,
     print_node: Id<ast::Node>,
-) -> Res<Bytes> {
-    if ((name.read(h).kind == ast::Kind::Identifier) || ast::string_or_numeric(h, name)?) {
-        return ast::ast_Node_text(h, name);
+) -> Bytes {
+    if ((name.get().kind == ast::Kind::Identifier) || ast::string_or_numeric(name)) {
+        return ast::ast_Node_text(name);
     };
-    if (name.read(h).kind == ast::Kind::ComputedPropertyName) {
-        let expression = ast::node_expression(h, name)?;
-        if ((expression).is_some() && ast::string_or_numeric(h, (expression).unwrap())?) {
-            return ast::ast_Node_text(h, (expression).unwrap());
+    if (name.get().kind == ast::Kind::ComputedPropertyName) {
+        let expression = ast::node_expression(name);
+        if ((expression).is_some() && ast::string_or_numeric((expression).unwrap())) {
+            return ast::ast_Node_text((expression).unwrap());
         }
     };
-    let checker_slot = compiler::program_checker_slot(h)?;
-    Ok({
-        let _scope1 = (|| -> Res<Jump<Bytes, Bytes>> {
+    let checker_slot = compiler::program_checker_slot();
+    {
+        let mut _scope1_finish = || -> () {
+            {
+                compiler::compiler_ProgramCheckerSlot_release(checker_slot);
+            };
+        };
+        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+        _scope1_node.enter();
+        let _scope1 = (|| -> Jump<Bytes, Bytes> {
             let checker = api::api_Program_acquire_checker(
-                h,
                 program,
                 owner,
                 checker_slot,
                 None,
-                Some(checker::node_source_file(h, source_node)?),
-            )?;
-            let symbol = checker::checker_symbol_at_location(h, checker, name)?;
+                Some(checker::node_source_file(source_node)),
+            );
+            let symbol = checker::checker_symbol_at_location(checker, name);
             if (symbol).is_some() {
-                let text = checker::checker_symbol_to_string(h, checker, (symbol).unwrap())?;
-                if (text.length(h) != 0i64) {
-                    return Ok(Jump::Return(text));
+                let text = checker::checker_symbol_to_string(checker, (symbol).unwrap());
+                if (text.length() != 0i64) {
+                    return Jump::Return(text);
                 }
             };
-            let options = printer::default_printer_options(h)?;
-            put!(h, options, remove_comments, true);
-            Ok(Jump::Next(printer::print_node(
-                h,
+            let options = printer::default_printer_options();
+            put!(options, remove_comments, true);
+            Jump::Next(printer::print_node(
                 print_node,
-                Some(checker::node_source_file(h, source_node)?),
+                Some(checker::node_source_file(source_node)),
                 options,
                 None,
                 None,
                 None,
-                Some(pack(printer::new_single_line_string_writer(h)?)),
+                Some(pack(printer::new_single_line_string_writer())),
                 None,
                 None,
                 None,
                 None,
                 None,
                 None,
-            )?))
+            ))
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            compiler::compiler_ProgramCheckerSlot_release(h, checker_slot)?;
-        };
-        match h.after_defer(_scope1) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope1_node.finish();
+        match _scope1 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 pub fn call_hierarchy_default_name(
-    h: &Heap,
     file: Id<ast::SourceFile>,
     node: Id<ast::Node>,
-) -> Res<Option<Id<lsp_services::CallHierarchyName>>> {
-    if ((node.read(h).kind != ast::Kind::FunctionDeclaration) && (node.read(h).kind != ast::Kind::ClassDeclaration)) {
-        return Ok(None);
+) -> Option<Id<lsp_services::CallHierarchyName>> {
+    if ((node.get().kind != ast::Kind::FunctionDeclaration) && (node.get().kind != ast::Kind::ClassDeclaration)) {
+        return None;
     };
-    if (ast::node_name(h, node)?).is_some() {
-        return Ok(None);
+    if (ast::node_name(node)).is_some() {
+        return None;
     };
-    for modifier in ast::node_list_nodes(h, ast::ast_Node_modifiers(h, node)?)?.walk(h) {
-        if (modifier.read(h).kind == ast::Kind::DefaultKeyword) {
-            return Ok(Some(alloc(
-                h,
-                lsp_services::CallHierarchyName {
-                    text: h.bytes(b"default"),
-                    start: scanner::skip_trivia(
-                        h,
-                        file.read(h).text,
-                        modifier.read(h).start,
-                        None,
-                        (1i64).checked_neg().unwrap(),
-                    )?,
-                    end: modifier.read(h).end,
-                },
-            )));
+    for modifier in ast::node_list_nodes(ast::ast_Node_modifiers(node)).walk() {
+        if (modifier.get().kind == ast::Kind::DefaultKeyword) {
+            return Some(alloc(lsp_services::CallHierarchyName {
+                text: bytes!(536882858, b"default").suffix(0),
+                start: scanner::skip_trivia(
+                    file.get().text,
+                    modifier.get().start,
+                    None,
+                    (1i64).checked_neg().unwrap(),
+                ),
+                end: modifier.get().end,
+            }));
         }
     }
-    Ok(None)
+    None
 }
 
 pub fn call_hierarchy_static_name(
-    h: &Heap,
     owner: Id<api::Session>,
     program: Id<api::Program>,
     file: Id<ast::SourceFile>,
     node: Id<ast::Node>,
-) -> Res<Id<lsp_services::CallHierarchyName>> {
+) -> Id<lsp_services::CallHierarchyName> {
     let start = scanner::skip_trivia(
-        h,
-        file.read(h).text,
-        lsp_services::call_hierarchy_past_modifiers(h, node)?,
+        file.get().text,
+        lsp_services::call_hierarchy_past_modifiers(node),
         None,
         (1i64).checked_neg().unwrap(),
-    )?;
-    let checker_slot = compiler::program_checker_slot(h)?;
-    Ok({
-        let _scope2 = (|| -> Res<Jump<Id<lsp_services::CallHierarchyName>, Id<lsp_services::CallHierarchyName>>> {
+    );
+    let checker_slot = compiler::program_checker_slot();
+    {
+        let mut _scope2_finish = || -> () {
+            {
+                compiler::compiler_ProgramCheckerSlot_release(checker_slot);
+            };
+        };
+        let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
+        _scope2_node.enter();
+        let _scope2 = (|| -> Jump<Id<lsp_services::CallHierarchyName>, Id<lsp_services::CallHierarchyName>> {
             let checker = api::api_Program_acquire_checker(
-                h,
                 program,
                 owner,
                 checker_slot,
                 None,
-                Some(checker::node_source_file(h, node)?),
-            )?;
+                Some(checker::node_source_file(node)),
+            );
             let symbol = checker::checker_symbol_at_location(
-                h,
                 checker,
-                match node.read(h).parent {
+                match node.get().parent {
                     Some(_value1) => _value1,
-                    None => {
-                        return Err(h.panic_at(
-                            "lsp_services.call_hierarchy_static_name",
-                            h.text("Static block has no class"),
-                        ));
-                    }
+                    None => panic_at(
+                        text!(537386867, "lsp_services.call_hierarchy_static_name"),
+                        text!(537386874, "Static block has no class"),
+                    ),
                 },
-            )?;
+            );
             let prefix = if (symbol).is_none() {
-                h.text("").to_utf8(h)
+                text!(536871432, "").to_utf8()
             } else {
-                checker::checker_symbol_to_string(h, checker, (symbol).unwrap())?.concat(h, h.bytes(b" "))
+                checker::checker_symbol_to_string(checker, (symbol).unwrap()).concat(bytes!(536913086, b" "))
             };
-            Ok(Jump::Next(alloc(
-                h,
-                lsp_services::CallHierarchyName {
-                    text: prefix.concat(h, h.bytes(b"static {}")),
-                    start,
-                    end: (start).checked_add(6i64).unwrap(),
-                },
-            )))
+            Jump::Next(alloc(lsp_services::CallHierarchyName {
+                text: prefix.concat(bytes!(537386880, b"static {}")),
+                start,
+                end: (start).checked_add(6i64).unwrap(),
+            }))
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            compiler::compiler_ProgramCheckerSlot_release(h, checker_slot)?;
-        };
-        match h.after_defer(_scope2) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope2_node.finish();
+        match _scope2 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 pub fn call_hierarchy_name(
-    h: &Heap,
     owner: Id<api::Session>,
     program: Id<api::Program>,
     node: Id<ast::Node>,
-) -> Res<Id<lsp_services::CallHierarchyName>> {
-    let file = checker::node_source_file(h, node)?;
-    if (node.read(h).kind == ast::Kind::SourceFile) {
-        return Ok(alloc(
-            h,
-            lsp_services::CallHierarchyName {
-                text: file.read(h).file_name,
-                start: 0i64,
-                end: 0i64,
-            },
-        ));
+) -> Id<lsp_services::CallHierarchyName> {
+    let file = checker::node_source_file(node);
+    if (node.get().kind == ast::Kind::SourceFile) {
+        return alloc(lsp_services::CallHierarchyName {
+            text: file.get().file_name,
+            start: 0i64,
+            end: 0i64,
+        });
     };
-    let default_name = lsp_services::call_hierarchy_default_name(h, file, node)?;
+    let default_name = lsp_services::call_hierarchy_default_name(file, node);
     if (default_name).is_some() {
-        return Ok((default_name).unwrap());
+        return (default_name).unwrap();
     };
-    if (node.read(h).kind == ast::Kind::ClassStaticBlockDeclaration) {
-        return lsp_services::call_hierarchy_static_name(h, owner, program, file, node);
+    if (node.get().kind == ast::Kind::ClassStaticBlockDeclaration) {
+        return lsp_services::call_hierarchy_static_name(owner, program, file, node);
     };
-    let name = if lsp_services::call_hierarchy_assigned(h, node)? {
-        ast::node_name(
-            h,
-            match node.read(h).parent {
-                Some(_value1) => _value1,
-                None => node,
-            },
-        )?
+    let name = if lsp_services::call_hierarchy_assigned(node) {
+        ast::node_name(match node.get().parent {
+            Some(_value1) => _value1,
+            None => node,
+        })
     } else {
-        ast::declaration_name(h, Some(node))?
+        ast::declaration_name(Some(node))
     };
-    if ((name).is_none() || ast::node_is_missing(h, Some((name).unwrap()))?) {
+    if ((name).is_none() || ast::node_is_missing(Some((name).unwrap()))) {
         let start = scanner::skip_trivia(
-            h,
-            file.read(h).text,
-            lsp_services::call_hierarchy_past_modifiers(h, node)?,
+            file.get().text,
+            lsp_services::call_hierarchy_past_modifiers(node),
             None,
             (1i64).checked_neg().unwrap(),
-        )?;
-        if ((node.read(h).kind == ast::Kind::FunctionDeclaration)
-            || (node.read(h).kind == ast::Kind::FunctionExpression))
-        {
-            return Ok(alloc(
-                h,
-                lsp_services::CallHierarchyName {
-                    text: h.bytes(b"(anonymous)"),
-                    start,
-                    end: (start).checked_add(8i64).unwrap(),
-                },
-            ));
+        );
+        if ((node.get().kind == ast::Kind::FunctionDeclaration) || (node.get().kind == ast::Kind::FunctionExpression)) {
+            return alloc(lsp_services::CallHierarchyName {
+                text: bytes!(537386884, b"(anonymous)").suffix(0),
+                start,
+                end: (start).checked_add(8i64).unwrap(),
+            });
         };
-        if ast::is_class_like(h, Some(node))? {
-            return Ok(alloc(
-                h,
-                lsp_services::CallHierarchyName {
-                    text: h.bytes(b"(anonymous)"),
-                    start,
-                    end: (start).checked_add(5i64).unwrap(),
-                },
-            ));
+        if ast::is_class_like(Some(node)) {
+            return alloc(lsp_services::CallHierarchyName {
+                text: bytes!(537386884, b"(anonymous)").suffix(0),
+                start,
+                end: (start).checked_add(5i64).unwrap(),
+            });
         }
     };
     let target = match name {
         Some(_value2) => _value2,
-        None => {
-            return Err(h.panic_at(
-                "lsp_services.call_hierarchy_name",
-                h.text("Expected call hierarchy item to have a name"),
-            ));
-        }
+        None => panic_at(
+            text!(537386888, "lsp_services.call_hierarchy_name"),
+            text!(537386894, "Expected call hierarchy item to have a name"),
+        ),
     };
-    Ok(alloc(
-        h,
-        lsp_services::CallHierarchyName {
-            text: lsp_services::call_hierarchy_text(h, owner, program, node, target, node)?,
-            start: scanner::skip_trivia(
-                h,
-                file.read(h).text,
-                target.read(h).start,
-                None,
-                (1i64).checked_neg().unwrap(),
-            )?,
-            end: target.read(h).end,
-        },
-    ))
+    alloc(lsp_services::CallHierarchyName {
+        text: lsp_services::call_hierarchy_text(owner, program, node, target, node),
+        start: scanner::skip_trivia(file.get().text, target.get().start, None, (1i64).checked_neg().unwrap()),
+        end: target.get().end,
+    })
 }
 
-pub fn call_hierarchy_module_container(h: &Heap, block: Option<Id<ast::Node>>) -> Res<Bytes> {
-    if ((block).is_none() || ((block).unwrap().read(h).kind != ast::Kind::ModuleBlock)) {
-        return Ok(h.bytes(b""));
+pub fn call_hierarchy_module_container(block: Option<Id<ast::Node>>) -> Bytes {
+    if ((block).is_none() || ((block).unwrap().get().kind != ast::Kind::ModuleBlock)) {
+        return bytes!(536871491, b"");
     };
-    let declaration = (block).unwrap().read(h).parent;
-    if ((declaration).is_none() || ((declaration).unwrap().read(h).kind != ast::Kind::ModuleDeclaration)) {
-        return Ok(h.bytes(b""));
+    let declaration = (block).unwrap().get().parent;
+    if ((declaration).is_none() || ((declaration).unwrap().get().kind != ast::Kind::ModuleDeclaration)) {
+        return bytes!(536871491, b"");
     };
-    let name = ast::node_name(h, (declaration).unwrap())?;
-    if ((name).is_some() && ((name).unwrap().read(h).kind == ast::Kind::Identifier)) {
-        return ast::ast_Node_text(h, (name).unwrap());
+    let name = ast::node_name((declaration).unwrap());
+    if ((name).is_some() && ((name).unwrap().get().kind == ast::Kind::Identifier)) {
+        return ast::ast_Node_text((name).unwrap());
     };
-    Ok(h.bytes(b""))
+    bytes!(536871491, b"")
 }
 
 pub fn call_hierarchy_assigned_container(
-    h: &Heap,
     owner: Id<api::Session>,
     program: Id<api::Program>,
     node: Id<ast::Node>,
     variable: Id<ast::Node>,
-) -> Res<Bytes> {
-    let parent = variable.read(h).parent;
-    if ((variable.read(h).kind == ast::Kind::PropertyDeclaration) && ast::is_class_like(h, parent)?) {
+) -> Bytes {
+    let parent = variable.get().parent;
+    if ((variable.get().kind == ast::Kind::PropertyDeclaration) && ast::is_class_like(parent)) {
         let class_node = match parent {
             Some(_value1) => _value1,
             None => variable,
         };
-        let name = if (class_node.read(h).kind == ast::Kind::ClassExpression) {
-            ast::assigned_name(h, class_node)?
+        let name = if (class_node.get().kind == ast::Kind::ClassExpression) {
+            ast::assigned_name(class_node)
         } else {
-            ast::node_name(h, class_node)?
+            ast::node_name(class_node)
         };
         if (name).is_some() {
-            return lsp_services::call_hierarchy_text(h, owner, program, node, (name).unwrap(), (name).unwrap());
+            return lsp_services::call_hierarchy_text(owner, program, node, (name).unwrap(), (name).unwrap());
         }
     };
     lsp_services::call_hierarchy_module_container(
-        h,
-        ((variable.read(h).parent).and_then(|it| it.read(h).parent)).and_then(|it| it.read(h).parent),
+        ((variable.get().parent).and_then(|it| it.get().parent)).and_then(|it| it.get().parent),
     )
 }
 
-pub fn call_hierarchy_container(
-    h: &Heap,
-    owner: Id<api::Session>,
-    program: Id<api::Program>,
-    node: Id<ast::Node>,
-) -> Res<Bytes> {
-    let parent = node.read(h).parent;
-    if lsp_services::call_hierarchy_assigned(h, node)? {
+pub fn call_hierarchy_container(owner: Id<api::Session>, program: Id<api::Program>, node: Id<ast::Node>) -> Bytes {
+    let parent = node.get().parent;
+    if lsp_services::call_hierarchy_assigned(node) {
         let variable = match parent {
             Some(_value1) => _value1,
-            None => {
-                return Err(h.panic_at(
-                    "lsp_services.call_hierarchy_container",
-                    h.text("Assigned expression has no parent"),
-                ));
-            }
+            None => panic_at(
+                text!(537386902, "lsp_services.call_hierarchy_container"),
+                text!(537386909, "Assigned expression has no parent"),
+            ),
         };
-        return lsp_services::call_hierarchy_assigned_container(h, owner, program, node, variable);
+        return lsp_services::call_hierarchy_assigned_container(owner, program, node, variable);
     };
     if (ast::kind_in(
-        h,
-        node.read(h).kind,
-        crate::list(
-            h,
-            vec![
-                ast::Kind::GetAccessor,
-                ast::Kind::SetAccessor,
-                ast::Kind::MethodDeclaration,
-            ],
-        ),
-    )? && (parent).is_some())
+        node.get().kind,
+        crate::list([
+            ast::Kind::GetAccessor,
+            ast::Kind::SetAccessor,
+            ast::Kind::MethodDeclaration,
+        ]),
+    ) && (parent).is_some())
     {
-        if ((parent).unwrap().read(h).kind == ast::Kind::ObjectLiteralExpression) {
-            let assigned = ast::assigned_name(h, (parent).unwrap())?;
+        if ((parent).unwrap().get().kind == ast::Kind::ObjectLiteralExpression) {
+            let assigned = ast::assigned_name((parent).unwrap());
             if (assigned).is_some() {
                 return lsp_services::call_hierarchy_text(
-                    h,
                     owner,
                     program,
                     node,
@@ -348,109 +294,90 @@ pub fn call_hierarchy_container(
                 );
             }
         };
-        let name = ast::declaration_name(h, Some((parent).unwrap()))?;
+        let name = ast::declaration_name(Some((parent).unwrap()));
         if (name).is_some() {
-            return lsp_services::call_hierarchy_text(h, owner, program, node, (name).unwrap(), (name).unwrap());
+            return lsp_services::call_hierarchy_text(owner, program, node, (name).unwrap(), (name).unwrap());
         }
     };
     if ast::kind_in(
-        h,
-        node.read(h).kind,
-        crate::list(
-            h,
-            vec![
-                ast::Kind::FunctionDeclaration,
-                ast::Kind::ClassDeclaration,
-                ast::Kind::ModuleDeclaration,
-            ],
-        ),
-    )? {
-        return lsp_services::call_hierarchy_module_container(h, parent);
+        node.get().kind,
+        crate::list([
+            ast::Kind::FunctionDeclaration,
+            ast::Kind::ClassDeclaration,
+            ast::Kind::ModuleDeclaration,
+        ]),
+    ) {
+        return lsp_services::call_hierarchy_module_container(parent);
     };
-    Ok(h.text("").to_utf8(h))
+    text!(536871432, "").to_utf8()
 }
 
 pub fn call_hierarchy_item(
-    h: &Heap,
     owner: Id<api::Session>,
     program: Id<api::Program>,
     node: Id<ast::Node>,
     encoding: i64,
-) -> Res<Option<Id<options::OptionObject>>> {
-    let file = checker::node_source_file(h, node)?;
-    let name = lsp_services::call_hierarchy_name(h, owner, program, node)?;
-    let container = lsp_services::call_hierarchy_container(h, owner, program, node)?;
+) -> Option<Id<options::OptionObject>> {
+    let file = checker::node_source_file(node);
+    let name = lsp_services::call_hierarchy_name(owner, program, node);
+    let container = lsp_services::call_hierarchy_container(owner, program, node);
     let start = scanner::skip_trivia(
-        h,
-        file.read(h).text,
-        node.read(h).start,
-        Some(alloc(
-            h,
-            scanner::SkipTriviaOptions {
-                stop_after_line_break: false,
-                stop_at_comments: true,
-                in_jsdoc: false,
-            },
-        )),
+        file.get().text,
+        node.get().start,
+        Some(alloc(scanner::SkipTriviaOptions {
+            stop_after_line_break: false,
+            stop_at_comments: true,
+            in_jsdoc: false,
+        })),
         (1i64).checked_neg().unwrap(),
-    )?;
-    let full = lsp_server::source_range(
-        h,
-        file,
-        text::text_range(h, start, node.read(h).end)?,
-        Some(512i64),
-        encoding,
-    )?;
+    );
+    let full = lsp_server::source_range(file, text::text_range(start, node.get().end), Some(512i64), encoding);
     let selected = lsp_server::source_range(
-        h,
         file,
-        text::text_range(h, name.read(h).start, name.read(h).end)?,
+        text::text_range(name.get().start, name.get().end),
         Some(512i64),
         encoding,
-    )?;
-    if (selected.read(h).fidelity > 1i64) {
-        return Ok(None);
+    );
+    if (selected.get().fidelity > 1i64) {
+        return None;
     };
-    let info = file.read(h).content_mapper_info;
-    let range = if ((full.read(h).fidelity == 3i64)
-        || (((info).is_some() && ((info).unwrap().read(h).content_mapper.length(h) != 0i64))
-            && (!project_documents::project_documents_Range_contains(h, full.read(h).range, selected.read(h).range)?)))
+    let info = file.get().content_mapper_info;
+    let range = if ((full.get().fidelity == 3i64)
+        || (((info).is_some() && ((info).unwrap().get().content_mapper.length() != 0i64))
+            && (!project_documents::project_documents_Range_contains(full.get().range, selected.get().range))))
     {
-        selected.read(h).range
+        selected.get().range
     } else {
-        full.read(h).range
+        full.get().range
     };
-    let result = api::record(h)?;
-    options::options_OptionObject_set(h, result, h.bytes(b"name"), Some(pack(name.read(h).text)))?;
+    let result = api::record();
     options::options_OptionObject_set(
-        h,
         result,
-        h.bytes(b"kind"),
-        api::number(h, lsp_services::symbols_kind(h, node)?)?,
-    )?;
+        bytes!(536872199, b"name").suffix(0),
+        Some(pack(name.get().text)),
+    );
     options::options_OptionObject_set(
-        h,
         result,
-        h.bytes(b"uri"),
-        Some(pack(document_uri::file_name_to_uri(
-            h,
-            ast::original_file_name(h, file)?,
-        )?)),
-    )?;
+        bytes!(536872205, b"kind").suffix(0),
+        api::number(lsp_services::symbols_kind(node)),
+    );
     options::options_OptionObject_set(
-        h,
         result,
-        h.bytes(b"range"),
-        Some(pack(lsp_server::range_json(h, range)?)),
-    )?;
+        bytes!(536872842, b"uri").suffix(0),
+        Some(pack(document_uri::file_name_to_uri(ast::original_file_name(file)))),
+    );
     options::options_OptionObject_set(
-        h,
         result,
-        h.bytes(b"selectionRange"),
-        Some(pack(lsp_server::range_json(h, selected.read(h).range)?)),
-    )?;
-    if (container.length(h) != 0i64) {
-        options::options_OptionObject_set(h, result, h.bytes(b"detail"), Some(pack(container)))?;
+        bytes!(537354303, b"range").suffix(0),
+        Some(pack(lsp_server::range_json(range))),
+    );
+    options::options_OptionObject_set(
+        result,
+        bytes!(537354306, b"selectionRange").suffix(0),
+        Some(pack(lsp_server::range_json(selected.get().range))),
+    );
+    if (container.length() != 0i64) {
+        options::options_OptionObject_set(result, bytes!(536872219, b"detail").suffix(0), Some(pack(container)));
     };
-    Ok(Some(result))
+    Some(result)
 }

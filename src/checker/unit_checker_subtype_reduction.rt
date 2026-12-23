@@ -4,286 +4,231 @@ use crate::*;
 // Microsoft TypeScript, Apache-2.0; see third_party/.
 // checker.go removeSubtypes, fed0bf24149fb1ed36039212648bafdafc1ea10e.
 pub fn checker_remove_subtypes(
-    h: &Heap,
     checker: Id<checker::Checker>,
     mut types: List<Id<checker::Type>>,
     has_objects: bool,
-) -> Res<Option<List<Id<checker::Type>>>> {
-    if (types.length(h) < 2i64) {
-        return Ok(Some(types));
+) -> Option<List<Id<checker::Type>>> {
+    if (types.length() < 2i64) {
+        return Some(types);
     };
-    let key = hash::hash_Hash128_bytes(h, checker::type_list_key(h, Some(types))?)?.to_hex(h);
-    let cached = checker.read(h).subtype_reduction_cache.lookup(h, key);
+    let key = hash::hash_Hash128_bytes(checker::type_list_key(Some(types))).to_hex();
+    let cached = checker.get().subtype_reduction_cache.lookup(key);
     if (cached).is_some() {
-        return Ok(Some((cached).unwrap()));
+        return Some((cached).unwrap());
     };
-    let has_empty_object = (has_objects && checker::checker_union_has_empty_object(h, checker, types)?);
-    let length = types.length(h);
+    let has_empty_object = (has_objects && checker::checker_union_has_empty_object(checker, types));
+    let length = types.length();
     let mut count = 0i64;
     {
         let mut i = (length).checked_sub(1i64).unwrap();
         while (i >= 0i64) {
             {
-                let source = types.item(h, i);
+                let source = types.item(i);
                 // Union construction has already removed redundant primitives and any/unknown.
-                if ((!has_empty_object)
-                    && ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::StructuredOrInstantiable)?)
-                        == 0i64))
-                {
+                if ((!has_empty_object) && ((source.get().flags & 536346624i64) == 0i64)) {
                     {
                         i = (i).checked_sub(1i64).unwrap();
                         continue;
                     };
                 };
-                if (checker::checker_Type_is_type_parameter(h, source)?
-                    && checker::checker_Type_is_union(
-                        h,
-                        checker::checker_BaseConstraintTypes_base_constraint_or_type(
-                            h,
-                            checker::checker_type_services(h, checker)?.read(h).base,
-                            source,
-                        )?,
-                    )?)
+                if (checker::checker_Type_is_type_parameter(source)
+                    && checker::checker_Type_is_union(checker::checker_BaseConstraintTypes_base_constraint_or_type(
+                        checker::checker_type_services(checker).get().base,
+                        source,
+                    )))
                 {
-                    types = checker::checker_reduce_union_parameter(h, checker, types, i)?;
+                    types = checker::checker_reduce_union_parameter(checker, types, i);
                     {
                         i = (i).checked_sub(1i64).unwrap();
                         continue;
                     };
                 };
-                let signed_count = checker::checker_scan_subtype_targets(h, checker, types, i, length, count)?;
+                let signed_count = checker::checker_scan_subtype_targets(checker, types, i, length, count);
                 if (signed_count).is_none() {
-                    return Ok(None);
+                    return None;
                 };
                 count = ((signed_count).unwrap()).checked_abs().unwrap();
                 if ((signed_count).unwrap() < 0i64) {
-                    types = checker::delete_union_member(h, types, i)?;
+                    types = checker::delete_union_member(types, i);
                 }
             };
             i = (i).checked_sub(1i64).unwrap();
         }
     }
-    checker.read(h).subtype_reduction_cache.insert(h, key, types);
-    Ok(Some(types))
+    checker.get().subtype_reduction_cache.insert(key, types);
+    Some(types)
 }
 
-pub fn checker_union_has_empty_object(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    types: List<Id<checker::Type>>,
-) -> Res<bool> {
-    for type_ in types.walk(h) {
-        if (((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64)
-            && checker::checker_structured_is_empty_object_type(h, checker, type_)?)
+pub fn checker_union_has_empty_object(checker: Id<checker::Checker>, types: List<Id<checker::Type>>) -> bool {
+    for type_ in types.walk() {
+        if (((type_.get().flags & 1048576i64) != 0i64)
+            && checker::checker_structured_is_empty_object_type(checker, type_))
         {
-            return Ok(true);
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 // T extends A|B can be below the remaining union without being below any
 // individual constituent. Replace every occurrence of T before testing it.
 pub fn checker_reduce_union_parameter(
-    h: &Heap,
     checker: Id<checker::Checker>,
     types: List<Id<checker::Type>>,
     i: i64,
-) -> Res<List<Id<checker::Type>>> {
-    let source = types.item(h, i);
-    let others: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
-    for member in types.walk(h) {
-        others.push(
-            h,
-            if checker::same_type(h, Some(member), Some(source))? {
-                checker.read(h).types.read(h).never_type
-            } else {
-                member
-            },
-        );
+) -> List<Id<checker::Type>> {
+    let source = types.item(i);
+    let others: List<Id<checker::Type>> = new_list::<Id<checker::Type>>();
+    for member in types.walk() {
+        others.push(if checker::same_type(Some(member), Some(source)) {
+            checker.get().types.get().never_type
+        } else {
+            member
+        });
     }
     if checker::checker_type_related_to(
-        h,
         checker,
         source,
         checker::checker_UnionTypeConstructor_get_union_type(
-            h,
-            checker.read(h).unions,
+            checker.get().unions,
             Some(others),
             checker::UnionReduction::Literal,
             None,
             None,
-        )?,
+        ),
         checker::TypeRelationKind::StrictSubtype,
-    )? {
-        return checker::delete_union_member(h, types, i);
+    ) {
+        return checker::delete_union_member(types, i);
     };
-    Ok(types)
+    types
 }
 
 // Return the running pair count, negated on a match to avoid allocating a
 // result per source. A match always consumes at least one comparison.
 pub fn checker_scan_subtype_targets(
-    h: &Heap,
     checker: Id<checker::Checker>,
     types: List<Id<checker::Type>>,
     i: i64,
     length: i64,
     mut count: i64,
-) -> Res<Option<i64>> {
-    let source = types.item(h, i);
-    let property = checker::checker_subtype_discriminant(h, checker, source)?;
+) -> Option<i64> {
+    let source = types.item(i);
+    let property = checker::checker_subtype_discriminant(checker, source);
     let literal = if (property).is_some() {
-        Some({ checker::regular_literal_type(h, checker::get_type_of_symbol(h, checker, (property).unwrap())?)? })
+        Some({ checker::regular_literal_type(checker::get_type_of_symbol(checker, (property).unwrap())) })
     } else {
         let _: Option<()> = { None };
         None
     };
-    for target in types.walk(h) {
-        if checker::same_type(h, Some(source), Some(target))? {
+    for target in types.walk() {
+        if checker::same_type(Some(source), Some(target)) {
             continue;
         };
         // Count even pairs rejected by the discriminant shortcut.
-        if ((count == 100000i64) && checker::checker_subtype_limit_exceeded(h, checker, count, length, i)?) {
-            return Ok(None);
+        if ((count == 100000i64) && checker::checker_subtype_limit_exceeded(checker, count, length, i)) {
+            return None;
         };
         count = (count).checked_add(1i64).unwrap();
-        if checker::checker_is_redundant_subtype(h, checker, source, target, property, literal)? {
-            return Ok(Some((count).checked_neg().unwrap()));
+        if checker::checker_is_redundant_subtype(checker, source, target, property, literal) {
+            return Some((count).checked_neg().unwrap());
         }
     }
-    Ok(Some(count))
+    Some(count)
 }
 
 pub fn checker_subtype_discriminant(
-    h: &Heap,
     checker: Id<checker::Checker>,
     source: Id<checker::Type>,
-) -> Res<Option<Id<ast::Symbol>>> {
-    if ((source.read(h).flags
-        & ((checker::type_bit(h, checker::TypeFlag::Object)?
-            | checker::type_bit(h, checker::TypeFlag::Intersection)?)
-            | checker::type_bit(h, checker::TypeFlag::InstantiableNonPrimitive)?))
-        == 0i64)
-    {
-        return Ok(None);
+) -> Option<Id<ast::Symbol>> {
+    if ((source.get().flags & ((1048576i64 | 268435456i64) | 117964800i64)) == 0i64) {
+        return None;
     };
-    for property in match checker::checker_get_properties_of_type(h, checker, source)? {
+    for property in match checker::checker_get_properties_of_type(checker, source) {
         Some(_value1) => _value1,
-        None => new_list::<Id<ast::Symbol>>(h),
+        None => new_list::<Id<ast::Symbol>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if checker::is_unit_type(h, checker::get_type_of_symbol(h, checker, property)?)? {
-            return Ok(Some(property));
+        if checker::is_unit_type(checker::get_type_of_symbol(checker, property)) {
+            return Some(property);
         }
     }
-    Ok(None)
+    None
 }
 
 pub fn checker_is_redundant_subtype(
-    h: &Heap,
     checker: Id<checker::Checker>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
     property: Option<Id<ast::Symbol>>,
     literal: Option<Id<checker::Type>>,
-) -> Res<bool> {
-    if ((property).is_some()
-        && ((target.read(h).flags
-            & ((checker::type_bit(h, checker::TypeFlag::Object)?
-                | checker::type_bit(h, checker::TypeFlag::Intersection)?)
-                | checker::type_bit(h, checker::TypeFlag::InstantiableNonPrimitive)?))
-            != 0i64))
-    {
+) -> bool {
+    if ((property).is_some() && ((target.get().flags & ((1048576i64 | 268435456i64) | 117964800i64)) != 0i64)) {
         let property_type =
-            checker::checker_get_type_of_property_of_type(h, checker, target, (property).unwrap().read(h).name)?;
-        if (((property_type).is_some() && checker::is_unit_type(h, (property_type).unwrap())?)
-            && (!checker::same_type(
-                h,
-                Some(checker::regular_literal_type(h, (property_type).unwrap())?),
-                literal,
-            )?))
+            checker::checker_get_type_of_property_of_type(checker, target, (property).unwrap().get().name);
+        if (((property_type).is_some() && checker::is_unit_type((property_type).unwrap()))
+            && (!checker::same_type(Some(checker::regular_literal_type((property_type).unwrap())), literal)))
         {
-            return Ok(false);
+            return false;
         }
     };
-    if (((checker::same_type(h, Some(source), Some(checker.read(h).types.read(h).empty_object_type))?
-        || checker::same_type(
-            h,
-            Some(source),
-            Some(checker.read(h).types.read(h).unknown_empty_object_type),
-        )?)
-        && (target.read(h).symbol).is_some())
-        && checker::checker_empty_anonymous_object(h, checker, target)?)
+    if (((checker::same_type(Some(source), Some(checker.get().types.get().empty_object_type))
+        || checker::same_type(Some(source), Some(checker.get().types.get().unknown_empty_object_type)))
+        && (target.get().symbol).is_some())
+        && checker::checker_empty_anonymous_object(checker, target))
     {
-        return Ok(false);
+        return false;
     };
-    if (!checker::checker_type_related_to(h, checker, source, target, checker::TypeRelationKind::StrictSubtype)?) {
-        return Ok(false);
+    if (!checker::checker_type_related_to(checker, source, target, checker::TypeRelationKind::StrictSubtype)) {
+        return false;
     };
     // Structurally compatible classes must also be related by inheritance.
-    let source_definition = match checker::target_type(h, source)? {
+    let source_definition = match checker::target_type(source) {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "checker.checker_is_redundant_subtype",
-                h.text("Reference has no target"),
-            ));
-        }
+        None => panic_at(
+            text!(536905290, "checker.checker_is_redundant_subtype"),
+            text!(536888353, "Reference has no target"),
+        ),
     };
-    if ((source_definition.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::Class)?) == 0i64) {
-        return Ok(true);
+    if ((source_definition.get().object_flags & 1i64) == 0i64) {
+        return true;
     };
-    let target_definition = match checker::target_type(h, target)? {
+    let target_definition = match checker::target_type(target) {
         Some(_value2) => _value2,
-        None => {
-            return Err(h.panic_at(
-                "checker.checker_is_redundant_subtype",
-                h.text("Reference has no target"),
-            ));
-        }
+        None => panic_at(
+            text!(536905290, "checker.checker_is_redundant_subtype"),
+            text!(536888353, "Reference has no target"),
+        ),
     };
-    return Ok(
-        (((target_definition.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::Class)?) == 0i64)
-            || checker::checker_is_type_derived_from(h, checker, source, target)?),
-    );
+    return (((target_definition.get().object_flags & 1i64) == 0i64)
+        || checker::checker_is_type_derived_from(checker, source, target));
 }
 
-pub fn checker_subtype_limit_exceeded(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    count: i64,
-    length: i64,
-    i: i64,
-) -> Res<bool> {
+pub fn checker_subtype_limit_exceeded(checker: Id<checker::Checker>, count: i64, length: i64, i: i64) -> bool {
     // Use integer division and the original length, even after deletions.
     let estimated_count = ((count).checked_div((length).checked_sub(i).unwrap()).unwrap())
         .checked_mul(length)
         .unwrap();
     if (estimated_count <= 1000000i64) {
-        return Ok(false);
+        return false;
     };
-    let recorder = checker.read(h).tracing;
+    let recorder = checker.get().tracing;
     if (recorder).is_some() {
         runtime_profiling::trace_checker_instant(
-            h,
             Some((recorder).unwrap()),
-            h.bytes(b"checkTypes"),
-            h.bytes(b"removeSubtypes_DepthLimit"),
+            bytes!(536893030, b"checkTypes"),
+            bytes!(536905297, b"removeSubtypes_DepthLimit"),
             Some(runtime_profiling::trace_single_argument(
-                h,
-                h.bytes(b"estimatedCount"),
-                Some(pack(alloc(h, Big(0i128).big_add(h, Big(estimated_count as i128))))),
-            )?),
-        )?;
+                bytes!(536905303, b"estimatedCount").suffix(0),
+                Some(pack(alloc(Big(0i128).big_add(Big(estimated_count as i128))))),
+            )),
+        );
     };
     checker::checker_Checker_error(
-        h,
         checker,
-        checker.read(h).current_node,
+        checker.get().current_node,
         2590i64,
-        Some(new_list::<Variant>(h)),
-    )?;
-    Ok(true)
+        Some(new_list::<Variant>()),
+    );
+    true
 }

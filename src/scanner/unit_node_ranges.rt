@@ -7,257 +7,206 @@ pub struct TextRange {
     pub end: i64,
 }
 pub fn scanner_for_source_file(
-    h: &Heap,
     file: Id<ast::SourceFile>,
     pos: i64,
     tables: Id<scanner::CharacterTables>,
-) -> Res<Id<scanner::Scanner>> {
-    let scanner = scanner::create(
-        h,
-        file.read(h).text,
-        true,
-        (file.read(h).language_variant == 1i64),
-        tables,
-    )?;
-    put!(h, scanner.read(h).state, pos, pos);
-    scanner::scanner_Scanner_scan(h, scanner)?;
-    Ok(scanner)
+) -> Id<scanner::Scanner> {
+    let scanner = scanner::create(file.get().text, true, (file.get().language_variant == 1i64), tables);
+    put!(scanner.get().state, pos, pos);
+    scanner::scanner_Scanner_scan(scanner);
+    scanner
 }
 
 pub fn token_range_at_position(
-    h: &Heap,
     file: Id<ast::SourceFile>,
     pos: i64,
     tables: Id<scanner::CharacterTables>,
-) -> Res<Id<scanner::TextRange>> {
-    let scanner = scanner::scanner_for_source_file(h, file, pos, tables)?;
-    Ok(alloc(
-        h,
-        scanner::TextRange {
-            start: scanner.read(h).state.read(h).start,
-            end: scanner.read(h).state.read(h).pos,
-        },
-    ))
+) -> Id<scanner::TextRange> {
+    let scanner = scanner::scanner_for_source_file(file, pos, tables);
+    alloc(scanner::TextRange {
+        start: scanner.get().state.get().start,
+        end: scanner.get().state.get().pos,
+    })
 }
 
 pub fn token_pos_of_node(
-    h: &Heap,
     node: Id<ast::Node>,
     file: Id<ast::SourceFile>,
     tables: Id<scanner::CharacterTables>,
     include_jsdoc: bool,
-) -> Res<i64> {
-    if ast::node_is_missing(h, Some(node))? {
-        return Ok(node.read(h).start);
+) -> i64 {
+    if ast::node_is_missing(Some(node)) {
+        return node.get().start;
     };
-    if (ast::is_jsdoc_node(h, node)? || (node.read(h).kind == ast::Kind::JsxText)) {
+    if (ast::is_jsdoc_node(node) || (node.get().kind == ast::Kind::JsxText)) {
         return scanner::skip_trivia(
-            h,
-            file.read(h).text,
-            node.read(h).start,
-            Some(alloc(
-                h,
-                scanner::SkipTriviaOptions {
-                    stop_after_line_break: false,
-                    stop_at_comments: true,
-                    in_jsdoc: false,
-                },
-            )),
+            file.get().text,
+            node.get().start,
+            Some(alloc(scanner::SkipTriviaOptions {
+                stop_after_line_break: false,
+                stop_at_comments: true,
+                in_jsdoc: false,
+            })),
             (1i64).checked_neg().unwrap(),
         );
     };
     if include_jsdoc {
-        let docs = parser::resolve_jsdoc(h, file, node, tables)?;
-        if (docs.length(h) > 0i64) {
-            return scanner::token_pos_of_node(h, docs.item(h, 0i64), file, tables, false);
+        let docs = parser::resolve_jsdoc(file, node, tables);
+        if (docs.length() > 0i64) {
+            return scanner::token_pos_of_node(docs.item(0i64), file, tables, false);
         }
     };
     scanner::skip_trivia(
-        h,
-        file.read(h).text,
-        node.read(h).start,
-        Some(alloc(
-            h,
-            scanner::SkipTriviaOptions {
-                stop_after_line_break: false,
-                stop_at_comments: false,
-                in_jsdoc: ((node.read(h).flags & ast::node_bit(h, ast::NodeFlag::JSDoc)?) != 0i64),
-            },
-        )),
+        file.get().text,
+        node.get().start,
+        Some(alloc(scanner::SkipTriviaOptions {
+            stop_after_line_break: false,
+            stop_at_comments: false,
+            in_jsdoc: ((node.get().flags & 4194304i64) != 0i64),
+        })),
         (1i64).checked_neg().unwrap(),
     )
 }
 
-pub fn originating_jsdoc_satisfies_tag(
-    h: &Heap,
-    file: Id<ast::SourceFile>,
-    node: Id<ast::Node>,
-) -> Res<Option<Id<ast::Node>>> {
-    let target_type = ast::node_type(h, node)?;
-    if ((target_type).is_none()
-        || (((target_type).unwrap().read(h).flags & ast::node_bit(h, ast::NodeFlag::Reparsed)?) == 0i64))
-    {
-        return Ok(None);
+pub fn originating_jsdoc_satisfies_tag(file: Id<ast::SourceFile>, node: Id<ast::Node>) -> Option<Id<ast::Node>> {
+    let target_type = ast::node_type(node);
+    if ((target_type).is_none() || (((target_type).unwrap().get().flags & 8i64) == 0i64)) {
+        return None;
     };
-    let mut current = node.read(h).parent;
+    let mut current = node.get().parent;
     while (current).is_some() {
         {
-            if (((current).unwrap().read(h).flags & ast::node_bit(h, ast::NodeFlag::HasJSDoc)?) != 0i64) {
+            if (((current).unwrap().get().flags & 2097152i64) != 0i64) {
                 return scanner::matching_satisfies_tag(
-                    h,
-                    ast::eager_jsdoc(h, file, (current).unwrap())?,
+                    ast::eager_jsdoc(file, (current).unwrap()),
                     (target_type).unwrap(),
                 );
             };
-            current = (current).unwrap().read(h).parent;
+            current = (current).unwrap().get().parent;
         };
     }
-    Ok(None)
+    None
 }
 
 // Only search the nearest documented ancestor. Prefer the exact type span
 // and keep the first @satisfies tag as the fallback for reparsed nodes.
-pub fn matching_satisfies_tag(
-    h: &Heap,
-    docs: List<Id<ast::Node>>,
-    target: Id<ast::Node>,
-) -> Res<Option<Id<ast::Node>>> {
+pub fn matching_satisfies_tag(docs: List<Id<ast::Node>>, target: Id<ast::Node>) -> Option<Id<ast::Node>> {
     let mut first: Option<Id<ast::Node>> = None;
-    for doc in docs.walk(h) {
-        for tag in parser::jsdoc_tags(h, doc)?.walk(h) {
-            if (tag.read(h).kind != ast::Kind::JSDocSatisfiesTag) {
+    for doc in docs.walk() {
+        for tag in parser::jsdoc_tags(doc).walk() {
+            if (tag.get().kind != ast::Kind::JSDocSatisfiesTag) {
                 continue;
             };
             first = match first {
                 Some(_value1) => Some(_value1),
                 None => Some(tag),
             };
-            if scanner::satisfies_type_matches(h, tag, target)? {
-                return Ok(Some(tag));
+            if scanner::satisfies_type_matches(tag, target) {
+                return Some(tag);
             }
         }
     }
-    Ok(first)
+    first
 }
 
-pub fn satisfies_type_matches(h: &Heap, tag: Id<ast::Node>, target: Id<ast::Node>) -> Res<bool> {
-    let data = tag.read(h).data;
-    Ok(match data {
+pub fn satisfies_type_matches(tag: Id<ast::Node>, target: Id<ast::Node>) -> bool {
+    let data = tag.get().data;
+    match data {
         _case1 if is::<Id<ast::JSDocTag>>(_case1) => {
-            let expression = unpack::<Id<ast::JSDocTag>>(data).read(h).type_expression;
+            let expression = unpack::<Id<ast::JSDocTag>>(data).get().type_expression;
             if (expression).is_none() {
-                return Ok(false);
+                return false;
             };
-            let type_ = ast::node_type(h, (expression).unwrap())?;
-            (((type_).is_some() && ((type_).unwrap().read(h).start == target.read(h).start))
-                && ((type_).unwrap().read(h).end == target.read(h).end))
+            let type_ = ast::node_type((expression).unwrap());
+            (((type_).is_some() && ((type_).unwrap().get().start == target.get().start))
+                && ((type_).unwrap().get().end == target.get().end))
         }
         _case1 => false,
+    }
+}
+
+pub fn arrow_error_range(file: Id<ast::SourceFile>, node: Id<ast::Node>) -> Id<scanner::TextRange> {
+    let start = scanner::skip_trivia(file.get().text, node.get().start, None, (1i64).checked_neg().unwrap());
+    let body = ast::node_body(node);
+    if ((body).is_none() || ((body).unwrap().get().kind != ast::Kind::Block)) {
+        return alloc(scanner::TextRange {
+            start,
+            end: node.get().end,
+        });
+    };
+    let lines = text::compute_ecma_line_starts(file.get().text);
+    let start_line = text::compute_line_of_position(lines, (body).unwrap().get().start);
+    if (start_line < text::compute_line_of_position(lines, (body).unwrap().get().end)) {
+        return alloc(scanner::TextRange {
+            start,
+            end: (text::end_line_position(file.get().text, lines, start_line))
+                .checked_add(1i64)
+                .unwrap(),
+        });
+    };
+    alloc(scanner::TextRange {
+        start,
+        end: node.get().end,
     })
 }
 
-pub fn arrow_error_range(h: &Heap, file: Id<ast::SourceFile>, node: Id<ast::Node>) -> Res<Id<scanner::TextRange>> {
-    let start = scanner::skip_trivia(
-        h,
-        file.read(h).text,
-        node.read(h).start,
-        None,
-        (1i64).checked_neg().unwrap(),
-    )?;
-    let body = ast::node_body(h, node)?;
-    if ((body).is_none() || ((body).unwrap().read(h).kind != ast::Kind::Block)) {
-        return Ok(alloc(
-            h,
-            scanner::TextRange {
-                start,
-                end: node.read(h).end,
-            },
-        ));
-    };
-    let lines = text::compute_ecma_line_starts(h, file.read(h).text)?;
-    let start_line = text::compute_line_of_position(h, lines, (body).unwrap().read(h).start)?;
-    if (start_line < text::compute_line_of_position(h, lines, (body).unwrap().read(h).end)?) {
-        return Ok(alloc(
-            h,
-            scanner::TextRange {
-                start,
-                end: (text::end_line_position(h, file.read(h).text, lines, start_line)?)
-                    .checked_add(1i64)
-                    .unwrap(),
-            },
-        ));
-    };
-    Ok(alloc(
-        h,
-        scanner::TextRange {
-            start,
-            end: node.read(h).end,
-        },
-    ))
-}
-
-pub fn satisfies_error_position(h: &Heap, file: Id<ast::SourceFile>, node: Id<ast::Node>) -> Res<Option<i64>> {
-    let tag = scanner::originating_jsdoc_satisfies_tag(h, file, node)?;
+pub fn satisfies_error_position(file: Id<ast::SourceFile>, node: Id<ast::Node>) -> Option<i64> {
+    let tag = scanner::originating_jsdoc_satisfies_tag(file, node);
     if (tag).is_some() {
-        let data = (tag).unwrap().read(h).data;
+        let data = (tag).unwrap().get().data;
         match data {
             _case1 if is::<Id<ast::JSDocTag>>(_case1) => {
-                return Ok(Some(unpack::<Id<ast::JSDocTag>>(data).read(h).tag_name.read(h).start));
+                return Some(unpack::<Id<ast::JSDocTag>>(data).get().tag_name.get().start);
             }
             _case1 => {}
         };
     };
-    let expression = ast::node_expression(h, node)?;
-    Ok(if (expression).is_some() {
-        Some((expression).unwrap().read(h).end)
+    let expression = ast::node_expression(node);
+    if (expression).is_some() {
+        Some((expression).unwrap().get().end)
     } else {
         None
-    })
+    }
 }
 
 pub fn constructor_error_range(
-    h: &Heap,
     file: Id<ast::SourceFile>,
     node: Id<ast::Node>,
     tables: Id<scanner::CharacterTables>,
-) -> Res<Id<scanner::TextRange>> {
-    let scanner = scanner::scanner_for_source_file(h, file, node.read(h).start, tables)?;
-    let start = scanner.read(h).state.read(h).start;
-    while (((scanner.read(h).state.read(h).kind != ast::Kind::ConstructorKeyword)
-        && (scanner.read(h).state.read(h).kind != ast::Kind::StringLiteral))
-        && (scanner.read(h).state.read(h).kind != ast::Kind::EndOfFile))
+) -> Id<scanner::TextRange> {
+    let scanner = scanner::scanner_for_source_file(file, node.get().start, tables);
+    let start = scanner.get().state.get().start;
+    while (((scanner.get().state.get().kind != ast::Kind::ConstructorKeyword)
+        && (scanner.get().state.get().kind != ast::Kind::StringLiteral))
+        && (scanner.get().state.get().kind != ast::Kind::EndOfFile))
     {
         {
-            scanner::scanner_Scanner_scan(h, scanner)?;
+            scanner::scanner_Scanner_scan(scanner);
         };
     }
-    Ok(alloc(
-        h,
-        scanner::TextRange {
-            start,
-            end: scanner.read(h).state.read(h).pos,
-        },
-    ))
+    alloc(scanner::TextRange {
+        start,
+        end: scanner.get().state.get().pos,
+    })
 }
 
 pub fn error_range_for_node(
-    h: &Heap,
     file: Id<ast::SourceFile>,
     node: Id<ast::Node>,
     tables: Id<scanner::CharacterTables>,
-) -> Res<Id<scanner::TextRange>> {
+) -> Id<scanner::TextRange> {
     let mut error_node: Option<Id<ast::Node>> = Some(node);
-    match node.read(h).kind {
+    match node.get().kind {
         _case1 if (_case1 == ast::Kind::SourceFile) => {
-            let mut pos = scanner::skip_trivia(h, file.read(h).text, 0i64, None, (1i64).checked_neg().unwrap())?;
-            if (pos == file.read(h).text.length(h)) {
-                return Ok(alloc(h, scanner::TextRange { start: 0i64, end: 0i64 }));
+            let mut pos = scanner::skip_trivia(file.get().text, 0i64, None, (1i64).checked_neg().unwrap());
+            if (pos == file.get().text.length()) {
+                return alloc(scanner::TextRange { start: 0i64, end: 0i64 });
             };
-            return scanner::token_range_at_position(h, file, pos, tables);
+            return scanner::token_range_at_position(file, pos, tables);
         }
         _case1 if (_case1 == ast::Kind::FunctionDeclaration) || (_case1 == ast::Kind::MethodDeclaration) => {
-            if ((node.read(h).flags & ast::node_bit(h, ast::NodeFlag::Reparsed)?) == 0i64) {
-                error_node = ast::declaration_name(h, Some(node))?;
+            if ((node.get().flags & 8i64) == 0i64) {
+                error_node = ast::declaration_name(Some(node));
             }
         }
         _case1
@@ -277,86 +226,60 @@ pub fn error_range_for_node(
                 || (_case1 == ast::Kind::PropertySignature)
                 || (_case1 == ast::Kind::NamespaceImport) =>
         {
-            error_node = ast::declaration_name(h, Some(node))?;
+            error_node = ast::declaration_name(Some(node));
         }
         _case1 if (_case1 == ast::Kind::ClassExpression) => {
-            error_node = ast::node_name(h, node)?;
+            error_node = ast::node_name(node);
         }
         _case1 if (_case1 == ast::Kind::ArrowFunction) => {
-            return scanner::arrow_error_range(h, file, node);
+            return scanner::arrow_error_range(file, node);
         }
         _case1 if (_case1 == ast::Kind::CaseClause) || (_case1 == ast::Kind::DefaultClause) => {
-            let statements = ast::node_statements(h, node)?;
-            return Ok(alloc(
-                h,
-                scanner::TextRange {
-                    start: scanner::skip_trivia(
-                        h,
-                        file.read(h).text,
-                        node.read(h).start,
-                        None,
-                        (1i64).checked_neg().unwrap(),
-                    )?,
-                    end: if (statements.length(h) > 0i64) {
-                        statements.item(h, 0i64).read(h).start
-                    } else {
-                        node.read(h).end
-                    },
+            let statements = ast::node_statements(node);
+            return alloc(scanner::TextRange {
+                start: scanner::skip_trivia(file.get().text, node.get().start, None, (1i64).checked_neg().unwrap()),
+                end: if (statements.length() > 0i64) {
+                    statements.item(0i64).get().start
+                } else {
+                    node.get().end
                 },
-            ));
+            });
         }
         _case1 if (_case1 == ast::Kind::ReturnStatement) || (_case1 == ast::Kind::YieldExpression) => {
             return scanner::token_range_at_position(
-                h,
                 file,
-                scanner::skip_trivia(
-                    h,
-                    file.read(h).text,
-                    node.read(h).start,
-                    None,
-                    (1i64).checked_neg().unwrap(),
-                )?,
+                scanner::skip_trivia(file.get().text, node.get().start, None, (1i64).checked_neg().unwrap()),
                 tables,
             );
         }
         _case1 if (_case1 == ast::Kind::SatisfiesExpression) => {
-            let mut pos = scanner::satisfies_error_position(h, file, node)?;
+            let mut pos = scanner::satisfies_error_position(file, node);
             if (pos).is_some() {
                 return scanner::token_range_at_position(
-                    h,
                     file,
-                    scanner::skip_trivia(
-                        h,
-                        file.read(h).text,
-                        (pos).unwrap(),
-                        None,
-                        (1i64).checked_neg().unwrap(),
-                    )?,
+                    scanner::skip_trivia(file.get().text, (pos).unwrap(), None, (1i64).checked_neg().unwrap()),
                     tables,
                 );
             }
         }
         _case1 if (_case1 == ast::Kind::Constructor) => {
-            if ((node.read(h).flags & ast::node_bit(h, ast::NodeFlag::Reparsed)?) == 0i64) {
-                return scanner::constructor_error_range(h, file, node, tables);
+            if ((node.get().flags & 8i64) == 0i64) {
+                return scanner::constructor_error_range(file, node, tables);
             }
         }
         _case1 => {}
     };
     if (error_node).is_none() {
-        return scanner::token_range_at_position(h, file, node.read(h).start, tables);
+        return scanner::token_range_at_position(file, node.get().start, tables);
     };
-    let mut pos = (error_node).unwrap().read(h).start;
-    if ((!ast::node_is_missing(h, Some((error_node).unwrap()))?)
-        && ((error_node).unwrap().read(h).kind != ast::Kind::JsxText))
+    let mut pos = (error_node).unwrap().get().start;
+    if ((!ast::node_is_missing(Some((error_node).unwrap())))
+        && ((error_node).unwrap().get().kind != ast::Kind::JsxText))
     {
-        pos = scanner::skip_trivia(h, file.read(h).text, pos, None, (1i64).checked_neg().unwrap())?;
+        pos = scanner::skip_trivia(file.get().text, pos, None, (1i64).checked_neg().unwrap());
     };
-    Ok(alloc(
-        h,
-        scanner::TextRange {
-            start: pos,
-            end: (error_node).unwrap().read(h).end,
-        },
-    ))
+    alloc(scanner::TextRange {
+        start: pos,
+        end: (error_node).unwrap().get().end,
+    })
 }

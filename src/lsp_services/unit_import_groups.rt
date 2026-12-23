@@ -8,192 +8,160 @@ pub struct ImportNodeGroup {
 }
 // Use the byte spelling for identity. A comparer may consider two distinct
 // module names equivalent for sorting. Preserve first occurrence for ties.
-pub fn import_group_add(
-    h: &Heap,
-    groups: Map<Text, Id<lsp_services::ImportNodeGroup>>,
-    key: Bytes,
-    node: Id<ast::Node>,
-) -> Res<()> {
-    let id = key.to_hex(h);
-    let group = groups.lookup(h, id);
-    Ok(if (group).is_none() {
+pub fn import_group_add(groups: Map<Text, Id<lsp_services::ImportNodeGroup>>, key: Bytes, node: Id<ast::Node>) -> () {
+    let id = key.to_hex();
+    let group = groups.lookup(id);
+    if (group).is_none() {
         groups.insert(
-            h,
             id,
-            alloc(
-                h,
-                lsp_services::ImportNodeGroup {
-                    key,
-                    nodes: crate::list(h, vec![node]),
-                },
-            ),
+            alloc(lsp_services::ImportNodeGroup {
+                key,
+                nodes: crate::list([node]),
+            }),
         );
     } else {
-        (group).unwrap().read(h).nodes.push(h, node);
-    })
+        (group).unwrap().get().nodes.push(node);
+    }
 }
 
-pub fn import_groups_by_module(
-    h: &Heap,
-    nodes: List<Id<ast::Node>>,
-    exports: bool,
-) -> Res<List<Id<lsp_services::ImportNodeGroup>>> {
-    let groups: Map<Text, Id<lsp_services::ImportNodeGroup>> = new_map::<Text, Id<lsp_services::ImportNodeGroup>>(h);
-    for node in nodes.walk(h) {
-        let specifier = lsp_services::import_module_specifier(h, node)?;
+pub fn import_groups_by_module(nodes: List<Id<ast::Node>>, exports: bool) -> List<Id<lsp_services::ImportNodeGroup>> {
+    let groups: Map<Text, Id<lsp_services::ImportNodeGroup>> = new_map::<Text, Id<lsp_services::ImportNodeGroup>>();
+    for node in nodes.walk() {
+        let specifier = lsp_services::import_module_specifier(node);
         let key = if exports {
-            lsp_services::import_text(h, specifier)?
+            lsp_services::import_text(specifier)
         } else {
-            lsp_services::import_external_name(h, specifier)?
+            lsp_services::import_external_name(specifier)
         };
-        lsp_services::import_group_add(h, groups, key, node)?;
+        lsp_services::import_group_add(groups, key, node);
     }
-    Ok(groups.values(h))
+    groups.values()
 }
 
 pub fn import_new_group(
-    h: &Heap,
     file: Id<ast::SourceFile>,
     node: Id<ast::Node>,
     characters: Id<scanner::CharacterTables>,
-) -> Res<bool> {
-    let start = node.read(h).start;
-    if ((start < 0i64) || (start >= file.read(h).text.length(h))) {
-        return Ok(false);
+) -> bool {
+    let start = node.get().start;
+    if ((start < 0i64) || (start >= file.get().text.length())) {
+        return false;
     };
-    let end = scanner::skip_trivia(h, file.read(h).text, start, None, (1i64).checked_neg().unwrap())?;
+    let end = scanner::skip_trivia(file.get().text, start, None, (1i64).checked_neg().unwrap());
     if (end <= start) {
-        return Ok(false);
+        return false;
     };
-    let scanner = scanner::create(h, file.read(h).text.slice(h, start, end), false, false, characters)?;
+    let scanner = scanner::create(file.get().text.slice(start, end), false, false, characters);
     let mut lines = 0i64;
-    while (scanner.read(h).state.read(h).pos < scanner.read(h).end) {
+    while (scanner.get().state.get().pos < scanner.get().end) {
         {
-            if (scanner::scanner_Scanner_scan(h, scanner)? != ast::Kind::NewLineTrivia) {
+            if (scanner::scanner_Scanner_scan(scanner) != ast::Kind::NewLineTrivia) {
                 continue;
             };
             lines = (lines).checked_add(1i64).unwrap();
             if (lines >= 2i64) {
-                return Ok(true);
+                return true;
             }
         };
     }
-    Ok(false)
+    false
 }
 
 pub fn import_groups_by_newline(
-    h: &Heap,
     file: Id<ast::SourceFile>,
     nodes: List<Id<ast::Node>>,
     characters: Id<scanner::CharacterTables>,
     exports_only: bool,
-) -> Res<List<List<Id<ast::Node>>>> {
-    let result: List<List<Id<ast::Node>>> = new_list::<List<Id<ast::Node>>>(h);
-    let mut current: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-    for node in nodes.walk(h) {
+) -> List<List<Id<ast::Node>>> {
+    let result: List<List<Id<ast::Node>>> = new_list::<List<Id<ast::Node>>>();
+    let mut current: List<Id<ast::Node>> = new_list::<Id<ast::Node>>();
+    for node in nodes.walk() {
         // Unlike imports, top-level exports also split at intervening statements.
-        let boundary = (exports_only && (node.read(h).kind != ast::Kind::ExportDeclaration));
-        if ((current.length(h) != 0i64) && (boundary || lsp_services::import_new_group(h, file, node, characters)?)) {
-            result.push(h, current);
-            current = new_list::<Id<ast::Node>>(h);
+        let boundary = (exports_only && (node.get().kind != ast::Kind::ExportDeclaration));
+        if ((current.length() != 0i64) && (boundary || lsp_services::import_new_group(file, node, characters))) {
+            result.push(current);
+            current = new_list::<Id<ast::Node>>();
         };
         if (!boundary) {
-            current.push(h, node);
+            current.push(node);
         }
     }
-    if (current.length(h) != 0i64) {
-        result.push(h, current);
+    if (current.length() != 0i64) {
+        result.push(current);
     };
-    Ok(result)
+    result
 }
 
 pub fn import_attributes_key(
-    h: &Heap,
     attributes: Option<Id<ast::Node>>,
     strings: Id<lsp_services::ImportStringComparer>,
-) -> Res<Bytes> {
+) -> Bytes {
     if (attributes).is_none() {
-        let empty = h.bytes(b"");
-        return Ok(empty);
+        let empty = bytes!(536871491, b"");
+        return empty;
     };
-    let data = (attributes).unwrap().read(h).data;
-    Ok(match data {
+    let data = (attributes).unwrap().get().data;
+    match data {
         _case1 if is::<Id<ast::ImportAttributes>>(_case1) => {
             let nodes = unpack::<Id<ast::ImportAttributes>>(data)
-                .read(h)
+                .get()
                 .elements
-                .read(h)
+                .get()
                 .nodes
                 .slice(
-                    h,
                     0i64,
                     unpack::<Id<ast::ImportAttributes>>(data)
-                        .read(h)
+                        .get()
                         .elements
-                        .read(h)
+                        .get()
                         .nodes
-                        .length(h),
+                        .length(),
                 );
             lsp_services::import_sort(
-                h,
                 nodes,
-                alloc(
-                    h,
-                    lsp_services::ImportNodeComparer {
-                        strings,
-                        mode: 3i64,
-                        type_order: 2i64,
-                    },
-                ),
+                alloc(lsp_services::ImportNodeComparer {
+                    strings,
+                    mode: 3i64,
+                    type_order: 2i64,
+                }),
                 false,
-            )?;
-            let mut result = scanner::token_text(h, unpack::<Id<ast::ImportAttributes>>(data).read(h).token)?
-                .to_utf8(h)
-                .concat(h, h.bytes(b" "));
-            for node in nodes.walk(h) {
-                let item = node.read(h).data;
+            );
+            let mut result = scanner::token_text(unpack::<Id<ast::ImportAttributes>>(data).get().token)
+                .to_utf8()
+                .concat(bytes!(536913086, b" "));
+            for node in nodes.walk() {
+                let item = node.get().data;
                 match item {
                     _case2 if is::<Id<ast::ImportAttribute>>(_case2) => {
                         result = result
-                            .concat(
-                                h,
-                                lsp_services::import_text(h, unpack::<Id<ast::ImportAttribute>>(item).read(h).name)?,
-                            )
-                            .concat(h, h.bytes(b":"));
-                        if ast::is_string_literal_like(h, Some(unpack::<Id<ast::ImportAttribute>>(item).read(h).value))?
-                        {
+                            .concat(lsp_services::import_text(
+                                unpack::<Id<ast::ImportAttribute>>(item).get().name,
+                            ))
+                            .concat(bytes!(536878516, b":"));
+                        if ast::is_string_literal_like(Some(unpack::<Id<ast::ImportAttribute>>(item).get().value)) {
                             result = result
-                                .concat(h, h.bytes(b"\""))
-                                .concat(
-                                    h,
-                                    ast::ast_Node_text(h, unpack::<Id<ast::ImportAttribute>>(item).read(h).value)?,
-                                )
-                                .concat(h, h.bytes(b"\""));
+                                .concat(bytes!(536887090, b"\""))
+                                .concat(ast::ast_Node_text(unpack::<Id<ast::ImportAttribute>>(item).get().value))
+                                .concat(bytes!(536887090, b"\""));
                         } else {
-                            result = result.concat(
-                                h,
-                                ast::ast_Node_text(h, unpack::<Id<ast::ImportAttribute>>(item).read(h).value)?,
-                            );
+                            result =
+                                result.concat(ast::ast_Node_text(unpack::<Id<ast::ImportAttribute>>(item).get().value));
                         };
-                        result = result.concat(h, h.bytes(b" "));
+                        result = result.concat(bytes!(536913086, b" "));
                     }
-                    _case2 => {
-                        return Err(h.panic_at(
-                            "lsp_services.import_attributes_key",
-                            h.text("Expected import attribute"),
-                        ));
-                    }
+                    _case2 => panic_at(
+                        text!(537390492, "lsp_services.import_attributes_key"),
+                        text!(537390499, "Expected import attribute"),
+                    ),
                 }
             }
             result
         }
-        _case1 => {
-            return Err(h.panic_at(
-                "lsp_services.import_attributes_key",
-                h.text("Expected import attributes"),
-            ));
-        }
-    })
+        _case1 => panic_at(
+            text!(537390492, "lsp_services.import_attributes_key"),
+            text!(537390505, "Expected import attributes"),
+        ),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -202,15 +170,12 @@ pub struct ImportCategory {
     pub namespaces: List<Id<ast::Node>>,
     pub named: List<Id<ast::Node>>,
 }
-pub fn import_category(h: &Heap) -> Res<Id<lsp_services::ImportCategory>> {
-    Ok(alloc(
-        h,
-        lsp_services::ImportCategory {
-            defaults: new_list::<Id<ast::Node>>(h),
-            namespaces: new_list::<Id<ast::Node>>(h),
-            named: new_list::<Id<ast::Node>>(h),
-        },
-    ))
+pub fn import_category() -> Id<lsp_services::ImportCategory> {
+    alloc(lsp_services::ImportCategory {
+        defaults: new_list::<Id<ast::Node>>(),
+        namespaces: new_list::<Id<ast::Node>>(),
+        named: new_list::<Id<ast::Node>>(),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -220,141 +185,119 @@ pub struct ImportCategories {
     pub regular: Id<lsp_services::ImportCategory>,
     pub type_only: Id<lsp_services::ImportCategory>,
 }
-pub fn import_categorize(h: &Heap, nodes: List<Id<ast::Node>>) -> Res<Id<lsp_services::ImportCategories>> {
-    let result = alloc(
-        h,
-        lsp_services::ImportCategories {
-            side_effect: None,
-            source_phase: new_list::<Id<ast::Node>>(h),
-            regular: lsp_services::import_category(h)?,
-            type_only: lsp_services::import_category(h)?,
-        },
-    );
-    for node in nodes.walk(h) {
-        let clause_node = lsp_services::import_declaration(h, node)?.read(h).clause;
+pub fn import_categorize(nodes: List<Id<ast::Node>>) -> Id<lsp_services::ImportCategories> {
+    let result = alloc(lsp_services::ImportCategories {
+        side_effect: None,
+        source_phase: new_list::<Id<ast::Node>>(),
+        regular: lsp_services::import_category(),
+        type_only: lsp_services::import_category(),
+    });
+    for node in nodes.walk() {
+        let clause_node = lsp_services::import_declaration(node).get().clause;
         if (clause_node).is_none() {
             put!(
-                h,
                 result,
                 side_effect,
-                match result.read(h).side_effect {
+                match result.get().side_effect {
                     Some(_value1) => Some(_value1),
                     None => Some(node),
                 }
             );
             continue;
         };
-        let clause = lsp_services::import_clause(h, (clause_node).unwrap())?;
-        if (clause.read(h).phase == ast::Kind::SourceKeyword) {
-            result.read(h).source_phase.push(h, node);
+        let clause = lsp_services::import_clause((clause_node).unwrap());
+        if (clause.get().phase == ast::Kind::SourceKeyword) {
+            result.get().source_phase.push(node);
             continue;
         };
-        let group = if (clause.read(h).phase == ast::Kind::TypeKeyword) {
-            result.read(h).type_only
+        let group = if (clause.get().phase == ast::Kind::TypeKeyword) {
+            result.get().type_only
         } else {
-            result.read(h).regular
+            result.get().regular
         };
-        if (clause.read(h).name).is_some() {
-            group.read(h).defaults.push(h, node);
+        if (clause.get().name).is_some() {
+            group.get().defaults.push(node);
         };
-        let bindings = clause.read(h).bindings;
+        let bindings = clause.get().bindings;
         if (bindings).is_none() {
             continue;
         };
-        if ((bindings).unwrap().read(h).kind == ast::Kind::NamespaceImport) {
-            group.read(h).namespaces.push(h, node);
-        } else if ((bindings).unwrap().read(h).kind == ast::Kind::NamedImports) {
-            group.read(h).named.push(h, node);
+        if ((bindings).unwrap().get().kind == ast::Kind::NamespaceImport) {
+            group.get().namespaces.push(node);
+        } else if ((bindings).unwrap().get().kind == ast::Kind::NamedImports) {
+            group.get().named.push(node);
         }
     }
-    Ok(result)
+    result
 }
 
 pub fn import_update_clause(
-    h: &Heap,
     factory: Id<ast::Factory>,
     node: Id<ast::Node>,
     name: Option<Id<ast::Node>>,
     bindings: Option<Id<ast::Node>>,
-) -> Res<Id<ast::Node>> {
-    let declaration = lsp_services::import_declaration(h, node)?;
-    let original = match declaration.read(h).clause {
+) -> Id<ast::Node> {
+    let declaration = lsp_services::import_declaration(node);
+    let original = match declaration.get().clause {
         Some(_value1) => _value1,
-        None => return Err(h.panic_at("lsp_services.import_update_clause", h.text("Expected import clause"))),
+        None => panic_at(
+            text!(537390511, "lsp_services.import_update_clause"),
+            text!(536907587, "Expected import clause"),
+        ),
     };
-    let clause = lsp_services::import_clause(h, original)?;
+    let clause = lsp_services::import_clause(original);
     let updated = ast::ast_Factory_update(
-        h,
         factory,
         original,
-        pack(alloc(
-            h,
-            ast::ImportClause {
-                phase: clause.read(h).phase,
-                name,
-                bindings,
-            },
-        )),
+        pack(alloc(ast::ImportClause {
+            phase: clause.get().phase,
+            name,
+            bindings,
+        })),
         false,
         None,
-    )?;
+    );
     ast::ast_Factory_update(
-        h,
         factory,
         node,
-        pack(alloc(
-            h,
-            ast::ImportDeclaration {
-                modifiers: declaration.read(h).modifiers,
-                clause: Some(updated),
-                specifier: declaration.read(h).specifier,
-                attributes: declaration.read(h).attributes,
-            },
-        )),
+        pack(alloc(ast::ImportDeclaration {
+            modifiers: declaration.get().modifiers,
+            clause: Some(updated),
+            specifier: declaration.get().specifier,
+            attributes: declaration.get().attributes,
+        })),
         false,
         None,
     )
 }
 
-pub fn import_new_specifiers(
-    h: &Heap,
-    nodes: List<Id<ast::Node>>,
-    factory: Id<ast::Factory>,
-) -> Res<List<Id<ast::Node>>> {
-    let result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-    for declaration in nodes.walk(h) {
-        for node in lsp_services::import_named_elements(h, declaration)?.walk(h) {
-            let data = lsp_services::import_specifier(h, node)?;
-            let property_name = data.read(h).property_name;
+pub fn import_new_specifiers(nodes: List<Id<ast::Node>>, factory: Id<ast::Factory>) -> List<Id<ast::Node>> {
+    let result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>();
+    for declaration in nodes.walk() {
+        for node in lsp_services::import_named_elements(declaration).walk() {
+            let data = lsp_services::import_specifier(node);
+            let property_name = data.get().property_name;
             if ((property_name).is_some()
                 && same_bytes(
-                    h,
-                    ast::ast_Node_text(h, (property_name).unwrap())?,
-                    ast::ast_Node_text(h, data.read(h).name)?,
+                    ast::ast_Node_text((property_name).unwrap()),
+                    ast::ast_Node_text(data.get().name),
                 ))
             {
-                result.push(
-                    h,
-                    ast::ast_Factory_update(
-                        h,
-                        factory,
-                        node,
-                        pack(alloc(
-                            h,
-                            ast::ImportExportSpecifier {
-                                is_type_only: data.read(h).is_type_only,
-                                property_name: None,
-                                name: data.read(h).name,
-                            },
-                        )),
-                        false,
-                        None,
-                    )?,
-                );
+                result.push(ast::ast_Factory_update(
+                    factory,
+                    node,
+                    pack(alloc(ast::ImportExportSpecifier {
+                        is_type_only: data.get().is_type_only,
+                        property_name: None,
+                        name: data.get().name,
+                    })),
+                    false,
+                    None,
+                ));
             } else {
-                result.push(h, node);
+                result.push(node);
             }
         }
     }
-    Ok(result)
+    result
 }

@@ -8,31 +8,23 @@ pub struct BatchSessionIDs {
     pub next: Big,
 }
 
-pub fn api_BatchSessionIDs_reserve(
-    h: &Heap,
-    self_: Id<api::BatchSessionIDs>,
-    use_binary_responses: bool,
-) -> Res<Id<api::BatchState>> {
+pub fn api_BatchSessionIDs_reserve(self_: Id<api::BatchSessionIDs>, use_binary_responses: bool) -> Id<api::BatchState> {
     put!(
-        h,
         self_,
         next,
         self_
-            .read(h)
+            .get()
             .next
-            .big_add(h, Big(1i128))
-            .big_and(h, Big(18446744073709551615i128))
+            .big_add(Big(1i128))
+            .big_and(Big(18446744073709551615i128))
     );
-    Ok(alloc(
-        h,
-        api::BatchState {
-            id: h.text("api-session-").plus(h, crate::display(h, self_.read(h).next)),
-            next_page: Big(0i128),
-            pages: new_map::<Text, List<Bytes>>(h),
-            use_binary_responses,
-            admission: api::batch_page_admission(h)?,
-        },
-    ))
+    alloc(api::BatchState {
+        id: text!(536871516, "api-session-").plus(crate::display(self_.get().next)),
+        next_page: Big(0i128),
+        pages: new_map::<Text, List<Bytes>>(),
+        use_binary_responses,
+        admission: api::batch_page_admission(),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -43,44 +35,42 @@ pub struct BatchState {
     pub use_binary_responses: bool,
     pub admission: Permit,
 }
-pub fn batch_session_ids(h: &Heap) -> Res<Id<api::BatchSessionIDs>> {
-    Ok(alloc(h, api::BatchSessionIDs { next: Big(0i128) }))
+pub fn batch_session_ids() -> Id<api::BatchSessionIDs> {
+    alloc(api::BatchSessionIDs { next: Big(0i128) })
 }
 
-pub fn batch_page_admission(h: &Heap) -> Res<Permit> {
-    Ok({
-        let _scope2 = (|| -> Res<Jump<Permit, Permit>> { Ok(Jump::Next(semaphore(h, 1i64)?)) })();
+pub fn batch_page_admission() -> Permit {
+    {
+        let _scope2 = protect(|| -> Jump<Permit, Permit> { Jump::Next(ok(semaphore(1i64))) });
         match _scope2 {
             Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Return(v)) => return v,
             Ok(Jump::Break) => unreachable!(),
             Ok(Jump::Continue) => unreachable!(),
             Err(error) => match error {
-                _case1 if _case1.reason == Reason::InvalidArgument => {
-                    return Err(h.panic_at(
-                        "api.batch_page_admission",
-                        h.text("Invalid batch-page admission capacity: ").plus(h, error.message),
-                    ));
-                }
-                _ => return Err(error),
+                _case1 if _case1.reason == Reason::InvalidArgument => panic_at(
+                    text!(536871520, "api.batch_page_admission"),
+                    text!(536871525, "Invalid batch-page admission capacity: ").plus(error.message),
+                ),
+                _ => raise(error),
             },
         }
-    })
+    }
 }
 
-pub fn batch_close(h: &Heap, state: Id<api::BatchState>) -> Res<()> {
-    let limit = state.read(h).admission;
-    let closed = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
-            put!(h, state, pages, new_map::<Text, List<Bytes>>(h));
-        })
+pub fn batch_close(state: Id<api::BatchState>) -> () {
+    let limit = state.get().admission;
+    let closed = spawn(Some(limit), move || -> () {
+        {
+            put!(state, pages, new_map::<Text, List<Bytes>>());
+        }
     });
-    closed.wait(h)?;
-    Ok(())
+    closed.wait();
+    ()
 }
 
-pub fn batch_default_max_bytes(h: &Heap) -> Res<Big> {
-    Ok(Big(300000000i128))
+pub fn batch_default_max_bytes() -> Big {
+    Big(300000000i128)
 }
 
 #[derive(Clone, Copy)]
@@ -88,119 +78,117 @@ pub struct BatchPagePublication {
     pub token: Text,
     pub count: i64,
 }
-pub fn batch_reserve_page_id(h: &Heap, state: Id<api::BatchState>) -> Res<Big> {
-    let limit = state.read(h).admission;
-    let reserved = spawn(h, Some(limit), move |h| -> Res<Big> {
-        Ok({
+pub fn batch_reserve_page_id(state: Id<api::BatchState>) -> Big {
+    let limit = state.get().admission;
+    let reserved = spawn(Some(limit), move || -> Big {
+        {
             let id = state
-                .read(h)
+                .get()
                 .next_page
-                .big_add(h, Big(1i128))
-                .big_and(h, Big(18446744073709551615i128));
-            put!(h, state, next_page, id);
+                .big_add(Big(1i128))
+                .big_and(Big(18446744073709551615i128));
+            put!(state, next_page, id);
             id
-        })
+        }
     });
-    reserved.wait(h)
+    reserved.wait()
 }
 
 // Native allocates the ID, adjusts the page, then publishes immutable rows.
 // Slicing and byte accounting remain outside the short state admission.
 pub fn batch_publish_page(
-    h: &Heap,
     state: Id<api::BatchState>,
     rows: List<Bytes>,
     count: i64,
     length: Big,
     maximum: Big,
-) -> Res<Id<api::BatchPagePublication>> {
-    let id = api::batch_reserve_page_id(h, state)?;
-    let token = state.read(h).id.plus(h, h.text("-")).plus(h, crate::display(h, id));
+) -> Id<api::BatchPagePublication> {
+    let id = api::batch_reserve_page_id(state);
+    let token = state.get().id.plus(text!(536871532, "-")).plus(crate::display(id));
     let continuation_length = Big(0i128)
-        .big_add(h, Big(h.bytes(b",\"continuationToken\":\"\"").length(h) as i128))
-        .big_add(h, Big(token.to_utf8(h).length(h) as i128));
+        .big_add(Big(bytes!(536871535, b",\"continuationToken\":\"\"").length() as i128))
+        .big_add(Big(token.to_utf8().length() as i128));
     let mut end = count;
     let mut size = length;
-    while ((end > 1i64) && (size.big_add(h, continuation_length).compare(h, maximum) > 0)) {
+    while ((end > 1i64) && (size.big_add(continuation_length).compare(maximum) > 0)) {
         {
             end = (end).checked_sub(1i64).unwrap();
             size = size.big_sub(
-                h,
                 Big(0i128)
-                    .big_add(h, Big(rows.item(h, end).length(h) as i128))
-                    .big_add(h, Big(1i128)),
+                    .big_add(Big(rows.item(end).length() as i128))
+                    .big_add(Big(1i128)),
             );
         };
     }
-    let remaining = rows.slice(h, end, rows.length(h));
-    let limit = state.read(h).admission;
-    let published = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
-            state.read(h).pages.insert(h, token, remaining);
-        })
+    let remaining = rows.slice(end, rows.length());
+    let limit = state.get().admission;
+    let published = spawn(Some(limit), move || -> () {
+        {
+            state.get().pages.insert(token, remaining);
+        }
     });
-    published.wait(h)?;
-    Ok(alloc(h, api::BatchPagePublication { token, count: end }))
+    published.wait();
+    alloc(api::BatchPagePublication { token, count: end })
 }
 
 // Native sync.Map.LoadAndDelete. A caller owns the returned immutable encoded
 // rows after this slot releases; dispatch and encoding never hold the slot.
-pub fn batch_consume_page(h: &Heap, state: Id<api::BatchState>, token: Text) -> Res<Option<List<Bytes>>> {
-    let limit = state.read(h).admission;
-    let consumed = spawn(h, Some(limit), move |h| -> Res<Option<List<Bytes>>> {
-        Ok({
-            let rows = state.read(h).pages.lookup(h, token);
+pub fn batch_consume_page(state: Id<api::BatchState>, token: Text) -> Option<List<Bytes>> {
+    let limit = state.get().admission;
+    let consumed = spawn(Some(limit), move || -> Option<List<Bytes>> {
+        {
+            let rows = state.get().pages.lookup(token);
             if (rows).is_some() {
-                state.read(h).pages.delete(h, token);
+                state.get().pages.delete(token);
             };
             rows
-        })
+        }
     });
-    consumed.wait(h)
+    consumed.wait()
 }
 
 // Pages retain encoded response values only. Requests execute before paging;
 // consuming a token never reacquires a Program, Checker, source, or lease.
-pub fn batch_paginate(h: &Heap, state: Id<api::BatchState>, rows: List<Bytes>, mut maximum: Big) -> Res<Bytes> {
-    if (maximum.compare(h, Big(0i128)) <= 0) {
-        maximum = api::batch_default_max_bytes(h)?;
+pub fn batch_paginate(state: Id<api::BatchState>, rows: List<Bytes>, mut maximum: Big) -> Bytes {
+    if (maximum.compare(Big(0i128)) <= 0) {
+        maximum = api::batch_default_max_bytes();
     };
-    let mut length = Big(0i128).big_add(h, Big(h.bytes(b"{\"responses\":[]}").length(h) as i128));
+    let mut length = Big(0i128).big_add(Big(bytes!(536871540, b"{\"responses\":[]}").length() as i128));
     let mut count = 0i64;
-    for row in rows.walk(h) {
+    for row in rows.walk() {
         let extra = Big(0i128)
-            .big_add(h, Big(row.length(h) as i128))
-            .big_add(h, if (count > 0i64) { Big(1i128) } else { Big(0i128) });
-        if ((count > 0i64) && (length.big_add(h, extra).compare(h, maximum) > 0)) {
+            .big_add(Big(row.length() as i128))
+            .big_add(if (count > 0i64) { Big(1i128) } else { Big(0i128) });
+        if ((count > 0i64) && (length.big_add(extra).compare(maximum) > 0)) {
             break;
         };
-        length = length.big_add(h, extra);
+        length = length.big_add(extra);
         count = (count).checked_add(1i64).unwrap();
     }
-    let mut token = h.text("");
-    if (count != rows.length(h)) {
-        let published = api::batch_publish_page(h, state, rows, count, length, maximum)?;
-        token = published.read(h).token;
-        count = published.read(h).count;
+    let mut token = text!(536871432, "");
+    if (count != rows.length()) {
+        let published = api::batch_publish_page(state, rows, count, length, maximum);
+        token = published.get().token;
+        count = published.get().count;
     };
-    let mut encoded = h.bytes(b"{\"responses\":[");
+    let mut encoded = bytes!(536871544, b"{\"responses\":[").suffix(0);
     {
         let mut index = 0i64;
         while (index < count) {
             {
                 if (index != 0i64) {
-                    encoded = encoded.concat(h, h.bytes(b","));
+                    encoded = encoded.concat(bytes!(536871548, b","));
                 };
-                encoded = encoded.concat(h, rows.item(h, index));
+                encoded = encoded.concat(rows.item(index));
             };
             index = (index).checked_add(1i64).unwrap();
         }
     }
-    encoded = encoded.concat(h, h.bytes(b"]"));
-    if (token != h.text("")) {
+    encoded = encoded.concat(bytes!(536871551, b"]"));
+    if (token != text!(536871432, "")) {
         encoded = encoded
-            .concat(h, h.bytes(b",\"continuationToken\":"))
-            .concat(h, options::quote_option_json(h, token.to_utf8(h))?);
+            .concat(bytes!(536871554, b",\"continuationToken\":"))
+            .concat(options::quote_option_json(token.to_utf8()));
     };
-    Ok(encoded.concat(h, h.bytes(b"}")))
+    encoded.concat(bytes!(536871438, b"}"))
 }

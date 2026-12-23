@@ -14,112 +14,97 @@ pub struct FloatingEffectMatch {
     pub is_strict: bool,
     pub expr_type: Id<checker::Type>,
 }
-pub fn floating_is_assignment_expression(h: &Heap, node: Id<ast::Node>) -> Res<bool> {
-    if (node.read(h).kind != ast::Kind::BinaryExpression) {
-        return Ok(false);
+pub fn floating_is_assignment_expression(node: Id<ast::Node>) -> bool {
+    if (node.get().kind != ast::Kind::BinaryExpression) {
+        return false;
     };
-    let data = node.read(h).data;
-    Ok(match data {
+    let data = node.get().data;
+    match data {
         _case1 if is::<Id<ast::BinaryExpression>>(_case1) => {
             let kind = unpack::<Id<ast::BinaryExpression>>(data)
-                .read(h)
+                .get()
                 .operator_token
-                .read(h)
+                .get()
                 .kind;
             ((((kind == ast::Kind::EqualsToken) || (kind == ast::Kind::QuestionQuestionEqualsToken))
                 || (kind == ast::Kind::AmpersandAmpersandEqualsToken))
                 || (kind == ast::Kind::BarBarEqualsToken))
         }
         _case1 => false,
-    })
+    }
 }
 
 pub fn detect_floating_effect(
-    h: &Heap,
     tp: Id<effect_typeparser::TypeParser>,
     node: Id<ast::Node>,
-) -> Res<Option<Id<effect_rules::FloatingEffectResult>>> {
-    if (node.read(h).kind != ast::Kind::ExpressionStatement) {
-        return Ok(None);
+) -> Option<Id<effect_rules::FloatingEffectResult>> {
+    if (node.get().kind != ast::Kind::ExpressionStatement) {
+        return None;
     };
-    let expression = ast::node_expression(h, node)?;
-    if ((expression).is_none() || effect_rules::floating_is_assignment_expression(h, (expression).unwrap())?) {
-        return Ok(None);
+    let expression = ast::node_expression(node);
+    if ((expression).is_none() || effect_rules::floating_is_assignment_expression((expression).unwrap())) {
+        return None;
     };
-    let type_ = effect_typeparser::get_type_at_location(h, tp, Some((expression).unwrap()))?;
+    let type_ = effect_typeparser::get_type_at_location(tp, Some((expression).unwrap()));
     if (type_).is_none() {
-        return Ok(None);
+        return None;
     };
-    if effect_typeparser::has_effect_type_id(h, tp, Some((type_).unwrap()))? {
-        if (((!effect_typeparser::is_effect_type(h, tp, Some((type_).unwrap()))?)
-            || effect_typeparser::is_fiber_type(h, tp, Some((type_).unwrap()))?)
-            || effect_typeparser::is_effect_subtype(h, tp, Some((type_).unwrap()))?)
+    if effect_typeparser::has_effect_type_id(tp, Some((type_).unwrap())) {
+        if (((!effect_typeparser::is_effect_type(tp, Some((type_).unwrap())))
+            || effect_typeparser::is_fiber_type(tp, Some((type_).unwrap())))
+            || effect_typeparser::is_effect_subtype(tp, Some((type_).unwrap())))
         {
-            return Ok(None);
+            return None;
         }
-    } else if (effect_typeparser::stream_type(h, tp, Some((type_).unwrap()))?).is_none() {
-        return Ok(None);
+    } else if (effect_typeparser::stream_type(tp, Some((type_).unwrap()))).is_none() {
+        return None;
     };
-    Ok(Some(alloc(
-        h,
-        effect_rules::FloatingEffectResult {
-            is_strict: effect_typeparser::strict_is_effect_type(h, tp, Some((type_).unwrap()))?,
-            expr_type: (type_).unwrap(),
-        },
-    )))
+    Some(alloc(effect_rules::FloatingEffectResult {
+        is_strict: effect_typeparser::strict_is_effect_type(tp, Some((type_).unwrap())),
+        expr_type: (type_).unwrap(),
+    }))
 }
 
 pub fn analyze_floating_effect(
-    h: &Heap,
     tp: Id<effect_typeparser::TypeParser>,
     sf: Id<ast::SourceFile>,
-) -> Res<List<Id<effect_rules::FloatingEffectMatch>>> {
-    let results: List<Id<effect_rules::FloatingEffectMatch>> = new_list::<Id<effect_rules::FloatingEffectMatch>>(h);
-    for node in effect_typeparser::node_order(h, tp, sf)?.read(h).nodes.walk(h) {
-        let found = effect_rules::detect_floating_effect(h, tp, node)?;
+) -> List<Id<effect_rules::FloatingEffectMatch>> {
+    let results: List<Id<effect_rules::FloatingEffectMatch>> = new_list::<Id<effect_rules::FloatingEffectMatch>>();
+    for node in effect_typeparser::node_order(tp, sf).get().nodes.walk() {
+        let found = effect_rules::detect_floating_effect(tp, node);
         if (found).is_some() {
-            let expression = effect_rules::node_expression(h, node)?;
-            results.push(
-                h,
-                alloc(
-                    h,
-                    effect_rules::FloatingEffectMatch {
-                        source_file: sf,
-                        location: effect_rules::rule_error_range(h, tp, sf, expression)?,
-                        expression,
-                        is_strict: (found).unwrap().read(h).is_strict,
-                        expr_type: (found).unwrap().read(h).expr_type,
-                    },
-                ),
-            );
+            let expression = effect_rules::node_expression(node);
+            results.push(alloc(effect_rules::FloatingEffectMatch {
+                source_file: sf,
+                location: effect_rules::rule_error_range(tp, sf, expression),
+                expression,
+                is_strict: (found).unwrap().get().is_strict,
+                expr_type: (found).unwrap().get().expr_type,
+            }));
         }
     }
-    Ok(results)
+    results
 }
 
-pub fn run_floating_effect(h: &Heap, ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
-    let results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
-    for found in effect_rules::analyze_floating_effect(h, ctx.read(h).tp, ctx.read(h).source_file)?.walk(h) {
-        let code = if found.read(h).is_strict { 377001i64 } else { 377058i64 };
-        let args: List<Bytes> = new_list::<Bytes>(h);
-        if (!found.read(h).is_strict) {
-            args.push(
-                h,
-                checker::type_to_string(h, ctx.read(h).tp.read(h).checker, found.read(h).expr_type)?,
-            );
+pub fn run_floating_effect(ctx: Id<effect_rules::RuleContext>) -> List<Id<diagnostics::Diagnostic>> {
+    let results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>();
+    for found in effect_rules::analyze_floating_effect(ctx.get().tp, ctx.get().source_file).walk() {
+        let code = if found.get().is_strict { 377001i64 } else { 377058i64 };
+        let args: List<Bytes> = new_list::<Bytes>();
+        if (!found.get().is_strict) {
+            args.push(checker::type_to_string(
+                ctx.get().tp.get().checker,
+                found.get().expr_type,
+            ));
         };
-        results.push(
-            h,
-            effect_rules::new_diagnostic(
-                h,
-                ctx,
-                found.read(h).source_file,
-                found.read(h).location,
-                code,
-                new_list::<Id<diagnostics::Diagnostic>>(h),
-                args,
-            )?,
-        );
+        results.push(effect_rules::new_diagnostic(
+            ctx,
+            found.get().source_file,
+            found.get().location,
+            code,
+            new_list::<Id<diagnostics::Diagnostic>>(),
+            args,
+        ));
     }
-    Ok(results)
+    results
 }

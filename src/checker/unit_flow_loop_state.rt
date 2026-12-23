@@ -9,23 +9,18 @@ pub struct ReferenceFlowType {
     pub incomplete: bool,
 }
 pub fn reference_flow_type(
-    h: &Heap,
     checker: Id<checker::Checker>,
     type_: Id<checker::Type>,
     incomplete: bool,
-) -> Res<Id<checker::ReferenceFlowType>> {
-    Ok(alloc(
-        h,
-        checker::ReferenceFlowType {
-            type_: if (incomplete && ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Never)?) != 0i64))
-            {
-                checker.read(h).types.read(h).silent_never_type
-            } else {
-                type_
-            },
-            incomplete,
+) -> Id<checker::ReferenceFlowType> {
+    alloc(checker::ReferenceFlowType {
+        type_: if (incomplete && ((type_.get().flags & 262144i64) != 0i64)) {
+            checker.get().types.get().silent_never_type
+        } else {
+            type_
         },
-    ))
+        incomplete,
+    })
 }
 
 // Native FlowLoopKey: flow-node identity plus the serialized reference hash.
@@ -64,204 +59,178 @@ pub struct ReferenceLoopState {
     pub switch_links: Map<Text, Id<checker::CheckerFlowSwitchLinks>>,
     pub narrowed_types: Map<Text, Id<checker::Type>>,
 }
-pub fn new_reference_loop_state(h: &Heap) -> Res<Id<checker::ReferenceLoopState>> {
-    Ok(alloc(
-        h,
-        checker::ReferenceLoopState {
-            cache: new_list::<Id<checker::ReferenceLoopCacheEntry>>(h),
-            stack: new_list::<Id<checker::ReferenceLoopInfo>>(h),
-            shared: new_list::<Id<checker::ReferenceSharedFlow>>(h),
-            expression_types: new_map::<i64, List<Id<checker::ReferenceExpressionType>>>(h),
-            invocation_count: 0i64,
-            switch_links: new_map::<Text, Id<checker::CheckerFlowSwitchLinks>>(h),
-            narrowed_types: new_map::<Text, Id<checker::Type>>(h),
-        },
-    ))
+pub fn new_reference_loop_state() -> Id<checker::ReferenceLoopState> {
+    alloc(checker::ReferenceLoopState {
+        cache: new_list::<Id<checker::ReferenceLoopCacheEntry>>(),
+        stack: new_list::<Id<checker::ReferenceLoopInfo>>(),
+        shared: new_list::<Id<checker::ReferenceSharedFlow>>(),
+        expression_types: new_map::<i64, List<Id<checker::ReferenceExpressionType>>>(),
+        invocation_count: 0i64,
+        switch_links: new_map::<Text, Id<checker::CheckerFlowSwitchLinks>>(),
+        narrowed_types: new_map::<Text, Id<checker::Type>>(),
+    })
 }
 
 // Factory IDs select a small bucket. Node references remain the cache keys.
 pub fn cached_reference_expression_type(
-    h: &Heap,
     cache: Map<i64, List<Id<checker::ReferenceExpressionType>>>,
     node: Id<ast::Node>,
-) -> Res<Option<Id<checker::Type>>> {
-    let bucket = cache.lookup(h, node.read(h).id);
+) -> Option<Id<checker::Type>> {
+    let bucket = cache.lookup(node.get().id);
     if (bucket).is_some() {
-        for entry in (bucket).unwrap().walk(h) {
-            if ast::same_node(h, Some(entry.read(h).node), Some(node))? {
-                return Ok(Some(entry.read(h).type_));
+        for entry in (bucket).unwrap().walk() {
+            if ast::same_node(Some(entry.get().node), Some(node)) {
+                return Some(entry.get().type_);
             }
         }
     };
-    Ok(None)
+    None
 }
 
 pub fn cache_reference_expression_type(
-    h: &Heap,
     cache: Map<i64, List<Id<checker::ReferenceExpressionType>>>,
     node: Id<ast::Node>,
     type_: Id<checker::Type>,
-) -> Res<()> {
-    let bucket = cache.lookup(h, node.read(h).id);
+) -> () {
+    let bucket = cache.lookup(node.get().id);
     if (bucket).is_none() {
         cache.insert(
-            h,
-            node.read(h).id,
-            crate::list(h, vec![alloc(h, checker::ReferenceExpressionType { node, type_ })]),
+            node.get().id,
+            crate::list([alloc(checker::ReferenceExpressionType { node, type_ })]),
         );
-        return Ok(());
+        return ();
     };
-    for entry in (bucket).unwrap().walk(h) {
-        if ast::same_node(h, Some(entry.read(h).node), Some(node))? {
-            put!(h, entry, type_, type_);
-            return Ok(());
+    for entry in (bucket).unwrap().walk() {
+        if ast::same_node(Some(entry.get().node), Some(node)) {
+            put!(entry, type_, type_);
+            return ();
         }
     }
     (bucket)
         .unwrap()
-        .push(h, alloc(h, checker::ReferenceExpressionType { node, type_ }));
-    Ok(())
+        .push(alloc(checker::ReferenceExpressionType { node, type_ }));
+    ()
 }
 
-pub fn same_reference_loop_key(
-    h: &Heap,
-    left: Id<checker::ReferenceLoopKey>,
-    right: Id<checker::ReferenceLoopKey>,
-) -> Res<bool> {
-    Ok(((ast::same_flow(h, Some(left.read(h).flow), Some(right.read(h).flow))?
+pub fn same_reference_loop_key(left: Id<checker::ReferenceLoopKey>, right: Id<checker::ReferenceLoopKey>) -> bool {
+    ((ast::same_flow(Some(left.get().flow), Some(right.get().flow))
         && same_big(
-            h,
-            left.read(h).reference_key.read(h).high,
-            right.read(h).reference_key.read(h).high,
+            left.get().reference_key.get().high,
+            right.get().reference_key.get().high,
         ))
-        && same_big(
-            h,
-            left.read(h).reference_key.read(h).low,
-            right.read(h).reference_key.read(h).low,
-        )))
+        && same_big(left.get().reference_key.get().low, right.get().reference_key.get().low))
 }
 
 pub fn cached_reference_loop_type(
-    h: &Heap,
     state: Id<checker::ReferenceLoopState>,
     key: Id<checker::ReferenceLoopKey>,
-) -> Res<Option<Id<checker::Type>>> {
-    for entry in state.read(h).cache.walk(h) {
-        if checker::same_reference_loop_key(h, entry.read(h).key, key)? {
-            return Ok(Some(entry.read(h).type_));
+) -> Option<Id<checker::Type>> {
+    for entry in state.get().cache.walk() {
+        if checker::same_reference_loop_key(entry.get().key, key) {
+            return Some(entry.get().type_);
         }
     }
-    Ok(None)
+    None
 }
 
 pub fn cache_reference_loop_type(
-    h: &Heap,
     state: Id<checker::ReferenceLoopState>,
     key: Id<checker::ReferenceLoopKey>,
     type_: Id<checker::Type>,
-) -> Res<()> {
-    for entry in state.read(h).cache.walk(h) {
-        if checker::same_reference_loop_key(h, entry.read(h).key, key)? {
-            put!(h, entry, type_, type_);
-            return Ok(());
+) -> () {
+    for entry in state.get().cache.walk() {
+        if checker::same_reference_loop_key(entry.get().key, key) {
+            put!(entry, type_, type_);
+            return ();
         }
     }
     state
-        .read(h)
+        .get()
         .cache
-        .push(h, alloc(h, checker::ReferenceLoopCacheEntry { key, type_ }));
-    Ok(())
+        .push(alloc(checker::ReferenceLoopCacheEntry { key, type_ }));
+    ()
 }
 
 // checkExpressionCachedEx computes permanent expression types from a fresh loop
 // stack. The loop cache survives reentry; only transient expression types reset.
-pub fn check_expression_with_fresh_loop_stack(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    node: Id<ast::Node>,
-) -> Res<Id<checker::Type>> {
-    let state = checker.read(h).flow_loops;
-    let saved_stack = state.read(h).stack;
-    let saved_types = state.read(h).expression_types;
-    Ok({
-        let _scope1 = (|| -> Res<Jump<Id<checker::Type>, Id<checker::Type>>> {
-            put!(h, state, stack, new_list::<Id<checker::ReferenceLoopInfo>>(h));
+pub fn check_expression_with_fresh_loop_stack(checker: Id<checker::Checker>, node: Id<ast::Node>) -> Id<checker::Type> {
+    let state = checker.get().flow_loops;
+    let saved_stack = state.get().stack;
+    let saved_types = state.get().expression_types;
+    {
+        let mut _scope1_finish = || -> () {
+            {
+                put!(state, expression_types, saved_types);
+                put!(state, stack, saved_stack);
+            };
+        };
+        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+        _scope1_node.enter();
+        let _scope1 = (|| -> Jump<Id<checker::Type>, Id<checker::Type>> {
+            put!(state, stack, new_list::<Id<checker::ReferenceLoopInfo>>());
             put!(
-                h,
                 state,
                 expression_types,
-                new_map::<i64, List<Id<checker::ReferenceExpressionType>>>(h)
+                new_map::<i64, List<Id<checker::ReferenceExpressionType>>>()
             );
-            let type_ = checker::check_expression_uncached(h, checker, node)?;
-            Ok(Jump::Next(type_))
+            let type_ = checker::check_expression_uncached(checker, node);
+            Jump::Next(type_)
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            put!(h, state, expression_types, saved_types);
-            put!(h, state, stack, saved_stack);
-        };
-        match h.after_defer(_scope1) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope1_node.finish();
+        match _scope1 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 // Assignment and contextual queries share native getTypeOfExpression's
 // TypeOnly path and transient flow cache, distinct from resolved node types.
-pub fn loop_assigned_expression_type(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    node: Id<ast::Node>,
-) -> Res<Id<checker::Type>> {
-    checker::type_of_expression(h, checker, node)
+pub fn loop_assigned_expression_type(checker: Id<checker::Checker>, node: Id<ast::Node>) -> Id<checker::Type> {
+    checker::type_of_expression(checker, node)
 }
 
 // getTypeOfInitializer reuses an already resolved initializer, then reflects
 // transient loop types without populating the permanent resolvedType cache.
 pub fn loop_initial_type_of_variable_declaration(
-    h: &Heap,
     checker: Id<checker::Checker>,
     declaration: Id<ast::Node>,
-) -> Res<Id<checker::Type>> {
-    let initializer = checker::variable_declaration(h, declaration)?.read(h).initializer;
+) -> Id<checker::Type> {
+    let initializer = checker::variable_declaration(declaration).get().initializer;
     if (initializer).is_none() {
-        let list = declaration.read(h).parent;
+        let list = declaration.get().parent;
         let owner = if (list).is_none() {
             let _: Option<()> = { None };
             None
         } else {
-            (list).unwrap().read(h).parent
+            (list).unwrap().get().parent
         };
-        if ((owner).is_some() && ((owner).unwrap().read(h).kind == ast::Kind::ForInStatement)) {
-            return Ok(checker.read(h).types.read(h).string_type);
+        if ((owner).is_some() && ((owner).unwrap().get().kind == ast::Kind::ForInStatement)) {
+            return checker.get().types.get().string_type;
         };
-        if ((owner).is_some() && ((owner).unwrap().read(h).kind == ast::Kind::ForOfStatement)) {
-            return checker::checker_check_right_hand_side_of_for_of(h, checker, (owner).unwrap());
+        if ((owner).is_some() && ((owner).unwrap().get().kind == ast::Kind::ForOfStatement)) {
+            return checker::checker_check_right_hand_side_of_for_of(checker, (owner).unwrap());
         };
-        return Ok(checker.read(h).types.read(h).error_type);
+        return checker.get().types.get().error_type;
     };
-    let cached = checker.read(h).node_types.lookup(
-        h,
-        checker::checker_CheckerHost_node_key(h, checker.read(h).host, (initializer).unwrap())?,
-    );
-    Ok(match cached {
+    let cached = checker.get().node_types.lookup(checker::checker_CheckerHost_node_key(
+        checker.get().host,
+        (initializer).unwrap(),
+    ));
+    match cached {
         Some(_value1) => _value1,
-        None => checker::loop_assigned_expression_type(h, checker, (initializer).unwrap())?,
-    })
+        None => checker::loop_assigned_expression_type(checker, (initializer).unwrap()),
+    }
 }
 
 // getUnionOrEvolvingArrayType for the existing primitive flow types.
 pub fn reference_flow_union(
-    h: &Heap,
     checker: Id<checker::Checker>,
     types: List<Id<checker::Type>>,
     declared_type: Id<checker::Type>,
     subtype_reduction: bool,
-) -> Res<Id<checker::Type>> {
-    checker::checker_union_or_evolving_array_type(h, checker, types, declared_type, subtype_reduction)
+) -> Id<checker::Type> {
+    checker::checker_union_or_evolving_array_type(checker, types, declared_type, subtype_reduction)
 }

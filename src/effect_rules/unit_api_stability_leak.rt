@@ -19,903 +19,804 @@ pub struct ApiStabilityForwardedLevel {
     pub level: effect_typeparser::ApiStabilityLevel,
     pub present: bool,
 }
-pub fn run_api_stability_leak(h: &Heap, ctx: Id<effect_rules::RuleContext>) -> Res<List<Id<diagnostics::Diagnostic>>> {
+pub fn run_api_stability_leak(ctx: Id<effect_rules::RuleContext>) -> List<Id<diagnostics::Diagnostic>> {
     let module = effect_typeparser::api_stability_symbol_of_declaration(
-        h,
-        ctx.read(h).tp.read(h).checker,
-        ctx.read(h).source_file.read(h).node,
-    )?;
-    let diagnostics: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
+        ctx.get().tp.get().checker,
+        ctx.get().source_file.get().node,
+    );
+    let diagnostics: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>();
     if (module).is_none() {
-        return Ok(diagnostics);
+        return diagnostics;
     };
-    for exported in effect_rules::sorted_api_stability_exports(h, ctx, (module).unwrap())?.walk(h) {
-        if effect_rules::api_stability_export_is_internal(h, ctx, (module).unwrap(), exported)? {
+    for exported in effect_rules::sorted_api_stability_exports(ctx, (module).unwrap()).walk() {
+        if effect_rules::api_stability_export_is_internal(ctx, (module).unwrap(), exported) {
             continue;
         };
-        let mut ceiling = effect_typeparser::declared_api_stability(h, ctx.read(h).tp, Some(exported))?;
-        let forwarded = effect_rules::api_stability_forwarding_stability(h, ctx, exported)?;
-        if forwarded.read(h).present {
-            ceiling = forwarded.read(h).level;
+        let mut ceiling = effect_typeparser::declared_api_stability(ctx.get().tp, Some(exported));
+        let forwarded = effect_rules::api_stability_forwarding_stability(ctx, exported);
+        if forwarded.get().present {
+            ceiling = forwarded.get().level;
         };
         if (ceiling == effect_typeparser::ApiStabilityLevel::Experimental) {
             continue;
         };
-        let target = effect_rules::resolve_stability_alias(h, ctx.read(h).tp, Some(exported))?;
+        let target = effect_rules::resolve_stability_alias(ctx.get().tp, Some(exported));
         if (target).is_none() {
             continue;
         };
-        let location = effect_rules::api_stability_export_location(h, ctx, exported)?;
+        let location = effect_rules::api_stability_export_location(ctx, exported);
         if (location).is_none() {
             continue;
         };
-        let walker = alloc(
-            h,
-            effect_rules::ApiStabilityWalker {
-                ctx,
-                session: effect_typeparser::new_api_stability_session(h, ctx.read(h).tp)?,
-                ceiling,
-                export_symbol: exported,
-                export_target: (target).unwrap(),
-                location: (location).unwrap(),
-                inspected_modules: new_map::<Text, bool>(h),
-                offenders: new_map::<Text, bool>(h),
-                diagnostics: new_list::<Id<diagnostics::Diagnostic>>(h),
-            },
-        );
-        effect_rules::api_stability_inspect_symbol(h, walker, Some((target).unwrap()))?;
-        for diagnostic in walker.read(h).diagnostics.walk(h) {
-            diagnostics.push(h, diagnostic);
+        let walker = alloc(effect_rules::ApiStabilityWalker {
+            ctx,
+            session: effect_typeparser::new_api_stability_session(ctx.get().tp),
+            ceiling,
+            export_symbol: exported,
+            export_target: (target).unwrap(),
+            location: (location).unwrap(),
+            inspected_modules: new_map::<Text, bool>(),
+            offenders: new_map::<Text, bool>(),
+            diagnostics: new_list::<Id<diagnostics::Diagnostic>>(),
+        });
+        effect_rules::api_stability_inspect_symbol(walker, Some((target).unwrap()));
+        for diagnostic in walker.get().diagnostics.walk() {
+            diagnostics.push(diagnostic);
         }
     }
-    Ok(diagnostics)
+    diagnostics
 }
 
 pub fn sorted_api_stability_exports(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     module: Id<ast::Symbol>,
-) -> Res<List<Id<ast::Symbol>>> {
-    let table = checker::checker_exports_of_module(h, ctx.read(h).tp.read(h).checker, module)?;
-    let result: List<Id<ast::Symbol>> = new_list::<Id<ast::Symbol>>(h);
-    for key in table.read(h).entries.keys(h).walk(h) {
-        result.push(h, table.read(h).entries.lookup(h, key).unwrap());
+) -> List<Id<ast::Symbol>> {
+    let table = checker::checker_exports_of_module(ctx.get().tp.get().checker, module);
+    let result: List<Id<ast::Symbol>> = new_list::<Id<ast::Symbol>>();
+    for key in table.get().entries.keys().walk() {
+        result.push(table.get().entries.lookup(key).unwrap());
     }
     {
         let mut i = 1i64;
-        while (i < result.length(h)) {
+        while (i < result.length()) {
             {
-                let value = result.item(h, i);
+                let value = result.item(i);
                 let mut j = i;
                 while ((j > 0i64)
-                    && (path::compare_bytes(
-                        h,
-                        value.read(h).name,
-                        result.item(h, (j).checked_sub(1i64).unwrap()).read(h).name,
-                    )? < 0i64))
+                    && (path::compare_bytes(value.get().name, result.item((j).checked_sub(1i64).unwrap()).get().name)
+                        < 0i64))
                 {
                     {
-                        result.replace(h, j, result.item(h, (j).checked_sub(1i64).unwrap()));
+                        result.replace(j, result.item((j).checked_sub(1i64).unwrap()));
                         j = (j).checked_sub(1i64).unwrap();
                     };
                 }
-                result.replace(h, j, value);
+                result.replace(j, value);
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    Ok(result)
+    result
 }
 
-pub fn api_stability_inspect_symbol(
-    h: &Heap,
-    w: Id<effect_rules::ApiStabilityWalker>,
-    symbol: Option<Id<ast::Symbol>>,
-) -> Res<()> {
+pub fn api_stability_inspect_symbol(w: Id<effect_rules::ApiStabilityWalker>, symbol: Option<Id<ast::Symbol>>) -> () {
     if (symbol).is_none() {
-        return Ok(());
+        return ();
     };
-    if (((symbol).unwrap().read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Module)?) != 0i64) {
-        effect_rules::api_stability_inspect_module(h, w, (symbol).unwrap())?;
-        return Ok(());
+    if (((symbol).unwrap().get().flags & 1536i64) != 0i64) {
+        effect_rules::api_stability_inspect_module(w, (symbol).unwrap());
+        return ();
     };
-    let used = effect_typeparser::session_used_by_symbol(
-        h,
-        w.read(h).session,
-        w.read(h).ctx.read(h).tp,
-        Some((symbol).unwrap()),
-    )?;
-    for dependency in used.read(h).dependencies.walk(h) {
-        effect_rules::api_stability_report(h, w, dependency)?;
+    let used =
+        effect_typeparser::session_used_by_symbol(w.get().session, w.get().ctx.get().tp, Some((symbol).unwrap()));
+    for dependency in used.get().dependencies.walk() {
+        effect_rules::api_stability_report(w, dependency);
     }
-    Ok(())
+    ()
 }
 
-pub fn api_stability_inspect_module(
-    h: &Heap,
-    w: Id<effect_rules::ApiStabilityWalker>,
-    module: Id<ast::Symbol>,
-) -> Res<()> {
-    let key = effect_typeparser::api_stability_symbol_identity(h, w.read(h).ctx.read(h).tp, Some(module))?;
-    if (w.read(h).inspected_modules.lookup(h, key) == Some(true)) {
-        return Ok(());
+pub fn api_stability_inspect_module(w: Id<effect_rules::ApiStabilityWalker>, module: Id<ast::Symbol>) -> () {
+    let key = effect_typeparser::api_stability_symbol_identity(w.get().ctx.get().tp, Some(module));
+    if (w.get().inspected_modules.lookup(key) == Some(true)) {
+        return ();
     };
-    w.read(h).inspected_modules.insert(h, key, true);
-    for member in effect_rules::sorted_api_stability_exports(h, w.read(h).ctx, module)?.walk(h) {
-        if effect_rules::api_stability_export_is_internal(h, w.read(h).ctx, module, member)? {
+    w.get().inspected_modules.insert(key, true);
+    for member in effect_rules::sorted_api_stability_exports(w.get().ctx, module).walk() {
+        if effect_rules::api_stability_export_is_internal(w.get().ctx, module, member) {
             continue;
         };
-        let declared = effect_typeparser::declared_api_stability_of_symbol(h, w.read(h).ctx.read(h).tp, Some(member))?;
+        let declared = effect_typeparser::declared_api_stability_of_symbol(w.get().ctx.get().tp, Some(member));
         effect_rules::api_stability_report(
-            h,
             w,
-            alloc(
-                h,
-                effect_typeparser::ApiStabilityDependency {
-                    symbol: Some(member),
-                    signature: None,
-                    declaration: declared.read(h).declaration,
-                    level: declared.read(h).level,
-                },
-            ),
-        )?;
+            alloc(effect_typeparser::ApiStabilityDependency {
+                symbol: Some(member),
+                signature: None,
+                declaration: declared.get().declaration,
+                level: declared.get().level,
+            }),
+        );
         effect_rules::api_stability_inspect_symbol(
-            h,
             w,
-            effect_rules::resolve_stability_alias(h, w.read(h).ctx.read(h).tp, Some(member))?,
-        )?;
+            effect_rules::resolve_stability_alias(w.get().ctx.get().tp, Some(member)),
+        );
     }
-    Ok(())
+    ()
 }
 
 pub fn api_stability_report(
-    h: &Heap,
     w: Id<effect_rules::ApiStabilityWalker>,
     dependency: Id<effect_typeparser::ApiStabilityDependency>,
-) -> Res<()> {
-    if ((effect_typeparser::api_stability_level_value(h, dependency.read(h).level)?
-        <= effect_typeparser::api_stability_level_value(h, w.read(h).ceiling)?)
-        || (((dependency.read(h).symbol).is_none() && (dependency.read(h).signature).is_none())
-            && (dependency.read(h).declaration).is_none()))
+) -> () {
+    if ((effect_typeparser::api_stability_level_value(dependency.get().level)
+        <= effect_typeparser::api_stability_level_value(w.get().ceiling))
+        || (((dependency.get().symbol).is_none() && (dependency.get().signature).is_none())
+            && (dependency.get().declaration).is_none()))
     {
-        return Ok(());
+        return ();
     };
-    let symbol = dependency.read(h).symbol;
-    if (((symbol).is_some() && (dependency.read(h).signature).is_none())
+    let symbol = dependency.get().symbol;
+    if (((symbol).is_some() && (dependency.get().signature).is_none())
         && (checker::checker_same_reference(
-            h,
-            w.read(h).ctx.read(h).tp.read(h).checker,
+            w.get().ctx.get().tp.get().checker,
             (symbol).unwrap(),
-            w.read(h).export_symbol,
-        )? || checker::checker_same_reference(
-            h,
-            w.read(h).ctx.read(h).tp.read(h).checker,
+            w.get().export_symbol,
+        ) || checker::checker_same_reference(
+            w.get().ctx.get().tp.get().checker,
             (symbol).unwrap(),
-            w.read(h).export_target,
-        )?))
+            w.get().export_target,
+        )))
     {
-        return Ok(());
+        return ();
     };
     let key = effect_typeparser::api_stability_finding_key(
-        h,
-        w.read(h).ctx.read(h).tp,
-        alloc(
-            h,
-            effect_typeparser::ApiStabilityFindingKey {
-                symbol: dependency.read(h).symbol,
-                signature: dependency.read(h).signature,
-                declaration: dependency.read(h).declaration,
-            },
-        ),
-    )?;
-    if (w.read(h).offenders.lookup(h, key) == Some(true)) {
-        return Ok(());
+        w.get().ctx.get().tp,
+        alloc(effect_typeparser::ApiStabilityFindingKey {
+            symbol: dependency.get().symbol,
+            signature: dependency.get().signature,
+            declaration: dependency.get().declaration,
+        }),
+    );
+    if (w.get().offenders.lookup(key) == Some(true)) {
+        return ();
     };
-    w.read(h).offenders.insert(h, key, true);
-    let name = effect_typeparser::api_stability_dependency_name(h, dependency)?;
-    let level_name: Text = if (dependency.read(h).level == effect_typeparser::ApiStabilityLevel::Experimental) {
-        h.text("experimental")
+    w.get().offenders.insert(key, true);
+    let name = effect_typeparser::api_stability_dependency_name(dependency);
+    let level_name: Text = if (dependency.get().level == effect_typeparser::ApiStabilityLevel::Experimental) {
+        text!(537358125, "experimental")
     } else {
-        h.text("unstable")
+        text!(537358129, "unstable")
     };
-    let level = level_name.to_utf8(h);
-    let related: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
-    let declaration = dependency.read(h).declaration;
+    let level = level_name.to_utf8();
+    let related: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>();
+    let declaration = dependency.get().declaration;
     if (declaration).is_some() {
-        let file = effect_typeparser::source_file(h, w.read(h).ctx.read(h).tp, (declaration).unwrap())?;
+        let file = effect_typeparser::source_file(w.get().ctx.get().tp, (declaration).unwrap());
         if (file).is_some() {
             let range = scanner::error_range_for_node(
-                h,
                 (file).unwrap(),
                 (declaration).unwrap(),
-                w.read(h).ctx.read(h).tp.read(h).checker.read(h).characters,
-            )?;
-            related.push(
-                h,
-                effect_rules::new_diagnostic(
-                    h,
-                    w.read(h).ctx,
-                    (file).unwrap(),
-                    alloc(
-                        h,
-                        text::TextRange {
-                            start: range.read(h).start,
-                            end: range.read(h).end,
-                        },
-                    ),
-                    377138i64,
-                    new_list::<Id<diagnostics::Diagnostic>>(h),
-                    crate::list(h, vec![name, level]),
-                )?,
+                w.get().ctx.get().tp.get().checker.get().characters,
             );
+            related.push(effect_rules::new_diagnostic(
+                w.get().ctx,
+                (file).unwrap(),
+                alloc(text::TextRange {
+                    start: range.get().start,
+                    end: range.get().end,
+                }),
+                377138i64,
+                new_list::<Id<diagnostics::Diagnostic>>(),
+                crate::list([name, level]),
+            ));
         }
     };
-    w.read(h).diagnostics.push(
-        h,
-        effect_rules::new_diagnostic(
-            h,
-            w.read(h).ctx,
-            w.read(h).ctx.read(h).source_file,
-            effect_rules::get_error_range(h, w.read(h).ctx, w.read(h).location)?,
-            377137i64,
-            related,
-            crate::list(
-                h,
-                vec![
-                    effect_rules::api_stability_export_display_name(h, w.read(h).ctx, w.read(h).export_symbol)?,
-                    name,
-                    level,
-                ],
-            ),
-        )?,
-    );
-    Ok(())
+    w.get().diagnostics.push(effect_rules::new_diagnostic(
+        w.get().ctx,
+        w.get().ctx.get().source_file,
+        effect_rules::get_error_range(w.get().ctx, w.get().location),
+        377137i64,
+        related,
+        crate::list([
+            effect_rules::api_stability_export_display_name(w.get().ctx, w.get().export_symbol),
+            name,
+            level,
+        ]),
+    ));
+    ()
 }
 
-pub fn api_stability_export_display_name(
-    h: &Heap,
-    ctx: Id<effect_rules::RuleContext>,
-    exported: Id<ast::Symbol>,
-) -> Res<Bytes> {
-    let pkg = effect_typeparser::package_json_for_source_file(h, ctx.read(h).tp, ctx.read(h).source_file.read(h).node)?;
-    if (((pkg).is_none() || (!(pkg).unwrap().read(h).fields.read(h).name.read(h).state.read(h).valid))
-        || ((pkg).unwrap().read(h).fields.read(h).name.read(h).value.length(h) == 0i64))
+pub fn api_stability_export_display_name(ctx: Id<effect_rules::RuleContext>, exported: Id<ast::Symbol>) -> Bytes {
+    let pkg = effect_typeparser::package_json_for_source_file(ctx.get().tp, ctx.get().source_file.get().node);
+    if (((pkg).is_none() || (!(pkg).unwrap().get().fields.get().name.get().state.get().valid))
+        || ((pkg).unwrap().get().fields.get().name.get().value.length() == 0i64))
     {
-        return Ok(exported.read(h).name);
+        return exported.get().name;
     };
-    let directory = effect_rules::get_package_json_directory(h, ctx.read(h).program, ctx.read(h).source_file)?;
+    let directory = effect_rules::get_package_json_directory(ctx.get().program, ctx.get().source_file);
     let module = effect_rules::stability_api_module_name(
-        h,
-        (pkg).unwrap().read(h).fields.read(h).name.read(h).value,
+        (pkg).unwrap().get().fields.get().name.get().value,
         directory,
-        ctx.read(h).source_file.read(h).file_name,
-    )?;
-    Ok(if (module.length(h) == 0i64) {
-        exported.read(h).name
+        ctx.get().source_file.get().file_name,
+    );
+    if (module.length() == 0i64) {
+        exported.get().name
     } else {
-        module.concat(h, h.bytes(b"#")).concat(h, exported.read(h).name)
-    })
+        module.concat(bytes!(537358132, b"#")).concat(exported.get().name)
+    }
 }
 
 pub fn api_stability_same_file(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     declaration: Id<ast::Node>,
     file: Id<ast::SourceFile>,
-) -> Res<bool> {
-    let actual = effect_typeparser::source_file(h, ctx.read(h).tp, declaration)?;
-    Ok(((actual).is_some() && ast::same_node(h, (actual).unwrap().read(h).node, file.read(h).node)?))
+) -> bool {
+    let actual = effect_typeparser::source_file(ctx.get().tp, declaration);
+    ((actual).is_some() && ast::same_node((actual).unwrap().get().node, file.get().node))
 }
 
 pub fn api_stability_export_location(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     exported: Id<ast::Symbol>,
-) -> Res<Option<Id<ast::Node>>> {
-    for declaration in match exported.read(h).declarations {
+) -> Option<Id<ast::Node>> {
+    for declaration in match exported.get().declarations {
         Some(_value1) => _value1,
-        None => new_list::<Id<ast::Node>>(h),
+        None => new_list::<Id<ast::Node>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if effect_rules::api_stability_same_file(h, ctx, declaration, ctx.read(h).source_file)? {
-            return Ok(match ast::declaration_name(h, Some(declaration))? {
+        if effect_rules::api_stability_same_file(ctx, declaration, ctx.get().source_file) {
+            return match ast::declaration_name(Some(declaration)) {
                 Some(_value2) => Some(_value2),
                 None => Some(declaration),
-            });
+            };
         }
     }
-    effect_rules::api_stability_reexport_location(h, ctx, exported)
+    effect_rules::api_stability_reexport_location(ctx, exported)
 }
 
 pub fn api_stability_forwarding_stability(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     exported: Id<ast::Symbol>,
-) -> Res<Id<effect_rules::ApiStabilityForwardedLevel>> {
-    let result = alloc(
-        h,
-        effect_rules::ApiStabilityForwardedLevel {
-            level: effect_typeparser::ApiStabilityLevel::Stable,
-            present: false,
-        },
-    );
-    for statement in ctx.read(h).source_file.read(h).statements.read(h).nodes.walk(h) {
-        if (statement.read(h).kind != ast::Kind::ExportDeclaration) {
+) -> Id<effect_rules::ApiStabilityForwardedLevel> {
+    let result = alloc(effect_rules::ApiStabilityForwardedLevel {
+        level: effect_typeparser::ApiStabilityLevel::Stable,
+        present: false,
+    });
+    for statement in ctx.get().source_file.get().statements.get().nodes.walk() {
+        if (statement.get().kind != ast::Kind::ExportDeclaration) {
             continue;
         };
-        let declaration = statement.read(h).data;
+        let declaration = statement.get().data;
         if (!is::<Id<ast::ExportDeclaration>>(declaration)) {
             continue;
         };
-        let tag = effect_typeparser::stability_of_declaration_tag(h, ctx.read(h).tp, Some(statement))?;
-        if ((tag.length(h) == 0i64)
+        let tag = effect_typeparser::stability_of_declaration_tag(ctx.get().tp, Some(statement));
+        if ((tag.length() == 0i64)
             || (!effect_rules::api_stability_export_declaration_forwards(
-                h,
                 ctx,
                 unpack::<Id<ast::ExportDeclaration>>(declaration),
                 exported,
-            )?))
+            )))
         {
             continue;
         };
-        put!(h, result, present, true);
-        let level = effect_typeparser::api_stability_rank(h, tag)?;
-        if (effect_typeparser::api_stability_level_value(h, level)?
-            > effect_typeparser::api_stability_level_value(h, result.read(h).level)?)
+        put!(result, present, true);
+        let level = effect_typeparser::api_stability_rank(tag);
+        if (effect_typeparser::api_stability_level_value(level)
+            > effect_typeparser::api_stability_level_value(result.get().level))
         {
-            put!(h, result, level, level);
+            put!(result, level, level);
         }
     }
-    Ok(result)
+    result
 }
 
 pub fn api_stability_export_declaration_forwards(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     declaration: Id<ast::ExportDeclaration>,
     exported: Id<ast::Symbol>,
-) -> Res<bool> {
-    let clause = declaration.read(h).clause;
+) -> bool {
+    let clause = declaration.get().clause;
     if (clause).is_none() {
-        let module = effect_rules::api_stability_resolve_module_symbol(h, ctx, declaration.read(h).specifier)?;
+        let module = effect_rules::api_stability_resolve_module_symbol(ctx, declaration.get().specifier);
         if (module).is_none() {
-            return Ok(false);
+            return false;
         };
         let member = effect_typeparser::try_get_member_in_module_exports_and_properties(
-            h,
-            ctx.read(h).tp.read(h).checker,
-            exported.read(h).name,
+            ctx.get().tp.get().checker,
+            exported.get().name,
             (module).unwrap(),
-        )?;
-        return Ok(((member).is_some()
-            && checker::checker_same_reference(h, ctx.read(h).tp.read(h).checker, (member).unwrap(), exported)?));
+        );
+        return ((member).is_some()
+            && checker::checker_same_reference(ctx.get().tp.get().checker, (member).unwrap(), exported));
     };
-    if ((clause).unwrap().read(h).kind == ast::Kind::NamespaceExport) {
-        let name = ast::node_name(h, (clause).unwrap())?;
-        return Ok(((name).is_some() && same_bytes(h, ast::ast_Node_text(h, (name).unwrap())?, exported.read(h).name)));
+    if ((clause).unwrap().get().kind == ast::Kind::NamespaceExport) {
+        let name = ast::node_name((clause).unwrap());
+        return ((name).is_some() && same_bytes(ast::ast_Node_text((name).unwrap()), exported.get().name));
     };
-    let data = (clause).unwrap().read(h).data;
-    if (((clause).unwrap().read(h).kind == ast::Kind::NamedExports) && is::<Id<ast::ModuleSpecifiers>>(data)) {
+    let data = (clause).unwrap().get().data;
+    if (((clause).unwrap().get().kind == ast::Kind::NamedExports) && is::<Id<ast::ModuleSpecifiers>>(data)) {
         for element in unpack::<Id<ast::ModuleSpecifiers>>(data)
-            .read(h)
+            .get()
             .elements
-            .read(h)
+            .get()
             .nodes
-            .walk(h)
+            .walk()
         {
-            let name = ast::node_name(h, element)?;
-            if (((element.read(h).kind == ast::Kind::ExportSpecifier) && (name).is_some())
-                && same_bytes(h, ast::ast_Node_text(h, (name).unwrap())?, exported.read(h).name))
+            let name = ast::node_name(element);
+            if (((element.get().kind == ast::Kind::ExportSpecifier) && (name).is_some())
+                && same_bytes(ast::ast_Node_text((name).unwrap()), exported.get().name))
             {
-                return Ok(true);
+                return true;
             }
         }
     };
-    Ok(false)
+    false
 }
 
 pub fn api_stability_export_is_internal(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     module: Id<ast::Symbol>,
     exported: Id<ast::Symbol>,
-) -> Res<bool> {
-    effect_rules::api_stability_symbol_is_internal(h, ctx, Some(module), Some(exported), new_map::<Text, bool>(h))
+) -> bool {
+    effect_rules::api_stability_symbol_is_internal(ctx, Some(module), Some(exported), new_map::<Text, bool>())
 }
 
 pub fn api_stability_symbol_is_internal(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     module: Option<Id<ast::Symbol>>,
     symbol: Option<Id<ast::Symbol>>,
     visiting: Map<Text, bool>,
-) -> Res<bool> {
+) -> bool {
     if ((module).is_none() || (symbol).is_none()) {
-        return Ok(false);
+        return false;
     };
-    let key = effect_typeparser::api_stability_symbol_identity(h, ctx.read(h).tp, Some((module).unwrap()))?
-        .plus(h, h.text(":"))
-        .plus(
-            h,
-            effect_typeparser::api_stability_symbol_identity(h, ctx.read(h).tp, Some((symbol).unwrap()))?,
-        );
-    if (visiting.lookup(h, key) == Some(true)) {
-        return Ok(true);
+    let key = effect_typeparser::api_stability_symbol_identity(ctx.get().tp, Some((module).unwrap()))
+        .plus(text!(536880047, ":"))
+        .plus(effect_typeparser::api_stability_symbol_identity(
+            ctx.get().tp,
+            Some((symbol).unwrap()),
+        ));
+    if (visiting.lookup(key) == Some(true)) {
+        return true;
     };
-    visiting.insert(h, key, true);
+    visiting.insert(key, true);
     let result =
-        effect_rules::api_stability_symbol_is_internal_worker(h, ctx, (module).unwrap(), (symbol).unwrap(), visiting)?;
-    visiting.delete(h, key);
-    Ok(result)
+        effect_rules::api_stability_symbol_is_internal_worker(ctx, (module).unwrap(), (symbol).unwrap(), visiting);
+    visiting.delete(key);
+    result
 }
 
 pub fn api_stability_declaration_in_files(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     declaration: Id<ast::Node>,
     files: List<Id<ast::SourceFile>>,
-) -> Res<bool> {
-    for file in files.walk(h) {
-        if effect_rules::api_stability_same_file(h, ctx, declaration, file)? {
-            return Ok(true);
+) -> bool {
+    for file in files.walk() {
+        if effect_rules::api_stability_same_file(ctx, declaration, file) {
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 pub fn api_stability_symbol_is_internal_worker(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     module: Id<ast::Symbol>,
     symbol: Id<ast::Symbol>,
     visiting: Map<Text, bool>,
-) -> Res<bool> {
-    let files = effect_rules::api_stability_module_source_files(h, ctx, module)?;
-    if (files.length(h) == 0i64) {
-        return Ok(false);
+) -> bool {
+    let files = effect_rules::api_stability_module_source_files(ctx, module);
+    if (files.length() == 0i64) {
+        return false;
     };
     let mut found = false;
-    for declaration in match symbol.read(h).declarations {
+    for declaration in match symbol.get().declarations {
         Some(_value1) => _value1,
-        None => new_list::<Id<ast::Node>>(h),
+        None => new_list::<Id<ast::Node>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if (!effect_rules::api_stability_declaration_in_files(h, ctx, declaration, files)?) {
+        if (!effect_rules::api_stability_declaration_in_files(ctx, declaration, files)) {
             continue;
         };
         found = true;
-        if (!effect_rules::api_stability_declaration_path_is_internal(h, ctx, module, symbol, declaration, visiting)?) {
-            return Ok(false);
+        if (!effect_rules::api_stability_declaration_path_is_internal(ctx, module, symbol, declaration, visiting)) {
+            return false;
         }
     }
     if found {
         let exported = effect_typeparser::try_get_member_in_module_exports_and_properties(
-            h,
-            ctx.read(h).tp.read(h).checker,
-            symbol.read(h).name,
+            ctx.get().tp.get().checker,
+            symbol.get().name,
             module,
-        )?;
+        );
         if ((exported).is_some()
-            && checker::checker_same_reference(h, ctx.read(h).tp.read(h).checker, (exported).unwrap(), symbol)?)
+            && checker::checker_same_reference(ctx.get().tp.get().checker, (exported).unwrap(), symbol))
         {
-            return Ok(true);
+            return true;
         }
     };
-    effect_rules::api_stability_star_exports_are_internal(h, ctx, module, symbol, visiting, found)
+    effect_rules::api_stability_star_exports_are_internal(ctx, module, symbol, visiting, found)
 }
 
 pub fn api_stability_star_exports_are_internal(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     module: Id<ast::Symbol>,
     symbol: Id<ast::Symbol>,
     visiting: Map<Text, bool>,
     found_local: bool,
-) -> Res<bool> {
+) -> bool {
     let mut found = found_local;
-    for statement in effect_rules::api_stability_module_export_statements(h, ctx, module)?.walk(h) {
-        let declaration = statement.read(h).data;
-        if ((((statement.read(h).kind != ast::Kind::ExportDeclaration)
+    for statement in effect_rules::api_stability_module_export_statements(ctx, module).walk() {
+        let declaration = statement.get().data;
+        if ((((statement.get().kind != ast::Kind::ExportDeclaration)
             || (!is::<Id<ast::ExportDeclaration>>(declaration)))
-            || (unpack::<Id<ast::ExportDeclaration>>(declaration).read(h).clause).is_some())
+            || (unpack::<Id<ast::ExportDeclaration>>(declaration).get().clause).is_some())
             || (!effect_rules::api_stability_export_declaration_forwards(
-                h,
                 ctx,
                 unpack::<Id<ast::ExportDeclaration>>(declaration),
                 symbol,
-            )?))
+            )))
         {
             continue;
         };
         found = true;
-        if ((!effect_typeparser::internal_tag_of_declaration(h, ctx.read(h).tp, Some(statement))?)
+        if ((!effect_typeparser::internal_tag_of_declaration(ctx.get().tp, Some(statement)))
             && (!effect_rules::api_stability_symbol_is_internal(
-                h,
                 ctx,
                 effect_rules::api_stability_module_of_entity(
-                    h,
                     ctx,
-                    unpack::<Id<ast::ExportDeclaration>>(declaration).read(h).specifier,
-                )?,
+                    unpack::<Id<ast::ExportDeclaration>>(declaration).get().specifier,
+                ),
                 Some(symbol),
                 visiting,
-            )?))
+            )))
         {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(found)
+    found
 }
 
-pub fn api_stability_forwarding_statement_of(h: &Heap, declaration: Id<ast::Node>) -> Res<Option<Id<ast::Node>>> {
-    let parent = declaration.read(h).parent;
+pub fn api_stability_forwarding_statement_of(declaration: Id<ast::Node>) -> Option<Id<ast::Node>> {
+    let parent = declaration.get().parent;
     if (parent).is_none() {
-        return Ok(None);
+        return None;
     };
-    if ((parent).unwrap().read(h).kind == ast::Kind::ExportDeclaration) {
-        return Ok(Some((parent).unwrap()));
+    if ((parent).unwrap().get().kind == ast::Kind::ExportDeclaration) {
+        return Some((parent).unwrap());
     };
-    let grandparent = (parent).unwrap().read(h).parent;
-    if ((grandparent).is_some() && ((grandparent).unwrap().read(h).kind == ast::Kind::ExportDeclaration)) {
-        return Ok(Some((grandparent).unwrap()));
+    let grandparent = (parent).unwrap().get().parent;
+    if ((grandparent).is_some() && ((grandparent).unwrap().get().kind == ast::Kind::ExportDeclaration)) {
+        return Some((grandparent).unwrap());
     };
-    Ok(None)
+    None
 }
 
 pub fn api_stability_declaration_path_is_internal(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     module: Id<ast::Symbol>,
     symbol: Id<ast::Symbol>,
     declaration: Id<ast::Node>,
     visiting: Map<Text, bool>,
-) -> Res<bool> {
-    if effect_typeparser::internal_tag_of_declaration(h, ctx.read(h).tp, Some(declaration))? {
-        return Ok(true);
+) -> bool {
+    if effect_typeparser::internal_tag_of_declaration(ctx.get().tp, Some(declaration)) {
+        return true;
     };
-    let statement = effect_rules::api_stability_forwarding_statement_of(h, declaration)?;
+    let statement = effect_rules::api_stability_forwarding_statement_of(declaration);
     if ((statement).is_some()
-        && effect_typeparser::internal_tag_of_declaration(h, ctx.read(h).tp, Some((statement).unwrap()))?)
+        && effect_typeparser::internal_tag_of_declaration(ctx.get().tp, Some((statement).unwrap())))
     {
-        return Ok(true);
+        return true;
     };
-    if (declaration.read(h).kind == ast::Kind::ExportSpecifier) {
+    if (declaration.get().kind == ast::Kind::ExportSpecifier) {
         let mut target_module: Option<Id<ast::Symbol>> = Some(module);
         if (statement).is_some() {
-            let data = (statement).unwrap().read(h).data;
+            let data = (statement).unwrap().get().data;
             if (is::<Id<ast::ExportDeclaration>>(data)
-                && (unpack::<Id<ast::ExportDeclaration>>(data).read(h).specifier).is_some())
+                && (unpack::<Id<ast::ExportDeclaration>>(data).get().specifier).is_some())
             {
                 target_module = effect_rules::api_stability_module_of_entity(
-                    h,
                     ctx,
-                    unpack::<Id<ast::ExportDeclaration>>(data).read(h).specifier,
-                )?;
+                    unpack::<Id<ast::ExportDeclaration>>(data).get().specifier,
+                );
             }
         };
-        return effect_rules::api_stability_aliased_target_is_internal(h, ctx, target_module, symbol, visiting);
+        return effect_rules::api_stability_aliased_target_is_internal(ctx, target_module, symbol, visiting);
     };
-    if (declaration.read(h).kind == ast::Kind::ExportAssignment) {
-        return effect_rules::api_stability_aliased_target_is_internal(h, ctx, Some(module), symbol, visiting);
+    if (declaration.get().kind == ast::Kind::ExportAssignment) {
+        return effect_rules::api_stability_aliased_target_is_internal(ctx, Some(module), symbol, visiting);
     };
-    if ((declaration.read(h).kind == ast::Kind::ImportSpecifier)
-        || (declaration.read(h).kind == ast::Kind::ImportClause))
-    {
-        return effect_rules::api_stability_import_target_is_internal(h, ctx, declaration, symbol, visiting);
+    if ((declaration.get().kind == ast::Kind::ImportSpecifier) || (declaration.get().kind == ast::Kind::ImportClause)) {
+        return effect_rules::api_stability_import_target_is_internal(ctx, declaration, symbol, visiting);
     };
-    if (declaration.read(h).kind == ast::Kind::ImportEqualsDeclaration) {
-        return effect_rules::api_stability_import_equals_target_is_internal(h, ctx, symbol, declaration, visiting);
+    if (declaration.get().kind == ast::Kind::ImportEqualsDeclaration) {
+        return effect_rules::api_stability_import_equals_target_is_internal(ctx, symbol, declaration, visiting);
     };
-    Ok(false)
+    false
 }
 
 pub fn api_stability_aliased_target_is_internal(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     module: Option<Id<ast::Symbol>>,
     symbol: Id<ast::Symbol>,
     visiting: Map<Text, bool>,
-) -> Res<bool> {
-    if (((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Alias)?) == 0i64)
-        || (!effect_typeparser::has_alias_declaration(h, symbol)?))
-    {
-        return Ok(false);
+) -> bool {
+    if (((symbol.get().flags & 2097152i64) == 0i64) || (!effect_typeparser::has_alias_declaration(symbol))) {
+        return false;
     };
-    let target = effect_typeparser::api_stability_immediate_aliased_symbol(h, ctx.read(h).tp, Some(symbol))?;
-    if ((target).is_none() || ast::same_symbol(h, Some((target).unwrap()), Some(symbol))?) {
-        return Ok(false);
+    let target = effect_typeparser::api_stability_immediate_aliased_symbol(ctx.get().tp, Some(symbol));
+    if ((target).is_none() || ast::same_symbol(Some((target).unwrap()), Some(symbol))) {
+        return false;
     };
-    effect_rules::api_stability_symbol_is_internal(h, ctx, module, Some((target).unwrap()), visiting)
+    effect_rules::api_stability_symbol_is_internal(ctx, module, Some((target).unwrap()), visiting)
 }
 
 pub fn api_stability_import_target_is_internal(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     declaration: Id<ast::Node>,
     symbol: Id<ast::Symbol>,
     visiting: Map<Text, bool>,
-) -> Res<bool> {
-    if (((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Alias)?) == 0i64)
-        || (!effect_typeparser::has_alias_declaration(h, symbol)?))
-    {
-        return Ok(false);
+) -> bool {
+    if (((symbol.get().flags & 2097152i64) == 0i64) || (!effect_typeparser::has_alias_declaration(symbol))) {
+        return false;
     };
     let mut node: Option<Id<ast::Node>> = Some(declaration);
     let mut module: Option<Id<ast::Symbol>> = None;
     while (node).is_some() {
         {
-            let data = (node).unwrap().read(h).data;
-            if (((node).unwrap().read(h).kind == ast::Kind::ImportDeclaration)
-                && is::<Id<ast::ImportDeclaration>>(data))
+            let data = (node).unwrap().get().data;
+            if (((node).unwrap().get().kind == ast::Kind::ImportDeclaration) && is::<Id<ast::ImportDeclaration>>(data))
             {
                 module = effect_rules::api_stability_module_of_entity(
-                    h,
                     ctx,
-                    Some(unpack::<Id<ast::ImportDeclaration>>(data).read(h).specifier),
-                )?;
+                    Some(unpack::<Id<ast::ImportDeclaration>>(data).get().specifier),
+                );
                 break;
             };
-            if (((node).unwrap().read(h).kind == ast::Kind::SourceFile)
-                || ((node).unwrap().read(h).kind == ast::Kind::ModuleBlock))
+            if (((node).unwrap().get().kind == ast::Kind::SourceFile)
+                || ((node).unwrap().get().kind == ast::Kind::ModuleBlock))
             {
                 break;
             };
-            node = (node).unwrap().read(h).parent;
+            node = (node).unwrap().get().parent;
         };
     }
     if (module).is_none() {
-        return Ok(false);
+        return false;
     };
-    let target = effect_typeparser::api_stability_immediate_aliased_symbol(h, ctx.read(h).tp, Some(symbol))?;
-    if ((target).is_none() || ast::same_symbol(h, Some((target).unwrap()), Some(symbol))?) {
-        return Ok(false);
+    let target = effect_typeparser::api_stability_immediate_aliased_symbol(ctx.get().tp, Some(symbol));
+    if ((target).is_none() || ast::same_symbol(Some((target).unwrap()), Some(symbol))) {
+        return false;
     };
-    effect_rules::api_stability_symbol_is_internal(h, ctx, Some((module).unwrap()), Some((target).unwrap()), visiting)
+    effect_rules::api_stability_symbol_is_internal(ctx, Some((module).unwrap()), Some((target).unwrap()), visiting)
 }
 
-pub fn api_stability_import_equals_qualifier(h: &Heap, reference: Id<ast::Node>) -> Res<Option<Id<ast::Node>>> {
-    let data = reference.read(h).data;
-    if ((reference.read(h).kind == ast::Kind::QualifiedName) && is::<Id<ast::QualifiedName>>(data)) {
-        return Ok(Some(unpack::<Id<ast::QualifiedName>>(data).read(h).left));
+pub fn api_stability_import_equals_qualifier(reference: Id<ast::Node>) -> Option<Id<ast::Node>> {
+    let data = reference.get().data;
+    if ((reference.get().kind == ast::Kind::QualifiedName) && is::<Id<ast::QualifiedName>>(data)) {
+        return Some(unpack::<Id<ast::QualifiedName>>(data).get().left);
     };
-    if (reference.read(h).kind == ast::Kind::ExternalModuleReference) {
-        return ast::node_expression(h, reference);
+    if (reference.get().kind == ast::Kind::ExternalModuleReference) {
+        return ast::node_expression(reference);
     };
-    Ok(None)
+    None
 }
 
 pub fn api_stability_import_equals_target(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     symbol: Id<ast::Symbol>,
     reference: Id<ast::Node>,
-) -> Res<Option<Id<ast::Symbol>>> {
-    let target = effect_typeparser::api_stability_immediate_aliased_symbol(h, ctx.read(h).tp, Some(symbol))?;
+) -> Option<Id<ast::Symbol>> {
+    let target = effect_typeparser::api_stability_immediate_aliased_symbol(ctx.get().tp, Some(symbol));
     if (target).is_some() {
-        return Ok(Some((target).unwrap()));
+        return Some((target).unwrap());
     };
-    let qualified = reference.read(h).data;
-    if ((reference.read(h).kind == ast::Kind::QualifiedName) && is::<Id<ast::QualifiedName>>(qualified)) {
+    let qualified = reference.get().data;
+    if ((reference.get().kind == ast::Kind::QualifiedName) && is::<Id<ast::QualifiedName>>(qualified)) {
         let module = effect_rules::api_stability_module_of_entity(
-            h,
             ctx,
-            Some(unpack::<Id<ast::QualifiedName>>(qualified).read(h).left),
-        )?;
+            Some(unpack::<Id<ast::QualifiedName>>(qualified).get().left),
+        );
         if ((module).is_some()
-            && (ast::ast_Node_text(h, unpack::<Id<ast::QualifiedName>>(qualified).read(h).right)?.length(h) > 0i64))
+            && (ast::ast_Node_text(unpack::<Id<ast::QualifiedName>>(qualified).get().right).length() > 0i64))
         {
             return effect_typeparser::try_get_member_in_module_exports_and_properties(
-                h,
-                ctx.read(h).tp.read(h).checker,
-                ast::ast_Node_text(h, unpack::<Id<ast::QualifiedName>>(qualified).read(h).right)?,
+                ctx.get().tp.get().checker,
+                ast::ast_Node_text(unpack::<Id<ast::QualifiedName>>(qualified).get().right),
                 (module).unwrap(),
             );
         }
     };
-    if (reference.read(h).kind == ast::Kind::ExternalModuleReference) {
+    if (reference.get().kind == ast::Kind::ExternalModuleReference) {
         return effect_rules::api_stability_module_of_entity(
-            h,
             ctx,
-            effect_rules::api_stability_import_equals_qualifier(h, reference)?,
+            effect_rules::api_stability_import_equals_qualifier(reference),
         );
     };
-    Ok(None)
+    None
 }
 
 pub fn api_stability_declaring_modules(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     target: Id<ast::Symbol>,
-) -> Res<List<Id<ast::Symbol>>> {
-    let modules: List<Id<ast::Symbol>> = new_list::<Id<ast::Symbol>>(h);
-    for declaration in match target.read(h).declarations {
+) -> List<Id<ast::Symbol>> {
+    let modules: List<Id<ast::Symbol>> = new_list::<Id<ast::Symbol>>();
+    for declaration in match target.get().declarations {
         Some(_value1) => _value1,
-        None => new_list::<Id<ast::Node>>(h),
+        None => new_list::<Id<ast::Node>>(),
     }
-    .walk(h)
+    .walk()
     {
         let mut node: Option<Id<ast::Node>> = Some(declaration);
         let mut module: Option<Id<ast::Symbol>> = None;
         while (node).is_some() {
             {
-                if (((node).unwrap().read(h).kind == ast::Kind::ModuleDeclaration)
-                    || ((node).unwrap().read(h).kind == ast::Kind::SourceFile))
+                if (((node).unwrap().get().kind == ast::Kind::ModuleDeclaration)
+                    || ((node).unwrap().get().kind == ast::Kind::SourceFile))
                 {
                     module = effect_typeparser::api_stability_symbol_of_declaration(
-                        h,
-                        ctx.read(h).tp.read(h).checker,
+                        ctx.get().tp.get().checker,
                         Some((node).unwrap()),
-                    )?;
+                    );
                     break;
                 };
-                node = (node).unwrap().read(h).parent;
+                node = (node).unwrap().get().parent;
             };
         }
-        if ((module).is_some() && (!modules.includes_value(h, (module).unwrap()))) {
-            modules.push(h, (module).unwrap());
+        if ((module).is_some() && (!modules.includes_value((module).unwrap()))) {
+            modules.push((module).unwrap());
         }
     }
-    Ok(modules)
+    modules
 }
 
 pub fn api_stability_import_equals_target_is_internal(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     symbol: Id<ast::Symbol>,
     declaration: Id<ast::Node>,
     visiting: Map<Text, bool>,
-) -> Res<bool> {
-    if (((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Alias)?) == 0i64)
-        || (!effect_typeparser::has_alias_declaration(h, symbol)?))
-    {
-        return Ok(false);
+) -> bool {
+    if (((symbol.get().flags & 2097152i64) == 0i64) || (!effect_typeparser::has_alias_declaration(symbol))) {
+        return false;
     };
-    let data = declaration.read(h).data;
+    let data = declaration.get().data;
     if (!is::<Id<ast::ImportEqualsDeclaration>>(data)) {
-        return Ok(false);
+        return false;
     };
     let target = effect_rules::api_stability_import_equals_target(
-        h,
         ctx,
         symbol,
-        unpack::<Id<ast::ImportEqualsDeclaration>>(data).read(h).reference,
-    )?;
-    if ((target).is_none() || ast::same_symbol(h, Some((target).unwrap()), Some(symbol))?) {
-        return Ok(false);
+        unpack::<Id<ast::ImportEqualsDeclaration>>(data).get().reference,
+    );
+    if ((target).is_none() || ast::same_symbol(Some((target).unwrap()), Some(symbol))) {
+        return false;
     };
-    let modules = effect_rules::api_stability_declaring_modules(h, ctx, (target).unwrap())?;
-    if (modules.length(h) == 0i64) {
-        return Ok(false);
+    let modules = effect_rules::api_stability_declaring_modules(ctx, (target).unwrap());
+    if (modules.length() == 0i64) {
+        return false;
     };
-    for module in modules.walk(h) {
-        if (!effect_rules::api_stability_symbol_is_internal(h, ctx, Some(module), Some((target).unwrap()), visiting)?) {
-            return Ok(false);
+    for module in modules.walk() {
+        if (!effect_rules::api_stability_symbol_is_internal(ctx, Some(module), Some((target).unwrap()), visiting)) {
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
 pub fn api_stability_module_source_files(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     module: Id<ast::Symbol>,
-) -> Res<List<Id<ast::SourceFile>>> {
-    let result: List<Id<ast::SourceFile>> = new_list::<Id<ast::SourceFile>>(h);
-    for declaration in match module.read(h).declarations {
+) -> List<Id<ast::SourceFile>> {
+    let result: List<Id<ast::SourceFile>> = new_list::<Id<ast::SourceFile>>();
+    for declaration in match module.get().declarations {
         Some(_value1) => _value1,
-        None => new_list::<Id<ast::Node>>(h),
+        None => new_list::<Id<ast::Node>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if ((declaration.read(h).kind != ast::Kind::SourceFile)
-            && (declaration.read(h).kind != ast::Kind::ModuleDeclaration))
+        if ((declaration.get().kind != ast::Kind::SourceFile)
+            && (declaration.get().kind != ast::Kind::ModuleDeclaration))
         {
             continue;
         };
-        let file = effect_typeparser::source_file(h, ctx.read(h).tp, declaration)?;
-        if ((file).is_some() && (!result.identity_index(h, (file).unwrap()).is_some())) {
-            result.push(h, (file).unwrap());
+        let file = effect_typeparser::source_file(ctx.get().tp, declaration);
+        if ((file).is_some() && (!result.identity_index((file).unwrap()).is_some())) {
+            result.push((file).unwrap());
         }
     }
-    Ok(result)
+    result
 }
 
 pub fn api_stability_module_statements(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     declaration: Id<ast::Node>,
-) -> Res<List<Id<ast::Node>>> {
-    if (declaration.read(h).kind == ast::Kind::SourceFile) {
-        let file = effect_typeparser::source_file(h, ctx.read(h).tp, declaration)?;
+) -> List<Id<ast::Node>> {
+    if (declaration.get().kind == ast::Kind::SourceFile) {
+        let file = effect_typeparser::source_file(ctx.get().tp, declaration);
         if (file).is_some() {
-            return Ok((file).unwrap().read(h).statements.read(h).nodes);
+            return (file).unwrap().get().statements.get().nodes;
         };
-        return Ok(new_list::<Id<ast::Node>>(h));
+        return new_list::<Id<ast::Node>>();
     };
-    if (declaration.read(h).kind != ast::Kind::ModuleDeclaration) {
-        return Ok(new_list::<Id<ast::Node>>(h));
+    if (declaration.get().kind != ast::Kind::ModuleDeclaration) {
+        return new_list::<Id<ast::Node>>();
     };
     let mut node: Option<Id<ast::Node>> = Some(declaration);
-    while ((node).is_some() && ((node).unwrap().read(h).kind == ast::Kind::ModuleDeclaration)) {
+    while ((node).is_some() && ((node).unwrap().get().kind == ast::Kind::ModuleDeclaration)) {
         {
-            node = ast::node_body(h, (node).unwrap())?;
+            node = ast::node_body((node).unwrap());
         };
     }
-    if ((node).is_none() || ((node).unwrap().read(h).kind != ast::Kind::ModuleBlock)) {
-        return Ok(new_list::<Id<ast::Node>>(h));
+    if ((node).is_none() || ((node).unwrap().get().kind != ast::Kind::ModuleBlock)) {
+        return new_list::<Id<ast::Node>>();
     };
-    let body = (node).unwrap().read(h).data;
+    let body = (node).unwrap().get().data;
     if is::<Id<ast::StatementBlock>>(body) {
-        return Ok(unpack::<Id<ast::StatementBlock>>(body).read(h).statements.read(h).nodes);
+        return unpack::<Id<ast::StatementBlock>>(body).get().statements.get().nodes;
     };
-    Ok(new_list::<Id<ast::Node>>(h))
+    new_list::<Id<ast::Node>>()
 }
 
 pub fn api_stability_module_export_statements(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     module: Id<ast::Symbol>,
-) -> Res<List<Id<ast::Node>>> {
-    let result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-    for declaration in match module.read(h).declarations {
+) -> List<Id<ast::Node>> {
+    let result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>();
+    for declaration in match module.get().declarations {
         Some(_value1) => _value1,
-        None => new_list::<Id<ast::Node>>(h),
+        None => new_list::<Id<ast::Node>>(),
     }
-    .walk(h)
+    .walk()
     {
-        for statement in effect_rules::api_stability_module_statements(h, ctx, declaration)?.walk(h) {
-            result.push(h, statement);
+        for statement in effect_rules::api_stability_module_statements(ctx, declaration).walk() {
+            result.push(statement);
         }
     }
-    Ok(result)
+    result
 }
 
 pub fn api_stability_module_of_entity(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     entity: Option<Id<ast::Node>>,
-) -> Res<Option<Id<ast::Symbol>>> {
-    let module = effect_rules::api_stability_resolve_module_symbol(h, ctx, entity)?;
+) -> Option<Id<ast::Symbol>> {
+    let module = effect_rules::api_stability_resolve_module_symbol(ctx, entity);
     if ((module).is_none()
-        || (effect_rules::api_stability_module_source_files(h, ctx, (module).unwrap())?.length(h) == 0i64))
+        || (effect_rules::api_stability_module_source_files(ctx, (module).unwrap()).length() == 0i64))
     {
-        return Ok(None);
+        return None;
     };
-    Ok(Some((module).unwrap()))
+    Some((module).unwrap())
 }
 
 pub fn api_stability_resolve_module_symbol(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     entity: Option<Id<ast::Node>>,
-) -> Res<Option<Id<ast::Symbol>>> {
-    let mut module = effect_typeparser::get_symbol_at_location(h, ctx.read(h).tp, entity)?;
+) -> Option<Id<ast::Symbol>> {
+    let mut module = effect_typeparser::get_symbol_at_location(ctx.get().tp, entity);
     if (module).is_none() {
-        return Ok(None);
+        return None;
     };
-    if (((module).unwrap().read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Alias)?) != 0i64) {
+    if (((module).unwrap().get().flags & 2097152i64) != 0i64) {
         module = Some(checker::checker_Checker_checker_CheckerAliasResolver_resolve_alias(
-            h,
-            ctx.read(h).tp.read(h).checker,
+            ctx.get().tp.get().checker,
             (module).unwrap(),
-        )?);
+        ));
     };
-    Ok(module)
+    module
 }
 
 pub fn api_stability_reexport_location(
-    h: &Heap,
     ctx: Id<effect_rules::RuleContext>,
     exported: Id<ast::Symbol>,
-) -> Res<Option<Id<ast::Node>>> {
+) -> Option<Id<ast::Node>> {
     let mut fallback: Option<Id<ast::Node>> = None;
-    for statement in ctx.read(h).source_file.read(h).statements.read(h).nodes.walk(h) {
-        let data = statement.read(h).data;
-        if ((((statement.read(h).kind != ast::Kind::ExportDeclaration) || (!is::<Id<ast::ExportDeclaration>>(data)))
-            || (unpack::<Id<ast::ExportDeclaration>>(data).read(h).specifier).is_none())
-            || (unpack::<Id<ast::ExportDeclaration>>(data).read(h).clause).is_some())
+    for statement in ctx.get().source_file.get().statements.get().nodes.walk() {
+        let data = statement.get().data;
+        if ((((statement.get().kind != ast::Kind::ExportDeclaration) || (!is::<Id<ast::ExportDeclaration>>(data)))
+            || (unpack::<Id<ast::ExportDeclaration>>(data).get().specifier).is_none())
+            || (unpack::<Id<ast::ExportDeclaration>>(data).get().clause).is_some())
         {
             continue;
         };
@@ -923,24 +824,22 @@ pub fn api_stability_reexport_location(
             fallback = Some(statement);
         };
         let module = effect_rules::api_stability_resolve_module_symbol(
-            h,
             ctx,
-            unpack::<Id<ast::ExportDeclaration>>(data).read(h).specifier,
-        )?;
+            unpack::<Id<ast::ExportDeclaration>>(data).get().specifier,
+        );
         if (module).is_none() {
             continue;
         };
         let member = effect_typeparser::try_get_member_in_module_exports_and_properties(
-            h,
-            ctx.read(h).tp.read(h).checker,
-            exported.read(h).name,
+            ctx.get().tp.get().checker,
+            exported.get().name,
             (module).unwrap(),
-        )?;
+        );
         if ((member).is_some()
-            && checker::checker_same_reference(h, ctx.read(h).tp.read(h).checker, (member).unwrap(), exported)?)
+            && checker::checker_same_reference(ctx.get().tp.get().checker, (member).unwrap(), exported))
         {
-            return Ok(Some(statement));
+            return Some(statement);
         }
     }
-    Ok(fallback)
+    fallback
 }

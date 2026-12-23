@@ -11,67 +11,63 @@ pub struct SessionHost {
     pub build_ids: Id<api::BuildIDs>,
     pub project_mutex: Variant,
 }
-pub fn new_session_host(h: &Heap, owner: Id<api::Session>, mutex: Variant) -> Res<Id<api::SessionHost>> {
-    let existing = owner.read(h).session_host;
+pub fn new_session_host(owner: Id<api::Session>, mutex: Variant) -> Id<api::SessionHost> {
+    let existing = owner.get().session_host;
     if (existing).is_some() {
-        return Ok((existing).unwrap());
+        return (existing).unwrap();
     };
-    let host = alloc(
-        h,
-        api::SessionHost {
-            owner,
-            clients: new_list::<Id<api::Session>>(h),
-            ids: api::batch_session_ids(h)?,
-            build_ids: api::build_ids(h)?,
-            project_mutex: mutex,
-        },
-    );
-    put!(h, owner, session_host, Some(host));
-    put!(h, owner.read(h).parse_cache, session_host, Some(host));
-    Ok(host)
+    let host = alloc(api::SessionHost {
+        owner,
+        clients: new_list::<Id<api::Session>>(),
+        ids: api::batch_session_ids(),
+        build_ids: api::build_ids(),
+        project_mutex: mutex,
+    });
+    put!(owner, session_host, Some(host));
+    put!(owner.get().parse_cache, session_host, Some(host));
+    host
 }
 
-pub fn session_resource_owner(h: &Heap, owner: Id<api::Session>) -> Res<Id<api::Session>> {
-    let host = owner.read(h).session_host;
+pub fn session_resource_owner(owner: Id<api::Session>) -> Id<api::Session> {
+    let host = owner.get().session_host;
     if (host).is_some() {
-        return Ok((host).unwrap().read(h).owner);
+        return (host).unwrap().get().owner;
     };
-    Ok(owner)
+    owner
 }
 
-pub fn session_sources(h: &Heap, owner: Id<api::Session>) -> Res<List<Id<api::Source>>> {
-    Ok(api::session_resource_owner(h, owner)?.read(h).sources)
+pub fn session_sources(owner: Id<api::Session>) -> List<Id<api::Source>> {
+    api::session_resource_owner(owner).get().sources
 }
 
-pub fn session_snapshots(h: &Heap, host: Id<api::SessionHost>) -> Res<List<Id<api::Snapshot>>> {
-    let result = alloc(
-        h,
-        api::SnapshotView {
-            snapshots: new_list::<Id<api::Snapshot>>(h),
-        },
-    );
-    let limit = host.read(h).owner.read(h).parse_cache.read(h).state_admission;
-    let captured = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
+pub fn session_snapshots(host: Id<api::SessionHost>) -> List<Id<api::Snapshot>> {
+    let result = alloc(api::SnapshotView {
+        snapshots: new_list::<Id<api::Snapshot>>(),
+    });
+    let limit = host.get().owner.get().parse_cache.get().state_admission;
+    let captured = spawn(Some(limit), move || -> () {
+        {
             {
-                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    put!(h, result, snapshots, api::session_snapshots_step(h, host)?);
+                let mut _scope1_finish = || -> () {
+                    {
+                        put!(result, snapshots, api::session_snapshots_step(host));
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(v),
-                    Ok(Jump::Break) => unreachable!(),
-                    Ok(Jump::Continue) => unreachable!(),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return v,
+                    Jump::Break => unreachable!(),
+                    Jump::Continue => unreachable!(),
                 }
             }
-        })
+        }
     });
-    captured.wait(h)?;
-    Ok(result.read(h).snapshots)
+    captured.wait();
+    result.get().snapshots
 }
 
 #[derive(Clone, Copy)]
@@ -79,78 +75,79 @@ pub struct SnapshotView {
     pub snapshots: List<Id<api::Snapshot>>,
 }
 // Only called while holding the shared Store state owner.
-pub fn session_snapshots_step(h: &Heap, host: Id<api::SessionHost>) -> Res<List<Id<api::Snapshot>>> {
+pub fn session_snapshots_step(host: Id<api::SessionHost>) -> List<Id<api::Snapshot>> {
     let values = host
-        .read(h)
+        .get()
         .owner
-        .read(h)
+        .get()
         .snapshots
-        .slice(h, 0i64, host.read(h).owner.read(h).snapshots.length(h));
-    for peer in host.read(h).clients.walk(h) {
-        for snapshot in peer.read(h).snapshots.walk(h) {
-            if (!values.identity_index(h, snapshot).is_some()) {
-                values.push(h, snapshot);
+        .slice(0i64, host.get().owner.get().snapshots.length());
+    for peer in host.get().clients.walk() {
+        for snapshot in peer.get().snapshots.walk() {
+            if (!values.identity_index(snapshot).is_some()) {
+                values.push(snapshot);
             }
         }
     }
-    Ok(values)
+    values
 }
 
-pub fn session_snapshot_published_step(h: &Heap, owner: Id<api::Session>, resource: Id<api::Snapshot>) -> Res<bool> {
-    let host = owner.read(h).parse_cache.read(h).session_host;
+pub fn session_snapshot_published_step(owner: Id<api::Session>, resource: Id<api::Snapshot>) -> bool {
+    let host = owner.get().parse_cache.get().session_host;
     let snapshots = if (host).is_none() {
-        owner.read(h).snapshots
+        owner.get().snapshots
     } else {
-        api::session_snapshots_step(h, (host).unwrap())?
+        api::session_snapshots_step((host).unwrap())
     };
-    for snapshot in snapshots.walk(h) {
-        if (snapshot.read(h).id == resource.read(h).id) {
-            return Ok(true);
+    for snapshot in snapshots.walk() {
+        if (snapshot.get().id == resource.get().id) {
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
-pub fn session_reserve_snapshot(h: &Heap, owner: Id<api::Session>) -> Res<i64> {
-    let resource = api::session_resource_owner(h, owner)?;
-    let result = alloc(h, api::SnapshotIdentity { value: 0i64 });
-    let limit = resource.read(h).parse_cache.read(h).state_admission;
-    let allocated = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
+pub fn session_reserve_snapshot(owner: Id<api::Session>) -> i64 {
+    let resource = api::session_resource_owner(owner);
+    let result = alloc(api::SnapshotIdentity { value: 0i64 });
+    let limit = resource.get().parse_cache.get().state_admission;
+    let allocated = spawn(Some(limit), move || -> () {
+        {
             {
-                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    put!(h, result, value, api::session_reserve_snapshot_step(h, owner)?);
+                let mut _scope1_finish = || -> () {
+                    {
+                        put!(result, value, api::session_reserve_snapshot_step(owner));
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(v),
-                    Ok(Jump::Break) => unreachable!(),
-                    Ok(Jump::Continue) => unreachable!(),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return v,
+                    Jump::Break => unreachable!(),
+                    Jump::Continue => unreachable!(),
                 }
             }
-        })
+        }
     });
-    allocated.wait(h)?;
-    Ok(result.read(h).value)
+    allocated.wait();
+    result.get().value
 }
 
 #[derive(Clone, Copy)]
 pub struct SnapshotIdentity {
     pub value: i64,
 }
-pub fn session_reserve_snapshot_step(h: &Heap, owner: Id<api::Session>) -> Res<i64> {
-    let resource = api::session_resource_owner(h, owner)?;
+pub fn session_reserve_snapshot_step(owner: Id<api::Session>) -> i64 {
+    let resource = api::session_resource_owner(owner);
     put!(
-        h,
         resource,
         next_snapshot,
-        (resource.read(h).next_snapshot).checked_add(1i64).unwrap()
+        (resource.get().next_snapshot).checked_add(1i64).unwrap()
     );
-    Ok(resource.read(h).next_snapshot)
+    resource.get().next_snapshot
 }
 
 #[derive(Clone, Copy)]
@@ -168,341 +165,331 @@ pub struct SnapshotCleanup {
     pub changed: bool,
     pub registries: List<Id<project_manager::Registry>>,
 }
-pub fn snapshot_mutation(h: &Heap) -> Res<Id<api::SnapshotMutation>> {
-    Ok(alloc(
-        h,
-        api::SnapshotMutation {
-            closed: false,
-            changed: false,
-            registries: new_list::<Id<project_manager::Registry>>(h),
-        },
-    ))
-}
-
-pub fn finish_snapshot_mutation(h: &Heap, owner: Id<api::Session>, mutation: Id<api::SnapshotMutation>) -> Res<()> {
-    Ok({
-        let _scope2 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            let cleanup = alloc(
-                h,
-                api::SnapshotCleanup {
-                    changed: false,
-                    registries: new_list::<Id<project_manager::Registry>>(h),
-                },
-            );
-            let limit = owner.read(h).parse_cache.read(h).state_admission;
-            let detached = spawn(h, Some(limit), move |h| -> Res<()> {
-                Ok({
-                    {
-                        let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                        {
-                            let _cleanup = h.deferred();
-                            let h = _cleanup.as_ref().unwrap_or(h);
-                            put!(h, mutation, closed, true);
-                            put!(h, cleanup, changed, mutation.read(h).changed);
-                            put!(h, cleanup, registries, mutation.read(h).registries);
-                            put!(h, mutation, changed, false);
-                            put!(h, mutation, registries, new_list::<Id<project_manager::Registry>>(h));
-                        };
-                        match h.after_defer(_scope1) {
-                            Ok(Jump::Next(v)) => v,
-                            Ok(Jump::Return(v)) => return Ok(v),
-                            Ok(Jump::Break) => unreachable!(),
-                            Ok(Jump::Continue) => unreachable!(),
-                            Err(e) => return Err(e),
-                        }
-                    }
-                })
-            });
-            detached.wait(h)?;
-            if cleanup.read(h).changed {
-                api::api_Session_collect_sources(h, owner)?;
-            };
-            for registry in cleanup.read(h).registries.walk(h) {
-                project_manager::release_registry_extended_configs(h, registry)?;
-            }
-        };
-        match h.after_defer(_scope2) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
-        }
+pub fn snapshot_mutation() -> Id<api::SnapshotMutation> {
+    alloc(api::SnapshotMutation {
+        closed: false,
+        changed: false,
+        registries: new_list::<Id<project_manager::Registry>>(),
     })
 }
 
-pub fn session_snapshot_step(h: &Heap, owner: Id<api::Session>, id: Big) -> Res<Id<api::Snapshot>> {
-    for snapshot in owner.read(h).snapshots.walk(h) {
-        if (same_big(h, Big(0i128).big_add(h, Big(snapshot.read(h).id as i128)), id)
-            && api::project_snapshot_visible(h, owner, snapshot.read(h).id)?)
+pub fn finish_snapshot_mutation(owner: Id<api::Session>, mutation: Id<api::SnapshotMutation>) -> () {
+    {
+        let mut _scope2_finish = || -> () {
+            {
+                let cleanup = alloc(api::SnapshotCleanup {
+                    changed: false,
+                    registries: new_list::<Id<project_manager::Registry>>(),
+                });
+                let limit = owner.get().parse_cache.get().state_admission;
+                let detached = spawn(Some(limit), move || -> () {
+                    {
+                        {
+                            let mut _scope1_finish = || -> () {
+                                {
+                                    put!(mutation, closed, true);
+                                    put!(cleanup, changed, mutation.get().changed);
+                                    put!(cleanup, registries, mutation.get().registries);
+                                    put!(mutation, changed, false);
+                                    put!(mutation, registries, new_list::<Id<project_manager::Registry>>());
+                                };
+                            };
+                            let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                            _scope1_node.enter();
+                            let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                            _scope1_node.finish();
+                            match _scope1 {
+                                Jump::Next(v) => v,
+                                Jump::Return(v) => return v,
+                                Jump::Break => unreachable!(),
+                                Jump::Continue => unreachable!(),
+                            }
+                        }
+                    }
+                });
+                detached.wait();
+                if cleanup.get().changed {
+                    api::api_Session_collect_sources(owner);
+                };
+                for registry in cleanup.get().registries.walk() {
+                    project_manager::release_registry_extended_configs(registry);
+                }
+            };
+        };
+        let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
+        _scope2_node.enter();
+        let _scope2 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+        _scope2_node.finish();
+        match _scope2 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
+        }
+    }
+}
+
+pub fn session_snapshot_step(owner: Id<api::Session>, id: Big) -> Id<api::Snapshot> {
+    for snapshot in owner.get().snapshots.walk() {
+        if (same_big(Big(0i128).big_add(Big(snapshot.get().id as i128)), id)
+            && api::project_snapshot_visible(owner, snapshot.get().id))
         {
-            return Ok(snapshot);
+            return snapshot;
         }
     }
     api::client_error(
-        h,
-        h.text("snapshot ")
-            .plus(h, crate::display(h, id))
-            .plus(h, h.text(" not found")),
-    )?;
-    return Err(h.panic_at("api.session_snapshot_step", h.text("Unreachable Snapshot lookup")));
+        text!(536873166, "snapshot ")
+            .plus(crate::display(id))
+            .plus(text!(536872165, " not found")),
+    );
+    panic_at(
+        text!(536878553, "api.session_snapshot_step"),
+        text!(536878559, "Unreachable Snapshot lookup"),
+    )
 }
 
-pub fn session_snapshot(h: &Heap, owner: Id<api::Session>, id: Big) -> Res<Id<api::Snapshot>> {
-    let result = alloc(h, api::SnapshotLookup { snapshot: None });
-    let limit = owner.read(h).parse_cache.read(h).state_admission;
-    let captured = spawn(h, Some(limit), move |h| -> Res<()> {
-        Ok({
+pub fn session_snapshot(owner: Id<api::Session>, id: Big) -> Id<api::Snapshot> {
+    let result = alloc(api::SnapshotLookup { snapshot: None });
+    let limit = owner.get().parse_cache.get().state_admission;
+    let captured = spawn(Some(limit), move || -> () {
+        {
             {
-                let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    put!(h, result, snapshot, Some(api::session_snapshot_step(h, owner, id)?));
+                let mut _scope1_finish = || -> () {
+                    {
+                        put!(result, snapshot, Some(api::session_snapshot_step(owner, id)));
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(v),
-                    Ok(Jump::Break) => unreachable!(),
-                    Ok(Jump::Continue) => unreachable!(),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return v,
+                    Jump::Break => unreachable!(),
+                    Jump::Continue => unreachable!(),
                 }
             }
-        })
+        }
     });
-    captured.wait(h)?;
-    Ok(match result.read(h).snapshot {
+    captured.wait();
+    match result.get().snapshot {
         Some(_value2) => _value2,
-        None => return Err(h.panic_at("api.session_snapshot", h.text("Snapshot lookup returned no value"))),
-    })
+        None => panic_at(
+            text!(536878565, "api.session_snapshot"),
+            text!(536878570, "Snapshot lookup returned no value"),
+        ),
+    }
 }
 
-pub fn session_drop_snapshot_step(h: &Heap, owner: Id<api::Session>, id: i64) -> Res<()> {
-    let retained: List<Id<api::Snapshot>> = new_list::<Id<api::Snapshot>>(h);
-    for snapshot in owner.read(h).snapshots.walk(h) {
-        if (snapshot.read(h).id != id) {
-            retained.push(h, snapshot);
+pub fn session_drop_snapshot_step(owner: Id<api::Session>, id: i64) -> () {
+    let retained: List<Id<api::Snapshot>> = new_list::<Id<api::Snapshot>>();
+    for snapshot in owner.get().snapshots.walk() {
+        if (snapshot.get().id != id) {
+            retained.push(snapshot);
         }
     }
-    put!(h, owner, snapshots, retained);
-    Ok(())
+    put!(owner, snapshots, retained);
+    ()
 }
 
-pub fn session_finish_candidate_step(h: &Heap, snapshot: Id<project_manager::Snapshot>) -> Res<bool> {
-    let stage = snapshot.read(h).acquisitions;
-    put!(h, snapshot, acquisitions, None);
+pub fn session_finish_candidate_step(snapshot: Id<project_manager::Snapshot>) -> bool {
+    let stage = snapshot.get().acquisitions;
+    put!(snapshot, acquisitions, None);
     if (stage).is_some() {
-        return api_cache::close_acquisition_stage_step(h, (stage).unwrap());
+        return api_cache::close_acquisition_stage_step((stage).unwrap());
     };
-    Ok(false)
+    false
 }
 
-pub fn session_release_snapshot_step(
-    h: &Heap,
-    owner: Id<api::Session>,
-    id: Big,
-    mutation: Id<api::SnapshotMutation>,
-) -> Res<()> {
-    let resource = api::session_snapshot_step(h, owner, id)?;
-    Ok(
-        if (!api::project_release_step(h, owner, resource.read(h).id, mutation)?) {
-            api::session_drop_snapshot_step(h, owner, resource.read(h).id)?;
-            put!(h, mutation, changed, true);
-        },
-    )
+pub fn session_release_snapshot_step(owner: Id<api::Session>, id: Big, mutation: Id<api::SnapshotMutation>) -> () {
+    let resource = api::session_snapshot_step(owner, id);
+    if (!api::project_release_step(owner, resource.get().id, mutation)) {
+        api::session_drop_snapshot_step(owner, resource.get().id);
+        put!(mutation, changed, true);
+    }
 }
 
 // Already inside the shared Store state admission. Connected API clients use
 // the LSP resource owner's counter; standalone serve has one resource owner.
-pub fn session_reserve_symbol_step(h: &Heap, owner: Id<api::Session>) -> Res<Big> {
-    let resource = api::session_resource_owner(h, owner)?;
+pub fn session_reserve_symbol_step(owner: Id<api::Session>) -> Big {
+    let resource = api::session_resource_owner(owner);
     let id = resource
-        .read(h)
+        .get()
         .next_symbol
-        .big_add(h, Big(1i128))
-        .big_and(h, Big(18446744073709551615i128));
-    put!(h, resource, next_symbol, id);
-    Ok(id)
+        .big_add(Big(1i128))
+        .big_and(Big(18446744073709551615i128));
+    put!(resource, next_symbol, id);
+    id
 }
 
-pub fn session_reserve_generation(h: &Heap, owner: Id<api::Session>) -> Res<i64> {
-    let resource = api::session_resource_owner(h, owner)?;
+pub fn session_reserve_generation(owner: Id<api::Session>) -> i64 {
+    let resource = api::session_resource_owner(owner);
     put!(
-        h,
         resource,
         next_program_generation,
-        (resource.read(h).next_program_generation).checked_add(1i64).unwrap()
+        (resource.get().next_program_generation).checked_add(1i64).unwrap()
     );
-    Ok(resource.read(h).next_program_generation)
+    resource.get().next_program_generation
 }
 
-pub fn session_project_mutex(h: &Heap, owner: Id<api::Session>) -> Res<Option<Variant>> {
-    let host = owner.read(h).session_host;
+pub fn session_project_mutex(owner: Id<api::Session>) -> Option<Variant> {
+    let host = owner.get().session_host;
     if (host).is_none() {
-        return Ok(None);
+        return None;
     };
-    Ok(Some((host).unwrap().read(h).project_mutex))
+    Some((host).unwrap().get().project_mutex)
 }
 
-pub fn session_lock_projects(h: &Heap, owner: Id<api::Session>) -> Res<Option<Variant>> {
-    let mutex = api::session_project_mutex(h, owner)?;
+pub fn session_lock_projects(owner: Id<api::Session>) -> Option<Variant> {
+    let mutex = api::session_project_mutex(owner);
     if (mutex).is_some() {
-        watch_manager::watch_manager_WatchMutex_lock(h, (mutex).unwrap())?;
+        watch_manager::watch_manager_WatchMutex_lock((mutex).unwrap());
     };
-    Ok(mutex)
+    mutex
 }
 
-pub fn session_lock_client_updates(h: &Heap, owner: Id<api::Session>) -> Res<Option<Variant>> {
-    let mutex = owner.read(h).language_server_update_mutex;
+pub fn session_lock_client_updates(owner: Id<api::Session>) -> Option<Variant> {
+    let mutex = owner.get().language_server_update_mutex;
     if (mutex).is_some() {
-        watch_manager::watch_manager_WatchMutex_lock(h, (mutex).unwrap())?;
+        watch_manager::watch_manager_WatchMutex_lock((mutex).unwrap());
     };
-    Ok(mutex)
+    mutex
 }
 
-pub fn session_build_mutex(h: &Heap, owner: Id<api::Session>) -> Res<Variant> {
+pub fn session_build_mutex(owner: Id<api::Session>) -> Variant {
     // Native buildMu belongs to the API client, not its shared SnapshotHost.
-    Ok(match owner.read(h).build_mutex {
+    match owner.get().build_mutex {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "api.session_build_mutex",
-                h.text("Native API build requires a Session mutex capability"),
-            ));
-        }
-    })
+        None => panic_at(
+            text!(536878577, "api.session_build_mutex"),
+            text!(536878582, "Native API build requires a Session mutex capability"),
+        ),
+    }
 }
 
-pub fn session_unlock_projects(h: &Heap, mutex: Option<Variant>) -> Res<()> {
-    Ok(if (mutex).is_some() {
-        watch_manager::watch_manager_WatchMutex_unlock(h, (mutex).unwrap())?;
-    })
+pub fn session_unlock_projects(mutex: Option<Variant>) -> () {
+    if (mutex).is_some() {
+        watch_manager::watch_manager_WatchMutex_unlock((mutex).unwrap());
+    }
 }
 
 pub fn connected_session(
-    h: &Heap,
     host: Id<api::SessionHost>,
     editor: Id<project_manager::Editor>,
     runtime: Variant,
     watch: Option<Variant>,
     update_mutex: Option<Variant>,
-) -> Res<Id<api::Session>> {
-    if (!(host.read(h).owner == api::session_resource_owner(h, editor.read(h).projects.read(h).owner)?)) {
-        return Err(h.panic_at(
-            "api.connected_session",
-            h.text("LSP API host and editor have different resource owners"),
-        ));
+) -> Id<api::Session> {
+    if (!(host.get().owner == api::session_resource_owner(editor.get().projects.get().owner))) {
+        panic_at(
+            text!(536878591, "api.connected_session"),
+            text!(536878596, "LSP API host and editor have different resource owners"),
+        );
     };
     let owner = api::session_from_context(
-        h,
-        host.read(h).owner.read(h).context,
-        host.read(h).owner.read(h).library,
-        Some(host.read(h).owner.read(h).filesystem),
-        Some(host.read(h).ids),
+        host.get().owner.get().context,
+        host.get().owner.get().library,
+        Some(host.get().owner.get().filesystem),
+        Some(host.get().ids),
         false,
-        editor.read(h).projects.read(h).run_external_code,
+        editor.get().projects.get().run_external_code,
         None,
         None,
-        Some(host.read(h).owner.read(h).effect_mode),
-    )?;
-    put!(
-        h,
-        owner,
-        checker_pool_host,
-        host.read(h).owner.read(h).checker_pool_host
+        Some(host.get().owner.get().effect_mode),
     );
-    put!(h, owner, parse_cache, host.read(h).owner.read(h).parse_cache);
-    put!(h, owner, session_host, Some(host));
-    put!(h, owner, language_server_update_mutex, update_mutex);
+    put!(owner, checker_pool_host, host.get().owner.get().checker_pool_host);
+    put!(owner, parse_cache, host.get().owner.get().parse_cache);
+    put!(owner, session_host, Some(host));
+    put!(owner, language_server_update_mutex, update_mutex);
     put!(
-        h,
         owner,
         build_state,
-        Some(api::build_state(h, host.read(h).build_ids, runtime, watch)?)
+        Some(api::build_state(host.get().build_ids, runtime, watch))
     );
-    let grant = alloc(
-        h,
-        api::ConnectedClientGrant {
-            closed: false,
-            published: false,
-        },
-    );
+    let grant = alloc(api::ConnectedClientGrant {
+        closed: false,
+        published: false,
+    });
     let mut transferred = false;
-    Ok({
-        let _scope3 = (|| -> Res<Jump<Id<api::Session>, Id<api::Session>>> {
-            api::attach_project_editor(h, owner, editor)?;
-            let limit = host.read(h).owner.read(h).parse_cache.read(h).state_admission;
-            let published = spawn(h, Some(limit), move |h| -> Res<()> {
-                Ok({
-                    {
-                        let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
+    {
+        let mut _scope3_finish = || -> () {
+            {
+                if (!transferred) {
+                    let limit = host.get().owner.get().parse_cache.get().state_admission;
+                    let closed = spawn(Some(limit), move || -> () {
                         {
-                            let _cleanup = h.deferred();
-                            let h = _cleanup.as_ref().unwrap_or(h);
-                            if (!grant.read(h).closed) {
-                                host.read(h).clients.push(h, owner);
-                                put!(h, grant, published, true);
+                            {
+                                let mut _scope2_finish = || -> () {
+                                    {
+                                        put!(grant, closed, true);
+                                    };
+                                };
+                                let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
+                                _scope2_node.enter();
+                                let _scope2 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                                _scope2_node.finish();
+                                match _scope2 {
+                                    Jump::Next(v) => v,
+                                    Jump::Return(v) => return v,
+                                    Jump::Break => unreachable!(),
+                                    Jump::Continue => unreachable!(),
+                                }
                             }
+                        }
+                    });
+                    closed.wait();
+                    api::close_connected_session(owner);
+                }
+            };
+        };
+        let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
+        _scope3_node.enter();
+        let _scope3 = (|| -> Jump<Id<api::Session>, Id<api::Session>> {
+            api::attach_project_editor(owner, editor);
+            let limit = host.get().owner.get().parse_cache.get().state_admission;
+            let published = spawn(Some(limit), move || -> () {
+                {
+                    {
+                        let mut _scope1_finish = || -> () {
+                            {
+                                if (!grant.get().closed) {
+                                    host.get().clients.push(owner);
+                                    put!(grant, published, true);
+                                }
+                            };
                         };
-                        match h.after_defer(_scope1) {
-                            Ok(Jump::Next(v)) => v,
-                            Ok(Jump::Return(v)) => return Ok(v),
-                            Ok(Jump::Break) => unreachable!(),
-                            Ok(Jump::Continue) => unreachable!(),
-                            Err(e) => return Err(e),
+                        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                        _scope1_node.enter();
+                        let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                        _scope1_node.finish();
+                        match _scope1 {
+                            Jump::Next(v) => v,
+                            Jump::Return(v) => return v,
+                            Jump::Break => unreachable!(),
+                            Jump::Continue => unreachable!(),
                         }
                     }
-                })
+                }
             });
-            published.wait(h)?;
+            published.wait();
             transferred = true;
-            if (!grant.read(h).published) {
-                return Err(h.panic_at(
-                    "api.connected_session",
-                    h.text("Connected client closed before publication"),
-                ));
+            if (!grant.get().published) {
+                panic_at(
+                    text!(536878591, "api.connected_session"),
+                    text!(536878605, "Connected client closed before publication"),
+                );
             };
-            Ok(Jump::Next(owner))
+            Jump::Next(owner)
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            if (!transferred) {
-                let limit = host.read(h).owner.read(h).parse_cache.read(h).state_admission;
-                let closed = spawn(h, Some(limit), move |h| -> Res<()> {
-                    Ok({
-                        {
-                            let _scope2 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                            {
-                                let _cleanup = h.deferred();
-                                let h = _cleanup.as_ref().unwrap_or(h);
-                                put!(h, grant, closed, true);
-                            };
-                            match h.after_defer(_scope2) {
-                                Ok(Jump::Next(v)) => v,
-                                Ok(Jump::Return(v)) => return Ok(v),
-                                Ok(Jump::Break) => unreachable!(),
-                                Ok(Jump::Continue) => unreachable!(),
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    })
-                });
-                closed.wait(h)?;
-                api::close_connected_session(h, owner)?;
-            }
-        };
-        match h.after_defer(_scope3) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope3_node.finish();
+        match _scope3 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -510,228 +497,228 @@ pub struct ConnectedClientGrant {
     pub closed: bool,
     pub published: bool,
 }
-pub fn session_forget_client(h: &Heap, owner: Id<api::Session>) -> Res<()> {
-    let optional_host = owner.read(h).session_host;
+pub fn session_forget_client(owner: Id<api::Session>) -> () {
+    let optional_host = owner.get().session_host;
     if (optional_host).is_none() {
-        return Ok(());
+        return ();
     };
     let host = (optional_host).unwrap();
-    if (host.read(h).owner == owner) {
-        return Ok(());
+    if (host.get().owner == owner) {
+        return ();
     };
-    Ok({
-        let _scope2 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            let limit = host.read(h).owner.read(h).parse_cache.read(h).state_admission;
-            let removed = spawn(h, Some(limit), move |h| -> Res<()> {
-                Ok({
+    {
+        let mut _scope2_finish = || -> () {
+            {
+                let limit = host.get().owner.get().parse_cache.get().state_admission;
+                let removed = spawn(Some(limit), move || -> () {
                     {
-                        let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
                         {
-                            let _cleanup = h.deferred();
-                            let h = _cleanup.as_ref().unwrap_or(h);
-                            let clients: List<Id<api::Session>> = new_list::<Id<api::Session>>(h);
-                            for peer in host.read(h).clients.walk(h) {
-                                if (!(peer == owner)) {
-                                    clients.push(h, peer);
+                            let mut _scope1_finish = || -> () {
+                                {
+                                    let clients: List<Id<api::Session>> = new_list::<Id<api::Session>>();
+                                    for peer in host.get().clients.walk() {
+                                        if (!(peer == owner)) {
+                                            clients.push(peer);
+                                        }
+                                    }
+                                    put!(host, clients, clients);
+                                    put!(owner, snapshots, new_list::<Id<api::Snapshot>>());
+                                    put!(owner, location_sources, new_list::<Id<api::LocationSourceCache>>());
+                                    put!(owner, sources, new_list::<Id<api::Source>>());
+                                };
+                            };
+                            let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                            _scope1_node.enter();
+                            let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                            _scope1_node.finish();
+                            match _scope1 {
+                                Jump::Next(v) => v,
+                                Jump::Return(v) => return v,
+                                Jump::Break => unreachable!(),
+                                Jump::Continue => unreachable!(),
+                            }
+                        }
+                    }
+                });
+                removed.wait();
+                api::api_Session_collect_sources(host.get().owner);
+            };
+        };
+        let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
+        _scope2_node.enter();
+        let _scope2 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+        _scope2_node.finish();
+        match _scope2 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
+        }
+    }
+}
+
+pub fn session_publish_client_snapshot_step(owner: Id<api::Session>, resource: Id<api::Snapshot>) -> Id<api::Snapshot> {
+    for existing in owner.get().snapshots.walk() {
+        if (existing.get().id == resource.get().id) {
+            return existing;
+        }
+    }
+    let host = owner.get().session_host;
+    if ((host).is_none() || ((host).unwrap().get().owner == owner)) {
+        owner.get().snapshots.push(resource);
+        return resource;
+    };
+    let programs: List<Id<api::Program>> = new_list::<Id<api::Program>>();
+    for program in resource.get().programs.walk() {
+        programs.push(api_cache::clone_program(program));
+    }
+    let snapshot = alloc(api::Snapshot {
+        id: resource.get().id,
+        host: resource.get().host,
+        filesystem: resource.get().filesystem,
+        programs,
+        symbols: new_list::<Id<api::SymbolEntry>>(),
+        symbol_identities: new_list::<Id<api::SymbolEntry>>(),
+        format_settings: resource.get().format_settings,
+    });
+    owner.get().snapshots.push(snapshot);
+    snapshot
+}
+
+pub fn session_drop_client_snapshot(owner: Id<api::Session>, id: i64) -> () {
+    let mutation = api::snapshot_mutation();
+    {
+        let mut _scope2_finish = || -> () {
+            {
+                api::finish_snapshot_mutation(owner, mutation);
+            };
+        };
+        let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
+        _scope2_node.enter();
+        let _scope2 = (|| -> Jump<(), ()> {
+            let limit = owner.get().parse_cache.get().state_admission;
+            let removed = spawn(Some(limit), move || -> () {
+                {
+                    {
+                        let mut _scope1_finish = || -> () {
+                            {
+                                if (!mutation.get().closed) {
+                                    api::session_drop_client_snapshot_step(owner, id, mutation);
                                 }
-                            }
-                            put!(h, host, clients, clients);
-                            put!(h, owner, snapshots, new_list::<Id<api::Snapshot>>(h));
-                            put!(h, owner, location_sources, new_list::<Id<api::LocationSourceCache>>(h));
-                            put!(h, owner, sources, new_list::<Id<api::Source>>(h));
+                            };
                         };
-                        match h.after_defer(_scope1) {
-                            Ok(Jump::Next(v)) => v,
-                            Ok(Jump::Return(v)) => return Ok(v),
-                            Ok(Jump::Break) => unreachable!(),
-                            Ok(Jump::Continue) => unreachable!(),
-                            Err(e) => return Err(e),
+                        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                        _scope1_node.enter();
+                        let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                        _scope1_node.finish();
+                        match _scope1 {
+                            Jump::Next(v) => v,
+                            Jump::Return(v) => return v,
+                            Jump::Break => unreachable!(),
+                            Jump::Continue => unreachable!(),
                         }
                     }
-                })
+                }
             });
-            removed.wait(h)?;
-            api::api_Session_collect_sources(h, host.read(h).owner)?;
-        };
-        match h.after_defer(_scope2) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
-        }
-    })
-}
-
-pub fn session_publish_client_snapshot_step(
-    h: &Heap,
-    owner: Id<api::Session>,
-    resource: Id<api::Snapshot>,
-) -> Res<Id<api::Snapshot>> {
-    for existing in owner.read(h).snapshots.walk(h) {
-        if (existing.read(h).id == resource.read(h).id) {
-            return Ok(existing);
-        }
-    }
-    let host = owner.read(h).session_host;
-    if ((host).is_none() || ((host).unwrap().read(h).owner == owner)) {
-        owner.read(h).snapshots.push(h, resource);
-        return Ok(resource);
-    };
-    let programs: List<Id<api::Program>> = new_list::<Id<api::Program>>(h);
-    for program in resource.read(h).programs.walk(h) {
-        programs.push(h, api_cache::clone_program(h, program)?);
-    }
-    let snapshot = alloc(
-        h,
-        api::Snapshot {
-            id: resource.read(h).id,
-            host: resource.read(h).host,
-            filesystem: resource.read(h).filesystem,
-            programs,
-            symbols: new_list::<Id<api::SymbolEntry>>(h),
-            symbol_identities: new_list::<Id<api::SymbolEntry>>(h),
-            format_settings: resource.read(h).format_settings,
-        },
-    );
-    owner.read(h).snapshots.push(h, snapshot);
-    Ok(snapshot)
-}
-
-pub fn session_drop_client_snapshot(h: &Heap, owner: Id<api::Session>, id: i64) -> Res<()> {
-    let mutation = api::snapshot_mutation(h)?;
-    Ok({
-        let _scope2 = (|| -> Res<Jump<(), ()>> {
-            let limit = owner.read(h).parse_cache.read(h).state_admission;
-            let removed = spawn(h, Some(limit), move |h| -> Res<()> {
-                Ok({
-                    {
-                        let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                        {
-                            let _cleanup = h.deferred();
-                            let h = _cleanup.as_ref().unwrap_or(h);
-                            if (!mutation.read(h).closed) {
-                                api::session_drop_client_snapshot_step(h, owner, id, mutation)?;
-                            }
-                        };
-                        match h.after_defer(_scope1) {
-                            Ok(Jump::Next(v)) => v,
-                            Ok(Jump::Return(v)) => return Ok(v),
-                            Ok(Jump::Break) => unreachable!(),
-                            Ok(Jump::Continue) => unreachable!(),
-                            Err(e) => return Err(e),
-                        }
-                    }
-                })
-            });
-            removed.wait(h)?;
-            Ok(Jump::Next(()))
+            removed.wait();
+            Jump::Next(())
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            api::finish_snapshot_mutation(h, owner, mutation)?;
-        };
-        match h.after_defer(_scope2) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope2_node.finish();
+        match _scope2 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
-pub fn session_drop_client_snapshot_step(
-    h: &Heap,
-    owner: Id<api::Session>,
-    id: i64,
-    mutation: Id<api::SnapshotMutation>,
-) -> Res<()> {
-    let host = owner.read(h).session_host;
-    if ((host).is_none() || ((host).unwrap().read(h).owner == owner)) {
-        return Ok(());
+pub fn session_drop_client_snapshot_step(owner: Id<api::Session>, id: i64, mutation: Id<api::SnapshotMutation>) -> () {
+    let host = owner.get().session_host;
+    if ((host).is_none() || ((host).unwrap().get().owner == owner)) {
+        return ();
     };
-    let state = owner.read(h).project_state;
-    if ((state).is_some() && (state).unwrap().read(h).snapshots.has(h, crate::display(h, id))) {
-        return Ok(());
+    let state = owner.get().project_state;
+    if ((state).is_some() && (state).unwrap().get().snapshots.has(crate::display(id))) {
+        return ();
     };
-    api::session_drop_snapshot_step(h, owner, id)?;
-    put!(h, mutation, changed, true);
-    Ok(())
+    api::session_drop_snapshot_step(owner, id);
+    put!(mutation, changed, true);
+    ()
 }
 
-pub fn close_connected_session(h: &Heap, owner: Id<api::Session>) -> Res<()> {
-    Ok({
-        let _scope4 = (|| -> Res<Jump<(), ()>> {
+pub fn close_connected_session(owner: Id<api::Session>) -> () {
+    {
+        let mut _scope4_finish = || -> () {
+            {
+                api::session_forget_client(owner);
+            };
+        };
+        let mut _scope4_node = Scope::deferred(&mut _scope4_finish);
+        _scope4_node.enter();
+        let _scope4 = (|| -> Jump<(), ()> {
             // Native ignores a rejected final APIUpdate while releasing peer opens;
             // source leases and public snapshot registries must still be released.
             {
-                let _scope2 = (|| -> Res<Jump<(), ()>> {
-                    Ok(Jump::Next({
-                        api::close_project_state(h, owner)?;
-                    }))
-                })();
+                let _scope2 = protect(|| -> Jump<(), ()> {
+                    Jump::Next({
+                        api::close_project_state(owner);
+                    })
+                });
                 match _scope2 {
                     Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
-                    Ok(Jump::Break) => return Ok(Jump::Break),
-                    Ok(Jump::Continue) => return Ok(Jump::Continue),
+                    Ok(Jump::Return(v)) => return Jump::Return(v),
+                    Ok(Jump::Break) => return Jump::Break,
+                    Ok(Jump::Continue) => return Jump::Continue,
                     Err(error) => match error {
                         _case1 if _case1.reason == Reason::InvalidArgument => {}
                         _case1 if _case1.reason == Reason::ParseError => {}
-                        _ => return Err(error),
+                        _ => raise(error),
                     },
                 }
             };
-            api::release_project_snapshot_resources(h, owner)?;
-            put!(h, owner, language_server_update_mutex, None);
-            api::close_source_leases(h, owner)?;
-            let limit = owner.read(h).parse_cache.read(h).state_admission;
-            let cleared = spawn(h, Some(limit), move |h| -> Res<()> {
-                Ok({
+            api::release_project_snapshot_resources(owner);
+            put!(owner, language_server_update_mutex, None);
+            api::close_source_leases(owner);
+            let limit = owner.get().parse_cache.get().state_admission;
+            let cleared = spawn(Some(limit), move || -> () {
+                {
                     {
-                        let _scope3 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-                        {
-                            let _cleanup = h.deferred();
-                            let h = _cleanup.as_ref().unwrap_or(h);
-                            put!(h, owner, snapshots, new_list::<Id<api::Snapshot>>(h));
-                            put!(h, owner, project_state, None);
+                        let mut _scope3_finish = || -> () {
+                            {
+                                put!(owner, snapshots, new_list::<Id<api::Snapshot>>());
+                                put!(owner, project_state, None);
+                            };
                         };
-                        match h.after_defer(_scope3) {
-                            Ok(Jump::Next(v)) => v,
-                            Ok(Jump::Return(v)) => return Ok(v),
-                            Ok(Jump::Break) => unreachable!(),
-                            Ok(Jump::Continue) => unreachable!(),
-                            Err(e) => return Err(e),
+                        let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
+                        _scope3_node.enter();
+                        let _scope3 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+                        _scope3_node.finish();
+                        match _scope3 {
+                            Jump::Next(v) => v,
+                            Jump::Return(v) => return v,
+                            Jump::Break => unreachable!(),
+                            Jump::Continue => unreachable!(),
                         }
                     }
-                })
+                }
             });
-            cleared.wait(h)?;
-            api::module_close(h, owner.read(h).module_state)?;
-            api::batch_close(h, owner.read(h).batch)?;
-            let build = owner.read(h).build_state;
+            cleared.wait();
+            api::module_close(owner.get().module_state);
+            api::batch_close(owner.get().batch);
+            let build = owner.get().build_state;
             if (build).is_some() {
-                api::dispose_build_state(h, (build).unwrap())?;
+                api::dispose_build_state((build).unwrap());
             };
-            put!(h, owner, build_state, None);
-            Ok(Jump::Next(()))
+            put!(owner, build_state, None);
+            Jump::Next(())
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            api::session_forget_client(h, owner)?;
-        };
-        match h.after_defer(_scope4) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope4_node.finish();
+        match _scope4 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }

@@ -3,7 +3,6 @@ use crate::*;
 
 // Source definition's syntactic fast path, checker phase, then NoDts mapping.
 pub fn source_definition(
-    h: &Heap,
     owner: Id<api::Session>,
     program: Id<api::Program>,
     file: Id<ast::SourceFile>,
@@ -11,15 +10,21 @@ pub fn source_definition(
     encoding: i64,
     preferences: Option<Id<options::OptionObject>>,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Res<Option<Variant>> {
-    let links = lsp_services::definition_link_support(h, preferences, h.bytes(b"definition"))?;
-    let results: List<Option<Variant>> = new_list::<Option<Variant>>(h);
-    for projection in ast::projected_positions(h, file, position, 8i64)?.walk(h) {
-        let definition_slot = compiler::program_checker_slot(h)?;
+) -> Option<Variant> {
+    let links = lsp_services::definition_link_support(preferences, bytes!(536877896, b"definition"));
+    let results: List<Option<Variant>> = new_list::<Option<Variant>>();
+    for projection in ast::projected_positions(file, position, 8i64).walk() {
+        let definition_slot = compiler::program_checker_slot();
         {
-            let _scope1 = (|| -> Res<Jump<Option<Variant>, ()>> {
+            let mut _scope1_finish = || -> () {
+                {
+                    compiler::compiler_ProgramCheckerSlot_release(definition_slot);
+                };
+            };
+            let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+            _scope1_node.enter();
+            let _scope1 = (|| -> Jump<Option<Variant>, ()> {
                 let context = lsp_services::definition_context(
-                    h,
                     owner,
                     program,
                     encoding,
@@ -27,218 +32,188 @@ pub fn source_definition(
                     Some(definition_slot),
                     checker_request,
                     None,
-                    Some(projection.read(h).file),
+                    Some(projection.get().file),
                     None,
-                )?;
-                Ok(Jump::Next(if (projection.read(h).fidelity <= 1i64) {
-                    results.push(
-                        h,
-                        lsp_services::definition_source_at_position(
-                            h,
-                            context,
-                            projection.read(h).file,
-                            projection.read(h).position,
-                        )?,
-                    );
-                }))
+                );
+                Jump::Next(if (projection.get().fidelity <= 1i64) {
+                    results.push(lsp_services::definition_source_at_position(
+                        context,
+                        projection.get().file,
+                        projection.get().position,
+                    ));
+                })
             })();
-            {
-                let _cleanup = h.deferred();
-                let h = _cleanup.as_ref().unwrap_or(h);
-                compiler::compiler_ProgramCheckerSlot_release(h, definition_slot)?;
-            };
-            match h.after_defer(_scope1) {
-                Ok(Jump::Next(v)) => v,
-                Ok(Jump::Return(v)) => return Ok(v),
-                Ok(Jump::Break) => break,
-                Ok(Jump::Continue) => continue,
-                Err(e) => return Err(e),
+            _scope1_node.finish();
+            match _scope1 {
+                Jump::Next(v) => v,
+                Jump::Return(v) => return v,
+                Jump::Break => break,
+                Jump::Continue => continue,
             }
         }
     }
-    lsp_services::definition_combine(h, results, links)
+    lsp_services::definition_combine(results, links)
 }
 
 pub fn definition_source_at_position(
-    h: &Heap,
     context: Id<lsp_services::DefinitionContext>,
     file: Id<ast::SourceFile>,
     position: i64,
-) -> Res<Option<Variant>> {
-    let resolver = lsp_services::definition_source_resolver(h, context, file.read(h).file_name)?;
+) -> Option<Variant> {
+    let resolver = lsp_services::definition_source_resolver(context, file.get().file_name);
     let node = ast_navigation::get_touching_property_name(
-        h,
         file,
         position,
-        api::location_source_cache(h, context.read(h).owner, file)?
-            .read(h)
-            .navigation,
-    )?;
-    if (node.read(h).kind == ast::Kind::SourceFile) {
-        return lsp_services::definition_directive_source(h, resolver, file, position);
+        api::location_source_cache(context.get().owner, file).get().navigation,
+    );
+    if (node.get().kind == ast::Kind::SourceFile) {
+        return lsp_services::definition_directive_source(resolver, file, position);
     };
     let origin = lsp_server::source_range(
-        h,
         file,
-        lsp_services::definition_range(h, context, node, file, false)?,
+        lsp_services::definition_range(context, node, file, false),
         None,
-        context.read(h).encoding,
-    )?
-    .read(h)
+        context.get().encoding,
+    )
+    .get()
     .range;
-    let specifier = lsp_services::definition_module_specifier(h, node)?;
-    if ((specifier).is_some() && ast::is_source_phase_import(h, (specifier).unwrap().read(h).parent)?) {
-        return lsp_services::definition_at_position(h, context, file, position);
+    let specifier = lsp_services::definition_module_specifier(node);
+    if ((specifier).is_some() && ast::is_source_phase_import((specifier).unwrap().get().parent)) {
+        return lsp_services::definition_at_position(context, file, position);
     };
-    let mut implementation = h.bytes(b"");
+    let mut implementation = bytes!(536871491, b"");
     if (specifier).is_some() {
-        let host = match context.read(h).program.read(h).state.read(h).module_specifier_host {
+        let host = match context.get().program.get().state.get().module_specifier_host {
             Some(_value1) => _value1,
-            None => {
-                return Err(h.panic_at(
-                    "lsp_services.definition_source_at_position",
-                    h.text("Source definition has no module host"),
-                ));
-            }
+            None => panic_at(
+                text!(537389409, "lsp_services.definition_source_at_position"),
+                text!(537389417, "Source definition has no module host"),
+            ),
         };
         implementation = lsp_services::definition_resolve_implementation(
-            h,
             resolver,
-            ast::ast_Node_text(h, (specifier).unwrap())?,
+            ast::ast_Node_text((specifier).unwrap()),
             module_specifiers::module_specifiers_ModuleSpecifierGenerationHost_mode_for_usage(
-                h,
                 host,
                 file,
                 (specifier).unwrap(),
-            )?,
-            file.read(h).file_name,
-        )?;
+            ),
+            file.get().file_name,
+        );
     };
-    let declarations = if ast::same_node(h, Some(node), specifier)? {
-        lsp_services::definition_implementation_entry(h, resolver, implementation)?
+    let declarations = if ast::same_node(Some(node), specifier) {
+        lsp_services::definition_implementation_entry(resolver, implementation)
     } else {
-        lsp_services::definition_implementation_declarations(h, resolver, node, specifier, implementation)?
+        lsp_services::definition_implementation_declarations(resolver, node, specifier, implementation)
     };
-    if (declarations.length(h) == 0i64) {
-        return lsp_services::definition_at_position(h, context, file, position);
+    if (declarations.length() == 0i64) {
+        return lsp_services::definition_at_position(context, file, position);
     };
-    lsp_services::definition_locations(h, context, origin, declarations, None, 8i64)
+    lsp_services::definition_locations(context, origin, declarations, None, 8i64)
 }
 
 pub fn definition_implementation_entry(
-    h: &Heap,
     resolver: Id<lsp_services::DefinitionSourceResolver>,
     name: Bytes,
-) -> Res<List<Id<ast::Node>>> {
-    if (name.length(h) == 0i64) {
-        return Ok(new_list::<Id<ast::Node>>(h));
+) -> List<Id<ast::Node>> {
+    if (name.length() == 0i64) {
+        return new_list::<Id<ast::Node>>();
     };
-    let source = lsp_services::definition_source_file(h, resolver, name)?;
+    let source = lsp_services::definition_source_file(resolver, name);
     if (source).is_none() {
-        return Ok(new_list::<Id<ast::Node>>(h));
+        return new_list::<Id<ast::Node>>();
     };
-    lsp_services::definition_entry(h, (source).unwrap())
+    lsp_services::definition_entry((source).unwrap())
 }
 
 pub fn definition_directive_source(
-    h: &Heap,
     resolver: Id<lsp_services::DefinitionSourceResolver>,
     file: Id<ast::SourceFile>,
     position: i64,
-) -> Res<Option<Variant>> {
-    let context = resolver.read(h).context;
-    let reference = lsp_services::definition_reference(h, context, file, position)?;
-    if (((reference).is_none() || ((reference).unwrap().read(h).file).is_none())
-        || ((reference).unwrap().read(h).reference).is_none())
+) -> Option<Variant> {
+    let context = resolver.get().context;
+    let reference = lsp_services::definition_reference(context, file, position);
+    if (((reference).is_none() || ((reference).unwrap().get().file).is_none())
+        || ((reference).unwrap().get().reference).is_none())
     {
-        return Ok(None);
+        return None;
     };
-    let source = match (reference).unwrap().read(h).file {
+    let source = match (reference).unwrap().get().file {
         Some(_value1) => _value1,
         None => file,
     };
-    let mut declarations: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-    if (!source.read(h).is_declaration_file) {
-        declarations = lsp_services::definition_entry(h, source)?;
+    let mut declarations: List<Id<ast::Node>> = new_list::<Id<ast::Node>>();
+    if (!source.get().is_declaration_file) {
+        declarations = lsp_services::definition_entry(source);
     } else {
         let name = lsp_services::definition_implementation_from_dts(
-            h,
             resolver,
-            source.read(h).file_name,
-            lsp_services::definition_source_mode(h, resolver, source.read(h).file_name)?,
-        )?;
-        declarations = lsp_services::definition_implementation_entry(h, resolver, name)?;
+            source.get().file_name,
+            lsp_services::definition_source_mode(resolver, source.get().file_name),
+        );
+        declarations = lsp_services::definition_implementation_entry(resolver, name);
     };
-    if (declarations.length(h) == 0i64) {
-        return Ok(None);
+    if (declarations.length() == 0i64) {
+        return None;
     };
-    let ref_ = match (reference).unwrap().read(h).reference {
+    let ref_ = match (reference).unwrap().get().reference {
         Some(_value2) => _value2,
-        None => {
-            return Err(h.panic_at(
-                "lsp_services.definition_directive_source",
-                h.text("Triple-slash source definition lost its reference"),
-            ));
-        }
+        None => panic_at(
+            text!(537389424, "lsp_services.definition_directive_source"),
+            text!(537389431, "Triple-slash source definition lost its reference"),
+        ),
     };
     let origin = lsp_server::source_range(
-        h,
         file,
-        alloc(
-            h,
-            text::TextRange {
-                start: ref_.read(h).start,
-                end: ref_.read(h).end,
-            },
-        ),
+        alloc(text::TextRange {
+            start: ref_.get().start,
+            end: ref_.get().end,
+        }),
         None,
-        context.read(h).encoding,
-    )?
-    .read(h)
+        context.get().encoding,
+    )
+    .get()
     .range;
-    lsp_services::definition_locations(h, context, origin, declarations, None, 8i64)
+    lsp_services::definition_locations(context, origin, declarations, None, 8i64)
 }
 
 pub fn definition_implementation_declarations(
-    h: &Heap,
     resolver: Id<lsp_services::DefinitionSourceResolver>,
     node: Id<ast::Node>,
     specifier: Option<Id<ast::Node>>,
     implementation: Bytes,
-) -> Res<List<Id<ast::Node>>> {
-    if (implementation.length(h) != 0i64) {
+) -> List<Id<ast::Node>> {
+    if (implementation.length() != 0i64) {
         let declarations = lsp_services::definition_search_implementation(
-            h,
             resolver,
             node,
             implementation,
-            lsp_services::definition_source_names(h, Some(node), None)?,
-        )?;
-        if ((declarations.length(h) != 0i64)
-            && (((!ast::is_part_of_type_node(h, node)?) && (!ast::is_in_type_only_import_or_export(h, node)?))
-                || lsp_services::definition_has_concrete(h, declarations)?))
+            lsp_services::definition_source_names(Some(node), None),
+        );
+        if ((declarations.length() != 0i64)
+            && (((!ast::is_part_of_type_node(node)) && (!ast::is_in_type_only_import_or_export(node)))
+                || lsp_services::definition_has_concrete(declarations)))
         {
-            return lsp_services::definition_unique(h, declarations);
+            return lsp_services::definition_unique(declarations);
         }
     };
-    let info = lsp_services::definition_source_checker_info(h, resolver.read(h).context, node)?;
+    let info = lsp_services::definition_source_checker_info(resolver.get().context, node);
     let declarations = lsp_services::definition_source_from_checker(
-        h,
         resolver,
         node,
         implementation,
-        info.read(h).declarations,
-        info.read(h).specifier,
-    )?;
-    if (declarations.length(h) != 0i64) {
-        return Ok(declarations);
+        info.get().declarations,
+        info.get().specifier,
+    );
+    if (declarations.length() != 0i64) {
+        return declarations;
     };
-    if (((specifier).is_some() && (implementation.length(h) != 0i64))
-        && (!lsp_services::definition_has_concrete(h, info.read(h).declarations)?))
+    if (((specifier).is_some() && (implementation.length() != 0i64))
+        && (!lsp_services::definition_has_concrete(info.get().declarations)))
     {
-        return lsp_services::definition_implementation_entry(h, resolver, implementation);
+        return lsp_services::definition_implementation_entry(resolver, implementation);
     };
-    Ok(new_list::<Id<ast::Node>>(h))
+    new_list::<Id<ast::Node>>()
 }
 
 #[derive(Clone, Copy)]
@@ -247,271 +222,231 @@ pub struct DefinitionCheckerInfo {
     pub specifier: Bytes,
 }
 pub fn definition_source_checker_info(
-    h: &Heap,
     context: Id<lsp_services::DefinitionContext>,
     node: Id<ast::Node>,
-) -> Res<Id<lsp_services::DefinitionCheckerInfo>> {
+) -> Id<lsp_services::DefinitionCheckerInfo> {
     let mut declarations =
-        lsp_services::hover_declarations_from_location(h, lsp_services::definition_checker(h, context)?, node)?;
-    let parent = node.read(h).parent;
+        lsp_services::hover_declarations_from_location(lsp_services::definition_checker(context), node);
+    let parent = node.get().parent;
     let property = (((parent).is_some()
         && ast::kind_in(
-            h,
-            (parent).unwrap().read(h).kind,
-            crate::list(
-                h,
-                vec![ast::Kind::PropertyAccessExpression, ast::Kind::ElementAccessExpression],
-            ),
-        )?)
-        && ast::same_node(h, ast::node_name(h, (parent).unwrap())?, Some(node))?);
-    if ((declarations.length(h) == 0i64) && property) {
-        let left = ast::node_expression(
-            h,
-            match parent {
-                Some(_value1) => _value1,
-                None => node,
-            },
-        )?;
+            (parent).unwrap().get().kind,
+            crate::list([ast::Kind::PropertyAccessExpression, ast::Kind::ElementAccessExpression]),
+        ))
+        && ast::same_node(ast::node_name((parent).unwrap()), Some(node)));
+    if ((declarations.length() == 0i64) && property) {
+        let left = ast::node_expression(match parent {
+            Some(_value1) => _value1,
+            None => node,
+        });
         if (left).is_some() {
             let symbol = checker::checker_get_property_of_type(
-                h,
-                lsp_services::definition_checker(h, context)?,
-                checker::checker_get_type_at_location(
-                    h,
-                    lsp_services::definition_checker(h, context)?,
-                    (left).unwrap(),
-                )?,
-                ast::ast_Node_text(h, node)?,
-            )?;
+                lsp_services::definition_checker(context),
+                checker::checker_get_type_at_location(lsp_services::definition_checker(context), (left).unwrap()),
+                ast::ast_Node_text(node),
+            );
             if (symbol).is_some() {
-                declarations = match (symbol).unwrap().read(h).declarations {
+                declarations = match (symbol).unwrap().get().declarations {
                     Some(_value2) => _value2,
-                    None => new_list::<Id<ast::Node>>(h),
+                    None => new_list::<Id<ast::Node>>(),
                 };
             }
         }
     };
-    let called =
-        lsp_services::definition_signature_declaration(h, lsp_services::definition_checker(h, context)?, node)?;
+    let called = lsp_services::definition_signature_declaration(lsp_services::definition_checker(context), node);
     if (called).is_some() {
-        let non_function: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-        for declaration in declarations.walk(h) {
-            if (!ast::is_function_like(h, Some(declaration))?) {
-                non_function.push(h, declaration);
+        let non_function: List<Id<ast::Node>> = new_list::<Id<ast::Node>>();
+        for declaration in declarations.walk() {
+            if (!ast::is_function_like(Some(declaration))) {
+                non_function.push(declaration);
             }
         }
-        non_function.push(h, (called).unwrap());
+        non_function.push((called).unwrap());
         declarations = non_function;
     };
-    Ok(alloc(
-        h,
-        lsp_services::DefinitionCheckerInfo {
-            declarations,
-            specifier: lsp_services::definition_source_import(h, context, node, property)?,
-        },
-    ))
+    alloc(lsp_services::DefinitionCheckerInfo {
+        declarations,
+        specifier: lsp_services::definition_source_import(context, node, property),
+    })
 }
 
 pub fn definition_source_import(
-    h: &Heap,
     context: Id<lsp_services::DefinitionContext>,
     node: Id<ast::Node>,
     property: bool,
-) -> Res<Bytes> {
+) -> Bytes {
     let mut resolve_node = node;
     if property {
-        let mut expression = ast::node_expression(
-            h,
-            match node.read(h).parent {
-                Some(_value1) => _value1,
-                None => node,
-            },
-        )?;
+        let mut expression = ast::node_expression(match node.get().parent {
+            Some(_value1) => _value1,
+            None => node,
+        });
         while ((expression).is_some()
             && ast::kind_in(
-                h,
-                (expression).unwrap().read(h).kind,
-                crate::list(
-                    h,
-                    vec![ast::Kind::PropertyAccessExpression, ast::Kind::ElementAccessExpression],
-                ),
-            )?)
+                (expression).unwrap().get().kind,
+                crate::list([ast::Kind::PropertyAccessExpression, ast::Kind::ElementAccessExpression]),
+            ))
         {
             {
-                expression = ast::node_expression(h, (expression).unwrap())?;
+                expression = ast::node_expression((expression).unwrap());
             };
         }
         if (expression).is_some() {
             resolve_node = (expression).unwrap();
         }
     };
-    let symbol = checker::checker_symbol_at_location(h, lsp_services::definition_checker(h, context)?, resolve_node)?;
+    let symbol = checker::checker_symbol_at_location(lsp_services::definition_checker(context), resolve_node);
     if (symbol).is_none() {
-        return Ok(h.bytes(b""));
+        return bytes!(536871491, b"");
     };
-    for declaration in match (symbol).unwrap().read(h).declarations {
+    for declaration in match (symbol).unwrap().get().declarations {
         Some(_value2) => _value2,
-        None => new_list::<Id<ast::Node>>(h),
+        None => new_list::<Id<ast::Node>>(),
     }
-    .walk(h)
+    .walk()
     {
         if (!ast::kind_in(
-            h,
-            declaration.read(h).kind,
-            crate::list(
-                h,
-                vec![
-                    ast::Kind::ImportSpecifier,
-                    ast::Kind::ImportClause,
-                    ast::Kind::NamespaceImport,
-                    ast::Kind::ImportEqualsDeclaration,
-                ],
-            ),
-        )?) {
+            declaration.get().kind,
+            crate::list([
+                ast::Kind::ImportSpecifier,
+                ast::Kind::ImportClause,
+                ast::Kind::NamespaceImport,
+                ast::Kind::ImportEqualsDeclaration,
+            ]),
+        )) {
             continue;
         };
-        let specifier = checker::checker_nodebuilder_module_specifier_from_declaration(h, declaration)?;
+        let specifier = checker::checker_nodebuilder_module_specifier_from_declaration(declaration);
         if (specifier).is_some() {
-            return ast::ast_Node_text(h, (specifier).unwrap());
+            return ast::ast_Node_text((specifier).unwrap());
         }
     }
-    Ok(h.bytes(b""))
+    bytes!(536871491, b"")
 }
 
 pub fn definition_source_from_checker(
-    h: &Heap,
     resolver: Id<lsp_services::DefinitionSourceResolver>,
     node: Id<ast::Node>,
     initial_implementation: Bytes,
     checker_declarations: List<Id<ast::Node>>,
     module: Bytes,
-) -> Res<List<Id<ast::Node>>> {
+) -> List<Id<ast::Node>> {
     let mut implementation = initial_implementation;
-    if ((implementation.length(h) == 0i64) && (module.length(h) != 0i64)) {
+    if ((implementation.length() == 0i64) && (module.length() != 0i64)) {
         implementation = lsp_services::definition_resolve_implementation(
-            h,
             resolver,
             module,
-            lsp_services::definition_source_mode(h, resolver, resolver.read(h).resolve_from)?,
-            resolver.read(h).resolve_from,
-        )?;
+            lsp_services::definition_source_mode(resolver, resolver.get().resolve_from),
+            resolver.get().resolve_from,
+        );
     };
-    if ((checker_declarations.length(h) == 0i64) && (implementation.length(h) != 0i64)) {
+    if ((checker_declarations.length() == 0i64) && (implementation.length() != 0i64)) {
         let result = lsp_services::definition_search_implementation(
-            h,
             resolver,
             node,
             implementation,
-            lsp_services::definition_source_names(h, Some(node), None)?,
-        )?;
-        if (result.length(h) != 0i64) {
-            return lsp_services::definition_unique(h, result);
+            lsp_services::definition_source_names(Some(node), None),
+        );
+        if (result.length() != 0i64) {
+            return lsp_services::definition_unique(result);
         }
     };
-    let mut declarations: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-    for declaration in checker_declarations.walk(h) {
-        declarations = declarations.concat(
-            h,
-            lsp_services::definition_map_to_source(h, resolver, node, declaration, implementation)?,
-        );
+    let mut declarations: List<Id<ast::Node>> = new_list::<Id<ast::Node>>();
+    for declaration in checker_declarations.walk() {
+        declarations = declarations.concat(lsp_services::definition_map_to_source(
+            resolver,
+            node,
+            declaration,
+            implementation,
+        ));
     }
-    declarations = lsp_services::definition_unique(h, declarations)?;
-    Ok(if lsp_services::definition_has_concrete(h, declarations)? {
+    declarations = lsp_services::definition_unique(declarations);
+    if lsp_services::definition_has_concrete(declarations) {
         declarations
     } else {
-        new_list::<Id<ast::Node>>(h)
-    })
+        new_list::<Id<ast::Node>>()
+    }
 }
 
 pub fn definition_mapped_declarations(
-    h: &Heap,
     context: Id<lsp_services::DefinitionContext>,
     source: Id<ast::SourceFile>,
     offset: Big,
-) -> Res<List<Id<ast::Node>>> {
+) -> List<Id<ast::Node>> {
     let position = {
-        let _scope2 = (|| -> Res<Jump<List<Id<ast::Node>>, i64>> { Ok(Jump::Next(to_int(h, offset)?)) })();
+        let _scope2 = protect(|| -> Jump<List<Id<ast::Node>>, i64> { Jump::Next(ok(to_int(offset))) });
         match _scope2 {
             Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Return(v)) => return v,
             Ok(Jump::Break) => unreachable!(),
             Ok(Jump::Continue) => unreachable!(),
             Err(error) => match error {
-                _case1 if _case1.reason == Reason::InvalidArgument => {
-                    return Err(h.panic_at(
-                        "lsp_services.definition_mapped_declarations",
-                        h.text("Mapped declaration position exceeds source offset"),
-                    ));
-                }
-                _ => return Err(error),
+                _case1 if _case1.reason == Reason::InvalidArgument => panic_at(
+                    text!(537389440, "lsp_services.definition_mapped_declarations"),
+                    text!(537389448, "Mapped declaration position exceeds source offset"),
+                ),
+                _ => raise(error),
             },
         }
     };
     let mut current: Option<Id<ast::Node>> = Some(ast_navigation::get_touching_property_name(
-        h,
         source,
         position,
-        api::location_source_cache(h, context.read(h).owner, source)?
-            .read(h)
-            .navigation,
-    )?);
+        api::location_source_cache(context.get().owner, source).get().navigation,
+    ));
     while (current).is_some() {
         {
-            if (ast::has_declaration_data(h, (current).unwrap())?
-                || ((current).unwrap().read(h).kind == ast::Kind::ExportAssignment))
+            if (ast::has_declaration_data((current).unwrap())
+                || ((current).unwrap().get().kind == ast::Kind::ExportAssignment))
             {
-                return Ok(crate::list(h, vec![(current).unwrap()]));
+                return crate::list([(current).unwrap()]);
             };
-            current = (current).unwrap().read(h).parent;
+            current = (current).unwrap().get().parent;
         };
     }
-    lsp_services::definition_entry(h, source)
+    lsp_services::definition_entry(source)
 }
 
 pub fn definition_map_to_source(
-    h: &Heap,
     resolver: Id<lsp_services::DefinitionSourceResolver>,
     original: Id<ast::Node>,
     declaration: Id<ast::Node>,
     initial_implementation: Bytes,
-) -> Res<List<Id<ast::Node>>> {
-    let file = checker::node_source_file(h, declaration)?;
-    let name = match ast::declaration_name(h, Some(declaration))? {
+) -> List<Id<ast::Node>> {
+    let file = checker::node_source_file(declaration);
+    let name = match ast::declaration_name(Some(declaration)) {
         Some(_value1) => _value1,
         None => declaration,
     };
-    let start = lsp_services::definition_range(h, resolver.read(h).context, name, file, true)?
-        .read(h)
+    let start = lsp_services::definition_range(resolver.get().context, name, file, true)
+        .get()
         .start;
-    let mapped = lsp_services::definition_source_position(h, resolver.read(h).context, file.read(h).file_name, start)?;
+    let mapped = lsp_services::definition_source_position(resolver.get().context, file.get().file_name, start);
     if (mapped).is_some() {
-        let source = lsp_services::definition_source_file(h, resolver, (mapped).unwrap().read(h).file_name)?;
+        let source = lsp_services::definition_source_file(resolver, (mapped).unwrap().get().file_name);
         if (source).is_some() {
             return lsp_services::definition_mapped_declarations(
-                h,
-                resolver.read(h).context,
+                resolver.get().context,
                 (source).unwrap(),
-                (mapped).unwrap().read(h).pos,
+                (mapped).unwrap().get().pos,
             );
         }
     };
-    if (!parser::declaration_file_name(h, file.read(h).file_name)?) {
-        return Ok(crate::list(h, vec![declaration]));
+    if (!parser::declaration_file_name(file.get().file_name)) {
+        return crate::list([declaration]);
     };
     let mut implementation = initial_implementation;
-    if (implementation.length(h) == 0i64) {
+    if (implementation.length() == 0i64) {
         implementation = lsp_services::definition_implementation_from_dts(
-            h,
             resolver,
-            file.read(h).file_name,
-            lsp_services::definition_source_mode(h, resolver, file.read(h).file_name)?,
-        )?;
+            file.get().file_name,
+            lsp_services::definition_source_mode(resolver, file.get().file_name),
+        );
     };
     lsp_services::definition_search_implementation(
-        h,
         resolver,
         original,
         implementation,
-        lsp_services::definition_source_names(h, Some(original), Some(declaration))?,
+        lsp_services::definition_source_names(Some(original), Some(declaration)),
     )
 }

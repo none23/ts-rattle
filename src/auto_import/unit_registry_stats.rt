@@ -16,91 +16,77 @@ pub struct CacheStats {
     pub node_modules_buckets: List<Id<auto_import::BucketStats>>,
     pub unique_package_count: i64,
 }
-pub fn node_modules_bucket_stats(
-    h: &Heap,
-    key: Text,
-    bucket: Id<auto_import::RegistryBucket>,
-) -> Res<Id<auto_import::BucketStats>> {
-    let index = bucket.read(h).index;
-    let files = bucket.read(h).package_files;
+pub fn node_modules_bucket_stats(key: Text, bucket: Id<auto_import::RegistryBucket>) -> Id<auto_import::BucketStats> {
+    let index = bucket.get().index;
+    let files = bucket.get().package_files;
     let mut names: Option<Map<Text, bool>> = None;
     let mut count = 0i64;
     if (files).is_some() {
-        let package_names: Map<Text, bool> = new_map::<Text, bool>(h);
-        for name in (files).unwrap().keys(h).walk(h) {
-            package_names.insert(h, name, true);
-            let paths = (files).unwrap().lookup(h, name).unwrap();
+        let package_names: Map<Text, bool> = new_map::<Text, bool>();
+        for name in (files).unwrap().keys().walk() {
+            package_names.insert(name, true);
+            let paths = (files).unwrap().lookup(name).unwrap();
             if (paths).is_some() {
-                count = (count).checked_add((paths).unwrap().length(h)).unwrap();
+                count = (count).checked_add((paths).unwrap().length()).unwrap();
             }
         }
         names = Some(package_names);
     };
-    Ok(alloc(
-        h,
-        auto_import::BucketStats {
-            name: auto_import::registry_path(h, key)?,
+    alloc(auto_import::BucketStats {
+        name: auto_import::registry_path(key),
+        export_count: if (index).is_none() {
+            0i64
+        } else {
+            (index).unwrap().get().entries.length()
+        },
+        file_count: count,
+        state: bucket.get().state,
+        dependency_names: bucket.get().dependency_names,
+        package_names: names,
+    })
+}
+
+pub fn registry_stats(registry: Id<auto_import::Registry>) -> Id<auto_import::CacheStats> {
+    let projects: List<Id<auto_import::BucketStats>> = new_list::<Id<auto_import::BucketStats>>();
+    let modules: List<Id<auto_import::BucketStats>> = new_list::<Id<auto_import::BucketStats>>();
+    for id in registry.get().projects.keys().walk() {
+        let bucket = registry.get().projects.lookup(id).unwrap();
+        let index = bucket.get().index;
+        projects.push(alloc(auto_import::BucketStats {
+            name: id.to_utf8(),
             export_count: if (index).is_none() {
                 0i64
             } else {
-                (index).unwrap().read(h).entries.length(h)
+                (index).unwrap().get().entries.length()
             },
-            file_count: count,
-            state: bucket.read(h).state,
-            dependency_names: bucket.read(h).dependency_names,
-            package_names: names,
-        },
-    ))
-}
-
-pub fn registry_stats(h: &Heap, registry: Id<auto_import::Registry>) -> Res<Id<auto_import::CacheStats>> {
-    let projects: List<Id<auto_import::BucketStats>> = new_list::<Id<auto_import::BucketStats>>(h);
-    let modules: List<Id<auto_import::BucketStats>> = new_list::<Id<auto_import::BucketStats>>(h);
-    for id in registry.read(h).projects.keys(h).walk(h) {
-        let bucket = registry.read(h).projects.lookup(h, id).unwrap();
-        let index = bucket.read(h).index;
-        projects.push(
-            h,
-            alloc(
-                h,
-                auto_import::BucketStats {
-                    name: id.to_utf8(h),
-                    export_count: if (index).is_none() {
-                        0i64
-                    } else {
-                        (index).unwrap().read(h).entries.length(h)
-                    },
-                    file_count: bucket.read(h).paths.length(h),
-                    state: bucket.read(h).state,
-                    dependency_names: bucket.read(h).dependency_names,
-                    package_names: None,
-                },
-            ),
-        );
+            file_count: bucket.get().paths.length(),
+            state: bucket.get().state,
+            dependency_names: bucket.get().dependency_names,
+            package_names: None,
+        }));
     }
-    for key in registry.read(h).node_modules.keys(h).walk(h) {
-        modules.push(
-            h,
-            auto_import::node_modules_bucket_stats(h, key, registry.read(h).node_modules.lookup(h, key).unwrap())?,
-        );
+    for key in registry.get().node_modules.keys().walk() {
+        modules.push(auto_import::node_modules_bucket_stats(
+            key,
+            registry.get().node_modules.lookup(key).unwrap(),
+        ));
     }
-    for values in crate::list(h, vec![projects, modules]).walk(h) {
+    for values in crate::list([projects, modules]).walk() {
         {
             let mut i = 1i64;
-            while (i < values.length(h)) {
+            while (i < values.length()) {
                 {
                     let mut j = i;
                     while ((j > 0i64)
                         && (path::compare_bytes(
-                            h,
-                            values.item(h, j).read(h).name,
-                            values.item(h, (j).checked_sub(1i64).unwrap()).read(h).name,
-                        )? < 0i64))
+                            values.item(j).get().name,
+                            values.item((j).checked_sub(1i64).unwrap()).get().name,
+                        ) < 0i64))
                     {
                         {
-                            let before = values.item(h, (j).checked_sub(1i64).unwrap());
-                            values.replace(h, (j).checked_sub(1i64).unwrap(), values.item(h, j));
-                            values.replace(h, j, before);
+                            let before = values.item((j).checked_sub(1i64).unwrap());
+                            values.replace((j).checked_sub(1i64).unwrap(), values.item(j));
+                            values.replace(j, before);
                             j = (j).checked_sub(1i64).unwrap();
                         };
                     }
@@ -109,12 +95,9 @@ pub fn registry_stats(h: &Heap, registry: Id<auto_import::Registry>) -> Res<Id<a
             }
         }
     }
-    Ok(alloc(
-        h,
-        auto_import::CacheStats {
-            project_buckets: projects,
-            node_modules_buckets: modules,
-            unique_package_count: registry.read(h).unique_package_count,
-        },
-    ))
+    alloc(auto_import::CacheStats {
+        project_buckets: projects,
+        node_modules_buckets: modules,
+        unique_package_count: registry.get().unique_package_count,
+    })
 }

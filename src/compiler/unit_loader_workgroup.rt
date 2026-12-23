@@ -4,16 +4,16 @@ use crate::*;
 // core/workgroup.go: native single-threaded LIFO queue and parallel wait group.
 // Work can queue more work before it finishes. No global loader/active index is
 // used; each Program construction owns this group until every worker settles.
-pub fn compiler_LoaderWork_run(h: &Heap, self_: Variant) -> Res<i64> {
+pub fn compiler_LoaderWork_run(self_: Variant) -> i64 {
     match self_.tag.get() {
         <api_cache::SyntheticProgramWork as Stored>::TAG => {
-            api_cache::api_cache_SyntheticProgramWork_compiler_LoaderWork_run(h, unpack(self_))
+            api_cache::api_cache_SyntheticProgramWork_compiler_LoaderWork_run(unpack(self_))
         }
         <compiler::ParallelParseWork as Stored>::TAG => {
-            compiler::compiler_ParallelParseWork_compiler_LoaderWork_run(h, unpack(self_))
+            compiler::compiler_ParallelParseWork_compiler_LoaderWork_run(unpack(self_))
         }
         <compiler::ParallelReferenceWork as Stored>::TAG => {
-            compiler::compiler_ParallelReferenceWork_compiler_LoaderWork_run(h, unpack(self_))
+            compiler::compiler_ParallelReferenceWork_compiler_LoaderWork_run(unpack(self_))
         }
         _ => unreachable!("invalid receiver for compiler.LoaderWork.run"),
     }
@@ -25,94 +25,98 @@ pub struct LoaderWorkGroup {
     pub queued: List<Variant>,
     pub pending: List<Job<i64>>,
 }
-pub fn loader_workgroup(h: &Heap, single_threaded: bool) -> Res<Id<compiler::LoaderWorkGroup>> {
-    Ok(alloc(
-        h,
-        compiler::LoaderWorkGroup {
-            single_threaded,
-            done: false,
-            queued: new_list::<Variant>(h),
-            pending: new_list::<Job<i64>>(h),
-        },
-    ))
+pub fn loader_workgroup(single_threaded: bool) -> Id<compiler::LoaderWorkGroup> {
+    alloc(compiler::LoaderWorkGroup {
+        single_threaded,
+        done: false,
+        queued: new_list::<Variant>(),
+        pending: new_list::<Job<i64>>(),
+    })
 }
 
-pub fn loader_workgroup_queue(h: &Heap, group: Id<compiler::LoaderWorkGroup>, work: Variant) -> Res<Option<Job<i64>>> {
-    if group.read(h).done {
-        return Err(h.panic_at(
-            "compiler.loader_workgroup_queue",
-            h.text("Queue called after RunAndWait returned"),
-        ));
+pub fn loader_workgroup_queue(group: Id<compiler::LoaderWorkGroup>, work: Variant) -> Option<Job<i64>> {
+    if group.get().done {
+        panic_at(
+            text!(536914142, "compiler.loader_workgroup_queue"),
+            text!(536914148, "Queue called after RunAndWait returned"),
+        );
     };
-    if group.read(h).single_threaded {
-        group.read(h).queued.push(h, work);
-        return Ok(None);
+    if group.get().single_threaded {
+        group.get().queued.push(work);
+        return None;
     };
-    let task = spawn(h, None, move |h| -> Res<i64> {
-        Ok({ compiler::compiler_LoaderWork_run(h, work)? })
-    });
-    group.read(h).pending.push(h, task);
-    Ok(Some(task))
+    let task = spawn(None, move || -> i64 { { compiler::compiler_LoaderWork_run(work) } });
+    group.get().pending.push(task);
+    Some(task)
 }
 
-pub fn cancel_loader_work(h: &Heap, group: Id<compiler::LoaderWorkGroup>) -> Res<()> {
+pub fn cancel_loader_work(group: Id<compiler::LoaderWorkGroup>) -> () {
     // Transport cancellation/unwinding cannot close a resolver factory
     // while its workers remain live. Drain even work queued by workers.
     let mut next = 0i64;
-    while (next < group.read(h).pending.length(h)) {
+    while (next < group.get().pending.length()) {
         {
-            let end = group.read(h).pending.length(h);
-            let batch = group.read(h).pending.slice(h, next, end);
+            let end = group.get().pending.length();
+            let batch = group.get().pending.slice(next, end);
             next = end;
-            for task in batch.walk(h) {
-                if (!task.is_settled(h)) {
-                    task.cancel(h);
+            for task in batch.walk() {
+                if (!task.is_settled()) {
+                    task.cancel();
                 }
             }
-            settle_all(h, batch).wait(h)?;
+            settle_all(batch).wait();
         };
     }
-    Ok(())
+    ()
 }
 
-pub fn loader_workgroup_run(h: &Heap, group: Id<compiler::LoaderWorkGroup>) -> Res<()> {
+pub fn loader_workgroup_run(group: Id<compiler::LoaderWorkGroup>) -> () {
     let mut completed = false;
-    Ok({
-        let _scope6 = (|| -> Res<Jump<(), ()>> {
-            if group.read(h).single_threaded {
-                while (group.read(h).queued.length(h) != 0i64) {
+    {
+        let mut _scope6_finish = || -> () {
+            {
+                if (!completed) {
+                    compiler::cancel_loader_work(group);
+                };
+                put!(group, done, true);
+            };
+        };
+        let mut _scope6_node = Scope::deferred(&mut _scope6_finish);
+        _scope6_node.enter();
+        let _scope6 = (|| -> Jump<(), ()> {
+            if group.get().single_threaded {
+                while (group.get().queued.length() != 0i64) {
                     {
-                        let work = match group.read(h).queued.pop(h) {
+                        let work = match group.get().queued.pop() {
                             Some(_value1) => _value1,
-                            None => {
-                                return Err(
-                                    h.panic_at("compiler.loader_workgroup_run", h.text("Work queue disappeared"))
-                                );
-                            }
+                            None => panic_at(
+                                text!(536914155, "compiler.loader_workgroup_run"),
+                                text!(536914161, "Work queue disappeared"),
+                            ),
                         };
-                        compiler::compiler_LoaderWork_run(h, work)?;
+                        compiler::compiler_LoaderWork_run(work);
                     };
                 }
                 completed = true;
-                return Ok(Jump::Return(()));
+                return Jump::Return(());
             };
             let mut first = 0i64;
             let mut argument: Option<Fault> = None;
             let mut parse: Option<Fault> = None;
             let mut next = 0i64;
-            while (next < group.read(h).pending.length(h)) {
+            while (next < group.get().pending.length()) {
                 {
-                    let task = group.read(h).pending.item(h, next);
+                    let task = group.get().pending.item(next);
                     next = (next).checked_add(1i64).unwrap();
                     {
-                        let _scope3 = (|| -> Res<Jump<(), ()>> {
-                            Ok(Jump::Next({
-                                task.wait(h)?;
-                            }))
-                        })();
+                        let _scope3 = protect(|| -> Jump<(), ()> {
+                            Jump::Next({
+                                task.wait();
+                            })
+                        });
                         match _scope3 {
                             Ok(Jump::Next(v)) => v,
-                            Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
+                            Ok(Jump::Return(v)) => return Jump::Return(v),
                             Ok(Jump::Break) => break,
                             Ok(Jump::Continue) => continue,
                             Err(error) => match error {
@@ -134,7 +138,7 @@ pub fn loader_workgroup_run(h: &Heap, group: Id<compiler::LoaderWorkGroup>) -> R
                                         0i64;
                                     }
                                 }
-                                _ => return Err(error),
+                                _ => raise(error),
                             },
                         }
                     };
@@ -142,52 +146,48 @@ pub fn loader_workgroup_run(h: &Heap, group: Id<compiler::LoaderWorkGroup>) -> R
             }
             completed = true;
             if (first == 1i64) {
-                return Err(match argument {
+                raise(match argument {
                     Some(_value4) => _value4,
-                    None => return Err(h.panic_at("compiler.loader_workgroup_run", h.text("Missing workgroup error"))),
+                    None => panic_at(
+                        text!(536914155, "compiler.loader_workgroup_run"),
+                        text!(536914166, "Missing workgroup error"),
+                    ),
                 });
             };
-            Ok(Jump::Next(if (first == 2i64) {
-                return Err(match parse {
+            Jump::Next(if (first == 2i64) {
+                raise(match parse {
                     Some(_value5) => _value5,
-                    None => {
-                        return Err(h.panic_at("compiler.loader_workgroup_run", h.text("Missing workgroup parse error")));
-                    }
+                    None => panic_at(
+                        text!(536914155, "compiler.loader_workgroup_run"),
+                        text!(536914171, "Missing workgroup parse error"),
+                    ),
                 });
-            }))
+            })
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            if (!completed) {
-                compiler::cancel_loader_work(h, group)?;
-            };
-            put!(h, group, done, true);
-        };
-        match h.after_defer(_scope6) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope6_node.finish();
+        match _scope6 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 // Program.SingleThreaded: an explicit ProgramConfig value wins, otherwise the
 // compiler option supplies the default. Unknown at both levels means parallel.
-pub fn program_files_single_threaded(h: &Heap, options: Id<compiler::ProgramConfig>) -> Res<bool> {
-    let mut value = options.read(h).single_threaded;
+pub fn program_files_single_threaded(options: Id<compiler::ProgramConfig>) -> bool {
+    let mut value = options.get().single_threaded;
     if (value == 0i64) {
         value = options
-            .read(h)
+            .get()
             .config
-            .read(h)
+            .get()
             .parsed_config
-            .read(h)
+            .get()
             .compiler_options
-            .read(h)
+            .get()
             .single_threaded;
     };
-    Ok((value == 2i64))
+    (value == 2i64)
 }

@@ -1,326 +1,655 @@
 use crate::*;
-use std::lang::rust::collections::HashMap;
-use std::sync::Arc;
 
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
-pub struct Text(u32);
-
-#[derive(Drop)]
-pub struct Interner {
-    keys: HashMap<Arc<str>, Text>,
-    values: Vec<Arc<str>>,
+// Text never changes. Its bytes may belong to another text or buffer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Str {
+    data: usize,
+    len: u32,
+    hash: u32,
 }
 
-impl Interner {
-    pub fn new() -> Self {
-        Self {
-            keys: HashMap::new(),
-            values: Vec::new(),
+#[derive(Clone, Copy)]
+pub struct Text(Id<Str>);
+
+// A slice shares its parent's bytes. The first write to shared bytes copies
+// them. The generator marks literals, which nothing may write.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Buffer {
+    data: usize,
+    len: u32,
+    cap: u32,
+}
+const SHARED: u32 = 1 << 31;
+const LITERAL: u32 = 1 << 30;
+
+#[derive(Clone, Copy)]
+pub struct Bytes(Id<Buffer>);
+
+#[inline(always)]
+unsafe fn word(at: *const u8) -> u64 {
+    unsafe { (at as *const u64).read_unaligned() }
+}
+#[inline(always)]
+unsafe fn half(at: *const u8) -> u32 {
+    unsafe { (at as *const u32).read_unaligned() }
+}
+
+#[inline(always)]
+fn same_memory(a: usize, b: usize, len: usize) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (a as *const u8, b as *const u8);
+    unsafe {
+        if len >= 8 {
+            let last = len - 8;
+            if word(a.add(last)) != word(b.add(last)) {
+                return false;
+            }
+            let mut i = 0;
+            while i < last {
+                if word(a.add(i)) != word(b.add(i)) {
+                    return false;
+                }
+                i += 8;
+            }
+            return true;
+        }
+        if len >= 4 {
+            return half(a) == half(b) && half(a.add(len - 4)) == half(b.add(len - 4));
+        }
+        if len == 0 {
+            return true;
+        }
+        *a == *b && *a.add(len / 2) == *b.add(len / 2) && *a.add(len - 1) == *b.add(len - 1)
+    }
+}
+
+fn hash_memory(at: usize, len: usize) -> u32 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let p = at as *const u8;
+    let mut h = (len as u64).wrapping_mul(K);
+    let mut mix = |v: u64| {
+        h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+    };
+    unsafe {
+        if len >= 8 {
+            let mut i = 0;
+            while i + 8 < len {
+                mix(word(p.add(i)));
+                i += 8;
+            }
+            mix(word(p.add(len - 8)));
+        } else if len >= 4 {
+            mix((half(p) as u64) << 32 | half(p.add(len - 4)) as u64);
+        } else if len > 0 {
+            mix((*p as u64) << 16 | (*p.add(len / 2) as u64) << 8 | *p.add(len - 1) as u64);
         }
     }
-    fn intern(&mut self, s: &str) -> Text {
-        if let Some(&old) = self.keys.get(s) {
-            return old;
-        }
-        let id = Text(u32::try_from(self.values.len()).expect("text pool exhausted"));
-        let value = Arc::<str>::from(s);
-        self.values.push(value.clone());
-        self.keys.insert(value, id);
-        id
+    ((h >> 32) ^ (h & 0xffff_ffff)) as u32 | 1
+}
+
+// Reserve a header and the bytes after it.
+#[inline(always)]
+fn contents(len: usize) -> (usize, usize) {
+    let at = reserve((16 + len + 7) & !7);
+    (at, at + 16)
+}
+
+#[inline(always)]
+fn copy_to(from: usize, to: usize, len: usize) {
+    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+}
+
+// A chain of concatenations extends the bytes that the last one wrote. The
+// second link reserves room for the rest, so a chain copies each byte twice
+// at most on average.
+fn joined(a: usize, a_len: usize, b: usize, b_len: usize) -> (usize, usize) {
+    let len = a_len + b_len;
+    if shared() {
+        let (at, data) = contents(len);
+        copy_to(a, data, a_len);
+        copy_to(b, data + a_len, b_len);
+        return (at, data);
     }
-    fn resolve(&self, text: Text) -> &str {
-        self.values.get(text.0 as usize).unwrap()
+    unsafe {
+        let root = root();
+        let mut room = len;
+        if a + a_len == (*root).joined_end {
+            if a + len <= (*root).joined_limit {
+                copy_to(b, a + a_len, b_len);
+                (*root).joined_end = a + len;
+                return (reserve(16), a);
+            }
+            room = 2 * len;
+        }
+        let (at, data) = contents(room);
+        copy_to(a, data, a_len);
+        copy_to(b, data + a_len, b_len);
+        (*root).joined_end = data + len;
+        (*root).joined_limit = data + room;
+        (at, data)
     }
 }
 
-impl Heap {
-    pub fn text(&self, s: &str) -> Text {
-        self.strings().access().intern(s)
-    }
-    pub fn bytes(&self, input: &[u8]) -> Bytes {
-        self.buffer(input.to_vec())
-    }
-    pub fn buffer(&self, v: Vec<u8>) -> Bytes {
-        Bytes(alloc(self, v))
+pub fn text_of(s: &str) -> Text {
+    let (at, data) = contents(s.len());
+    copy_to(s.as_ptr() as usize, data, s.len());
+    Text::header(at, data, s.len())
+}
+
+pub fn buffer(v: &[u8]) -> Bytes {
+    let (at, data) = contents(v.len());
+    copy_to(v.as_ptr() as usize, data, v.len());
+    Bytes::header(at, data, v.len(), v.len() as u32)
+}
+
+impl PartialEq for Text {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        if self.0 == other.0 {
+            return true;
+        }
+        let (a, b) = (self.0.get(), other.0.get());
+        a.len == b.len
+            && (a.hash == b.hash || a.hash == 0 || b.hash == 0)
+            && same_memory(a.data, b.data, a.len as usize)
     }
 }
+impl Eq for Text {}
 
 impl Pack for Text {
     const KIND: u32 = 100005;
-    fn bits(self) -> u64 {
-        self.0 as u64
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        tagged(Self::KIND, self.0.slot())
     }
-    fn from_bits(bits: u64) -> Self {
-        Self(u32::try_from(bits).unwrap())
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        Self(Id::from_slot(enum_bits(value)))
     }
 }
 
 pub trait Show {
-    fn show(self, h: &Heap) -> Text;
+    fn show(self) -> Text;
 }
-pub fn display<T: Show>(h: &Heap, x: T) -> Text {
-    x.show(h)
+pub fn display<T: Show>(x: T) -> Text {
+    x.show()
 }
 
 impl Show for bool {
-    fn show(self, h: &Heap) -> Text {
-        h.text(if self { "true" } else { "false" })
+    fn show(self) -> Text {
+        text_of(if self { "true" } else { "false" })
     }
 }
 impl Show for i64 {
-    fn show(self, h: &Heap) -> Text {
-        h.text(&self.to_string())
+    fn show(self) -> Text {
+        let mut digits = [0u8; 20];
+        let mut at = 20usize;
+        let mut n = self.unsigned_abs();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let len = 20 - at + if self < 0 { 1 } else { 0 };
+        let (head, data) = contents(len);
+        if self < 0 {
+            unsafe { *(data as *mut u8) = b'-' };
+        }
+        copy_to(&raw const digits as usize + at, data + len - (20 - at), 20 - at);
+        Text::header(head, data, len)
     }
 }
 impl Show for i128 {
-    fn show(self, h: &Heap) -> Text {
-        h.text(&self.to_string())
+    fn show(self) -> Text {
+        text_of(&self.to_string())
     }
 }
 impl Show for f64 {
-    fn show(self, h: &Heap) -> Text {
-        h.text(&self.to_string())
+    fn show(self) -> Text {
+        text_of(&self.to_string())
     }
 }
 impl Show for Bytes {
-    fn show(self, h: &Heap) -> Text {
-        self.with(h, |s| h.text(&String::from_utf8_lossy(s)))
+    fn show(self) -> Text {
+        let s = self.as_slice();
+        if std::str::from_utf8(s).is_ok() {
+            return self.as_text();
+        }
+        text_of(&String::from_utf8_lossy(s))
     }
 }
 
 impl Text {
-    pub fn string(self, h: &Heap) -> String {
-        h.strings().access().resolve(self).to_string()
+    #[inline(always)]
+    fn header(at: usize, data: usize, len: usize) -> Text {
+        unsafe {
+            *(at as *mut Str) = Str {
+                data,
+                len: len as u32,
+                hash: 0,
+            }
+        };
+        Text(Id::from_address(at))
     }
-    pub fn append(self, h: &Heap, dest: &mut String) {
-        dest.push_str(h.strings().access().resolve(self));
+    // The generator lays the literals out and knows where each one starts.
+    #[inline(always)]
+    pub const fn literal(slot: u32) -> Text {
+        Text(Id::from_slot(slot))
     }
-    pub fn plus(self, h: &Heap, other: Text) -> Text {
-        let mut s = self.string(h);
-        other.append(h, &mut s);
-        h.text(&s)
+    #[inline(always)]
+    pub fn as_str(self) -> &'static str {
+        let s = self.0.get();
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(s.data as *const u8, s.len as usize)) }
     }
-    pub fn compare(self, h: &Heap, other: Text) -> i64 {
-        let values = h.strings().access();
-        values.resolve(self).cmp(values.resolve(other)) as i64
+    pub fn string(self) -> String {
+        self.as_str().to_string()
     }
-    pub fn length(self, h: &Heap) -> i64 {
-        h.strings().access().resolve(self).chars().count() as i64
-    }
-    pub fn byte_length(self, h: &Heap) -> i64 {
-        h.strings().access().resolve(self).len() as i64
-    }
-    pub fn to_utf8(self, h: &Heap) -> Bytes {
-        // Release the interner before entering the byte pool. Concurrent
-        // callback readers convert bytes to text in the opposite direction.
-        let bytes = h.strings().access().resolve(self).as_bytes().to_vec();
-        h.buffer(bytes)
-    }
-    pub fn slice(self, h: &Heap, start: i64, end: i64) -> Text {
-        let (a, b) = bounds(start, end, self.length(h) as usize);
-        let s: String = self.string(h).chars().skip(a).take(b - a).collect();
-        h.text(&s)
-    }
-    pub fn suffix(self, h: &Heap, start: i64) -> Text {
-        self.slice(h, start, self.length(h))
-    }
-    pub fn starts_with(self, h: &Heap, key: Text) -> bool {
-        self.string(h).starts_with(key.string(h).as_str())
-    }
-    pub fn ends_with(self, h: &Heap, key: Text) -> bool {
-        self.string(h).ends_with(key.string(h).as_str())
-    }
-    pub fn includes(self, h: &Heap, key: Text) -> bool {
-        self.string(h).contains(key.string(h).as_str())
-    }
-    pub fn split(self, h: &Heap, sep: Text) -> List<Text> {
-        let s = self.string(h);
-        let delimiter = sep.string(h);
-        list(h, s.split(delimiter.as_str()).map(|item| h.text(item)).collect())
-    }
-    pub fn replace(self, h: &Heap, old: Text, new: Text) -> Text {
-        h.text(&self.string(h).replacen(old.string(h).as_str(), &new.string(h), 1))
-    }
-    pub fn replace_all(self, h: &Heap, old: Text, new: Text) -> Text {
-        h.text(&self.string(h).replace(old.string(h).as_str(), &new.string(h)))
-    }
-    pub fn to_lower_case(self, h: &Heap) -> Text {
-        h.text(&self.string(h).to_lowercase())
-    }
-    pub fn to_upper_case(self, h: &Heap) -> Text {
-        h.text(&self.string(h).to_uppercase())
-    }
-    pub fn repeat(self, h: &Heap, n: i64) -> Res<Text> {
-        if n < 0 {
-            return Err(h.error(Reason::InvalidArgument, "negative repetition count"));
+    #[inline(always)]
+    pub fn hash(self) -> u32 {
+        let s = self.0.get();
+        if s.hash != 0 {
+            return s.hash;
         }
-        Ok(h.text(&self.string(h).repeat(n as usize)))
+        self.compute_hash()
     }
-    pub fn code_point_at(self, h: &Heap, index: i64) -> Option<i64> {
-        self.string(h)
+    #[inline(never)]
+    fn compute_hash(self) -> u32 {
+        let s = self.0.get();
+        let hash = hash_memory(s.data, s.len as usize);
+        unsafe { (*self.0.ptr()).hash = hash };
+        hash
+    }
+    pub fn plus(self, other: Text) -> Text {
+        let (a, b) = (self.0.get(), other.0.get());
+        if a.len == 0 {
+            return other;
+        }
+        if b.len == 0 {
+            return self;
+        }
+        let (at, data) = joined(a.data, a.len as usize, b.data, b.len as usize);
+        Self::header(at, data, a.len as usize + b.len as usize)
+    }
+    pub fn compare(self, other: Text) -> i64 {
+        self.as_str().cmp(other.as_str()) as i64
+    }
+    pub fn length(self) -> i64 {
+        self.as_str().chars().count() as i64
+    }
+    #[inline(always)]
+    pub fn byte_length(self) -> i64 {
+        self.0.get().len as i64
+    }
+    pub fn to_utf8(self) -> Bytes {
+        let s = self.0.get();
+        Bytes::header(reserve(16), s.data, s.len as usize, SHARED)
+    }
+    pub fn slice(self, start: i64, end: i64) -> Text {
+        let s = self.as_str();
+        let (a, b) = bounds(start, end, self.length() as usize);
+        let text: String = s.chars().skip(a).take(b - a).collect();
+        text_of(&text)
+    }
+    pub fn suffix(self, start: i64) -> Text {
+        self.slice(start, self.length())
+    }
+    pub fn starts_with(self, key: Text) -> bool {
+        self.as_str().starts_with(key.as_str())
+    }
+    pub fn ends_with(self, key: Text) -> bool {
+        self.as_str().ends_with(key.as_str())
+    }
+    pub fn includes(self, key: Text) -> bool {
+        self.as_str().contains(key.as_str())
+    }
+    pub fn split(self, sep: Text) -> List<Text> {
+        let out = new_list();
+        for item in self.as_str().split(sep.as_str()) {
+            out.push(text_of(item));
+        }
+        out
+    }
+    pub fn replace(self, old: Text, new: Text) -> Text {
+        text_of(&self.as_str().replacen(old.as_str(), new.as_str(), 1))
+    }
+    pub fn replace_all(self, old: Text, new: Text) -> Text {
+        text_of(&self.as_str().replace(old.as_str(), new.as_str()))
+    }
+    pub fn to_lower_case(self) -> Text {
+        text_of(&self.as_str().to_lowercase())
+    }
+    pub fn to_upper_case(self) -> Text {
+        text_of(&self.as_str().to_uppercase())
+    }
+    pub fn repeat(self, n: i64) -> Res<Text> {
+        if n < 0 {
+            return Err(error(Reason::InvalidArgument, "negative repetition count"));
+        }
+        Ok(text_of(&self.as_str().repeat(n as usize)))
+    }
+    pub fn code_point_at(self, index: i64) -> Option<i64> {
+        self.as_str()
             .chars()
             .nth(usize::try_from(index).ok()?)
             .map(|c| c as i64)
     }
-    pub fn to_code_points(self, h: &Heap) -> List<i64> {
-        list(h, self.string(h).chars().map(|c| c as i64).collect())
+    pub fn to_code_points(self) -> List<i64> {
+        let out = new_list();
+        for c in self.as_str().chars() {
+            out.push(c as i64);
+        }
+        out
     }
 }
 
-pub fn from_code_points(h: &Heap, points: List<i64>) -> Res<Text> {
+pub fn from_code_points(points: List<i64>) -> Res<Text> {
     let mut s = String::new();
-    for v in points.walk(h) {
+    for v in points.walk() {
         if v < 0 || v > 0x10ffff {
-            return Err(h.error(Reason::InvalidArgument, "bad code point"));
+            return Err(error(Reason::InvalidArgument, "bad code point"));
         }
         match char::from_u32(v as u32) {
             Some(c) => s.push(c),
-            None => return Err(h.error(Reason::InvalidArgument, "surrogate code point")),
+            None => return Err(error(Reason::InvalidArgument, "surrogate code point")),
         }
     }
-    Ok(h.text(&s))
+    Ok(text_of(&s))
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Bytes(Id<Vec<u8>>);
+impl Stored for Buffer {
+    const TAG: u32 = 100008;
+}
 
 impl Pack for Bytes {
-    const KIND: u32 = <Vec<u8> as Stored>::TAG;
-    fn bits(self) -> u64 {
-        self.0.bits()
+    const KIND: u32 = Buffer::TAG;
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        self.0.variant()
     }
-    fn from_bits(bits: u64) -> Self {
-        Self(Id::from_bits(bits))
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        Self(Id::from_variant(value))
     }
 }
 
-pub fn same_bytes<T: Into<Option<Bytes>>>(h: &Heap, a: T, b: T) -> bool {
+#[inline(always)]
+pub fn same_bytes<T: Into<Option<Bytes>>>(a: T, b: T) -> bool {
     match (a.into(), b.into()) {
         (Some(x), Some(y)) => {
-            x == y || {
-                let bytes = x.0.storage(h).access();
-                x.0.in_pool(&bytes) == y.0.in_pool(&bytes)
-            }
+            let (a, b) = (x.0.get(), y.0.get());
+            a.len == b.len && same_memory(a.data, b.data, a.len as usize)
         }
-        (x, y) => x == y,
+        (None, None) => true,
+        _ => false,
     }
 }
 
-#[derive(Drop)]
-pub struct Octets<'a>(Walk<'a, u8>);
-impl<'a> Iterator for Octets<'a> {
-    type Item = i64;
-    fn next(&mut self) -> Option<i64> {
-        self.0.next().map(|n| n as i64)
+// Two values that identify the same buffer.
+impl PartialEq for Bytes {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
     }
+}
+impl Eq for Bytes {}
+
+#[derive(Clone, Copy)]
+pub struct Octets {
+    bytes: Bytes,
+    index: u32,
+}
+impl Iterator for Octets {
+    type Item = i64;
+    #[inline(always)]
+    fn next(&mut self) -> Option<i64> {
+        let head = self.bytes.0.get();
+        if self.index >= head.len {
+            return None;
+        }
+        let byte = unsafe { *(head.data as *const u8).add(self.index as usize) };
+        self.index += 1;
+        Some(byte as i64)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wrong_byte() -> ! {
+    raise(error(Reason::Error, "byte index out of range"))
 }
 
 const HEX: &[u8] = b"0123456789abcdef";
+
 impl Bytes {
-    pub fn with<T, F: FnOnce(&[u8]) -> T>(self, h: &Heap, f: F) -> T {
-        f(self.0.in_pool(&self.0.storage(h).access()))
-    }
-    pub fn octets(self, h: &Heap) -> Octets<'_> {
-        Octets(self.0.walk(h))
+    #[inline(always)]
+    fn header(at: usize, data: usize, len: usize, cap: u32) -> Bytes {
+        unsafe {
+            *(at as *mut Buffer) = Buffer {
+                data,
+                len: len as u32,
+                cap,
+            }
+        };
+        Bytes(Id::from_address(at))
     }
     #[inline(always)]
-    pub fn byte(self, h: &Heap, i: i64) -> i64 {
-        self.0.item(h, i) as i64
+    pub const fn literal(slot: u32) -> Bytes {
+        Bytes(Id::from_slot(slot))
     }
-    pub fn push_byte(self, h: &Heap, value: i64) -> Res<()> {
-        if value < 0 || value > 255 {
-            return Err(h.error(Reason::InvalidArgument, "invalid byte"));
+    #[inline(always)]
+    pub fn as_slice(self) -> &'static [u8] {
+        let s = self.0.get();
+        unsafe { std::slice::from_raw_parts(s.data as *const u8, s.len as usize) }
+    }
+    #[inline(always)]
+    fn share(self) {
+        // Give up the space for more bytes too. A concatenation can use it.
+        unsafe {
+            let cap = (*self.0.ptr()).cap;
+            if cap & SHARED == 0 {
+                (*self.0.ptr()).cap = SHARED | (cap & LITERAL);
+            }
         }
-        self.0.push(h, value as u8);
+    }
+    // The caller has checked that these bytes are UTF-8.
+    fn as_text(self) -> Text {
+        self.share();
+        let s = self.0.get();
+        Text::header(reserve(16), s.data, s.len as usize)
+    }
+    #[inline(always)]
+    pub fn octets(self) -> Octets {
+        Octets { bytes: self, index: 0 }
+    }
+    #[inline(always)]
+    pub fn byte(self, i: i64) -> i64 {
+        let s = self.0.get();
+        let n = if i < 0 { i.wrapping_add(s.len as i64) } else { i };
+        if n.cast_unsigned() >= s.len as u64 {
+            wrong_byte();
+        }
+        unsafe { *(s.data as *const u8).add(n as usize) as i64 }
+    }
+    // Move to bytes of our own, with space for more.
+    #[inline(never)]
+    fn own(self, cap: usize) {
+        let s = *self.0.get();
+        if s.cap & LITERAL != 0 {
+            raise(error(Reason::Error, "write to a literal"));
+        }
+        let data = reserve(rounded_up(cap));
+        copy_to(s.data, data, s.len as usize);
+        unsafe {
+            (*self.0.ptr()).data = data;
+            (*self.0.ptr()).cap = rounded_up(cap) as u32;
+        }
+    }
+    #[inline(always)]
+    pub fn push_byte(self, value: i64) -> Res<()> {
+        if value < 0 || value > 255 {
+            return Err(error(Reason::InvalidArgument, "invalid byte"));
+        }
+        let head = self.0.ptr();
+        unsafe {
+            let len = (*head).len;
+            // A literal and a slice have no space of their own.
+            if len >= (*head).cap & !(SHARED | LITERAL) {
+                self.own((len as usize * 2).max(24));
+            }
+            *((*head).data as *mut u8).add(len as usize) = value as u8;
+            (*head).len = len + 1;
+        }
         Ok(())
     }
-    pub fn put_byte(self, h: &Heap, i: i64, value: i64) {
-        self.0.replace(h, i, (value & 255) as u8);
+    pub fn put_byte(self, i: i64, value: i64) {
+        let s = self.0.get();
+        let n = if i < 0 { i.wrapping_add(s.len as i64) } else { i };
+        if n.cast_unsigned() >= s.len as u64 {
+            wrong_byte();
+        }
+        if s.cap & SHARED != 0 {
+            self.own(s.len as usize);
+        }
+        unsafe { *((*self.0.ptr()).data as *mut u8).add(n as usize) = (value & 255) as u8 };
     }
     #[inline(always)]
-    pub fn length(self, h: &Heap) -> i64 {
-        self.0.length(h)
+    pub fn length(self) -> i64 {
+        self.0.get().len as i64
     }
-    pub fn concat(self, h: &Heap, other: Self) -> Self {
-        Self(self.0.concat(h, other.0))
-    }
-    pub fn slice(self, h: &Heap, start: i64, end: i64) -> Self {
-        Self(self.0.slice(h, start, end))
-    }
-    pub fn suffix(self, h: &Heap, start: i64) -> Self {
-        Self(self.0.suffix(h, start))
-    }
-    pub fn to_array(self, h: &Heap) -> List<i64> {
-        list(h, self.octets(h).collect())
-    }
-    pub fn index_of(self, h: &Heap, v: i64) -> Option<i64> {
-        if v < 0 || v > 255 {
-            return None;
+    pub fn concat(self, other: Self) -> Self {
+        let (a, b) = (self.0.get(), other.0.get());
+        let len = a.len as usize + b.len as usize;
+        // Space after shared bytes can hold a longer copy of them. Mark both
+        // so a write to either one moves first.
+        let before = a.data;
+        let (at, data) = joined(a.data, a.len as usize, b.data, b.len as usize);
+        if data == before {
+            unsafe { (*self.0.ptr()).cap = SHARED | (a.cap & LITERAL) };
+            return Self::header(at, data, len, SHARED);
         }
-        self.0.identity_index(h, v as u8)
+        Self::header(at, data, len, len as u32)
     }
-    pub fn includes(self, h: &Heap, v: i64) -> bool {
-        v >= 0 && v <= 255 && self.0.includes(h, v as u8)
+    pub fn slice(self, start: i64, end: i64) -> Self {
+        self.share();
+        let s = self.0.get();
+        let (a, b) = bounds(start, end, s.len as usize);
+        Self::header(reserve(16), s.data + a, b - a, SHARED)
     }
-    pub fn fits_template(self, h: &Heap, prefix: Self, suffix: Self) -> bool {
-        let bytes = self.0.storage(h).access();
-        let input = self.0.in_pool(&bytes);
-        let start = prefix.0.in_pool(&bytes);
-        let end = suffix.0.in_pool(&bytes);
+    pub fn suffix(self, start: i64) -> Self {
+        self.slice(start, self.length())
+    }
+    pub fn to_array(self) -> List<i64> {
+        let out = new_list();
+        for byte in self.octets() {
+            out.push(byte);
+        }
+        out
+    }
+    pub fn index_of(self, v: i64) -> Option<i64> {
+        self.octets().position(|byte| byte == v).map(|i| i as i64)
+    }
+    pub fn includes(self, v: i64) -> bool {
+        self.octets().any(|byte| byte == v)
+    }
+    pub fn fits_template(self, prefix: Self, suffix: Self) -> bool {
+        let (input, start, end) = (self.as_slice(), prefix.as_slice(), suffix.as_slice());
         input.len() >= start.len() + end.len() && input.starts_with(start) && input.ends_with(end)
     }
-    pub fn compare(self, h: &Heap, other: Self) -> i64 {
-        let bytes = self.0.storage(h).access();
-        self.0.in_pool(&bytes).cmp(other.0.in_pool(&bytes)) as i64
+    pub fn compare(self, other: Self) -> i64 {
+        self.as_slice().cmp(other.as_slice()) as i64
     }
-    pub fn to_hex(self, h: &Heap) -> Text {
-        self.with(h, |data| {
-            let mut s = String::with_capacity(2 * data.len());
-            for &byte in data {
-                s.push(HEX[(byte >> 4) as usize] as char);
-                s.push(HEX[(byte & 15) as usize] as char);
+    pub fn to_hex(self) -> Text {
+        let s = self.0.get();
+        let len = s.len as usize;
+        let (at, data) = contents(2 * len);
+        let (from, to) = (s.data as *const u8, data as *mut u8);
+        let digits = HEX.as_ptr();
+        let mut i = 0;
+        while i < len {
+            unsafe {
+                let byte = *from.add(i) as usize;
+                *to.add(2 * i) = *digits.add(byte >> 4);
+                *to.add(2 * i + 1) = *digits.add(byte & 15);
             }
-            h.text(&s)
-        })
-    }
-}
-
-pub fn from_hex(h: &Heap, text: Text) -> Res<Bytes> {
-    let s = text.string(h);
-    if s.len() % 2 != 0 {
-        return Err(h.error(Reason::InvalidArgument, "hex string must have even length"));
-    }
-    let mut data = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().chunks_exact(2) {
-        match ((pair[0] as char).to_digit(16), (pair[1] as char).to_digit(16)) {
-            (Some(a), Some(b)) => data.push((a * 16 + b) as u8),
-            _ => return Err(h.error(Reason::InvalidArgument, "invalid hex digit")),
+            i += 1;
         }
+        Text::header(at, data, 2 * len)
     }
-    Ok(h.buffer(data))
 }
 
-pub fn from_array(h: &Heap, values: List<i64>) -> Res<Bytes> {
-    let mut data = Vec::with_capacity(values.length(h) as usize);
-    for n in values.walk(h) {
+#[inline(always)]
+fn rounded_up(size: usize) -> usize {
+    (size + 7) & !7
+}
+
+#[inline(always)]
+fn hex_digit(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => 255,
+    }
+}
+
+pub fn from_hex(text: Text) -> Res<Bytes> {
+    let s = text.as_str().as_bytes();
+    if s.len() % 2 != 0 {
+        return Err(error(Reason::InvalidArgument, "hex string must have even length"));
+    }
+    let len = s.len() / 2;
+    let (at, data) = contents(len);
+    for i in 0..len {
+        let (a, b) = unsafe { (hex_digit(*s.as_ptr().add(2 * i)), hex_digit(*s.as_ptr().add(2 * i + 1))) };
+        if a == 255 || b == 255 {
+            return Err(error(Reason::InvalidArgument, "invalid hex digit"));
+        }
+        unsafe { *(data as *mut u8).add(i) = a << 4 | b };
+    }
+    Ok(Bytes::header(at, data, len, len as u32))
+}
+
+pub fn from_array(values: List<i64>) -> Res<Bytes> {
+    let mut data = Vec::with_capacity(values.length() as usize);
+    for n in values.walk() {
         if n < 0 || n > 255 {
-            return Err(h.error(Reason::InvalidArgument, "invalid octet"));
+            return Err(error(Reason::InvalidArgument, "invalid octet"));
         }
         data.push(n as u8);
     }
-    Ok(h.buffer(data))
+    Ok(buffer(&data))
 }
 
-pub fn from_utf8(h: &Heap, data: Bytes) -> Res<Text> {
-    data.with(h, |s| match std::str::from_utf8(s) {
-        Ok(text) => Ok(h.text(text)),
-        Err(_) => Err(h.error(Reason::InvalidArgument, "invalid UTF-8")),
-    })
-}
-
-pub fn zeroes(h: &Heap, n: i64) -> Res<Bytes> {
-    if n < 0 {
-        return Err(h.error(Reason::InvalidArgument, "negative buffer size"));
+pub fn from_utf8(data: Bytes) -> Res<Text> {
+    match std::str::from_utf8(data.as_slice()) {
+        Ok(_) => Ok(data.as_text()),
+        Err(_) => Err(error(Reason::InvalidArgument, "invalid UTF-8")),
     }
-    Ok(h.buffer(vec![0; n as usize]))
+}
+
+pub fn zeroes(n: i64) -> Res<Bytes> {
+    if n < 0 {
+        return Err(error(Reason::InvalidArgument, "negative buffer size"));
+    }
+    Ok(buffer(&vec![0; n as usize]))
+}
+
+// The generator lays out every literal at the start of the heap and passes
+// its handle. The text itself is there for whoever reads the source.
+macro_rules! text {
+    ($slot:literal, $value:literal) => {
+        Text::literal($slot)
+    };
+}
+macro_rules! bytes {
+    ($slot:literal, $value:literal) => {
+        Bytes::literal($slot)
+    };
 }

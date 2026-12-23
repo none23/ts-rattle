@@ -1,296 +1,226 @@
 // Ported from ns_build/build_task.baml
 use crate::*;
 
-pub fn begin_build_task(
-    h: &Heap,
-    host: Id<build::BuildHost>,
-    task: Id<build::BuildTask>,
-) -> Res<Id<build::TaskRuntime>> {
-    let runtime = build::task_runtime(h, host, task)?;
-    put!(h, runtime, result, Some(build::new_task_result(h)?));
-    put!(h, task, status_messages, new_list::<Id<diagnostics::Diagnostic>>(h));
-    put!(h, task, build_kind, 0i64);
-    return Ok(runtime);
+pub fn begin_build_task(host: Id<build::BuildHost>, task: Id<build::BuildTask>) -> Id<build::TaskRuntime> {
+    let runtime = build::task_runtime(host, task);
+    put!(runtime, result, Some(build::new_task_result()));
+    put!(task, status_messages, new_list::<Id<diagnostics::Diagnostic>>());
+    put!(task, build_kind, 0i64);
+    return runtime;
 }
 
-pub fn report_skipped_task(
-    h: &Heap,
-    host: Id<build::BuildHost>,
-    runtime: Id<build::TaskRuntime>,
-    old_error_count: i64,
-) -> Res<()> {
-    let task = runtime.read(h).task;
-    build::flush_task_status(h, host, runtime)?;
+pub fn report_skipped_task(host: Id<build::BuildHost>, runtime: Id<build::TaskRuntime>, old_error_count: i64) -> () {
+    let task = runtime.get().task;
+    build::flush_task_status(host, runtime);
     // ConfigFileNotFound adds its error through the shared status owner.
     {
         let mut i = old_error_count;
-        while (i < task.read(h).errors.length(h)) {
+        while (i < task.get().errors.length()) {
             {
-                build::task_existing_diagnostic(h, host, runtime, task.read(h).errors.item(h, i))?;
+                build::task_existing_diagnostic(host, runtime, task.get().errors.item(i));
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    let config = task.read(h).resolved;
+    let config = task.get().resolved;
     if (config).is_some() {
-        for diagnostic in
-            match options::options_ParsedCommandLine_config_file_parsing_diagnostics(h, (config).unwrap())? {
-                Some(_value1) => _value1,
-                None => new_list::<Id<diagnostics::Diagnostic>>(h),
-            }
-            .walk(h)
+        for diagnostic in match options::options_ParsedCommandLine_config_file_parsing_diagnostics((config).unwrap()) {
+            Some(_value1) => _value1,
+            None => new_list::<Id<diagnostics::Diagnostic>>(),
+        }
+        .walk()
         {
-            build::task_diagnostic(h, host, runtime, diagnostic)?;
+            build::task_diagnostic(host, runtime, diagnostic);
         }
     };
-    Ok(if (task.read(h).errors.length(h) != 0i64) {
-        put!(h, build::task_result(h, runtime)?, exit_status, 1i64);
-    })
+    if (task.get().errors.length() != 0i64) {
+        put!(build::task_result(runtime), exit_status, 1i64);
+    }
 }
 
-pub fn build_project_task(h: &Heap, host: Id<build::BuildHost>, runtime: Id<build::TaskRuntime>) -> Res<()> {
-    let task = runtime.read(h).task;
-    if (!build::upstreams_done(h, task)?) {
-        return Err(h.panic_at(
-            "build.build_project_task",
-            h.text("Build executor scheduled a task before its upstream completed"),
-        ));
+pub fn build_project_task(host: Id<build::BuildHost>, runtime: Id<build::TaskRuntime>) -> () {
+    let task = runtime.get().task;
+    if (!build::upstreams_done(task)) {
+        panic_at(
+            text!(536887709, "build.build_project_task"),
+            text!(
+                536887714,
+                "Build executor scheduled a task before its upstream completed"
+            ),
+        );
     };
-    if task.read(h).pending {
+    if task.get().pending {
         put!(
-            h,
             task,
             status,
-            Some(build::get_up_to_date_status(
-                h,
-                task,
-                build::build_status_context(h, host)?
-            )?)
+            Some(build::get_up_to_date_status(task, build::build_status_context(host)))
         );
-        build::report_up_to_date_status(h, task, build::build_status_context(h, host)?)?;
-        build::flush_task_status(h, host, runtime)?;
-        let old_error_count = task.read(h).errors.length(h);
+        build::report_up_to_date_status(task, build::build_status_context(host));
+        build::flush_task_status(host, runtime);
+        let old_error_count = task.get().errors.length();
         if (!build::handle_status_without_build(
-            h,
             task,
-            build::build_status_context(h, host)?,
-            pack(alloc(h, build::TaskTimestampHost { host, runtime })),
-            build::build_BuildSystem_now(h, host.read(h).system)?,
-        )?) {
-            build::compile_and_emit_task(h, host, runtime)?;
-            build::update_downstream(
-                h,
-                task,
-                build::host_graph(h, host)?,
-                build::task_result(h, runtime)?.read(h).program,
-            )?;
+            build::build_status_context(host),
+            pack(alloc(build::TaskTimestampHost { host, runtime })),
+            build::build_BuildSystem_now(host.get().system),
+        )) {
+            build::compile_and_emit_task(host, runtime);
+            build::update_downstream(task, build::host_graph(host), build::task_result(runtime).get().program);
         } else {
-            build::report_skipped_task(h, host, runtime, old_error_count)?;
+            build::report_skipped_task(host, runtime, old_error_count);
         }
-    } else if (task.read(h).errors.length(h) != 0i64) {
-        build::report_up_to_date_status(h, task, build::build_status_context(h, host)?)?;
-        build::flush_task_status(h, host, runtime)?;
-        for diagnostic in task.read(h).errors.walk(h) {
-            build::task_existing_diagnostic(h, host, runtime, diagnostic)?;
+    } else if (task.get().errors.length() != 0i64) {
+        build::report_up_to_date_status(task, build::build_status_context(host));
+        build::flush_task_status(host, runtime);
+        for diagnostic in task.get().errors.walk() {
+            build::task_existing_diagnostic(host, runtime, diagnostic);
         }
     };
-    build::unblock_downstream(h, task)?;
-    Ok(())
+    build::unblock_downstream(task);
+    ()
 }
 
 pub fn clean_task_output(
-    h: &Heap,
     host: Id<build::BuildHost>,
     runtime: Id<build::TaskRuntime>,
     file: Bytes,
     inputs: Map<Text, bool>,
-) -> Res<()> {
-    let path = path::path_key(h, file, build::host_graph(h, host)?.read(h).cases)?.to_hex(h);
-    if inputs.has(h, path) {
-        return Ok(());
+) -> () {
+    let path = path::path_key(file, build::host_graph(host).get().cases).to_hex();
+    if inputs.has(path) {
+        return ();
     };
-    Ok(
-        if vfs::vfs_ResolutionHost_file_exists(
-            h,
-            compiler::compiler_DefaultCompilerHost_compiler_CompilerHost_fs(h, host.read(h).base)?,
-            file,
-        )? {
-            if (build::host_graph(h, host)?
-                .read(h)
-                .command
-                .read(h)
-                .build_options
-                .read(h)
-                .dry
-                != 2i64)
-            {
-                if (build::build_BuildSystem_remove_file(h, host.read(h).system, file)?).is_some() {
-                    build::task_diagnostic(
-                        h,
-                        host,
-                        runtime,
-                        options::compiler_diagnostic(h, 6353i64, crate::list(h, vec![pack(file)]))?,
-                    )?;
-                }
-            } else {
-                build::task_result(h, runtime)?.read(h).files_to_delete.push(h, file);
+    if vfs::vfs_ResolutionHost_file_exists(
+        compiler::compiler_DefaultCompilerHost_compiler_CompilerHost_fs(host.get().base),
+        file,
+    ) {
+        if (build::host_graph(host).get().command.get().build_options.get().dry != 2i64) {
+            if (build::build_BuildSystem_remove_file(host.get().system, file)).is_some() {
+                build::task_diagnostic(
+                    host,
+                    runtime,
+                    options::compiler_diagnostic(6353i64, crate::list([pack(file)])),
+                );
             }
-        },
-    )
+        } else {
+            build::task_result(runtime).get().files_to_delete.push(file);
+        }
+    }
 }
 
-pub fn clean_project_task(h: &Heap, host: Id<build::BuildHost>, runtime: Id<build::TaskRuntime>) -> Res<()> {
-    let config = runtime.read(h).task.read(h).resolved;
+pub fn clean_project_task(host: Id<build::BuildHost>, runtime: Id<build::TaskRuntime>) -> () {
+    let config = runtime.get().task.get().resolved;
     if (config).is_none() {
         build::task_diagnostic(
-            h,
             host,
             runtime,
-            options::compiler_diagnostic(
-                h,
-                6053i64,
-                crate::list(h, vec![pack(runtime.read(h).task.read(h).config)]),
-            )?,
-        )?;
-        put!(h, build::task_result(h, runtime)?, exit_status, 1i64);
-        return Ok(());
-    };
-    let inputs: Map<Text, bool> = new_map::<Text, bool>(h);
-    for file in (config).unwrap().read(h).parsed_config.read(h).file_names.walk(h) {
-        inputs.insert(
-            h,
-            path::path_key(h, file, build::host_graph(h, host)?.read(h).cases)?.to_hex(h),
-            true,
+            options::compiler_diagnostic(6053i64, crate::list([pack(runtime.get().task.get().config)])),
         );
+        put!(build::task_result(runtime), exit_status, 1i64);
+        return ();
+    };
+    let inputs: Map<Text, bool> = new_map::<Text, bool>();
+    for file in (config).unwrap().get().parsed_config.get().file_names.walk() {
+        inputs.insert(path::path_key(file, build::host_graph(host).get().cases).to_hex(), true);
     }
-    for file in options::options_ParsedCommandLine_output_file_names(h, (config).unwrap())?.walk(h) {
-        build::clean_task_output(h, host, runtime, file, inputs)?;
+    for file in options::options_ParsedCommandLine_output_file_names((config).unwrap()).walk() {
+        build::clean_task_output(host, runtime, file, inputs);
     }
     build::clean_task_output(
-        h,
         host,
         runtime,
-        options::options_ParsedCommandLine_build_info_file_name(h, (config).unwrap())?,
+        options::options_ParsedCommandLine_build_info_file_name((config).unwrap()),
         inputs,
-    )?;
-    Ok(())
+    );
+    ()
 }
 
-pub fn build_or_clean_project(h: &Heap, host: Id<build::BuildHost>, task: Id<build::BuildTask>) -> Res<()> {
-    let runtime = build::begin_build_task(h, host, task)?;
-    if (build::host_graph(h, host)?
-        .read(h)
-        .command
-        .read(h)
-        .build_options
-        .read(h)
-        .clean
-        != 2i64)
-    {
-        build::build_project_task(h, host, runtime)?;
+pub fn build_or_clean_project(host: Id<build::BuildHost>, task: Id<build::BuildTask>) -> () {
+    let runtime = build::begin_build_task(host, task);
+    if (build::host_graph(host).get().command.get().build_options.get().clean != 2i64) {
+        build::build_project_task(host, runtime);
     } else {
-        build::clean_project_task(h, host, runtime)?;
+        build::clean_project_task(host, runtime);
     };
-    if (host.read(h).testing).is_none() {
-        put!(h, build::task_result(h, runtime)?, program, None);
+    if (host.get().testing).is_none() {
+        put!(build::task_result(runtime), program, None);
     };
-    if task.read(h).built {
-        return Err(h.panic_at("build.build_or_clean_project", h.text("close of closed channel")));
+    if task.get().built {
+        panic_at(
+            text!(536887724, "build.build_or_clean_project"),
+            text!(536887730, "close of closed channel"),
+        );
     };
-    put!(h, task, built, true);
-    Ok(())
+    put!(task, built, true);
+    ()
 }
 
-pub fn update_task_watch(
-    h: &Heap,
-    host: Id<build::BuildHost>,
-    task: Id<build::BuildTask>,
-    old_mtimes: Map<Text, Big>,
-) -> Res<()> {
-    let config = task.read(h).resolved;
-    Ok(
-        if ((config).is_some() && build::can_update_js_dts_timestamps(h, (config).unwrap())?) {
-            for output in options::options_ParsedCommandLine_output_file_names(h, (config).unwrap())?.walk(h) {
-                let key = path::path_key(h, output, build::host_graph(h, host)?.read(h).cases)?.to_hex(h);
-                let time = old_mtimes.lookup(h, key);
-                if (time).is_some() {
-                    host.read(h).mtimes.insert(h, key, (time).unwrap());
-                }
+pub fn update_task_watch(host: Id<build::BuildHost>, task: Id<build::BuildTask>, old_mtimes: Map<Text, Big>) -> () {
+    let config = task.get().resolved;
+    if ((config).is_some() && build::can_update_js_dts_timestamps((config).unwrap())) {
+        for output in options::options_ParsedCommandLine_output_file_names((config).unwrap()).walk() {
+            let key = path::path_key(output, build::host_graph(host).get().cases).to_hex();
+            let time = old_mtimes.lookup(key);
+            if (time).is_some() {
+                host.get().mtimes.insert(key, (time).unwrap());
             }
-        },
-    )
+        }
+    }
 }
 
 pub fn report_build_task(
-    h: &Heap,
     host: Id<build::BuildHost>,
     task: Id<build::BuildTask>,
     aggregate: Id<build::BuildResult>,
-) -> Res<()> {
-    if (!task.read(h).built) {
-        return Err(h.panic_at(
-            "build.report_build_task",
-            h.text("Build result published before task completion"),
-        ));
+) -> () {
+    if (!task.get().built) {
+        panic_at(
+            text!(536887735, "build.report_build_task"),
+            text!(536887740, "Build result published before task completion"),
+        );
     };
-    let runtime = build::task_runtime(h, host, task)?;
-    let result = build::task_result(h, runtime)?;
-    put!(
-        h,
-        aggregate,
-        errors,
-        aggregate.read(h).errors.concat(h, task.read(h).errors)
-    );
-    aggregate.read(h).reports.push(h, result.read(h).writer.read(h).text);
-    build::build_BuildSystem_write_console(h, host.read(h).system, result.read(h).writer.read(h).text)?;
-    if (result.read(h).exit_status > aggregate.read(h).exit_status) {
-        put!(h, aggregate, exit_status, result.read(h).exit_status);
+    let runtime = build::task_runtime(host, task);
+    let result = build::task_result(runtime);
+    put!(aggregate, errors, aggregate.get().errors.concat(task.get().errors));
+    aggregate.get().reports.push(result.get().writer.get().text);
+    build::build_BuildSystem_write_console(host.get().system, result.get().writer.get().text);
+    if (result.get().exit_status > aggregate.get().exit_status) {
+        put!(aggregate, exit_status, result.get().exit_status);
     };
-    let statistics = result.read(h).statistics;
+    let statistics = result.get().statistics;
     if (statistics).is_some() {
-        build::aggregate_statistics(h, aggregate.read(h).statistics, (statistics).unwrap())?;
+        build::aggregate_statistics(aggregate.get().statistics, (statistics).unwrap());
     };
-    if (task.read(h).build_kind == 2i64) {
-        let testing = host.read(h).testing;
+    if (task.get().build_kind == 2i64) {
+        let testing = host.get().testing;
         if (testing).is_some() {
-            build::build_BuildTesting_on_program(h, (testing).unwrap(), result.read(h).program)?;
+            build::build_BuildTesting_on_program((testing).unwrap(), result.get().program);
         };
         put!(
-            h,
-            aggregate.read(h).statistics,
+            aggregate.get().statistics,
             projects_built,
-            (aggregate.read(h).statistics.read(h).projects_built)
+            (aggregate.get().statistics.get().projects_built)
                 .checked_add(1i64)
                 .unwrap()
         );
-    } else if (task.read(h).build_kind == 1i64) {
+    } else if (task.get().build_kind == 1i64) {
         put!(
-            h,
-            aggregate.read(h).statistics,
+            aggregate.get().statistics,
             timestamp_updates,
-            (aggregate.read(h).statistics.read(h).timestamp_updates)
+            (aggregate.get().statistics.get().timestamp_updates)
                 .checked_add(1i64)
                 .unwrap()
         );
     };
     put!(
-        h,
         aggregate,
         files_to_delete,
-        aggregate
-            .read(h)
-            .files_to_delete
-            .concat(h, result.read(h).files_to_delete)
+        aggregate.get().files_to_delete.concat(result.get().files_to_delete)
     );
-    put!(
-        h,
-        aggregate,
-        outputs,
-        aggregate.read(h).outputs.concat(h, result.read(h).outputs)
-    );
-    if (aggregate.read(h).unsupported).is_none() {
-        put!(h, aggregate, unsupported, result.read(h).unsupported);
+    put!(aggregate, outputs, aggregate.get().outputs.concat(result.get().outputs));
+    if (aggregate.get().unsupported).is_none() {
+        put!(aggregate, unsupported, result.get().unsupported);
     };
-    put!(h, runtime, result, None);
-    Ok(())
+    put!(runtime, result, None);
+    ()
 }

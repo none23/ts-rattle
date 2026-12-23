@@ -6,6 +6,7 @@ from functools import cache
 from pathlib import Path
 import json
 import re
+import struct
 import sys
 from inventory import (
     Catalog,
@@ -66,9 +67,9 @@ def literal_type(s):
 def literal(s):
     ty = literal_type(s)
     if ty == "uint8array":
-        return Expr(ty, f"h.bytes({string_literal(s)})")
+        return Expr(ty, LITERALS.bytes(s))
     if ty == "string":
-        return Expr(ty, f"h.text({string_literal(s)})")
+        return Expr(ty, LITERALS.text(s))
     if ty == "null":
         return Expr(ty, "None")
     if ty == "bigint":
@@ -78,6 +79,82 @@ def literal(s):
     if ty == "float":
         return Expr(ty, s + "f64")
     return Expr(ty, s)
+
+
+class Literals:
+    """Lay out every literal as the runtime would, at the start of the heap.
+
+    A header holds the address and length of its bytes. A text also holds its
+    hash, and a buffer the mark that nothing may write to it. The program gets
+    each handle as a constant.
+    """
+
+    start = 0x1_0000_0000 + 4096
+
+    def __init__(self):
+        self.image = bytearray()
+        self.known = {}
+
+    @staticmethod
+    def decode(s):
+        """The value of a source literal, with JSON's and Rust's escapes."""
+        simple = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "b": "\b", "f": "\f"}
+
+        def escape(m):
+            code = m[1] or m[2] or m[3]
+            return chr(int(code, 16)) if code else simple.get(m[4], m[4])
+
+        pattern = r"\\(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))"
+        return re.sub(pattern, escape, s, flags=re.S)
+
+    @staticmethod
+    def hash(data):
+        """hash_memory in strings.rt"""
+        mask = (1 << 64) - 1
+        k = 0x9E3779B97F4A7C15
+        n = len(data)
+        h = n * k & mask
+
+        def mix(v):
+            nonlocal h
+            h = (((h << 5 | h >> 59) & mask) ^ v) * k & mask
+
+        def word(i, size=8):
+            return int.from_bytes(data[i : i + size], "little")
+
+        if n >= 8:
+            for i in range(0, n - 8, 8):
+                mix(word(i))
+            mix(word(n - 8))
+        elif n >= 4:
+            mix(word(0, 4) << 32 | word(n - 4, 4))
+        elif n:
+            mix(data[0] << 16 | data[n // 2] << 8 | data[n - 1])
+        return (h >> 32) ^ (h & 0xFFFFFFFF) | 1
+
+    def add(self, data, extra, key):
+        if key not in self.known:
+            at = self.start + len(self.image)
+            self.image += struct.pack("<QII", at + 16, len(data), extra) + data
+            self.image += bytes(-len(self.image) % 8)
+            self.known[key] = at >> 3
+        return self.known[key]
+
+    def text(self, s):
+        data = self.decode(s[1:-1]).encode()
+        return f"text!({self.add(data, self.hash(data), ('text', data))}, {string_literal(s)})"
+
+    def bytes(self, s):
+        # A byte escape stands for itself. Anything else is UTF-8.
+        data = b"".join(
+            bytes([int(part[2:], 16)]) if part.startswith("\\x") else self.decode(part).encode()
+            for part in re.split(r"(?<!\\)((?:\\\\)*)(\\x[0-9a-fA-F]{2})", s[2:-1])
+            if part
+        )
+        return f"bytes!({self.add(data, 3 << 30, ('bytes', data))}, {string_literal(s)})"
+
+
+LITERALS = Literals()
 
 
 def parts(ty):
@@ -143,10 +220,12 @@ class Port:
         if fields["data"] != "int[]":
             raise ValueError("Unexpected cache-key representation")
         fields["data"] = "uint8array"
+        # Collections that go into a union, which needs a tag for each.
         self.stores = set()
         self.intrinsics = Counter()
         self.unhandled = Counter()
         self.examples = {}
+        self.written = {name for sig in catalog.index for name in written(sig.fn.body)}
         self.generics = {}
         self.json_in = set()
         self.json_out = set()
@@ -166,6 +245,10 @@ class Port:
 
     def packed(self, ty):
         return "Id<Big>" if ty == "bigint" else self.rt(ty)
+
+    def tagged(self, ty):
+        if ty.endswith("[]") or ty.startswith("map<"):
+            self.stores.add(self.rt(ty))
 
     def structural(self, ty):
         t = bare(ty)
@@ -189,17 +272,12 @@ class Port:
         if ty in self.c.enums:
             return path(ty)
         if ty.endswith("[]") and "->" not in ty:
-            item = self.rt(element(ty))
-            self.stores.add(f"Vec<{item}>")
-            return f"List<{item}>"
+            return f"List<{self.rt(element(ty))}>"
         if ty.startswith("map<"):
             k, v = [self.rt(t) for t in parts(ty)]
-            self.stores.add(f"Table<{k}, {v}>")
             return f"Map<{k}, {v}>"
         if ty.startswith("baml.future.Future<"):
-            t = self.rt(parts(ty)[0])
-            self.stores.add(f"Task<{t}>")
-            return f"Job<{t}>"
+            return f"Job<{self.rt(parts(ty)[0])}>"
         if ty == "baml.errors.StackTrace":
             return "List<Text>"
         if ty == "baml.errors.StackFrame":
@@ -209,7 +287,7 @@ class Port:
         if "->" in ty:
             args, res = ty.split("->")
             params = [self.rt(t) for t in split(args[1:-1], ",") if t]
-            return "&dyn Fn(" + ", ".join(params) + ") -> Res<" + self.rt(res) + ">"
+            return "&dyn Fn(" + ", ".join(params) + ") -> " + self.rt(res)
         builtin = {
             "int": "i64",
             "bigint": "Big",
@@ -256,9 +334,19 @@ def assigned(node):
             yield from assigned(child)
 
 
-def success(value):
-    # The last operation already returns our result type.
-    return value[:-1] if value.endswith("?") else "Ok(" + value + ")"
+def written(node):
+    """Names of the locals and fields whose items something changes in place."""
+    if isinstance(node, (tuple, list)):
+        target = None
+        if isinstance(node, tuple) and node:
+            if node[0] == "assign" and node[2][0] == "index":
+                target = node[2][1]
+            elif node[0] == "call" and node[1][0] == "field" and node[1][2] == "push":
+                target = node[1][1]
+        if target and target[0] in ("id", "field"):
+            yield target[1] if target[0] == "id" else target[2]
+        for child in node:
+            yield from written(child)
 
 
 class Lower:
@@ -316,10 +404,10 @@ class Lower:
             src_arg, src_ret = old.split("->")
             dst_arg, dst_ret = ty.split("->")
             arg = self.cast(Expr(dst_arg[1:-1], "_arg"), src_arg[1:-1])
-            call = Expr(src_ret, f"({value})({arg.code})?")
+            call = Expr(src_ret, f"({value})({arg.code})")
             return Expr(
                 ty,
-                f"&|_arg: {self.rt(dst_arg[1:-1])}| -> Res<{self.rt(dst_ret)}> {{ Ok({self.cast(call,dst_ret).code}) }}",
+                f"&|_arg: {self.rt(dst_arg[1:-1])}| -> {self.rt(dst_ret)} {{ {self.cast(call,dst_ret).code} }}",
             )
         if old == "null":
             # A block can update a work frame before yielding null. Only a
@@ -350,21 +438,23 @@ class Lower:
             if old in self.c.enums:
                 self.port.packed_enums.add(old)
             if old == "bigint":
-                value = f"alloc(h, {value})"
+                value = f"alloc({value})"
+            self.port.tagged(old)
             return Expr(ty, f"pack({value})")
         if self.port.dynamic(old):
+            self.port.tagged(ty)
             code = f"unpack::<{self.port.packed(ty)}>({value})"
-            return Expr(ty, code + (".read(h)" if ty == "bigint" else ""))
+            return Expr(ty, f"(*{code}.get())" if ty == "bigint" else code)
         if old in ("int", "bigint", "float") and ty in ("int", "bigint", "float"):
             if ty == "bigint":
                 return Expr(ty, f"Big({value} as i128)")
             if old == "bigint":
-                return Expr(ty, f"{value}.as_{ty}(h)")
+                return Expr(ty, f"{value}.as_{ty}()")
             method = "float_from_int" if ty == "float" else "float_to_int"
             return Expr(ty, f"{method}({value})")
         if old.endswith("[]") and ty.endswith("[]"):
             item = self.cast(Expr(element(old), "it"), element(ty))
-            return Expr(ty, f"({value}).convert(h, |it| {item.code})")
+            return Expr(ty, f"({value}).convert(|it| {item.code})")
         self.problem("conversion " + pretty(old) + " -> " + pretty(ty), value)
         return Expr(ty, value)
 
@@ -379,8 +469,15 @@ class Lower:
                 out = self.cast(out, self.flow[key])
         return out
 
-    def value(self, x, ty=None):
-        return self.cast(self.make(x, ty), ty).code
+    def value(self, x, ty=None, name=None):
+        return self.cast(self.fresh_bytes(self.make(x, ty), name), ty).code
+
+    def fresh_bytes(self, value, name):
+        # Every use of a literal has the same buffer. One that may change
+        # needs a header of its own.
+        if value.code.startswith("bytes!(") and name in self.port.written:
+            return Expr(value.ty, value.code + ".suffix(0)")
+        return value
 
     def narrow(self, test, positive):
         if not test:
@@ -438,12 +535,12 @@ class Lower:
             obj, off = args
             r = self.present(self.make(obj))
             if r.ty.endswith("[]"):
-                return Expr(element(r.ty), f"{r.code}.item(h, {self.value(off,'int')})")
+                return Expr(element(r.ty), f"{r.code}.item({self.value(off,'int')})")
             if r.ty == "uint8array":
-                return Expr("int", f"{r.code}.byte(h, {self.value(off,'int')})")
+                return Expr("int", f"{r.code}.byte({self.value(off,'int')})")
             if r.ty.startswith("map<"):
                 k, v = parts(r.ty)
-                return Expr(v, f"{r.code}.lookup(h, {self.value(off,k)}).unwrap()")
+                return Expr(v, f"{r.code}.lookup({self.value(off,k)}).unwrap()")
             raise ValueError("index into " + pretty(r.ty))
         if mode == "call":
             return self.call(*args, hint)
@@ -457,12 +554,12 @@ class Lower:
             if op == "await":
                 if not val.ty.startswith("baml.future.Future<"):
                     raise ValueError("await " + pretty(val.ty))
-                return Expr(parts(val.ty)[0], f"{val.code}.wait(h)?")
+                return Expr(parts(val.ty)[0], f"{val.code}.wait()")
             if op == "+":
                 return val
             if val.ty == "bigint":
                 operation = "negated" if op == "-" else "complement"
-                return Expr(val.ty, f"{val.code}.{operation}(h)")
+                return Expr(val.ty, f"{val.code}.{operation}()")
             if op == "-" and val.ty == "int":
                 return Expr("int", f"({val.code}).checked_neg().unwrap()")
             if op == "-" and val.ty == "float":
@@ -474,18 +571,17 @@ class Lower:
             items = args[0]
             ty = bare(hint) if hint else ""
             if ty == "uint8array" and not items:
-                return Expr(ty, 'h.bytes(b"")')
+                return literal('b""')
             want = element(ty) if ty.endswith("[]") else None
             values = [self.make(it, want) for it in items]
             if not want and values:
                 want = union(*(v.ty for v in values))
             if not want:
                 raise ValueError("array without element type")
-            rt = self.rt(seq(want))
             code = ", ".join(self.cast(v, want).code for v in values)
             return Expr(
                 seq(want),
-                f"crate::list(h, vec![{code}])" if values else f"new_list::<{self.rt(want)}>(h)",
+                f"crate::list([{code}])" if values else f"new_list::<{self.rt(want)}>()",
             )
         if mode == "map":
             ty = bare(hint) if hint else ""
@@ -498,13 +594,12 @@ class Lower:
                 key_ty, item_ty = (union(*(self.make(x).ty for x in group)) for group in (keys, vals))
                 ty = f"map<{key_ty},{item_ty}>"
             k, v = parts(ty)
-            self.rt(ty)
-            code = f"new_map::<{self.rt(k)}, {self.rt(v)}>(h)"
+            code = f"new_map::<{self.rt(k)}, {self.rt(v)}>()"
             if args[0]:
                 temp = self.fresh("map")
                 lines = [f"let {temp} = {code};"]
                 for key, val in args[0]:
-                    lines.append(f"{temp}.insert(h, {self.value(key,k)}, {self.value(val,v)});")
+                    lines.append(f"{temp}.insert({self.value(key,k)}, {self.value(val,v)});")
                 code = "{ " + " ".join(lines) + " " + temp + " }"
             return Expr(ty, code)
         if mode == "if":
@@ -535,13 +630,13 @@ class Lower:
         fields = self.c.classes.get(r.ty)
         if fields is not None and key in fields:
             self.port.class_fields[(r.ty, key)] += 1
-            value = r.code if r.ty in self.port.values else r.code + ".read(h)"
+            value = r.code if r.ty in self.port.values else r.code + ".get()"
             return Expr(fields[key], f"{value}.{rust(key)}")
         method = self.method(r.ty, key)
         if method:
             return self.fn_value(method, r)
         if r.ty == "baml.errors.Context" and key == "stack_trace":
-            return Expr("baml.errors.StackTrace", f"{r.code}.trace(h)")
+            return Expr("baml.errors.StackTrace", f"{r.code}.trace()")
         if r.ty == "baml.errors.StackTrace" and key == "frames":
             return Expr("baml.errors.StackFrame[]", r.code)
         if r.ty == "baml.errors.StackFrame" and key == "function_name":
@@ -569,10 +664,10 @@ class Lower:
                 base = self.value(item, ty)
             else:
                 used.add(key)
-                val = self.value(item, schema[key])
+                val = self.value(item, schema[key], key)
                 args.append(rust(key) if val == rust(key) else rust(key) + ": " + val)
         if base:
-            args.append(".." + (base if ty in self.port.values else base + ".read(h)"))
+            args.append(".." + (base if ty in self.port.values else f"*{base}.get()"))
         else:
             for key in schema:
                 if key not in used:
@@ -586,11 +681,13 @@ class Lower:
             # Each watch edit builds a checker. Decode the read-only Unicode
             # data once per heap and keep a fresh wrapper for every checker.
             record = f"""{{
-                let mut tables = h.js_case_data().access();
-                if tables.is_none() {{ *tables = Some({record}); }}
-                (*tables).unwrap()
+                let tables = unsafe {{ &raw mut (*root()).case_tables }};
+                unsafe {{
+                    if (*tables).is_none() {{ *tables = Some(alloc({record})); }}
+                    *(*tables).unwrap().get()
+                }}
             }}"""
-        return Expr(ty, f"alloc(h, {record})")
+        return Expr(ty, f"alloc({record})")
 
     def method(self, ty, name):
         choices = self.c.methods.get(ty, {}).get(name)
@@ -619,7 +716,7 @@ class Lower:
         params = sig.args[1:] if r else sig.args
         ty = "(" + ",".join(k for _, k, _ in params) + ")->" + sig.result
         names = [f"_p{i}" for i in range(len(params))]
-        args = ["h"] + ([r.code] if r else []) + names
+        args = ([r.code] if r else []) + names
         return Expr(ty, f"&|{', '.join(names)}| {self.ref(sig)}({', '.join(args)})")
 
     def call(self, callee, args, targs, hint):
@@ -647,7 +744,7 @@ class Lower:
                 eq = self.equality(lhs, rhs, True)
                 return Expr(
                     "void",
-                    f'if !({eq.code}) {{ return Err(h.error(Reason::AssertionFailed, "{self.sig.key}")) }}',
+                    f'if !({eq.code}) {{ raise(error(Reason::AssertionFailed, "{self.sig.key}")) }}',
                 )
             if (
                 obj[0] == "id"
@@ -673,6 +770,9 @@ class Lower:
             return self.invoke(self.make(callee), args)
         if sig.key in ("identity.same", "identity.index_of", "identity.contains"):
             return self.identity(sig.name, args)
+        constant = self.fold(sig, [x for _, x in args]) if not r else None
+        if constant is not None:
+            return Expr("int", f"{constant}i64")
         params = sig.args[1:] if r else sig.args
         by_name = {k: v for k, v in args if k}
         positioned = [v for k, v in args if k is None]
@@ -709,17 +809,17 @@ class Lower:
                 else re.sub(r"\bT\b", lambda _: group(spec), t)
             )
 
-        items = ["h"]
+        items = []
         if r:
             items.append(self.cast(r, sig.args[0][1]).code)
         for i, (key, ty, default) in enumerate(params):
             supplied = positioned[i] if i < len(positioned) else by_name.get(key)
             want = concretize(ty)
             if supplied:
-                value = self.make(supplied, want)
+                value = self.fresh_bytes(self.make(supplied, want), key)
                 if sig.key == "bytes.pack" and value.ty == "uint8array":
                     # pack creates a snapshot, independent of later writes.
-                    return Expr("uint8array", f"{value.code}.suffix(h, 0)")
+                    return Expr("uint8array", f"{value.code}.suffix(0)")
                 items.append(self.cast(value, want).code)
             elif default is not None:
                 ns = self.ns
@@ -728,8 +828,27 @@ class Lower:
                 self.ns = ns
             else:
                 raise ValueError("missing " + sig.key + "(" + key + ")")
-        code = self.ref(sig, spec) + "(" + ", ".join(items) + ")?"
+        code = self.ref(sig, spec) + "(" + ", ".join(items) + ")"
         return Expr(concretize(sig.result), code)
+
+    def fold(self, sig, args):
+        """The number that a table function gives for a known enum member."""
+        if len(args) != 1 or len(sig.args) != 1 or sig.result != "int":
+            return None
+        (key, ty, _), arg = sig.args[0], args[0]
+        if arg[0] != "field" or arg[1][0] != "id" or arg[1][1] in self.env or ty not in self.c.enums:
+            return None
+        if self.ty(arg[1][1]) != ty or sig.fn.body[1] or not sig.fn.body[2]:
+            return None
+        kind, *rest = sig.fn.body[2]
+        if kind != "match" or rest[0] != ("id", key):
+            return None
+        for labels, guard, body in rest[1]:
+            if guard or body[0] != "literal":
+                return None
+            if any(label == "_" or label.rsplit(".", 1)[-1] == arg[2] for label in labels):
+                return int(body[1], 0)
+        return None
 
     def identity(self, name, args):
         a, b = [self.make(v) for _, v in args]
@@ -740,7 +859,7 @@ class Lower:
             return Expr("bool", f"({self.cast(a,want).code} == {self.cast(b,want).code})")
         a = self.present(a)
         t = element(a.ty)
-        code = f"{a.code}.identity_index(h, {self.cast(b,t).code})"
+        code = f"{a.code}.identity_index({self.cast(b,t).code})"
         if name == "contains":
             return Expr("bool", code + ".is_some()")
         return Expr("int?", code)
@@ -752,7 +871,7 @@ class Lower:
             result,
             f"({fn.code})("
             + ", ".join(self.value(a, t) for (_, a), t in zip(args, params, strict=True))
-            + ")?",
+            + ")",
         )
 
     def equality(self, a, b, equal):
@@ -787,11 +906,11 @@ class Lower:
             ty = union(a.ty, b.ty)
         av, bv = self.cast(a, ty).code, self.cast(b, ty).code
         if bare(ty) == "bigint":
-            return Expr("bool", ("" if equal else "!") + f"same_big(h, {av}, {bv})")
+            return Expr("bool", ("" if equal else "!") + f"same_big({av}, {bv})")
         if bare(ty) == "uint8array":
-            return Expr("bool", ("" if equal else "!") + f"same_bytes(h, {av}, {bv})")
+            return Expr("bool", ("" if equal else "!") + f"same_bytes({av}, {bv})")
         if self.port.structural(ty):
-            return Expr("bool", ("" if equal else "!") + f"equivalent(h, {av}, {bv})")
+            return Expr("bool", ("" if equal else "!") + f"equivalent({av}, {bv})")
         return Expr("bool", f"({av} {'==' if equal else '!='} {bv})")
 
     def binary(self, op, a, b, hint):
@@ -830,9 +949,9 @@ class Lower:
     def arithmetic(self, left, right, op):
         a, b = self.present(left), self.present(right)
         if op == "+" and a.ty == "string":
-            return Expr("string", f"{a.code}.plus(h, {b.code})")
+            return Expr("string", f"{a.code}.plus({b.code})")
         if op in ("<", ">", "<=", ">=") and a.ty in ("string", "uint8array"):
-            return Expr("bool", f"({a.code}.compare(h, {b.code}) {op} 0)")
+            return Expr("bool", f"({a.code}.compare({b.code}) {op} 0)")
         ty = a.ty
         if op not in ("<<", ">>") and a.ty != b.ty:
             if "float" in (a.ty, b.ty):
@@ -846,7 +965,7 @@ class Lower:
             self.port.casts[self.ns, op] += 1
             ops = {**arithmetic, **shifts, "&": "and", "|": "or", "^": "xor"}
             if op in ("<", ">", "<=", ">="):
-                return Expr("bool", f"({a.code}.compare(h, {b.code}) {op} 0)")
+                return Expr("bool", f"({a.code}.compare({b.code}) {op} 0)")
             if self.ns == "hash" or self.sig.path == "ns_runtime_profiling/trace_hash.baml":
                 # Both XXH3 implementations pass products to hash.wrap64 as
                 # raw u128 bits. A handle to a wide integer is not a product.
@@ -861,7 +980,7 @@ class Lower:
                     result = f"({x} {op} {y})"
                 return Expr(ty, f"Big::from_product({result})")
             b = self.cast(b, ty)
-            return Expr(ty, f"{a.code}.big_{ops[op]}(h, {b.code})")
+            return Expr(ty, f"{a.code}.big_{ops[op]}({b.code})")
         if op in shifts:
             return Expr(ty, f"({a.code}).wrapping_{shifts[op]}(({b.code} & 63) as u32)")
         if op in arithmetic:
@@ -890,6 +1009,7 @@ class Lower:
             if self.port.dynamic(ty):
                 tests = self.c.impls.get(ty, []) if ty in self.c.faces else list(split(ty))
                 return "(" + " || ".join(self.test(val, t) for t in tests) + ")" if tests else "false"
+            self.port.tagged(ty)
             return f"is::<{self.port.packed(ty)}>({val.code})"
         return "true" if ty == val.ty else "false"
 
@@ -1003,7 +1123,7 @@ class Lower:
             target = Expr(ty, "")
 
             def write(val):
-                return f"put!(h, {obj.code}, {rust(key)}, {val});"
+                return f"put!({obj.code}, {rust(key)}, {val});"
 
         elif left[0] == "index":
             obj = self.present(self.make(left[1]))
@@ -1018,7 +1138,7 @@ class Lower:
             target = Expr(ty, "")
 
             def write(val):
-                return f"{obj.code}.{method}(h, {index}, {val});"
+                return f"{obj.code}.{method}({index}, {val});"
 
         else:
             raise ValueError("invalid write")
@@ -1029,11 +1149,11 @@ class Lower:
         return write(self.cast(val, target.ty).code)
 
     def returning(self, value):
-        return "return " + ("Ok(Jump::Return(" + value + "))" if self.control else success(value))
+        return "return " + ("Jump::Return(" + value + ")" if self.control else value)
 
     def jump(self, kind):
         if self.step is None:
-            return "return Ok(Jump::" + kind.title() + ")"
+            return "return Jump::" + kind.title()
         if kind == "continue" and self.step:
             return "{ " + self.step + " continue; }"
         return kind
@@ -1056,7 +1176,11 @@ class Lower:
                 self.control.pop()
                 self.restore(state)
                 self.forget_assignments((stmts[i + 1 :], tail))
-                finish = self.block(s[1], "void", deferred=True)
+                # The block is a function of its own. It can't leave this one.
+                outer = self.result, self.control, self.step
+                self.result, self.control, self.step = "void", [], False
+                finish = self.block(s[1], "void")
+                self.result, self.control, self.step = outer
                 value = self.protected(rest, self.cast(finish, "void").code, None)
                 return lines, value
             line = self.statement(s)
@@ -1083,38 +1207,41 @@ class Lower:
             e, caught = handler
             result = union(result, caught.ty)
         rt = self.rt(result)
-        if value.ty == "never":
-            inner = value.code
-        else:
-            inner = "Ok(Jump::Next(" + self.cast(value, result).code + "))"
+        inner = value.code if value.ty == "never" else "Jump::Next(" + self.cast(value, result).code + ")"
         task = self.fresh("scope")
-        out = [f"let {task} = (|| -> Res<Jump<{self.rt(self.result)}, {rt}>> {{"]
-        out.extend(lines)
-        out.append(inner + "\n})();")
+        body = f"|| -> Jump<{self.rt(self.result)}, {rt}> {{\n" + "\n".join([*lines, inner]) + "\n}"
         if finish:
-            out.append(finish + ";")
-            task = f"h.after_defer({task})"
+            # An error in the body runs the deferred block on its way out.
+            out = [
+                f"let mut {task}_finish = || -> () {{ {finish}; }};",
+                f"let mut {task}_node = Scope::deferred(&mut {task}_finish);",
+                f"{task}_node.enter();",
+                f"let {task} = ({body})();",
+                f"{task}_node.finish();",
+            ]
+            wrap = "{}"
+        else:
+            out = [f"let {task} = protect({body});"]
+            wrap = "Ok({})"
         out.append(f"match {task} {{")
         out.append(
-            "Ok(Jump::Next(_)) => unreachable!()," if result == "never" else "Ok(Jump::Next(v)) => v,"
+            wrap.format("Jump::Next(_)") + " => unreachable!(),"
+            if result == "never"
+            else wrap.format("Jump::Next(v)") + " => v,"
         )
-        out.append("Ok(Jump::Return(v)) => " + self.returning("v") + ",")
+        out.append(wrap.format("Jump::Return(v)") + " => " + self.returning("v") + ",")
         for k in ("break", "continue"):
             jump = self.jump(k) if self.step is not False else "unreachable!()"
-            out.append(f"Ok(Jump::{k.title()}) => {jump},")
+            out.append(wrap.format(f"Jump::{k.title()}") + f" => {jump},")
         if handler:
             out.append(f"Err({e}) => {self.cast(caught,result).code},")
-        else:
-            out.append("Err(e) => return Err(e),")
         out.append("}")
         return Expr(result, "{\n" + "\n".join(out) + "\n}")
 
-    def block(self, x, hint, deferred=False):
+    def block(self, x, hint):
         state = self.save()
         lines, value = self.statements(x[1], x[2], hint)
         self.restore(state)
-        if deferred:
-            lines[:0] = ["let _cleanup = h.deferred();", "let h = _cleanup.as_ref().unwrap_or(h);"]
         if value.ty != "void" or value.code != "()":
             lines.append(value.code)
         return Expr(value.ty, "{\n" + "\n".join(lines) + "\n}")
@@ -1129,7 +1256,7 @@ class Lower:
             name, annotation, x, other = args
             key = rust(name)
             ty = self.ty(annotation) if annotation else None
-            val = self.make(x, ty)
+            val = self.fresh_bytes(self.make(x, ty), name)
             init = ""
             if other:
                 branch = self.value(other, "void")
@@ -1162,7 +1289,7 @@ class Lower:
                 return val.code + ";"
             return self.returning(self.cast(val, self.result).code) + ";"
         if mode == "throw":
-            return "return Err(" + self.value(args[0]) + ");"
+            return "raise(" + self.value(args[0]) + ");"
         if mode in ("break", "continue"):
             return self.jump(mode) + ";"
         if mode in ("for", "loop"):
@@ -1174,13 +1301,13 @@ class Lower:
                 arr = self.present(self.make(items))
                 if arr.ty.endswith("[]"):
                     ty = element(arr.ty)
-                    iterator = f"{arr.code}.walk(h)"
+                    iterator = f"{arr.code}.walk()"
                 elif arr.ty == "uint8array":
                     ty = "int"
-                    iterator = f"{arr.code}.octets(h)"
+                    iterator = f"{arr.code}.octets()"
                 elif arr.ty.startswith("map<"):
                     ty = parts(arr.ty)[0]
-                    iterator = f"{arr.code}.keys(h).walk(h)"
+                    iterator = f"{arr.code}.keys().walk()"
                 else:
                     raise ValueError("iteration over " + pretty(arr.ty))
                 self.env[name] = self.declared[name] = Expr(ty, rust(name))
@@ -1215,7 +1342,7 @@ class Lower:
         self.env[name] = Expr("baml.errors.InvalidArgument", err)
         if context:
             self.env[context] = Expr("baml.errors.Context", err)
-        handled = self.match(self.env[name], ("id", name), arms, hint, f"_ => return Err({err}),")
+        handled = self.match(self.env[name], ("id", name), arms, hint, f"_ => raise({err}),")
         self.restore(state)
         return self.protected(([], body), "", (err, handled))
 
@@ -1239,7 +1366,7 @@ class Lower:
         self.restore(state)
         ty = "(" + ",".join(types) + ")->" + body.ty
         return Expr(
-            ty, "&|" + ", ".join(args) + "| -> Res<" + self.rt(body.ty) + "> { Ok(" + body.code + ") }"
+            ty, "&|" + ", ".join(args) + "| -> " + self.rt(body.ty) + " { " + body.code + " }"
         )
 
     def spawn(self, limit, block, hint):
@@ -1252,9 +1379,8 @@ class Lower:
             body = self.make(block, body.ty)
         self.result, self.control, self.step = old
         ty = future(body.ty)
-        self.rt(ty)
         permit = "Some(" + self.env[limit].code + ")" if limit else "None"
-        return Expr(ty, f"spawn(h, {permit}, move |h| -> Res<{self.rt(body.ty)}> {{ Ok({body.code}) }})")
+        return Expr(ty, f"spawn({permit}, move || -> {self.rt(body.ty)} {{ {body.code} }})")
 
     def external_field(self, r, key):
         if r.ty == "baml.fs.DirEntry":
@@ -1285,14 +1411,14 @@ class Lower:
 
         def native(result, method, *wants, fail=False):
             supplied = values(*wants)
-            code = "h" + (", " + supplied if supplied else "")
             receiver = r.code + "." if r else ""
-            return Expr(result, receiver + method + "(" + code + ")" + ("?" if fail else ""))
+            code = receiver + method + "(" + supplied + ")"
+            return Expr(result, f"ok({code})" if fail else code)
 
         if not r:
             if name == "baml.sys.panic":
                 return Expr(
-                    "never", f"return Err(h.panic_at({json.dumps(self.sig.key)}, {values('string')}))"
+                    "never", f"panic_at({LITERALS.text(json.dumps(self.sig.key))}, {values('string')})"
                 )
             if name in ("float.nan", "float.inf"):
                 return Expr("float", "f64::NAN" if name == "float.nan" else "f64::INFINITY")
@@ -1315,7 +1441,7 @@ class Lower:
             if name == "baml.json.stringify":
                 x = self.make(args[0])
                 self.port.json_out.add(x.ty)
-                return Expr("string", f"encode(h, {x.code})?")
+                return Expr("string", f"ok(encode({x.code}))")
             if name == "baml.sync.Semaphore.new":
                 return native("baml.sync.Semaphore", "semaphore", "int", fail=True)
             if name == "baml.time.Instant.now":
@@ -1387,10 +1513,10 @@ class Lower:
             return r
         if name == "to_string":
             if t == "baml.errors.StackTrace":
-                return Expr("string", f'{r.code}.join(h, h.text("\\n"))')
+                return Expr("string", r.code + ".join(" + LITERALS.text('"\\n"') + ")")
             if t == "string":
                 return r
-            return Expr("string", f"crate::display(h, {r.code})")
+            return Expr("string", f"crate::display({r.code})")
         if name in ("length", "byte_length"):
             return native("int", name)
         if name == "concat":
@@ -1415,10 +1541,10 @@ class Lower:
             if name in ("includes", "index_of"):
                 return native("bool" if name == "includes" else "int?", name, item)
             if name == "sort_by":
-                return native("void", "sort_by", "(int,int)->baml.ops.Ordering", fail=True)
+                return native("void", "sort_by", "(int,int)->baml.ops.Ordering")
             if name == "map":
                 ty = element(bare(hint)) if hint and bare(hint).endswith("[]") else item
-                return native(seq(ty), "map_items", f"({item})->{ty}", fail=True)
+                return native(seq(ty), "map_items", f"({item})->{ty}")
             if name in ("reverse", "clone"):
                 return native(t, rust(name))
             if name in ("remove", "truncate", "clear"):
@@ -1432,7 +1558,6 @@ class Lower:
                 return Expr(result.ty, result.code + ".flatten()") if val.endswith("?") else result
             if name in ("keys", "values"):
                 result = seq(key if name == "keys" else val)
-                self.rt(result)
                 return native(result, name)
             if name in ("has", "delete"):
                 return native("bool", name, key)
@@ -1490,7 +1615,7 @@ class Lower:
                 return Expr(result, f"({r.code}).{name}({values(t)})")
             if name in ("to_int", "itrunc"):
                 return Expr(
-                    "int", f"to_int(h, {r.code})?" if name == "to_int" else f"float_to_int({r.code})"
+                    "int", f"ok(to_int({r.code}))" if name == "to_int" else f"float_to_int({r.code})"
                 )
             if name in ("ilog", "pow"):
                 return native(t, "big_" + name, t, fail=True)
@@ -1526,12 +1651,13 @@ class Lower:
 
     def function(self):
         sig = self.sig
-        names = ["h: &Heap"]
+        names = []
         for key, ty, _ in sig.args:
             names.append(f"{self.binding(key)}: {self.rt(self.special(ty))}")
         stem = fn_name(sig) if not self.spec else self.port.generics[sig.key, self.spec][1]
-        decl = "pub fn " + stem + "(" + ", ".join(names) + ") -> Res<" + self.rt(self.result) + ">"
+        decl = "pub fn " + stem + "(" + ", ".join(names) + ") -> " + self.rt(self.result)
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
+        before = ""
         if sig.key == "api.CallbackTransport.register":
             # The write admission covers both spawning the task and storing its handle.
             # A native worker can start before its parent stores that handle.
@@ -1539,49 +1665,53 @@ class Lower:
                 // A client write receipt must belong to the published writer.
                 // Otherwise the reader can await the previous writer and block
                 // on the pipe with a request still in the deferred queue.
-                if kind == 2 && matches!(&h.inner, Storage::Shared(_)) {
-                    drop(self_.read(h).write_admission.enter(h));
+                if kind == 2 && shared() {
+                    self_.get().write_admission.hold(|| ());
                 }
             """)
         if sig.key in ("parser.resolve_jsdoc", "ast.eager_jsdoc"):
             # BAML can finish this code without yielding. Native threads can
             # race between the lookup and publication of a lazy comment.
-            lines.insert(0, """
+            args = ", ".join(rust(key) for key, _, _ in sig.args)
+            before = f"""
                 // Serialize lazy lookups with publication on the same file.
                 // resolve_jsdoc calls eager_jsdoc only for non-lazy files.
-                let _cache_guard = if matches!(&h.inner, Storage::Shared(_)) && file.read(h).has_lazy_jsdoc {
-                    Some(file.read(h).jsdoc_admission.enter(h))
-                } else { None };
-            """)
+                {decl} {{
+                    if shared() && file.get().has_lazy_jsdoc {{
+                        return file.get().jsdoc_admission.hold(|| {stem}_worker({args}));
+                    }}
+                    {stem}_worker({args})
+                }}
+            """
+            decl = decl.replace("pub fn " + stem, "fn " + stem + "_worker")
         if sig.key == "checker.CheckerHost.matches_pattern":
             # A union can test millions of pairs. Run the exact necessary
             # condition from template_matching.baml before allocating frames.
             lines.insert(1, """
                 // Test the fixed text first, before building a relation for every pair.
-                let source = type_.read(h);
-                let target = pattern.read(h);
-                if source.flags & checker::type_bit(h, checker::TypeFlag::StringLiteral)? != 0
-                    && target.flags & checker::type_bit(h, checker::TypeFlag::TemplateLiteral)? != 0
+                let source = type_.get();
+                let target = pattern.get();
+                if source.flags & checker::type_bit(checker::TypeFlag::StringLiteral) != 0
+                    && target.flags & checker::type_bit(checker::TypeFlag::TemplateLiteral) != 0
                     && is::<Id<checker::LiteralType>>(source.data)
                     && is::<Id<checker::TemplateLiteralType>>(target.data)
                 {
-                    let value = unpack::<Id<checker::LiteralType>>(source.data).read(h).value;
-                    let parts = unpack::<Id<checker::TemplateLiteralType>>(target.data).read(h).texts;
+                    let value = unpack::<Id<checker::LiteralType>>(source.data).get().value;
+                    let parts = unpack::<Id<checker::TemplateLiteralType>>(target.data).get().texts;
                     if let (Some(text), Some(parts)) = (value, parts) {
-                        let n = parts.length(h);
+                        let n = parts.length();
                         if is::<Bytes>(text) && n > 0
-                            && !unpack::<Bytes>(text).fits_template(h, parts.item(h, 0), parts.item(h, n - 1))
+                            && !unpack::<Bytes>(text).fits_template(parts.item(0), parts.item(n - 1))
                         {
                             // Keep the original initialization check even on early rejection.
-                            checker::checker_type_services(h, checker)?;
-                            return Ok(false);
+                            checker::checker_type_services(checker);
+                            return false;
                         }
                     }
                 }
             """)
         body = "\n".join(lines)
-        tail = success(val.code) if val.ty != "never" else val.code
-        return f"{decl} {{\n{body}\n{tail}\n}}\n"
+        return f"{before}{decl} {{\n{body}\n{val.code}\n}}\n"
 
 
 def braced(code):

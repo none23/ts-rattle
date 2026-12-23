@@ -13,9 +13,8 @@ pub enum Json {
 }
 
 impl Json {
-    pub fn parse(h: &Heap, s: &str) -> Res<Self> {
+    pub fn parse(s: &str) -> Res<Self> {
         let mut reader = Reader {
-            h,
             s: s.as_bytes(),
             pos: 0,
         };
@@ -42,10 +41,10 @@ impl Json {
             _ => false,
         }
     }
-    pub fn check_object(&self, h: &Heap) -> Res<()> {
+    pub fn check_object(&self) -> Res<()> {
         match self {
             Self::Object(_) => Ok(()),
-            _ => Err(h.error(Reason::DecodeError, "expected JSON object")),
+            _ => Err(error(Reason::DecodeError, "expected JSON object")),
         }
     }
     pub fn stringify(&self) -> String {
@@ -105,15 +104,13 @@ fn quote(out: &mut String, s: &str) {
 
 #[derive(Drop)]
 struct Reader<'a> {
-    h: &'a Heap,
     s: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
     fn invalid(&self) -> Fault {
-        self.h
-            .error(Reason::ParseError, &format!("invalid JSON at byte {}", self.pos))
+        error(Reason::ParseError, &format!("invalid JSON at byte {}", self.pos))
     }
     fn peek(&self) -> u8 {
         self.s.get(self.pos).copied().unwrap_or(0)
@@ -283,51 +280,51 @@ impl<'a> Reader<'a> {
 }
 
 pub trait FromJson {
-    fn from_json(h: &Heap, value: &Json) -> Res<Self>;
+    fn from_json(value: &Json) -> Res<Self>;
 }
 pub trait ToJson {
-    fn to_json(self, h: &Heap) -> Json;
+    fn to_json(self) -> Json;
 }
 
-pub fn decode<T: FromJson>(h: &Heap, text: Text) -> Res<T> {
-    T::from_json(h, &Json::parse(h, &text.string(h))?)
+pub fn decode<T: FromJson>(text: Text) -> Res<T> {
+    T::from_json(&Json::parse(text.as_str())?)
 }
-pub fn encode<T: ToJson>(h: &Heap, value: T) -> Res<Text> {
-    Ok(h.text(&value.to_json(h).stringify()))
+pub fn encode<T: ToJson>(value: T) -> Res<Text> {
+    Ok(text_of(&value.to_json().stringify()))
 }
 
 impl FromJson for Text {
-    fn from_json(h: &Heap, value: &Json) -> Res<Self> {
+    fn from_json(value: &Json) -> Res<Self> {
         if let Json::String(s) = value {
-            Ok(h.text(s))
+            Ok(text_of(s))
         } else {
-            Err(h.error(Reason::DecodeError, "expected JSON string"))
+            Err(error(Reason::DecodeError, "expected JSON string"))
         }
     }
 }
 impl FromJson for bool {
-    fn from_json(h: &Heap, value: &Json) -> Res<Self> {
+    fn from_json(value: &Json) -> Res<Self> {
         if let Json::Bool(b) = value {
             Ok(*b)
         } else {
-            Err(h.error(Reason::DecodeError, "expected JSON boolean"))
+            Err(error(Reason::DecodeError, "expected JSON boolean"))
         }
     }
 }
 macro_rules! number {
     ($t:ty) => {
         impl FromJson for $t {
-            fn from_json(h: &Heap, value: &Json) -> Res<Self> {
+            fn from_json(value: &Json) -> Res<Self> {
                 if let Json::Number(n) = value {
                     if let Ok(v) = n.parse() {
                         return Ok(v);
                     }
                 }
-                Err(h.error(Reason::DecodeError, "expected JSON number"))
+                Err(error(Reason::DecodeError, "expected JSON number"))
             }
         }
         impl ToJson for $t {
-            fn to_json(self, _h: &Heap) -> Json {
+            fn to_json(self) -> Json {
                 Json::Number(self.to_string())
             }
         }
@@ -338,83 +335,77 @@ number!(i128);
 number!(f64);
 
 impl ToJson for Text {
-    fn to_json(self, h: &Heap) -> Json {
-        Json::String(self.string(h))
+    fn to_json(self) -> Json {
+        Json::String(self.string())
     }
 }
 impl ToJson for bool {
-    fn to_json(self, _h: &Heap) -> Json {
+    fn to_json(self) -> Json {
         Json::Bool(self)
     }
 }
 impl ToJson for () {
-    fn to_json(self, _h: &Heap) -> Json {
+    fn to_json(self) -> Json {
         Json::Null
     }
 }
 impl ToJson for Fault {
-    fn to_json(self, h: &Heap) -> Json {
-        Json::Object(vec![("message".to_string(), self.message.to_json(h))])
+    fn to_json(self) -> Json {
+        Json::Object(vec![("message".to_string(), self.message.to_json())])
     }
 }
 impl<T: FromJson> FromJson for Option<T> {
-    fn from_json(h: &Heap, value: &Json) -> Res<Self> {
+    fn from_json(value: &Json) -> Res<Self> {
         if matches!(value, Json::Null) {
             Ok(None)
         } else {
-            Ok(Some(T::from_json(h, value)?))
+            Ok(Some(T::from_json(value)?))
         }
     }
 }
 impl<T: ToJson> ToJson for Option<T> {
-    fn to_json(self, h: &Heap) -> Json {
+    fn to_json(self) -> Json {
         match self {
             None => Json::Null,
-            Some(x) => x.to_json(h),
+            Some(x) => x.to_json(),
         }
     }
 }
-impl<T: FromJson> FromJson for List<T>
-where
-    Vec<T>: Stored,
-{
-    fn from_json(h: &Heap, value: &Json) -> Res<Self> {
+impl<T: FromJson + Copy> FromJson for List<T> {
+    fn from_json(value: &Json) -> Res<Self> {
         if let Json::Array(items) = value {
-            let mut out = Vec::with_capacity(items.len());
+            let out = new_list();
             for item in items {
-                out.push(T::from_json(h, item)?);
+                out.push(T::from_json(item)?);
             }
-            return Ok(list(h, out));
+            return Ok(out);
         }
-        Err(h.error(Reason::DecodeError, "expected JSON array"))
+        Err(error(Reason::DecodeError, "expected JSON array"))
     }
 }
-impl<T: ToJson + Copy> ToJson for List<T>
-where
-    Vec<T>: Stored,
-{
-    fn to_json(self, h: &Heap) -> Json {
-        Json::Array(self.walk(h).map(|item| item.to_json(h)).collect())
+impl<T: ToJson + Copy> ToJson for List<T> {
+    fn to_json(self) -> Json {
+        Json::Array(self.walk().map(|item| item.to_json()).collect())
     }
 }
 impl FromJson for Map<Text, Text> {
-    fn from_json(h: &Heap, value: &Json) -> Res<Self> {
+    fn from_json(value: &Json) -> Res<Self> {
         if let Json::Object(fields) = value {
-            let map = new_map(h);
+            let map = new_map();
             for (name, item) in fields {
-                map.insert(h, h.text(name), Text::from_json(h, item)?);
+                map.insert(text_of(name), Text::from_json(item)?);
             }
             return Ok(map);
         }
-        Err(h.error(Reason::DecodeError, "expected JSON map"))
+        Err(error(Reason::DecodeError, "expected JSON map"))
     }
 }
 impl ToJson for Map<Text, Text> {
-    fn to_json(self, h: &Heap) -> Json {
+    fn to_json(self) -> Json {
         Json::Object(
-            self.keys(h)
-                .walk(h)
-                .map(|key| (key.string(h), self.lookup(h, key).unwrap().to_json(h)))
+            self.keys()
+                .walk()
+                .map(|key| (key.string(), self.lookup(key).unwrap().to_json()))
                 .collect(),
         )
     }

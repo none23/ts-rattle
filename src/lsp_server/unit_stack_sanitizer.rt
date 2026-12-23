@@ -3,12 +3,12 @@ use crate::*;
 
 // internal/lsp/stack_sanitizer.go at fed0bf24149. This is deliberately the
 // Native sanitizer, including its Go marker and its empty result without one.
-pub fn request_failure_last_index(h: &Heap, text: Bytes, value: Bytes) -> Res<i64> {
+pub fn request_failure_last_index(text: Bytes, value: Bytes) -> i64 {
     let mut result = (1i64).checked_neg().unwrap();
     let mut start = 0i64;
-    while ((start).checked_add(value.length(h)).unwrap() <= text.length(h)) {
+    while ((start).checked_add(value.length()).unwrap() <= text.length()) {
         {
-            let found = path::index_sequence(h, text, value, start)?;
+            let found = path::index_sequence(text, value, start);
             if (found < 0i64) {
                 break;
             };
@@ -16,174 +16,163 @@ pub fn request_failure_last_index(h: &Heap, text: Bytes, value: Bytes) -> Res<i6
             start = (found).checked_add(1i64).unwrap();
         };
     }
-    Ok(result)
+    result
 }
 
-pub fn write_sanitized_module_or_path(h: &Heap, mut line: Bytes) -> Res<Bytes> {
-    line = printer::trim_comment_line(h, line, 0i64, line.length(h))?;
-    let offset = path::index_sequence(h, line, h.bytes(b" +0x"), 0i64)?;
+pub fn write_sanitized_module_or_path(mut line: Bytes) -> Bytes {
+    line = printer::trim_comment_line(line, 0i64, line.length());
+    let offset = path::index_sequence(line, bytes!(537386604, b" +0x").suffix(0), 0i64);
     if (offset >= 0i64) {
-        line = line.slice(h, 0i64, offset);
+        line = line.slice(0i64, offset);
     } else {
-        let goroutine = lsp_server::request_failure_last_index(h, line, h.bytes(b" in goroutine "))?;
+        let goroutine = lsp_server::request_failure_last_index(line, bytes!(537386607, b" in goroutine ").suffix(0));
         if (goroutine >= 0i64) {
-            line = line.slice(h, 0i64, goroutine);
+            line = line.slice(0i64, goroutine);
         }
     };
-    let parts = path::split_slashes(h, line)?;
-    let mut result = h.bytes(b"");
+    let parts = path::split_slashes(line);
+    let mut result = bytes!(536871491, b"").suffix(0);
     {
         let mut i = 0i64;
-        while (i < parts.length(h)) {
+        while (i < parts.length()) {
             {
                 if (i != 0i64) {
-                    result = result.concat(h, h.bytes(b"|>"));
+                    result = result.concat(bytes!(537386611, b"|>"));
                 };
-                let part = parts.item(h, i);
-                if path::ends_with(h, part, h.bytes(b")"))? {
-                    let paren = path::last_index_byte(h, part, 40i64)?;
+                let part = parts.item(i);
+                if path::ends_with(part, bytes!(536889748, b")").suffix(0)) {
+                    let paren = path::last_index_byte(part, 40i64);
                     if (paren < 0i64) {
-                        result = result.concat(h, h.bytes(b"???"));
+                        result = result.concat(bytes!(537386614, b"???"));
                         {
                             i = (i).checked_add(1i64).unwrap();
                             continue;
                         };
                     };
-                    result = result.concat(h, part.slice(h, 0i64, paren)).concat(h, h.bytes(b"()"));
+                    result = result.concat(part.slice(0i64, paren)).concat(bytes!(536903389, b"()"));
                 } else {
-                    result = result.concat(h, part);
+                    result = result.concat(part);
                 }
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    Ok(result)
+    result
 }
 
-pub fn stack_keyword_end(
-    h: &Heap,
-    text: Bytes,
-    position: i64,
-    keyword: Bytes,
-    tables: Id<text::CaseTables>,
-) -> Res<i64> {
+pub fn stack_keyword_end(text: Bytes, position: i64, keyword: Bytes, tables: Id<text::CaseTables>) -> i64 {
     let mut end = position;
     {
         let mut i = 0i64;
-        while (i < keyword.length(h)) {
+        while (i < keyword.length()) {
             {
-                if (end >= text.length(h)) {
-                    return Ok((1i64).checked_neg().unwrap());
+                if (end >= text.length()) {
+                    return (1i64).checked_neg().unwrap();
                 };
-                let rune = text::decode_rune(h, text, end, text.length(h))?;
+                let rune = text::decode_rune(text, end, text.length());
                 if (!text::text_CaseTables_equal_fold(
-                    h,
                     tables,
-                    crate::list(h, vec![keyword.byte(h, i)]),
-                    crate::list(h, vec![rune.code_point]),
-                )?) {
-                    return Ok((1i64).checked_neg().unwrap());
+                    crate::list([keyword.byte(i)]),
+                    crate::list([rune.code_point]),
+                )) {
+                    return (1i64).checked_neg().unwrap();
                 };
                 end = (end).checked_add(rune.width).unwrap();
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    if (end == text.length(h)) {
-        return Ok((1i64).checked_neg().unwrap());
+    if (end == text.length()) {
+        return (1i64).checked_neg().unwrap();
     };
-    let point = text.byte(h, end);
+    let point = text.byte(end);
     if ((((point == 40i64) || (point == 91i64)) || (point == 46i64)) || (point == 124i64)) {
-        return Ok(end);
+        return end;
     };
-    Ok((1i64).checked_neg().unwrap())
+    (1i64).checked_neg().unwrap()
 }
 
 // Exact fixed-pattern replacement for Native's
 // (?i)(key|token|signature|sig|pwd)([(\[.|]) -> ${1}X_X${2}.
 // The existing Go simple-fold tables retain RE2's Kelvin/long-s matches and
 // the original captured spelling. This adds no general regular-expression API.
-pub fn defeat_generic_secret_regex(h: &Heap, text: Bytes, tables: Id<text::CaseTables>) -> Res<Bytes> {
-    let mut result = h.bytes(b"");
+pub fn defeat_generic_secret_regex(text: Bytes, tables: Id<text::CaseTables>) -> Bytes {
+    let mut result = bytes!(536871491, b"").suffix(0);
     let mut copied = 0i64;
     let mut position = 0i64;
-    while (position < text.length(h)) {
+    while (position < text.length()) {
         {
             let mut matched = (1i64).checked_neg().unwrap();
-            for keyword in crate::list(
-                h,
-                vec![
-                    h.bytes(b"key"),
-                    h.bytes(b"token"),
-                    h.bytes(b"signature"),
-                    h.bytes(b"sig"),
-                    h.bytes(b"pwd"),
-                ],
-            )
-            .walk(h)
+            for keyword in crate::list([
+                bytes!(537357276, b"key"),
+                bytes!(536884148, b"token"),
+                bytes!(536878106, b"signature"),
+                bytes!(537386617, b"sig"),
+                bytes!(537386620, b"pwd"),
+            ])
+            .walk()
             {
-                matched = lsp_server::stack_keyword_end(h, text, position, keyword, tables)?;
+                matched = lsp_server::stack_keyword_end(text, position, keyword, tables);
                 if (matched >= 0i64) {
                     break;
                 }
             }
             if (matched >= 0i64) {
                 result = result
-                    .concat(h, text.slice(h, copied, matched))
-                    .concat(h, h.bytes(b"X_X"));
+                    .concat(text.slice(copied, matched))
+                    .concat(bytes!(537386623, b"X_X"));
                 position = (matched).checked_add(1i64).unwrap();
                 copied = matched;
             } else {
                 position = (position)
-                    .checked_add(text::decode_rune(h, text, position, text.length(h))?.width)
+                    .checked_add(text::decode_rune(text, position, text.length()).width)
                     .unwrap();
             }
         };
     }
-    Ok(result.concat(h, text.slice(h, copied, text.length(h))))
+    result.concat(text.slice(copied, text.length()))
 }
 
-pub fn sanitize_stack_trace(h: &Heap, stack: Bytes, tables: Id<text::CaseTables>) -> Res<Bytes> {
-    let mut start = path::index_sequence(h, stack, h.bytes(b"runtime/debug.Stack()"), 0i64)?;
+pub fn sanitize_stack_trace(stack: Bytes, tables: Id<text::CaseTables>) -> Bytes {
+    let mut start = path::index_sequence(stack, bytes!(537386626, b"runtime/debug.Stack()").suffix(0), 0i64);
     if (start < 0i64) {
-        return Ok(h.bytes(b""));
+        return bytes!(536871491, b"");
     };
-    let result: List<i64> = new_list::<i64>(h);
+    let result: List<i64> = new_list::<i64>();
     let mut line_number = 0i64;
     // Go strings.Lines retains line endings and produces no empty trailing item.
-    while (start < stack.length(h)) {
+    while (start < stack.length()) {
         {
-            let newline = path::index_byte(h, stack, 10i64, start)?;
+            let newline = path::index_byte(stack, 10i64, start);
             let end = if (newline < 0i64) {
-                stack.length(h)
+                stack.length()
             } else {
                 (newline).checked_add(1i64).unwrap()
             };
-            let mut line = stack.slice(h, start, end);
+            let mut line = stack.slice(start, end);
             if (line_number != 0i64) {
-                result.push(h, 10i64);
+                result.push(10i64);
             };
             line_number = (line_number).checked_add(1i64).unwrap();
             let mut prefix = 0i64;
-            while ((prefix < line.length(h)) && ((line.byte(h, prefix) == 32i64) || (line.byte(h, prefix) == 9i64))) {
+            while ((prefix < line.length()) && ((line.byte(prefix) == 32i64) || (line.byte(prefix) == 9i64))) {
                 {
                     prefix = (prefix).checked_add(1i64).unwrap();
                 };
             }
-            bytes::append(h, result, line.slice(h, 0i64, prefix))?;
-            line = line.slice(h, prefix, line.length(h));
-            let module = path::index_sequence(h, line, h.bytes(b"TypeScript/tsc/"), 0i64)?;
+            bytes::append(result, line.slice(0i64, prefix));
+            line = line.slice(prefix, line.length());
+            let module = path::index_sequence(line, bytes!(537386631, b"TypeScript/tsc/").suffix(0), 0i64);
             if (module >= 0i64) {
                 bytes::append(
-                    h,
                     result,
-                    lsp_server::write_sanitized_module_or_path(h, line.slice(h, module, line.length(h)))?,
-                )?;
+                    lsp_server::write_sanitized_module_or_path(line.slice(module, line.length())),
+                );
             } else {
-                bytes::append(h, result, h.bytes(b"(REDACTED FRAME)"))?;
+                bytes::append(result, bytes!(537386635, b"(REDACTED FRAME)").suffix(0));
             };
             start = end;
         };
     }
-    lsp_server::defeat_generic_secret_regex(h, bytes::pack(h, result)?, tables)
+    lsp_server::defeat_generic_secret_regex(bytes::pack(result), tables)
 }

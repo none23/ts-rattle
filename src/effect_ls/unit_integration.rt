@@ -4,305 +4,282 @@ use crate::*;
 // Effect callbacks run inside the caller's checker lease. The API-process gate
 // is shared with diagnostics so opt-in cannot diverge between editor surfaces.
 pub fn resolved_options(
-    h: &Heap,
     program: Id<compiler::ProgramFileState>,
     file: Id<ast::SourceFile>,
     options: Id<effect_options::EffectPluginOptions>,
-) -> Res<Id<effect_options::ResolvedEffectPluginOptions>> {
+) -> Id<effect_options::ResolvedEffectPluginOptions> {
     effect_options::resolve_effect_plugin_options_for_source_file(
-        h,
         options,
-        file.read(h).file_name,
-        compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(h, program)?
-            .read(h)
+        file.get().file_name,
+        compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(program)
+            .get()
             .config_file_path,
-        program.read(h).includes.read(h).cases.read(h).sensitive,
+        program.get().includes.get().cases.get().sensitive,
     )
 }
 
 pub fn integration_completion(
-    h: &Heap,
     context: Id<lsp_services::CompletionContext>,
     list: Option<Id<lsp_services::CompletionList>>,
-) -> Res<Option<Id<lsp_services::CompletionList>>> {
-    let options = compiler::enabled_effect_options(h, context.read(h).program.read(h).state)?;
-    if ((options).is_none() || (!(options).unwrap().read(h).completions)) {
-        return Ok(list);
+) -> Option<Id<lsp_services::CompletionList>> {
+    let options = compiler::enabled_effect_options(context.get().program.get().state);
+    if ((options).is_none() || (!(options).unwrap().get().completions)) {
+        return list;
     };
-    let original: List<Option<Variant>> = new_list::<Option<Variant>>(h);
+    let original: List<Option<Variant>> = new_list::<Option<Variant>>();
     if (list).is_some() {
-        for item in (list).unwrap().read(h).items.walk(h) {
-            original.push(h, Some(pack(item.read(h).value)));
+        for item in (list).unwrap().get().items.walk() {
+            original.push(Some(pack(item.get().value)));
         }
     };
-    let effect_context = alloc(
-        h,
-        effect_ls::CompletionContext {
-            tp: compiler::compiler_effect_type_parser(
-                h,
-                context.read(h).program.read(h).state,
-                context.read(h).checker,
-            )?,
-            source_file: context.read(h).file,
-            position: context.read(h).position,
-            existing_items: original,
-            program: context.read(h).program.read(h).state,
-            navigation: lsp_services::completion_navigation(h, context)?,
-            encoding: context.read(h).encoding,
-            options: (options).unwrap(),
-            resolved_options: effect_ls::resolved_options(
-                h,
-                context.read(h).program.read(h).state,
-                context.read(h).file,
-                (options).unwrap(),
-            )?,
-        },
-    );
-    let items = effect_ls::after_completion(h, effect_context, original)?;
-    if (items.length(h) == 0i64) {
-        return Ok(list);
+    let effect_context = alloc(effect_ls::CompletionContext {
+        tp: compiler::compiler_effect_type_parser(context.get().program.get().state, context.get().checker),
+        source_file: context.get().file,
+        position: context.get().position,
+        existing_items: original,
+        program: context.get().program.get().state,
+        navigation: lsp_services::completion_navigation(context),
+        encoding: context.get().encoding,
+        options: (options).unwrap(),
+        resolved_options: effect_ls::resolved_options(
+            context.get().program.get().state,
+            context.get().file,
+            (options).unwrap(),
+        ),
+    });
+    let items = effect_ls::after_completion(effect_context, original);
+    if (items.length() == 0i64) {
+        return list;
     };
     let result = match list {
         Some(_value1) => _value1,
-        None => lsp_services::completion_list(h, new_list::<Id<lsp_services::CompletionItem>>(h), false, None)?,
+        None => lsp_services::completion_list(new_list::<Id<lsp_services::CompletionItem>>(), false, None),
     };
     {
-        let mut i = original.length(h);
-        while (i < items.length(h)) {
+        let mut i = original.length();
+        while (i < items.length()) {
             {
-                result.read(h).items.push(
-                    h,
-                    lsp_services::completion_item(h, api::object(h, items.item(h, i))?, None, None)?,
-                );
+                result
+                    .get()
+                    .items
+                    .push(lsp_services::completion_item(api::object(items.item(i)), None, None));
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    Ok(Some(result))
+    Some(result)
 }
 
 pub fn integration_import_fixes(
-    h: &Heap,
     view: Id<auto_import::View>,
     export: Id<auto_import::Export>,
     fixes: List<Id<lsp_services::ImportFix>>,
-) -> Res<List<Id<lsp_services::ImportFix>>> {
-    let options = compiler::enabled_effect_options(h, view.read(h).program.read(h).state)?;
-    if ((options).is_none() || (fixes.length(h) == 0i64)) {
-        return Ok(fixes);
+) -> List<Id<lsp_services::ImportFix>> {
+    let options = compiler::enabled_effect_options(view.get().program.get().state);
+    if ((options).is_none() || (fixes.length() == 0i64)) {
+        return fixes;
     };
     let transformer = effect_ls::new_fix_transformer(
-        h,
         Some(effect_ls::resolved_options(
-            h,
-            view.read(h).program.read(h).state,
-            view.read(h).importing_file,
+            view.get().program.get().state,
+            view.get().importing_file,
             (options).unwrap(),
-        )?),
+        )),
         Some(view),
-    )?;
-    effect_ls::transform_import_fixes(h, transformer, export, fixes)
+    );
+    effect_ls::transform_import_fixes(transformer, export, fixes)
 }
 
 pub fn integration_action_context(
-    h: &Heap,
     context: Id<lsp_services::CodeActionContext>,
     checker: Id<checker::Checker>,
     options: Id<effect_options::EffectPluginOptions>,
-) -> Res<Id<effect_ls::ActionContext>> {
-    Ok(alloc(
-        h,
-        effect_ls::ActionContext {
-            tp: compiler::compiler_effect_type_parser(h, context.read(h).program.read(h).state, checker)?,
-            source_file: context.read(h).file,
-            span: context.read(h).span,
-            error_code: context.read(h).error_code,
-            options: effect_ls::resolved_options(
-                h,
-                context.read(h).program.read(h).state,
-                context.read(h).file,
-                options,
-            )?,
-            format: context.read(h).preferences.read(h).format,
-            navigation: api::location_source_cache(h, context.read(h).owner, context.read(h).file)?
-                .read(h)
-                .navigation,
-            encoding: context.read(h).encoding,
-        },
-    ))
+) -> Id<effect_ls::ActionContext> {
+    alloc(effect_ls::ActionContext {
+        tp: compiler::compiler_effect_type_parser(context.get().program.get().state, checker),
+        source_file: context.get().file,
+        span: context.get().span,
+        error_code: context.get().error_code,
+        options: effect_ls::resolved_options(context.get().program.get().state, context.get().file, options),
+        format: context.get().preferences.get().format,
+        navigation: api::location_source_cache(context.get().owner, context.get().file)
+            .get()
+            .navigation,
+        encoding: context.get().encoding,
+    })
 }
 
 pub fn integration_code_actions(
-    h: &Heap,
     context: Id<lsp_services::CodeActionContext>,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Res<List<Id<effect_ls::EffectAction>>> {
-    let options = compiler::enabled_effect_options(h, context.read(h).program.read(h).state)?;
-    if ((options).is_none() || (!effect_ls::all_error_codes(h)?.includes(h, context.read(h).error_code))) {
-        return Ok(new_list::<Id<effect_ls::EffectAction>>(h));
+) -> List<Id<effect_ls::EffectAction>> {
+    let options = compiler::enabled_effect_options(context.get().program.get().state);
+    if ((options).is_none() || (!effect_ls::all_error_codes().includes(context.get().error_code))) {
+        return new_list::<Id<effect_ls::EffectAction>>();
     };
-    let slot = compiler::program_checker_slot(h)?;
-    Ok({
-        let _scope2 = (|| -> Res<Jump<List<Id<effect_ls::EffectAction>>, List<Id<effect_ls::EffectAction>>>> {
+    let slot = compiler::program_checker_slot();
+    {
+        let mut _scope2_finish = || -> () {
+            {
+                compiler::compiler_ProgramCheckerSlot_release(slot);
+            };
+        };
+        let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
+        _scope2_node.enter();
+        let _scope2 = (|| -> Jump<List<Id<effect_ls::EffectAction>>, List<Id<effect_ls::EffectAction>>> {
             let checker = api::api_Program_acquire_checker(
-                h,
-                context.read(h).program,
-                context.read(h).owner,
+                context.get().program,
+                context.get().owner,
                 slot,
                 checker_request,
-                Some(context.read(h).file),
-            )?;
-            let previous = checker.read(h).context;
-            put!(h, checker, context, context.read(h).cancellation);
-            Ok(Jump::Next({
-                let _scope1 =
-                    (|| -> Res<Jump<List<Id<effect_ls::EffectAction>>, List<Id<effect_ls::EffectAction>>>> {
-                        Ok(Jump::Next(effect_ls::get_effect_code_actions(
-                            h,
-                            effect_ls::integration_action_context(h, context, checker, (options).unwrap())?,
-                        )?))
-                    })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    put!(h, checker, context, previous);
+                Some(context.get().file),
+            );
+            let previous = checker.get().context;
+            put!(checker, context, context.get().cancellation);
+            Jump::Next({
+                let mut _scope1_finish = || -> () {
+                    {
+                        put!(checker, context, previous);
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
-                    Ok(Jump::Break) => return Ok(Jump::Break),
-                    Ok(Jump::Continue) => return Ok(Jump::Continue),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<List<Id<effect_ls::EffectAction>>, List<Id<effect_ls::EffectAction>>> {
+                    Jump::Next(effect_ls::get_effect_code_actions(
+                        effect_ls::integration_action_context(context, checker, (options).unwrap()),
+                    ))
+                })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return Jump::Return(v),
+                    Jump::Break => return Jump::Break,
+                    Jump::Continue => return Jump::Continue,
                 }
-            }))
+            })
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            compiler::compiler_ProgramCheckerSlot_release(h, slot)?;
-        };
-        match h.after_defer(_scope2) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
-        }
-    })
-}
-
-pub fn refactors_requested(h: &Heap, only: Option<Variant>) -> Res<bool> {
-    if (only).is_none() {
-        return Ok(true);
-    };
-    for kind in api::items(h, Some((only).unwrap()))?.walk(h) {
-        if path::starts_with(h, api::text(h, kind)?, h.bytes(b"refactor"))? {
-            return Ok(true);
+        _scope2_node.finish();
+        match _scope2 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
     }
-    Ok(false)
+}
+
+pub fn refactors_requested(only: Option<Variant>) -> bool {
+    if (only).is_none() {
+        return true;
+    };
+    for kind in api::items(Some((only).unwrap())).walk() {
+        if path::starts_with(api::text(kind), bytes!(537355292, b"refactor").suffix(0)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn integration_refactor_actions(
-    h: &Heap,
     context: Id<lsp_services::CodeActionContext>,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Res<List<Id<effect_ls::EffectAction>>> {
-    let options = compiler::enabled_effect_options(h, context.read(h).program.read(h).state)?;
-    if ((options).is_none() || (!(options).unwrap().read(h).refactors)) {
-        return Ok(new_list::<Id<effect_ls::EffectAction>>(h));
+) -> List<Id<effect_ls::EffectAction>> {
+    let options = compiler::enabled_effect_options(context.get().program.get().state);
+    if ((options).is_none() || (!(options).unwrap().get().refactors)) {
+        return new_list::<Id<effect_ls::EffectAction>>();
     };
-    let slot = compiler::program_checker_slot(h)?;
-    Ok({
-        let _scope2 = (|| -> Res<Jump<List<Id<effect_ls::EffectAction>>, List<Id<effect_ls::EffectAction>>>> {
+    let slot = compiler::program_checker_slot();
+    {
+        let mut _scope2_finish = || -> () {
+            {
+                compiler::compiler_ProgramCheckerSlot_release(slot);
+            };
+        };
+        let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
+        _scope2_node.enter();
+        let _scope2 = (|| -> Jump<List<Id<effect_ls::EffectAction>>, List<Id<effect_ls::EffectAction>>> {
             let checker = api::api_Program_acquire_checker(
-                h,
-                context.read(h).program,
-                context.read(h).owner,
+                context.get().program,
+                context.get().owner,
                 slot,
                 checker_request,
-                Some(context.read(h).file),
-            )?;
-            let previous = checker.read(h).context;
-            put!(h, checker, context, context.read(h).cancellation);
-            Ok(Jump::Next({
-                let _scope1 =
-                    (|| -> Res<Jump<List<Id<effect_ls::EffectAction>>, List<Id<effect_ls::EffectAction>>>> {
-                        Ok(Jump::Next(effect_ls::get_effect_refactor_actions(
-                            h,
-                            effect_ls::integration_action_context(h, context, checker, (options).unwrap())?,
-                            (options).unwrap(),
-                        )?))
-                    })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    put!(h, checker, context, previous);
+                Some(context.get().file),
+            );
+            let previous = checker.get().context;
+            put!(checker, context, context.get().cancellation);
+            Jump::Next({
+                let mut _scope1_finish = || -> () {
+                    {
+                        put!(checker, context, previous);
+                    };
                 };
-                match h.after_defer(_scope1) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
-                    Ok(Jump::Break) => return Ok(Jump::Break),
-                    Ok(Jump::Continue) => return Ok(Jump::Continue),
-                    Err(e) => return Err(e),
+                let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+                _scope1_node.enter();
+                let _scope1 = (|| -> Jump<List<Id<effect_ls::EffectAction>>, List<Id<effect_ls::EffectAction>>> {
+                    Jump::Next(effect_ls::get_effect_refactor_actions(
+                        effect_ls::integration_action_context(context, checker, (options).unwrap()),
+                        (options).unwrap(),
+                    ))
+                })();
+                _scope1_node.finish();
+                match _scope1 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return Jump::Return(v),
+                    Jump::Break => return Jump::Break,
+                    Jump::Continue => return Jump::Continue,
                 }
-            }))
+            })
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            compiler::compiler_ProgramCheckerSlot_release(h, slot)?;
-        };
-        match h.after_defer(_scope2) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope2_node.finish();
+        match _scope2 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 pub fn integration_document_symbols(
-    h: &Heap,
     owner: Id<api::Session>,
     program: Id<api::Program>,
     file: Id<ast::SourceFile>,
     original: List<Option<Variant>>,
     encoding: i64,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Res<List<Option<Variant>>> {
-    let options = compiler::enabled_effect_options(h, program.read(h).state)?;
+) -> List<Option<Variant>> {
+    let options = compiler::enabled_effect_options(program.get().state);
     if (options).is_none() {
-        return Ok(original);
+        return original;
     };
-    let slot = compiler::program_checker_slot(h)?;
-    Ok({
-        let _scope1 = (|| -> Res<Jump<List<Option<Variant>>, List<Option<Variant>>>> {
-            let checker = api::api_Program_acquire_checker(h, program, owner, slot, checker_request, Some(file))?;
-            Ok(Jump::Next(effect_ls::after_document_symbols(
-                h,
-                compiler::compiler_effect_type_parser(h, program.read(h).state, checker)?,
+    let slot = compiler::program_checker_slot();
+    {
+        let mut _scope1_finish = || -> () {
+            {
+                compiler::compiler_ProgramCheckerSlot_release(slot);
+            };
+        };
+        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+        _scope1_node.enter();
+        let _scope1 = (|| -> Jump<List<Option<Variant>>, List<Option<Variant>>> {
+            let checker = api::api_Program_acquire_checker(program, owner, slot, checker_request, Some(file));
+            Jump::Next(effect_ls::after_document_symbols(
+                compiler::compiler_effect_type_parser(program.get().state, checker),
                 file,
                 original,
-                api::location_source_cache(h, owner, file)?.read(h).navigation,
+                api::location_source_cache(owner, file).get().navigation,
                 encoding,
                 (options).unwrap(),
-            )?))
+            ))
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            compiler::compiler_ProgramCheckerSlot_release(h, slot)?;
-        };
-        match h.after_defer(_scope1) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope1_node.finish();
+        match _scope1 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -310,94 +287,87 @@ pub struct DocumentSymbolJsonTask {
     pub value: Option<Variant>,
     pub parent: Option<Bytes>,
 }
-pub fn flatten_document_symbols(h: &Heap, symbols: List<Option<Variant>>, uri: Bytes) -> Res<List<Option<Variant>>> {
-    let result: List<Option<Variant>> = new_list::<Option<Variant>>(h);
-    let stack: List<Id<effect_ls::DocumentSymbolJsonTask>> = new_list::<Id<effect_ls::DocumentSymbolJsonTask>>(h);
+pub fn flatten_document_symbols(symbols: List<Option<Variant>>, uri: Bytes) -> List<Option<Variant>> {
+    let result: List<Option<Variant>> = new_list::<Option<Variant>>();
+    let stack: List<Id<effect_ls::DocumentSymbolJsonTask>> = new_list::<Id<effect_ls::DocumentSymbolJsonTask>>();
     {
-        let mut i = (symbols.length(h)).checked_sub(1i64).unwrap();
+        let mut i = (symbols.length()).checked_sub(1i64).unwrap();
         while (i >= 0i64) {
             {
-                stack.push(
-                    h,
-                    alloc(
-                        h,
-                        effect_ls::DocumentSymbolJsonTask {
-                            value: symbols.item(h, i),
-                            parent: None,
-                        },
-                    ),
-                );
+                stack.push(alloc(effect_ls::DocumentSymbolJsonTask {
+                    value: symbols.item(i),
+                    parent: None,
+                }));
             };
             i = (i).checked_sub(1i64).unwrap();
         }
     }
-    while (stack.length(h) > 0i64) {
+    while (stack.length() > 0i64) {
         {
-            let task = match stack.pop(h) {
+            let task = match stack.pop() {
                 Some(_value1) => _value1,
-                None => {
-                    return Err(h.panic_at(
-                        "effect_ls.flatten_document_symbols",
-                        h.text("Effect document-symbol stack empty"),
-                    ));
-                }
+                None => panic_at(
+                    text!(537355295, "effect_ls.flatten_document_symbols"),
+                    text!(537355302, "Effect document-symbol stack empty"),
+                ),
             };
-            let symbol = api::object(h, task.read(h).value)?;
-            let flat = api::record(h)?;
-            let name = api::text(h, options::options_OptionObject_value(h, symbol, h.bytes(b"name"))?)?;
-            options::options_OptionObject_set(h, flat, h.bytes(b"name"), Some(pack(name)))?;
+            let symbol = api::object(task.get().value);
+            let flat = api::record();
+            let name = api::text(options::options_OptionObject_value(
+                symbol,
+                bytes!(536872199, b"name").suffix(0),
+            ));
+            options::options_OptionObject_set(flat, bytes!(536872199, b"name").suffix(0), Some(pack(name)));
             options::options_OptionObject_set(
-                h,
                 flat,
-                h.bytes(b"kind"),
-                options::options_OptionObject_value(h, symbol, h.bytes(b"kind"))?,
-            )?;
-            let location = api::record(h)?;
-            options::options_OptionObject_set(h, location, h.bytes(b"uri"), Some(pack(uri)))?;
+                bytes!(536872205, b"kind").suffix(0),
+                options::options_OptionObject_value(symbol, bytes!(536872205, b"kind").suffix(0)),
+            );
+            let location = api::record();
+            options::options_OptionObject_set(location, bytes!(536872842, b"uri").suffix(0), Some(pack(uri)));
             options::options_OptionObject_set(
-                h,
                 location,
-                h.bytes(b"range"),
-                options::options_OptionObject_value(h, symbol, h.bytes(b"range"))?,
-            )?;
-            options::options_OptionObject_set(h, flat, h.bytes(b"location"), Some(pack(location)))?;
-            let tags = options::options_OptionObject_value(h, symbol, h.bytes(b"tags"))?;
+                bytes!(537354303, b"range").suffix(0),
+                options::options_OptionObject_value(symbol, bytes!(537354303, b"range").suffix(0)),
+            );
+            options::options_OptionObject_set(flat, bytes!(536872805, b"location").suffix(0), Some(pack(location)));
+            let tags = options::options_OptionObject_value(symbol, bytes!(537355309, b"tags").suffix(0));
             if (tags).is_some() {
-                options::options_OptionObject_set(h, flat, h.bytes(b"tags"), Some((tags).unwrap()))?;
+                options::options_OptionObject_set(flat, bytes!(537355309, b"tags").suffix(0), Some((tags).unwrap()));
             };
-            let deprecated = options::options_OptionObject_value(h, symbol, h.bytes(b"deprecated"))?;
+            let deprecated = options::options_OptionObject_value(symbol, bytes!(537355312, b"deprecated").suffix(0));
             if (deprecated).is_some() {
-                options::options_OptionObject_set(h, flat, h.bytes(b"deprecated"), Some((deprecated).unwrap()))?;
-            };
-            if (task.read(h).parent).is_some() {
                 options::options_OptionObject_set(
-                    h,
                     flat,
-                    h.bytes(b"containerName"),
-                    (task.read(h).parent).map(|it| pack(it)),
-                )?;
+                    bytes!(537355312, b"deprecated").suffix(0),
+                    Some((deprecated).unwrap()),
+                );
             };
-            result.push(h, Some(pack(flat)));
-            let children = api::items(h, options::options_OptionObject_value(h, symbol, h.bytes(b"children"))?)?;
+            if (task.get().parent).is_some() {
+                options::options_OptionObject_set(
+                    flat,
+                    bytes!(537355316, b"containerName").suffix(0),
+                    (task.get().parent).map(|it| pack(it)),
+                );
+            };
+            result.push(Some(pack(flat)));
+            let children = api::items(options::options_OptionObject_value(
+                symbol,
+                bytes!(536897707, b"children").suffix(0),
+            ));
             {
-                let mut i = (children.length(h)).checked_sub(1i64).unwrap();
+                let mut i = (children.length()).checked_sub(1i64).unwrap();
                 while (i >= 0i64) {
                     {
-                        stack.push(
-                            h,
-                            alloc(
-                                h,
-                                effect_ls::DocumentSymbolJsonTask {
-                                    value: children.item(h, i),
-                                    parent: Some(name),
-                                },
-                            ),
-                        );
+                        stack.push(alloc(effect_ls::DocumentSymbolJsonTask {
+                            value: children.item(i),
+                            parent: Some(name),
+                        }));
                     };
                     i = (i).checked_sub(1i64).unwrap();
                 }
             }
         };
     }
-    Ok(result)
+    result
 }

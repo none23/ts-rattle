@@ -8,27 +8,24 @@ pub struct BuildIDs {
     pub next: i64,
     pub admission: Permit,
 }
-pub fn build_ids(h: &Heap) -> Res<Id<api::BuildIDs>> {
-    Ok(alloc(
-        h,
-        api::BuildIDs {
-            next: 0i64,
-            admission: api::callback_admission_limit(h)?,
-        },
-    ))
+pub fn build_ids() -> Id<api::BuildIDs> {
+    alloc(api::BuildIDs {
+        next: 0i64,
+        admission: api::callback_admission_limit(),
+    })
 }
 
 // Native's atomic Add returns the allocated value. Keep both the update and
 // that value inside the shared owner, independently of Session publication.
-pub fn allocate_build_id(h: &Heap, ids: Id<api::BuildIDs>) -> Res<i64> {
-    let limit = ids.read(h).admission;
-    let allocated = spawn(h, Some(limit), move |h| -> Res<i64> {
-        Ok({
-            put!(h, ids, next, (ids.read(h).next).checked_add(1i64).unwrap());
-            ids.read(h).next
-        })
+pub fn allocate_build_id(ids: Id<api::BuildIDs>) -> i64 {
+    let limit = ids.get().admission;
+    let allocated = spawn(Some(limit), move || -> i64 {
+        {
+            put!(ids, next, (ids.get().next).checked_add(1i64).unwrap());
+            ids.get().next
+        }
     });
-    allocated.wait(h)
+    allocated.wait()
 }
 
 #[derive(Clone, Copy)]
@@ -41,39 +38,41 @@ pub struct BuildMutexLease {
     pub mutex: Variant,
     pub held: bool,
 }
-pub fn acquire_build_mutex(h: &Heap, lease: Id<api::BuildMutexLease>) -> Res<()> {
+pub fn acquire_build_mutex(lease: Id<api::BuildMutexLease>) -> () {
     // A canceled waiter must publish acquisition before the caller's already
     // registered cleanup runs. The existing VM defer mask covers this custody
     // transfer, including the real host mutex wait and its reply.
-    Ok({
-        let _scope1 = (|| -> Res<Jump<(), ()>> { Ok(Jump::Next(())) })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            watch_manager::watch_manager_WatchMutex_lock(h, lease.read(h).mutex)?;
-            put!(h, lease, held, true);
+    {
+        let mut _scope1_finish = || -> () {
+            {
+                watch_manager::watch_manager_WatchMutex_lock(lease.get().mutex);
+                put!(lease, held, true);
+            };
         };
-        match h.after_defer(_scope1) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+        _scope1_node.enter();
+        let _scope1 = (|| -> Jump<(), ()> { Jump::Next(()) })();
+        _scope1_node.finish();
+        match _scope1 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
-pub fn release_build_mutex(h: &Heap, lease: Id<api::BuildMutexLease>) -> Res<()> {
-    Ok(if lease.read(h).held {
-        put!(h, lease, held, false);
-        watch_manager::watch_manager_WatchMutex_unlock(h, lease.read(h).mutex)?;
-    })
+pub fn release_build_mutex(lease: Id<api::BuildMutexLease>) -> () {
+    if lease.get().held {
+        put!(lease, held, false);
+        watch_manager::watch_manager_WatchMutex_unlock(lease.get().mutex);
+    }
 }
 
-pub fn api_ApiBuildWatch_wait(h: &Heap, self_: Variant, host: Id<build::BuildHost>) -> Res<()> {
+pub fn api_ApiBuildWatch_wait(self_: Variant, host: Id<build::BuildHost>) -> () {
     match self_.tag.get() {
         <api::PlatformApiBuildWatch as Stored>::TAG => {
-            api::api_PlatformApiBuildWatch_api_ApiBuildWatch_wait(h, unpack(self_), host)
+            api::api_PlatformApiBuildWatch_api_ApiBuildWatch_wait(unpack(self_), host)
         }
         _ => unreachable!("invalid receiver for api.ApiBuildWatch.wait"),
     }
@@ -85,401 +84,374 @@ pub struct BuildState {
     pub watch: Option<Variant>,
     pub entries: List<Id<api::BuildOrchestrator>>,
 }
-pub fn build_state(
-    h: &Heap,
-    ids: Id<api::BuildIDs>,
-    runtime: Variant,
-    watch: Option<Variant>,
-) -> Res<Id<api::BuildState>> {
-    Ok(alloc(
-        h,
-        api::BuildState {
-            ids,
-            runtime,
-            watch,
-            entries: new_list::<Id<api::BuildOrchestrator>>(h),
-        },
-    ))
+pub fn build_state(ids: Id<api::BuildIDs>, runtime: Variant, watch: Option<Variant>) -> Id<api::BuildState> {
+    alloc(api::BuildState {
+        ids,
+        runtime,
+        watch,
+        entries: new_list::<Id<api::BuildOrchestrator>>(),
+    })
 }
 
-pub fn is_build_method(h: &Heap, method: Text) -> Res<bool> {
-    Ok(crate::list(
-        h,
-        vec![
-            h.text("createBuildOrchestrator"),
-            h.text("disposeBuildOrchestrator"),
-            h.text("build"),
-            h.text("buildReferences"),
-            h.text("cleanBuild"),
-            h.text("cleanReferences"),
-        ],
-    )
-    .includes(h, method))
+pub fn is_build_method(method: Text) -> bool {
+    crate::list([
+        text!(536871559, "createBuildOrchestrator"),
+        text!(536871564, "disposeBuildOrchestrator"),
+        text!(536871569, "build"),
+        text!(536871572, "buildReferences"),
+        text!(536871576, "cleanBuild"),
+        text!(536871580, "cleanReferences"),
+    ])
+    .includes(method)
 }
 
-pub fn build_options_from_api(h: &Heap, raw: Id<options::OptionObject>) -> Res<Id<options::BuildOptions>> {
-    let options = options::empty_build_options(h)?;
-    for entry in raw.read(h).entries.walk(h) {
-        if same_bytes(h, entry.read(h).key, h.bytes(b"builders")) {
-            options::assign_build_option(h, options, crate::display(h, entry.read(h).key), entry.read(h).value)?;
+pub fn build_options_from_api(raw: Id<options::OptionObject>) -> Id<options::BuildOptions> {
+    let options = options::empty_build_options();
+    for entry in raw.get().entries.walk() {
+        if same_bytes(entry.get().key, bytes!(536871584, b"builders")) {
+            options::assign_build_option(options, crate::display(entry.get().key), entry.get().value);
         } else {
             // core.Tristate.UnmarshalJSON maps non-boolean JSON to Unknown.
-            match entry.read(h).value {
+            match entry.get().value {
                 _case1 if matches!(_case1, Some(it) if is::<bool>(it)) => options::assign_build_option(
-                    h,
                     options,
-                    crate::display(h, entry.read(h).key),
-                    Some(pack(unpack::<bool>((entry.read(h).value).unwrap()))),
-                )?,
+                    crate::display(entry.get().key),
+                    Some(pack(unpack::<bool>((entry.get().value).unwrap()))),
+                ),
                 _case1 => {}
             }
         }
     }
-    Ok(options)
+    options
 }
 
 pub fn compiler_options_from_api(
-    h: &Heap,
     owner: Id<api::Session>,
     raw: Id<options::OptionObject>,
-) -> Res<Id<options::CompilerOptions>> {
-    let options = options::empty_compiler_options(h)?;
+) -> Id<options::CompilerOptions> {
+    let options = options::empty_compiler_options();
     let names = options::option_name_map(
-        h,
-        owner.read(h).context.read(h).catalog.read(h).compiler,
-        owner.read(h).context.read(h).cases,
-    )?;
-    for entry in raw.read(h).entries.walk(h) {
-        let declaration = options::options_OptionNameMap_get(h, names, entry.read(h).key)?;
-        if ((declaration).is_some()
-            && !same_bytes(h, entry.read(h).key, (declaration).unwrap().read(h).name.to_utf8(h)))
-        {
+        owner.get().context.get().catalog.get().compiler,
+        owner.get().context.get().cases,
+    );
+    for entry in raw.get().entries.walk() {
+        let declaration = options::options_OptionNameMap_get(names, entry.get().key);
+        if ((declaration).is_some() && !same_bytes(entry.get().key, (declaration).unwrap().get().name.to_utf8())) {
             continue;
         };
-        if ((declaration).is_some() && ((declaration).unwrap().read(h).kind == h.text("boolean"))) {
-            match entry.read(h).value {
+        if ((declaration).is_some() && ((declaration).unwrap().get().kind == text!(536871587, "boolean"))) {
+            match entry.get().value {
                 _case1 if matches!(_case1, Some(it) if is::<bool>(it)) => options::assign_compiler_option(
-                    h,
                     options,
-                    crate::display(h, entry.read(h).key),
-                    Some(pack(unpack::<bool>((entry.read(h).value).unwrap()))),
-                )?,
+                    crate::display(entry.get().key),
+                    Some(pack(unpack::<bool>((entry.get().value).unwrap()))),
+                ),
                 _case1 => {}
             }
         } else {
-            options::assign_compiler_option(h, options, crate::display(h, entry.read(h).key), entry.read(h).value)?;
+            options::assign_compiler_option(options, crate::display(entry.get().key), entry.get().value);
         }
     }
-    Ok(options)
+    options
 }
 
 pub fn create_build_orchestrator(
-    h: &Heap,
     owner: Id<api::Session>,
     state: Id<api::BuildState>,
     input: Id<options::OptionObject>,
-) -> Res<Option<Variant>> {
-    let mut current = api::text(h, options::options_OptionObject_value(h, input, h.bytes(b"cwd"))?)?;
-    if (current.length(h) == 0i64) {
-        current = vfs::vfs_ResolutionHost_current_directory(h, owner.read(h).context.read(h).host)?;
+) -> Option<Variant> {
+    let mut current = api::text(options::options_OptionObject_value(
+        input,
+        bytes!(536871590, b"cwd").suffix(0),
+    ));
+    if (current.length() == 0i64) {
+        current = vfs::vfs_ResolutionHost_current_directory(owner.get().context.get().host);
     };
-    let filesystem = alloc(
-        h,
-        api::ApiBuildFileSystem {
-            base: owner.read(h).context.read(h).host,
-            current,
-        },
-    );
-    let context = alloc(
-        h,
-        options::ConfigParseContext {
-            effect_mode: Some(owner.read(h).effect_mode),
-            host: pack(filesystem),
-            characters: owner.read(h).context.read(h).characters,
-            cases: owner.read(h).context.read(h).cases,
-            catalog: owner.read(h).context.read(h).catalog,
-            locales: owner.read(h).context.read(h).locales,
-            cache: Some(pack(alloc(
-                h,
-                options::MemoryExtendedConfigCache {
-                    entries: new_map::<Text, Id<options::ExtendedConfigCacheEntry>>(h),
-                },
-            ))),
-        },
-    );
-    let roots: List<Bytes> = new_list::<Bytes>(h);
-    for root_name in api::items(h, options::options_OptionObject_value(h, input, h.bytes(b"rootNames"))?)?.walk(h) {
-        roots.push(h, api::text(h, root_name)?);
+    let filesystem = alloc(api::ApiBuildFileSystem {
+        base: owner.get().context.get().host,
+        current,
+    });
+    let context = alloc(options::ConfigParseContext {
+        effect_mode: Some(owner.get().effect_mode),
+        host: pack(filesystem),
+        characters: owner.get().context.get().characters,
+        cases: owner.get().context.get().cases,
+        catalog: owner.get().context.get().catalog,
+        locales: owner.get().context.get().locales,
+        cache: Some(pack(alloc(options::MemoryExtendedConfigCache {
+            entries: new_map::<Text, Id<options::ExtendedConfigCacheEntry>>(),
+        }))),
+    });
+    let roots: List<Bytes> = new_list::<Bytes>();
+    for root_name in api::items(options::options_OptionObject_value(
+        input,
+        bytes!(536871593, b"rootNames").suffix(0),
+    ))
+    .walk()
+    {
+        roots.push(api::text(root_name));
     }
     let command = options::parse_build_command_line(
-        h,
         roots,
-        pack(alloc(h, vfs::ResolutionFileHost { host: pack(filesystem) })),
+        pack(alloc(vfs::ResolutionFileHost { host: pack(filesystem) })),
         current,
-        context.read(h).catalog,
-        context.read(h).cases,
-        context.read(h).locales,
-    )?;
-    let supplied_compiler = options::options_OptionObject_value(h, input, h.bytes(b"compilerOptions"))?;
+        context.get().catalog,
+        context.get().cases,
+        context.get().locales,
+    );
+    let supplied_compiler = options::options_OptionObject_value(input, bytes!(536871597, b"compilerOptions").suffix(0));
     if (supplied_compiler).is_some() {
         put!(
-            h,
             command,
             compiler_options,
-            api::compiler_options_from_api(h, owner, api::object(h, Some((supplied_compiler).unwrap()))?)?
+            api::compiler_options_from_api(owner, api::object(Some((supplied_compiler).unwrap())))
         );
     };
-    let supplied_build = options::options_OptionObject_value(h, input, h.bytes(b"buildOptions"))?;
+    let supplied_build = options::options_OptionObject_value(input, bytes!(536871601, b"buildOptions").suffix(0));
     if (supplied_build).is_some() {
         put!(
-            h,
             command,
             build_options,
-            api::build_options_from_api(h, api::object(h, Some((supplied_build).unwrap()))?)?
+            api::build_options_from_api(api::object(Some((supplied_build).unwrap())))
         );
     };
     // The API calls Orchestrator.Build directly, bypassing CLI parser-error
     // reporting. Keep parsed projects/options but do not introduce CLI errors.
-    put!(h, command, errors, new_list::<Id<diagnostics::Diagnostic>>(h));
-    let system = alloc(
-        h,
-        api::ApiBuildSystem {
-            mapper_transport: api::session_resource_owner(h, owner)?.read(h).mapper_transport,
-            mapper_host: None,
-            cases: owner.read(h).context.read(h).cases,
-            filesystem: owner.read(h).filesystem,
-            runtime: state.read(h).runtime,
-            started: build::build_BuildSystem_since_start(h, state.read(h).runtime)?,
-        },
-    );
+    put!(command, errors, new_list::<Id<diagnostics::Diagnostic>>());
+    let system = alloc(api::ApiBuildSystem {
+        mapper_transport: api::session_resource_owner(owner).get().mapper_transport,
+        mapper_host: None,
+        cases: owner.get().context.get().cases,
+        filesystem: owner.get().filesystem,
+        runtime: state.get().runtime,
+        started: build::build_BuildSystem_since_start(state.get().runtime),
+    });
     let host = build::new_build_host(
-        h,
         command,
         context,
-        owner.read(h).library,
+        owner.get().library,
         pack(system),
-        h.bytes(b"7.1.0-dev"),
+        bytes!(536871605, b"7.1.0-dev"),
         None,
         None,
         false,
-        Some(owner.read(h).effect_mode),
-    )?;
-    let id = api::allocate_build_id(h, state.read(h).ids)?;
-    let lease = alloc(
-        h,
-        api::BuildMutexLease {
-            mutex: api::session_build_mutex(h, owner)?,
-            held: false,
-        },
+        Some(owner.get().effect_mode),
     );
-    Ok({
-        let _scope1 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
-            api::acquire_build_mutex(h, lease)?;
-            state
-                .read(h)
-                .entries
-                .push(h, alloc(h, api::BuildOrchestrator { id, host }));
-            let response = api::record(h)?;
-            options::options_OptionObject_set(h, response, h.bytes(b"buildOrchestratorID"), api::number(h, id)?)?;
-            Ok(Jump::Next(Some(pack(response))))
-        })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            api::release_build_mutex(h, lease)?;
+    let id = api::allocate_build_id(state.get().ids);
+    let lease = alloc(api::BuildMutexLease {
+        mutex: api::session_build_mutex(owner),
+        held: false,
+    });
+    {
+        let mut _scope1_finish = || -> () {
+            {
+                api::release_build_mutex(lease);
+            };
         };
-        match h.after_defer(_scope1) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+        _scope1_node.enter();
+        let _scope1 = (|| -> Jump<Option<Variant>, Option<Variant>> {
+            api::acquire_build_mutex(lease);
+            state.get().entries.push(alloc(api::BuildOrchestrator { id, host }));
+            let response = api::record();
+            options::options_OptionObject_set(
+                response,
+                bytes!(536871609, b"buildOrchestratorID").suffix(0),
+                api::number(id),
+            );
+            Jump::Next(Some(pack(response)))
+        })();
+        _scope1_node.finish();
+        match _scope1 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
-pub fn build_entry(
-    h: &Heap,
-    state: Id<api::BuildState>,
-    id: Big,
-    method: Text,
-    project: Bytes,
-) -> Res<Id<api::BuildOrchestrator>> {
-    for entry in state.read(h).entries.walk(h) {
-        if same_big(h, Big(0i128).big_add(h, Big(entry.read(h).id as i128)), id) {
-            return Ok(entry);
+pub fn build_entry(state: Id<api::BuildState>, id: Big, method: Text, project: Bytes) -> Id<api::BuildOrchestrator> {
+    for entry in state.get().entries.walk() {
+        if same_big(Big(0i128).big_add(Big(entry.get().id as i128)), id) {
+            return entry;
         }
     }
     let message = match method {
-        _case1 if (_case1 == h.text("disposeBuildOrchestrator")) => {
-            h.text("build orchestrator not found while disposing")
+        _case1 if (_case1 == text!(536871564, "disposeBuildOrchestrator")) => {
+            text!(536871614, "build orchestrator not found while disposing")
         }
-        _case1 if (_case1 == h.text("build")) => h
-            .text("build orchestrator not found while building ")
-            .plus(h, crate::display(h, project)),
-        _case1 if (_case1 == h.text("buildReferences")) => h
-            .text("build orchestrator not found for building references for ")
-            .plus(h, crate::display(h, project)),
-        _case1 if (_case1 == h.text("cleanBuild")) => h
-            .text("build orchestrator not found while cleaning ")
-            .plus(h, crate::display(h, project)),
-        _case1 if (_case1 == h.text("cleanReferences")) => h
-            .text("build orchestrator not found while cleaning references for ")
-            .plus(h, crate::display(h, project)),
-        _case1 => return Err(h.panic_at("api.build_entry", h.text("Invalid build method"))),
+        _case1 if (_case1 == text!(536871569, "build")) => {
+            text!(536871622, "build orchestrator not found while building ").plus(crate::display(project))
+        }
+        _case1 if (_case1 == text!(536871572, "buildReferences")) => {
+            text!(536871630, "build orchestrator not found for building references for ").plus(crate::display(project))
+        }
+        _case1 if (_case1 == text!(536871576, "cleanBuild")) => {
+            text!(536871640, "build orchestrator not found while cleaning ").plus(crate::display(project))
+        }
+        _case1 if (_case1 == text!(536871580, "cleanReferences")) => {
+            text!(536871648, "build orchestrator not found while cleaning references for ")
+                .plus(crate::display(project))
+        }
+        _case1 => panic_at(
+            text!(536871658, "api.build_entry"),
+            text!(536871662, "Invalid build method"),
+        ),
     };
     // These handlers return plain errors, unlike ErrClientError resource APIs.
-    return Err(Fault::new(Reason::InvalidArgument, message));
+    raise(Fault::new(Reason::InvalidArgument, message));
 }
 
-pub fn build_response(h: &Heap, result: Id<build::BuildResult>, clean: bool) -> Res<Id<options::OptionObject>> {
-    let response = api::record(h)?;
+pub fn build_response(result: Id<build::BuildResult>, clean: bool) -> Id<options::OptionObject> {
+    let response = api::record();
     options::options_OptionObject_set(
-        h,
         response,
-        h.bytes(b"status"),
-        api::number(h, result.read(h).exit_status)?,
-    )?;
-    if (result.read(h).errors.length(h) != 0i64) {
+        bytes!(536871667, b"status").suffix(0),
+        api::number(result.get().exit_status),
+    );
+    if (result.get().errors.length() != 0i64) {
         options::options_OptionObject_set(
-            h,
             response,
-            h.bytes(b"diagnostics"),
-            api::diagnostic_responses(h, Some(result.read(h).errors))?,
-        )?;
+            bytes!(536871670, b"diagnostics").suffix(0),
+            api::diagnostic_responses(Some(result.get().errors)),
+        );
     };
     // Only these three Statistics fields are exported by Native's Go struct.
-    let statistics = api::record(h)?;
+    let statistics = api::record();
     options::options_OptionObject_set(
-        h,
         statistics,
-        h.bytes(b"Projects"),
-        api::number(h, result.read(h).statistics.read(h).projects)?,
-    )?;
+        bytes!(536871674, b"Projects").suffix(0),
+        api::number(result.get().statistics.get().projects),
+    );
     options::options_OptionObject_set(
-        h,
         statistics,
-        h.bytes(b"ProjectsBuilt"),
-        api::number(h, result.read(h).statistics.read(h).projects_built)?,
-    )?;
+        bytes!(536871677, b"ProjectsBuilt").suffix(0),
+        api::number(result.get().statistics.get().projects_built),
+    );
     options::options_OptionObject_set(
-        h,
         statistics,
-        h.bytes(b"TimestampUpdates"),
-        api::number(h, result.read(h).statistics.read(h).timestamp_updates)?,
-    )?;
-    options::options_OptionObject_set(h, response, h.bytes(b"statistics"), Some(pack(statistics)))?;
-    if (clean && (result.read(h).files_to_delete.length(h) != 0i64)) {
-        let files: List<Option<Variant>> = new_list::<Option<Variant>>(h);
-        for file in result.read(h).files_to_delete.walk(h) {
-            files.push(h, Some(pack(file)));
+        bytes!(536871681, b"TimestampUpdates").suffix(0),
+        api::number(result.get().statistics.get().timestamp_updates),
+    );
+    options::options_OptionObject_set(
+        response,
+        bytes!(536871685, b"statistics").suffix(0),
+        Some(pack(statistics)),
+    );
+    if (clean && (result.get().files_to_delete.length() != 0i64)) {
+        let files: List<Option<Variant>> = new_list::<Option<Variant>>();
+        for file in result.get().files_to_delete.walk() {
+            files.push(Some(pack(file)));
         }
-        options::options_OptionObject_set(h, response, h.bytes(b"filesDeleted"), Some(pack(api::array(h, files)?)))?;
+        options::options_OptionObject_set(
+            response,
+            bytes!(536871689, b"filesDeleted").suffix(0),
+            Some(pack(api::array(files))),
+        );
     };
-    Ok(response)
+    response
 }
 
-pub fn dispose_build_orchestrator(h: &Heap, state: Id<api::BuildState>, entry: Id<api::BuildOrchestrator>) -> Res<()> {
-    let retained: List<Id<api::BuildOrchestrator>> = new_list::<Id<api::BuildOrchestrator>>(h);
-    for other in state.read(h).entries.walk(h) {
-        if (other.read(h).id != entry.read(h).id) {
-            retained.push(h, other);
+pub fn dispose_build_orchestrator(state: Id<api::BuildState>, entry: Id<api::BuildOrchestrator>) -> () {
+    let retained: List<Id<api::BuildOrchestrator>> = new_list::<Id<api::BuildOrchestrator>>();
+    for other in state.get().entries.walk() {
+        if (other.get().id != entry.get().id) {
+            retained.push(other);
         }
     }
-    put!(h, state, entries, retained);
-    build::finish_build_session(h, entry.read(h).host)?;
-    Ok(())
+    put!(state, entries, retained);
+    build::finish_build_session(entry.get().host);
+    ()
 }
 
 pub fn native_api_build(
-    h: &Heap,
     owner: Id<api::Session>,
     state: Id<api::BuildState>,
     method: Text,
     input: Id<options::OptionObject>,
-) -> Res<Option<Variant>> {
-    if (method == h.text("createBuildOrchestrator")) {
-        return api::create_build_orchestrator(h, owner, state, input);
+) -> Option<Variant> {
+    if (method == text!(536871559, "createBuildOrchestrator")) {
+        return api::create_build_orchestrator(owner, state, input);
     };
-    let lease = alloc(
-        h,
-        api::BuildMutexLease {
-            mutex: api::session_build_mutex(h, owner)?,
-            held: false,
-        },
-    );
-    Ok({
-        let _scope2 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
-            api::acquire_build_mutex(h, lease)?;
-            let project = api::text(h, options::options_OptionObject_value(h, input, h.bytes(b"project"))?)?;
+    let lease = alloc(api::BuildMutexLease {
+        mutex: api::session_build_mutex(owner),
+        held: false,
+    });
+    {
+        let mut _scope2_finish = || -> () {
+            {
+                api::release_build_mutex(lease);
+            };
+        };
+        let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
+        _scope2_node.enter();
+        let _scope2 = (|| -> Jump<Option<Variant>, Option<Variant>> {
+            api::acquire_build_mutex(lease);
+            let project = api::text(options::options_OptionObject_value(
+                input,
+                bytes!(536871693, b"project").suffix(0),
+            ));
             let entry = api::build_entry(
-                h,
                 state,
-                api::parameter_handle(
-                    h,
-                    options::options_OptionObject_value(h, input, h.bytes(b"buildOrchestratorID"))?,
-                )?,
+                api::parameter_handle(options::options_OptionObject_value(
+                    input,
+                    bytes!(536871609, b"buildOrchestratorID").suffix(0),
+                )),
                 method,
                 project,
-            )?;
-            if (method == h.text("disposeBuildOrchestrator")) {
-                api::dispose_build_orchestrator(h, state, entry)?;
-                return Ok(Jump::Return(Some(pack(true))));
+            );
+            if (method == text!(536871564, "disposeBuildOrchestrator")) {
+                api::dispose_build_orchestrator(state, entry);
+                return Jump::Return(Some(pack(true)));
             };
-            let clean = ((method == h.text("cleanBuild")) || (method == h.text("cleanReferences")));
-            let references = ((method == h.text("buildReferences")) || (method == h.text("cleanReferences")));
+            let clean = ((method == text!(536871576, "cleanBuild")) || (method == text!(536871580, "cleanReferences")));
+            let references =
+                ((method == text!(536871572, "buildReferences")) || (method == text!(536871580, "cleanReferences")));
             let result = if clean {
-                build::clean_build(h, entry.read(h).host, project, references)?
+                build::clean_build(entry.get().host, project, references)
             } else {
-                let watching = (build::host_graph(h, entry.read(h).host)?
-                    .read(h)
+                let watching = (build::host_graph(entry.get().host)
+                    .get()
                     .command
-                    .read(h)
+                    .get()
                     .compiler_options
-                    .read(h)
+                    .get()
                     .watch
                     == 2i64);
-                let watch = state.read(h).watch;
+                let watch = state.get().watch;
                 if (watching && (watch).is_none()) {
-                    api::unsupported(h, h.text("build watch host"))?;
+                    api::unsupported(text!(536871696, "build watch host"));
                 };
-                let built = build::execute_build(h, entry.read(h).host, project, references, true)?;
+                let built = build::execute_build(entry.get().host, project, references, true);
                 // Native start returns an invalid selection before entering Watch.
-                if ((watching && (watch).is_some()) && (built.read(h).exit_status != 3i64)) {
-                    api::api_ApiBuildWatch_wait(h, (watch).unwrap(), entry.read(h).host)?;
+                if ((watching && (watch).is_some()) && (built.get().exit_status != 3i64)) {
+                    api::api_ApiBuildWatch_wait((watch).unwrap(), entry.get().host);
                 };
                 built
             };
-            if (result.read(h).unsupported).is_some() {
-                api::unsupported(
-                    h,
-                    match result.read(h).unsupported {
-                        Some(_value1) => _value1,
-                        None => h.text("build service"),
-                    },
-                )?;
+            if (result.get().unsupported).is_some() {
+                api::unsupported(match result.get().unsupported {
+                    Some(_value1) => _value1,
+                    None => text!(536871700, "build service"),
+                });
             };
-            Ok(Jump::Next(Some(pack(api::build_response(h, result, clean)?))))
+            Jump::Next(Some(pack(api::build_response(result, clean))))
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            api::release_build_mutex(h, lease)?;
-        };
-        match h.after_defer(_scope2) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope2_node.finish();
+        match _scope2 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
-pub fn dispose_build_state(h: &Heap, state: Id<api::BuildState>) -> Res<()> {
-    for entry in state.read(h).entries.walk(h) {
-        build::finish_build_session(h, entry.read(h).host)?;
+pub fn dispose_build_state(state: Id<api::BuildState>) -> () {
+    for entry in state.get().entries.walk() {
+        build::finish_build_session(entry.get().host);
     }
-    put!(h, state, entries, new_list::<Id<api::BuildOrchestrator>>(h));
-    Ok(())
+    put!(state, entries, new_list::<Id<api::BuildOrchestrator>>());
+    ()
 }

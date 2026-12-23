@@ -4,309 +4,249 @@ use crate::*;
 // Microsoft TypeScript, Apache-2.0; see third_party/.
 // checker.go18307-18445 at fed0bf24149fb1ed36039212648bafdafc1ea10e.
 pub fn checker_get_type_from_binding_pattern(
-    h: &Heap,
     checker: Id<checker::Checker>,
     pattern: Id<ast::Node>,
     include_pattern_in_type: bool,
     report_errors: bool,
-) -> Res<Id<checker::Type>> {
+) -> Id<checker::Type> {
     if include_pattern_in_type {
-        checker.read(h).contextual_binding_patterns.push(h, pattern);
+        checker.get().contextual_binding_patterns.push(pattern);
     };
-    let result = if (pattern.read(h).kind == ast::Kind::ObjectBindingPattern) {
-        checker::checker_get_type_from_object_binding_pattern(
-            h,
-            checker,
-            pattern,
-            include_pattern_in_type,
-            report_errors,
-        )?
+    let result = if (pattern.get().kind == ast::Kind::ObjectBindingPattern) {
+        checker::checker_get_type_from_object_binding_pattern(checker, pattern, include_pattern_in_type, report_errors)
     } else {
-        checker::checker_get_type_from_array_binding_pattern(
-            h,
-            checker,
-            pattern,
-            include_pattern_in_type,
-            report_errors,
-        )?
+        checker::checker_get_type_from_array_binding_pattern(checker, pattern, include_pattern_in_type, report_errors)
     };
     if include_pattern_in_type {
-        checker.read(h).contextual_binding_patterns.pop(h);
+        checker.get().contextual_binding_patterns.pop();
     };
-    Ok(result)
+    result
 }
 
 pub fn checker_get_type_from_object_binding_pattern(
-    h: &Heap,
     checker: Id<checker::Checker>,
     pattern: Id<ast::Node>,
     include_pattern_in_type: bool,
     report_errors: bool,
-) -> Res<Id<checker::Type>> {
-    let members = ast::symbol_table(h)?;
+) -> Id<checker::Type> {
+    let members = ast::symbol_table();
     let mut indices: Option<List<Id<checker::IndexInfo>>> = None;
-    let mut flags = (checker::object_bit(h, checker::ObjectFlag::ObjectLiteral)?
-        | checker::object_bit(h, checker::ObjectFlag::ContainsObjectOrArrayLiteral)?);
-    for element in checker::checker_contextual_elements(h, pattern)?.walk(h) {
-        let name = checker::checker_binding_element_property_name(h, element)?;
-        if checker::checker_variable_has_rest(h, element)? {
-            let types = checker.read(h).types;
-            indices = Some(crate::list(
-                h,
-                vec![checker::new_index_info(
-                    h,
-                    Some(types.read(h).string_type),
-                    Some(types.read(h).any_type),
-                    false,
-                    None,
-                    None,
-                )?],
-            ));
+    let mut flags = (128i64 | 131072i64);
+    for element in checker::checker_contextual_elements(pattern).walk() {
+        let name = checker::checker_binding_element_property_name(element);
+        if checker::checker_variable_has_rest(element) {
+            let types = checker.get().types;
+            indices = Some(crate::list([checker::new_index_info(
+                Some(types.get().string_type),
+                Some(types.get().any_type),
+                false,
+                None,
+                None,
+            )]));
             continue;
         };
-        let name_type = checker::checker_contextual_literal_property_name(h, checker, name)?;
-        if (!checker::is_type_usable_as_property_name(h, name_type)?) {
-            flags = (flags | checker::object_bit(h, checker::ObjectFlag::ObjectLiteralPatternWithComputedProperties)?);
+        let name_type = checker::checker_contextual_literal_property_name(checker, name);
+        if (!checker::is_type_usable_as_property_name(name_type)) {
+            flags = (flags | 512i64);
             continue;
         };
-        let mut property_flags = ast::symbol_bit(h, ast::SymbolFlag::Property)?;
-        if (ast::node_initializer(h, element)?).is_some() {
-            property_flags = (property_flags | ast::symbol_bit(h, ast::SymbolFlag::Optional)?);
+        let mut property_flags = 4i64;
+        if (ast::node_initializer(element)).is_some() {
+            property_flags = (property_flags | 16777216i64);
         };
         let symbol = checker::checker_SymbolFactory_new_symbol(
-            h,
-            checker.read(h).symbols,
+            checker.get().symbols,
             property_flags,
-            checker::property_name_from_type(h, name_type)?,
+            checker::property_name_from_type(name_type),
             0i64,
-        )?;
+        );
         put!(
-            h,
-            checker::checker_Checker_symbol_entry(h, checker, symbol)?,
+            checker::checker_Checker_symbol_entry(checker, symbol),
             value_type,
             Some(checker::checker_get_type_from_binding_element(
-                h,
                 checker,
                 element,
                 include_pattern_in_type,
                 report_errors
-            )?)
+            ))
         );
-        ast::ast_SymbolTable_set(h, members, symbol.read(h).name, symbol)?;
+        ast::ast_SymbolTable_set(members, symbol.get().name, symbol);
     }
-    let result = checker::checker_new_anonymous_type(h, checker, None, Some(members), None, None, indices)?;
-    put!(h, result, object_flags, (result.read(h).object_flags | flags));
+    let result = checker::checker_new_anonymous_type(checker, None, Some(members), None, None, indices);
+    put!(result, object_flags, (result.get().object_flags | flags));
     if include_pattern_in_type {
         checker
-            .read(h)
+            .get()
             .contextual_type_patterns
-            .insert(h, crate::display(h, result.read(h).id), pattern);
+            .insert(crate::display(result.get().id), pattern);
     };
-    Ok(result)
+    result
 }
 
 pub fn checker_get_type_from_array_binding_pattern(
-    h: &Heap,
     checker: Id<checker::Checker>,
     pattern: Id<ast::Node>,
     include_pattern_in_type: bool,
     report_errors: bool,
-) -> Res<Id<checker::Type>> {
-    let elements = checker::checker_contextual_elements(h, pattern)?;
-    let rest = checker::checker_array_binding_rest(h, elements)?;
-    if ((elements.length(h) == 0i64) || ((elements.length(h) == 1i64) && (rest).is_some())) {
-        if (checker.read(h).language_version >= 2i64) {
-            return checker::checker_implied_binding_iterable_type(h, checker, checker.read(h).types.read(h).any_type);
+) -> Id<checker::Type> {
+    let elements = checker::checker_contextual_elements(pattern);
+    let rest = checker::checker_array_binding_rest(elements);
+    if ((elements.length() == 0i64) || ((elements.length() == 1i64) && (rest).is_some())) {
+        if (checker.get().language_version >= 2i64) {
+            return checker::checker_implied_binding_iterable_type(checker, checker.get().types.get().any_type);
         };
-        return Ok(match checker.read(h).global {
+        return match checker.get().global {
             Some(_value1) => _value1,
-            None => {
-                return Err(h.panic_at(
-                    "checker.checker_get_type_from_array_binding_pattern",
-                    h.text("Globals not initialized"),
-                ));
-            }
+            None => panic_at(
+                text!(536896146, "checker.checker_get_type_from_array_binding_pattern"),
+                text!(536894887, "Globals not initialized"),
+            ),
         }
-        .read(h)
-        .any_array_type);
+        .get()
+        .any_array_type;
     };
-    let minimum = checker::checker_array_binding_minimum(h, elements, rest)?;
-    let types: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
-    let infos: List<Id<checker::TupleElementInfo>> = new_list::<Id<checker::TupleElementInfo>>(h);
+    let minimum = checker::checker_array_binding_minimum(elements, rest);
+    let types: List<Id<checker::Type>> = new_list::<Id<checker::Type>>();
+    let infos: List<Id<checker::TupleElementInfo>> = new_list::<Id<checker::TupleElementInfo>>();
     {
         let mut i = 0i64;
-        while (i < elements.length(h)) {
+        while (i < elements.length()) {
             {
-                let element = elements.item(h, i);
-                let type_ = if (ast::node_name(h, element)?).is_none() {
-                    checker.read(h).types.read(h).any_type
+                let element = elements.item(i);
+                let type_ = if (ast::node_name(element)).is_none() {
+                    checker.get().types.get().any_type
                 } else {
                     checker::checker_get_type_from_binding_element(
-                        h,
                         checker,
                         element,
                         include_pattern_in_type,
                         report_errors,
-                    )?
+                    )
                 };
                 let flag = match rest {
-                    _case2 if ((_case2).is_some()) && ast::same_node(h, Some(element), Some((rest).unwrap()))? => {
+                    _case2 if ((_case2).is_some()) && ast::same_node(Some(element), Some((rest).unwrap())) => {
                         checker::ElementFlag::Rest
                     }
                     _case2 if (true) && (i >= minimum) => checker::ElementFlag::Optional,
                     _case2 => checker::ElementFlag::Required,
                 };
-                types.push(h, type_);
-                infos.push(
-                    h,
-                    alloc(
-                        h,
-                        checker::TupleElementInfo {
-                            flags: checker::element_bit(h, flag)?,
-                            labeled_declaration: None,
-                        },
-                    ),
-                );
+                types.push(type_);
+                infos.push(alloc(checker::TupleElementInfo {
+                    flags: checker::element_bit(flag),
+                    labeled_declaration: None,
+                }));
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
     let mut result = checker::checker_TupleTypeConstructor_create_tuple_type(
-        h,
-        checker::checker_type_services(h, checker)?.read(h).base.read(h).tuples,
+        checker::checker_type_services(checker).get().base.get().tuples,
         Some(types),
         Some(infos),
         false,
-    )?;
+    );
     if include_pattern_in_type {
-        result = checker::checker_TypeReferenceConstructor_clone_type_reference(h, checker.read(h).references, result)?;
+        result = checker::checker_TypeReferenceConstructor_clone_type_reference(checker.get().references, result);
         checker
-            .read(h)
+            .get()
             .contextual_type_patterns
-            .insert(h, crate::display(h, result.read(h).id), pattern);
-        put!(
-            h,
-            result,
-            object_flags,
-            (result.read(h).object_flags | checker::object_bit(h, checker::ObjectFlag::ContainsObjectOrArrayLiteral)?)
-        );
+            .insert(crate::display(result.get().id), pattern);
+        put!(result, object_flags, (result.get().object_flags | 131072i64));
     };
-    Ok(result)
+    result
 }
 
-pub fn checker_array_binding_rest(h: &Heap, elements: List<Id<ast::Node>>) -> Res<Option<Id<ast::Node>>> {
-    if (elements.length(h) == 0i64) {
-        return Ok(None);
+pub fn checker_array_binding_rest(elements: List<Id<ast::Node>>) -> Option<Id<ast::Node>> {
+    if (elements.length() == 0i64) {
+        return None;
     };
-    let last = elements.item(h, (elements.length(h)).checked_sub(1i64).unwrap());
-    if ((last.read(h).kind == ast::Kind::BindingElement) && checker::checker_variable_has_rest(h, last)?) {
-        return Ok(Some(last));
+    let last = elements.item((elements.length()).checked_sub(1i64).unwrap());
+    if ((last.get().kind == ast::Kind::BindingElement) && checker::checker_variable_has_rest(last)) {
+        return Some(last);
     };
-    Ok(None)
+    None
 }
 
-pub fn checker_array_binding_minimum(h: &Heap, elements: List<Id<ast::Node>>, rest: Option<Id<ast::Node>>) -> Res<i64> {
+pub fn checker_array_binding_minimum(elements: List<Id<ast::Node>>, rest: Option<Id<ast::Node>>) -> i64 {
     {
-        let mut i = (elements.length(h)).checked_sub(1i64).unwrap();
+        let mut i = (elements.length()).checked_sub(1i64).unwrap();
         while (i >= 0i64) {
             {
-                let element = elements.item(h, i);
-                if (((!ast::same_node(h, Some(element), rest)?) && (ast::node_name(h, element)?).is_some())
-                    && (!checker::checker_object_literal_has_default_value(h, element)?))
+                let element = elements.item(i);
+                if (((!ast::same_node(Some(element), rest)) && (ast::node_name(element)).is_some())
+                    && (!checker::checker_object_literal_has_default_value(element)))
                 {
-                    return Ok((i).checked_add(1i64).unwrap());
+                    return (i).checked_add(1i64).unwrap();
                 }
             };
             i = (i).checked_sub(1i64).unwrap();
         }
     }
-    Ok(0i64)
+    0i64
 }
 
 pub fn checker_get_type_from_binding_element(
-    h: &Heap,
     checker: Id<checker::Checker>,
     element: Id<ast::Node>,
     include_pattern_in_type: bool,
     report_errors: bool,
-) -> Res<Id<checker::Type>> {
-    let name = match ast::node_name(h, element)? {
+) -> Id<checker::Type> {
+    let name = match ast::node_name(element) {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "checker.checker_get_type_from_binding_element",
-                h.text("Binding element has no name"),
-            ));
-        }
+        None => panic_at(
+            text!(536896155, "checker.checker_get_type_from_binding_element"),
+            text!(536889000, "Binding element has no name"),
+        ),
     };
-    if (ast::node_initializer(h, element)?).is_some() {
-        let mut context = checker.read(h).types.read(h).unknown_type;
-        if ast::is_binding_pattern(h, Some(name))? {
-            context = checker::checker_get_type_from_binding_pattern(h, checker, name, true, false)?;
+    if (ast::node_initializer(element)).is_some() {
+        let mut context = checker.get().types.get().unknown_type;
+        if ast::is_binding_pattern(Some(name)) {
+            context = checker::checker_get_type_from_binding_pattern(checker, name, true, false);
         };
-        let type_ = checker::checker_check_declaration_initializer(h, checker, element, 0i64, Some(context))?;
-        let widened = if (((ast::combined_node_flags(h, element)? & ast::node_bit(h, ast::NodeFlag::Constant)?)
-            != 0i64)
-            || checker::checker_variable_value_readonly(h, element)?)
+        let type_ = checker::checker_check_declaration_initializer(checker, element, 0i64, Some(context));
+        let widened = if (((ast::combined_node_flags(element) & 6i64) != 0i64)
+            || checker::checker_variable_value_readonly(element))
         {
             type_
         } else {
-            checker::widened_literal_type(h, checker, type_)?
+            checker::widened_literal_type(checker, type_)
         };
         return checker::checker_TypeOptionality_add_optionality(
-            h,
-            checker::checker_Checker_optionality(h, checker)?,
+            checker::checker_Checker_optionality(checker),
             widened,
             false,
             true,
         );
     };
-    if ast::is_binding_pattern(h, Some(name))? {
-        return checker::checker_get_type_from_binding_pattern(
-            h,
-            checker,
-            name,
-            include_pattern_in_type,
-            report_errors,
-        );
+    if ast::is_binding_pattern(Some(name)) {
+        return checker::checker_get_type_from_binding_pattern(checker, name, include_pattern_in_type, report_errors);
     };
-    if (report_errors && (!checker::checker_variable_value_private_ambient(h, element)?)) {
-        checker::checker_variable_value_report_implicit_any(
-            h,
-            checker,
-            element,
-            checker.read(h).types.read(h).any_type,
-        )?;
+    if (report_errors && (!checker::checker_variable_value_private_ambient(element))) {
+        checker::checker_variable_value_report_implicit_any(checker, element, checker.get().types.get().any_type);
     };
     if include_pattern_in_type {
-        return Ok(checker.read(h).types.read(h).non_inferrable_any_type);
+        return checker.get().types.get().non_inferrable_any_type;
     };
-    Ok(checker.read(h).types.read(h).any_type)
+    checker.get().types.get().any_type
 }
 
 pub fn checker_implied_binding_iterable_type(
-    h: &Heap,
     checker: Id<checker::Checker>,
     element: Id<checker::Type>,
-) -> Res<Id<checker::Type>> {
+) -> Id<checker::Type> {
     let target = checker::checker_iteration_protocol_resolver_global(
-        h,
         checker,
-        checker.read(h).iteration_protocol.read(h).sync_resolver,
+        checker.get().iteration_protocol.get().sync_resolver,
         1i64,
         true,
-    )?;
+    );
     checker::checker_Checker_create_type_from_generic_global_type(
-        h,
         checker,
         target,
-        crate::list(
-            h,
-            vec![
-                element,
-                checker.read(h).types.read(h).void_type,
-                checker.read(h).types.read(h).undefined_type,
-            ],
-        ),
+        crate::list([
+            element,
+            checker.get().types.get().void_type,
+            checker.get().types.get().undefined_type,
+        ]),
     )
 }
