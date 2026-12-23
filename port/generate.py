@@ -55,7 +55,9 @@ def dispatch(p, sig):
     c = p.c
     args = [f"{rust(k)}: {p.rt(t)}" for k, t, _ in sig.args]
     name = fn_name(sig)
-    out = [f"pub fn {name}({', '.join(args)}) -> {p.rt(sig.result)} {{", "match self_.tag.get() {"]
+    # With one or two classes to choose from, the choice costs less than the call.
+    few = "#[inline(always)]\n" if len(c.impls[sig.owner]) < 3 else ""
+    out = [f"{few}pub fn {name}({', '.join(args)}) -> {p.rt(sig.result)} {{", "match self_.tag.get() {"]
     for owner in c.impls[sig.owner]:
         options = [item for item in c.methods[owner].get(sig.name, []) if item.interface == sig.owner]
         if not options and sig.fn.body:
@@ -167,6 +169,8 @@ def compiler(p):
         """#[macro_use]
 mod runtime;
 pub use runtime::*;
+#[macro_use]
+mod early;
 mod tags;
 mod entry;
 mod equality;
@@ -179,6 +183,11 @@ fn main() { driver::run(); }
 """ + "\n".join(f"pub mod {ns};" for ns in modules),
     )
     return modules
+
+
+def early(p):
+    """Write the starts of functions that callers copy."""
+    write("early.rt", "\n".join(p.early[k] for k in sorted(p.early)))
 
 
 def stores(p):
@@ -378,6 +387,7 @@ def main():
     entry(p, args.entry)
     equality(p)
     stores(p)
+    early(p)
     if not args.no_format:
         command = ["rustfmt", "--edition=2024", "--config", "max_width=120,skip_children=true"]
         parts = [GENERATED[start : start + 100] for start in range(0, len(GENERATED), 100)]

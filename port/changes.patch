@@ -548,6 +548,20 @@ index 0000000..c05a3d4
 +        _ => {},
 +    };
 +}
+diff --git a/ns_ast/declaration_names.baml b/ns_ast/declaration_names.baml
+index 4f167cb..efbd91d 100644
+--- a/ns_ast/declaration_names.baml
++++ b/ns_ast/declaration_names.baml
+@@ -301,6 +301,9 @@ function signed_numeric_literal(node: Node) -> bool throws never {
+ }
+ 
+ function is_dynamic_name(name: Node) -> bool throws never {
++    if (name.kind != Kind.ComputedPropertyName && name.kind != Kind.ElementAccessExpression) {
++        return false;
++    }
+     let data = name.data;
+     let expression = match (data) {
+         WrappedExpression => {
 diff --git a/ns_ast/flow.baml b/ns_ast/flow.baml
 index 27c067b..1ecbf85 100644
 --- a/ns_ast/flow.baml
@@ -596,27 +610,27 @@ index 9d7ae8f..e1ed059 100644
  function cached_jsdoc_info_unlocked(file: SourceFile, node: Node) -> JSDocInfo? throws never {
      for (let info in file.jsdoc_cache.get(node.id.to_string()) ?? []) {
 diff --git a/ns_ast/modifiers.baml b/ns_ast/modifiers.baml
-index 6f45180..5d15118 100644
+index 6f45180..93a4910 100644
 --- a/ns_ast/modifiers.baml
 +++ b/ns_ast/modifiers.baml
 @@ -52,6 +52,15 @@ function root_declaration(node: Node) -> Node throws never {
  }
  
  function combined_modifier_flags(node: Node) -> int throws never {
-+    match (node.kind) {
-+        Kind.BindingElement
-+        | Kind.VariableDeclaration
-+        | Kind.VariableDeclarationList
-+        | Kind.VariableStatement => {},
-+        _ => {
-+            return modifier_flags(node);
-+        },
-+    };
++    let kind = node.kind;
++    if (
++        kind != Kind.BindingElement
++            && kind != Kind.VariableDeclaration
++            && kind != Kind.VariableDeclarationList
++            && kind != Kind.VariableStatement
++    ) {
++        return modifier_flags(node);
++    }
      let declaration = root_declaration(node);
      let flags = modifier_flags(declaration);
      let current: Node? = if (declaration.kind == Kind.VariableDeclaration) {
 diff --git a/ns_ast/nodes.baml b/ns_ast/nodes.baml
-index 3aa639f..c03e813 100644
+index 3aa639f..639764f 100644
 --- a/ns_ast/nodes.baml
 +++ b/ns_ast/nodes.baml
 @@ -160,12 +160,8 @@ class Literal {
@@ -643,7 +657,17 @@ index 3aa639f..c03e813 100644
  
      function is_synthesized(self) -> bool throws never {
          (self.flags & node_bit(NodeFlag.Synthesized)) != 0
-@@ -635,7 +631,7 @@ class Factory {
+@@ -222,6 +218,9 @@ class Node {
+ 
+     function text(self) -> uint8array throws never {
+         let data = self.data;
++        if (data is Identifier) {
++            return data.text;
++        }
+         match (data) {
+             Identifier => data.text,
+             Literal => data.text,
+@@ -635,7 +634,7 @@ class Factory {
              return_flow_node: null,
              fallthrough_flow_node: null,
              cached_subtree_facts: null,
@@ -1559,7 +1583,7 @@ index 322e0d2..f1b5ff0 100644
      }
      let checker = program.current().checker;
 diff --git a/ns_checker/apparent_types.baml b/ns_checker/apparent_types.baml
-index f95a34e..5c17066 100644
+index f95a34e..d873a2c 100644
 --- a/ns_checker/apparent_types.baml
 +++ b/ns_checker/apparent_types.baml
 @@ -11,69 +11,6 @@ interface ApparentTypeHost {
@@ -1632,7 +1656,7 @@ index f95a34e..5c17066 100644
  class ApparentTypes {
      host: ApparentTypeHost,
      arguments: TypeArgumentResolver,
-@@ -91,20 +28,28 @@ class ApparentTypes {
+@@ -91,20 +28,34 @@ class ApparentTypes {
      readonly_array_type: Type,
      strict_null_checks: bool,
      // Native apparent-intersection entries are keyed only by the this argument.
@@ -1643,6 +1667,14 @@ index f95a34e..5c17066 100644
 -        // Constraint resolution retains the original type as the this argument.
 -        if ((type.flags & type_bit(TypeFlag.Instantiable)) != 0) {
 -            return self.evaluate(apparent_type_frame(type, ApparentTypeTask.Apparent));
++        if (
++            (type.flags & type_bit(TypeFlag.Object)) != 0
++                && (type.object_flags & object_bit(ObjectFlag.Mapped)) == 0
++        ) {
++            return type;
+         }
+-        if ((type.object_flags & object_bit(ObjectFlag.Mapped)) != 0) {
+-            return self.mapped_type(type);
 +        let resolved = if ((type.flags & type_bit(TypeFlag.Instantiable)) != 0) {
 +            self.host.base_constraint(type) ?? self.unknown_type
 +        } else {
@@ -1651,8 +1683,8 @@ index f95a34e..5c17066 100644
 +        if ((resolved.object_flags & object_bit(ObjectFlag.Mapped)) != 0) {
 +            return self.mapped_type(resolved);
          }
--        if ((type.object_flags & object_bit(ObjectFlag.Mapped)) != 0) {
--            return self.mapped_type(type);
+-        if (type.is_intersection()) {
+-            return self.intersection_type(type, type);
 +        // Constraint resolution retains the original type as the this argument.
 +        if (
 +            (resolved.object_flags & object_bit(ObjectFlag.Reference)) != 0
@@ -1660,17 +1692,15 @@ index f95a34e..5c17066 100644
 +        ) {
 +            return self.with_this_argument(resolved, type, false);
          }
--        if (type.is_intersection()) {
--            return self.intersection_type(type, type);
+-        self.apparent_non_object(type)
 +        if (resolved.is_intersection()) {
 +            return self.intersection_type(resolved, type);
-         }
--        self.apparent_non_object(type)
++        }
 +        self.apparent_non_object(resolved)
      }
  
      function apparent_non_object(self, type: Type) -> Type {
-@@ -134,12 +79,37 @@ class ApparentTypes {
+@@ -134,12 +85,37 @@ class ApparentTypes {
          }
          type
      }
@@ -1710,7 +1740,7 @@ index f95a34e..5c17066 100644
      }
  
      function mapped_data(self, type: Type, error: string = "Invalid mapped payload") -> MappedType
-@@ -158,46 +128,58 @@ class ApparentTypes {
+@@ -158,46 +134,58 @@ class ApparentTypes {
          data
      }
  
@@ -1792,7 +1822,7 @@ index f95a34e..5c17066 100644
      function homomorphic_type_variable(self, type: Type) -> Type? {
          let constraint = self.generics.mapped.constraint_type(type);
          if ((constraint.flags & type_bit(TypeFlag.Index)) != 0) {
-@@ -228,115 +210,17 @@ class ApparentTypes {
+@@ -228,115 +216,17 @@ class ApparentTypes {
          }
          true
      }
@@ -1882,7 +1912,7 @@ index f95a34e..5c17066 100644
 -            );
 -        } else {
 -            return self.apparent_non_object(type);
--        }
+         }
 -        null
 -    }
 -
@@ -1899,7 +1929,7 @@ index f95a34e..5c17066 100644
 -        if (variable == null || !self.is_unrenamed_mapping(target)) {
 -            data.resolved_apparent_type = current;
 -            return current;
-         }
+-        }
 -        frame.target = target;
 -        frame.variable = variable;
 -        let modifiers = self.host.modifiers_type(current);
@@ -1915,7 +1945,7 @@ index f95a34e..5c17066 100644
      }
  
      function is_unrenamed_mapping(self, target: Type) -> bool throws never {
-@@ -348,91 +232,15 @@ class ApparentTypes {
+@@ -348,91 +238,15 @@ class ApparentTypes {
          syntax.name_type == null
      }
  
@@ -19468,7 +19498,7 @@ index 33cf9df..6f999ef 100644
 -    }
  }
 diff --git a/ns_checker/indexed_access.baml b/ns_checker/indexed_access.baml
-index 4a10537..a8ca1ff 100644
+index 4a10537..c5e4055 100644
 --- a/ns_checker/indexed_access.baml
 +++ b/ns_checker/indexed_access.baml
 @@ -38,98 +38,6 @@ interface IndexedAccessResolver {
@@ -19617,7 +19647,7 @@ index 4a10537..a8ca1ff 100644
              let cached = self.types.get(key);
              if (cached != null) {
                  return cached;
-@@ -270,82 +147,61 @@ class IndexedAccessTypes {
+@@ -270,82 +147,64 @@ class IndexedAccessTypes {
              self.types[key] = result;
              return result;
          }
@@ -19722,6 +19752,9 @@ index 4a10537..a8ca1ff 100644
 +    }
 +
 +    function actual_type_variable(self, type: Type) -> Type {
++        if ((type.flags & (type_bit(TypeFlag.Substitution) | type_bit(TypeFlag.IndexedAccess))) == 0) {
++            return non_distributed_type_parameter(type);
++        }
 +        let current = type;
 +        while (true) {
 +            let data = current.data;
@@ -19748,7 +19781,7 @@ index 4a10537..a8ca1ff 100644
      }
  }
  
-@@ -355,17 +211,16 @@ class StringIndexSignatureQueries {
+@@ -355,17 +214,16 @@ class StringIndexSignatureQueries {
      string_type: Type,
  
      function only_string_index_signature(self, type: Type) -> bool {
@@ -19774,7 +19807,7 @@ index 4a10537..a8ca1ff 100644
          }
          true
      }
-@@ -374,16 +229,13 @@ class StringIndexSignatureQueries {
+@@ -374,16 +232,13 @@ class StringIndexSignatureQueries {
          if (
              (type.flags & type_bit(TypeFlag.Object)) == 0
                  || self.generics.is_generic_mapped_type(type)
@@ -21078,7 +21111,7 @@ index 75ce74d..a70e439 100644
              return constraint;
          }
 diff --git a/ns_checker/recursion_identity.baml b/ns_checker/recursion_identity.baml
-index 4987223..d1d2231 100644
+index 4987223..6d0e988 100644
 --- a/ns_checker/recursion_identity.baml
 +++ b/ns_checker/recursion_identity.baml
 @@ -6,31 +6,6 @@ interface MappedTypeModifiersResolver {
@@ -21113,7 +21146,21 @@ index 4987223..d1d2231 100644
  function has_recursion_symbol(type: Type) -> bool throws never {
      if (type.symbol != null) {
          return true;
-@@ -120,42 +95,33 @@ function recursion_identity_from_target(type: Type) -> RecursionIdentity throws
+@@ -56,6 +31,13 @@ function indexed_access_recursion_object(type: Type) -> Type throws never {
+ }
+ 
+ function recursion_identity_target(type: Type, resolver: MappedTypeModifiersResolver) -> Type {
++    if (
++        (type.flags & type_bit(TypeFlag.IndexedAccess)) == 0
++            && (type.object_flags & object_bit(ObjectFlag.InstantiatedMapped))
++                != object_bit(ObjectFlag.InstantiatedMapped)
++    ) {
++        return type;
++    }
+     let current = type;
+     while (true) {
+         if ((current.flags & type_bit(TypeFlag.IndexedAccess)) != 0) {
+@@ -120,42 +102,33 @@ function recursion_identity_from_target(type: Type) -> RecursionIdentity throws
      type
  }
  
@@ -21177,7 +21224,7 @@ index 4987223..d1d2231 100644
              return true;
          }
      }
-@@ -168,25 +134,28 @@ function is_deeply_nested_type(
+@@ -168,25 +141,28 @@ function is_deeply_nested_type(
      maximum_depth: int,
      resolver: MappedTypeModifiersResolver,
  ) -> bool {
@@ -21217,7 +21264,7 @@ index 4987223..d1d2231 100644
      types: Type[],
      maximum_depth: int,
      resolver: MappedTypeModifiersResolver,
-@@ -194,7 +163,7 @@ function recursion_identity_reaches_depth(
+@@ -194,7 +170,7 @@ function recursion_identity_reaches_depth(
      let count = 0;
      let last_id = 0;
      for (let member in types) {
@@ -21226,7 +21273,7 @@ index 4987223..d1d2231 100644
              continue;
          }
          // Each match resets the comparison, even when its ID decreased.
-@@ -210,3 +179,35 @@ function recursion_identity_reaches_depth(
+@@ -210,3 +186,35 @@ function recursion_identity_reaches_depth(
      }
      false
  }
@@ -21635,10 +21682,22 @@ index b99b826..894b610 100644
 -    result
  }
 diff --git a/ns_checker/statements.baml b/ns_checker/statements.baml
-index 7559e60..33d363e 100644
+index 7559e60..e5a7cae 100644
 --- a/ns_checker/statements.baml
 +++ b/ns_checker/statements.baml
-@@ -400,12 +400,11 @@ function type_from_type_node_worker(checker: Checker, node: root.ast.Node) -> Ty
+@@ -233,6 +233,11 @@ function convert_auto_to_any(checker: Checker, type: Type) -> Type throws never
+ 
+ // Native getTypeOfSymbol dispatch order, including transient-symbol caches.
+ function get_type_of_symbol(checker: Checker, symbol: root.ast.Symbol) -> Type {
++    // All kinds of symbols keep it in the same place.
++    let known = existing_symbol_links(checker.host, symbol)?.value_type;
++    if (known != null) {
++        return known;
++    }
+     let check_flags = symbol.check_flags;
+     if ((check_flags & root.ast.check_bit(root.ast.CheckFlag.DeferredType)) != 0) {
+         return checker_union_property_deferred_type(checker, symbol);
+@@ -400,12 +405,11 @@ function type_from_type_node_worker(checker: Checker, node: root.ast.Node) -> Ty
  
  // typeNodeLinks.resolvedType: the first resolved type of a type node wins.
  function cached_type_node_type(checker: Checker, node: root.ast.Node, type: Type) -> Type {
@@ -21653,7 +21712,7 @@ index 7559e60..33d363e 100644
      type
  }
  
-@@ -442,13 +441,12 @@ function keyword_type(checker: Checker, kind: root.ast.Kind) -> Type? throws nev
+@@ -442,13 +446,12 @@ function keyword_type(checker: Checker, kind: root.ast.Kind) -> Type? throws nev
  
  // checkExpressionCached in normal check mode.
  function check_expression_cached(checker: Checker, node: root.ast.Node) -> Type {
@@ -21933,6 +21992,23 @@ index e08473d..b6ae8d9 100644
 +        self.distribute_tuple_union(target, types, object_flags, i, element)
      }
  }
+diff --git a/ns_checker/tuple_queries.baml b/ns_checker/tuple_queries.baml
+index 76ada66..a08f3ee 100644
+--- a/ns_checker/tuple_queries.baml
++++ b/ns_checker/tuple_queries.baml
+@@ -33,8 +33,10 @@ function is_mutable_tuple_type(type: Type) -> bool throws never {
+ }
+ 
+ function is_generic_tuple_type(type: Type) -> bool throws never {
+-    type.is_tuple_type()
+-        && (target_tuple_type(type).combined_flags & element_bit(ElementFlag.Variadic)) != 0
++    if (!type.is_tuple_type()) {
++        return false;
++    }
++    (target_tuple_type(type).combined_flags & element_bit(ElementFlag.Variadic)) != 0
+ }
+ 
+ function is_single_element_generic_tuple_type(type: Type) -> bool throws never {
 diff --git a/ns_checker/tuple_targets.baml b/ns_checker/tuple_targets.baml
 index faa3e54..77dbbfe 100644
 --- a/ns_checker/tuple_targets.baml

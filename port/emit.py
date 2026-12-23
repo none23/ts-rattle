@@ -193,6 +193,42 @@ ONCE = [
 ]
 
 
+# Small functions that run very often. Each caller gets a copy.
+INLINE = {
+    "checker.checker_get_index_infos_of_type",
+    "checker.TypeInstantiationEngine.instantiate_type",
+    "checker.existing_symbol_links",
+    "checker.map_type_leaf",
+    "checker.non_distributed_type_parameter",
+}
+# How many statements at the start of a function decide most of its calls. A macro puts a copy
+# of those into each caller. The rest is a function that starts over, so they must not change
+# anything. The compiler can't inline them itself: these functions and their callers call each
+# other in a circle.
+EARLY = {
+    "ast.Node.text": 2,
+    "ast.combined_modifier_flags": 2,
+    "ast.is_dynamic_name": 1,
+    "checker.ApparentTypes.get": 1,
+    "checker.CheckerTypeNormalization.get": 1,
+    "checker.GenericTypeQueries.is_generic_mapped_type": 1,
+    "checker.GenericTypeQueries.object_flags": 2,
+    "checker.TypeReduction.reduce": 1,
+    "checker.IndexedAccessTypes.actual_type_variable": 1,
+    "checker.checker_get_late_bound_symbol": 1,
+    "checker.checker_member_shape": 2,
+    "checker.checker_resolve_structured_type_members": 2,
+    "checker.checker_structured_reduced_apparent_type": 1,
+    "checker.checker_structured_reference_has_generic_arguments": 2,
+    "checker.get_type_of_symbol": 2,
+    "checker.has_matching_recursion_key": 1,
+    "checker.is_deeply_nested_type": 1,
+    "checker.is_generic_tuple_type": 1,
+    "checker.recursion_identity_target": 1,
+    "checker.recursion_key": 1,
+}
+
+
 def parts(ty):
     return list(split(ty[ty.index("<") + 1 : -1], ","))
 
@@ -307,6 +343,9 @@ class Port:
         self.examples = {}
         self.written = {name for sig in catalog.index for name in written(sig.fn.body)}
         self.generics = {}
+        # The macros of EARLY, and the functions that have one.
+        self.early = {}
+        self.starts = {rust(sig.ns) + "::" + fn_name(sig) for sig in catalog.index if sig.key in EARLY}
         self.json_in = set()
         self.json_out = set()
         self.casts = Counter()
@@ -537,6 +576,7 @@ class Lower:
         self.pushed = set()
         self.step = False
         self.control = []
+        self.leaves = False
         self.temp = 0
         self.location = sig.location + " " + sig.key
 
@@ -1028,7 +1068,10 @@ class Lower:
                 self.ns = ns
             else:
                 raise ValueError("missing " + sig.key + "(" + key + ")")
-        code = self.ref(sig, spec) + "(" + ", ".join(items) + ")"
+        target = self.ref(sig, spec)
+        if target in self.port.starts:
+            target = "early_" + target.split("::")[-1] + "!"
+        code = target + "(" + ", ".join(items) + ")"
         result = concretize(sig.result)
         if sig.owner in self.port.only:
             for own in self.c.methods[self.port.only[sig.owner]].get(sig.name, []):
@@ -1386,6 +1429,8 @@ class Lower:
         return write(self.cast(val, target.ty).code)
 
     def returning(self, value):
+        if self.leaves and not self.control:
+            return "break 'early " + value
         return "return " + ("Jump::Return(" + value + ")" if self.control else value)
 
     def jump(self, kind):
@@ -1928,7 +1973,31 @@ class Lower:
         if numbers != [([f"Kind.{case}"], ("literal", str(i))) for i, case in enumerate(cases)]:
             raise ValueError(f"not the order of the cases: {pretty(str(match[2][:3]))}")
 
-    def function(self):
+    def table(self):
+        """The body of a function that only has a number or an answer for each member of an enum."""
+        sig = self.sig
+        if len(sig.args) != 1 or sig.result not in ("int", "bool") or sig.fn.body[1] or not sig.fn.body[2]:
+            return None
+        (key, ty, _), (kind, *rest) = sig.args[0], sig.fn.body[2]
+        if ty not in self.c.enums or kind != "match" or rest[0] != ("id", key):
+            return None
+        values = {}
+        for labels, guard, body in rest[1]:
+            if guard or body[0] != "literal" or not isinstance(body[1], str):
+                return None
+            for label in labels:
+                values.setdefault(label.rsplit(".", 1)[-1], body[1])
+        cases = list(self.c.enums[ty])
+        if not set(values) <= {*cases, "_"} or any(it not in values and "_" not in values for it in cases):
+            return None
+        numbers = [values.get(it, values.get("_")) for it in cases]
+        item = "i64" if sig.result == "int" else "bool"
+        return (
+            f"static TABLE: [{item}; {len(cases)}] = [{', '.join(numbers)}];\n"
+            f"TABLE[{rust(key)} as usize]"
+        )
+
+    def function(self, early=False):
         sig = self.sig
         names = []
         for key, ty, _ in sig.args:
@@ -1941,10 +2010,35 @@ class Lower:
             if native == "kind_number":
                 self.check_order(sig.fn.body[2], self.port.c.enums[sig.args[0][1]])
             return f"#[inline(always)]\n{decl} {{ crate::{native}({args}) }}\n"
+        table = self.table()
+        if table:
+            return f"#[inline(always)]\n{decl} {{\n{table}\n}}\n"
         self.unchanged = unchanged(sig.fn.body)
         self.pushed = set(pushed(sig.fn.body))
+        if sig.key in EARLY and not early:
+            Lower(self.port, sig, self.spec).function(early=True)
+            args = ", ".join(rust(key) for key, _, _ in sig.args)
+            first = f"#[inline(always)]\n{decl} {{ early_{stem}!({args}) }}\n"
+            decl = decl.replace("pub fn " + stem, "pub fn " + stem + "_rest")
+            lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
+            body = "\n".join(lines)
+            # It has one caller, so the compiler would move it back.
+            return f"{first}#[inline(never)]\n{decl} {{\n{body}\n{val.code}\n}}\n"
+        if early:
+            self.leaves = True
+            code = [it for it in sig.fn.body[1] if it[0] != "comments"]
+            lines, _ = self.statements(code[: EARLY[sig.key]], None, "void")
+            args = ", ".join(rust(key) for key, _, _ in sig.args)
+            given = "\n".join(f"let {name} = ${rust(key)};" for name, (key, _, _) in zip(names, sig.args))
+            slots = ", ".join(f"${rust(key)}:expr" for key, _, _ in sig.args)
+            body = "\n".join(lines)
+            self.port.early[stem] = (
+                f"macro_rules! early_{stem} {{ ({slots}) => {{ 'early: {{\n"
+                f"{given}\n{body}\n{rust(sig.ns)}::{stem}_rest({args})\n}} }}; }}"
+            )
+            return None
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
-        before = ""
+        before = "#[inline(always)]\n" if sig.key in INLINE else ""
         if sig.key == "api.CallbackTransport.register":
             # The write admission covers both spawning the task and storing its handle.
             # A native worker can start before its parent stores that handle.
