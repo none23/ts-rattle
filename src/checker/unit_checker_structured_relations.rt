@@ -23,14 +23,8 @@ pub struct CheckerStructuredRelationState {
 pub fn checker_structured_relation_state() -> Id<checker::CheckerStructuredRelationState> {
     alloc(checker::CheckerStructuredRelationState {
         enums: None,
-        identity: alloc(checker::Relation {
-            results: lines_for::<Id<checker::KnownRelation>>(1024),
-            count: 0i64,
-        }),
-        comparable: alloc(checker::Relation {
-            results: lines_for::<Id<checker::KnownRelation>>(1024),
-            count: 0i64,
-        }),
+        identity: checker::relation(),
+        comparable: checker::relation(),
         reliability_flags: 0i64,
         variance_stack: new_list::<Id<checker::CheckerVarianceStackEntry>>(),
         variance_links: new_map::<Text, Id<checker::CheckerVarianceLinks>>(),
@@ -231,6 +225,16 @@ pub fn checker_structured_is_type_related_to(
     } else if checker::checker_structured_simple_relation(checker, source, target, kind, None, false) {
         return true;
     };
+    checker::checker_structured_compare(checker, source, target, kind)
+}
+
+// Whether two different types relate that the simple rules leave open.
+pub fn checker_structured_compare(
+    checker: Id<checker::Checker>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    kind: checker::TypeRelationKind,
+) -> bool {
     if ((((source.get().flags as i64) & (target.get().flags as i64)) & 1048576i64) != 0i64) {
         let key = checker::checker_structured_relation_key(
             checker,
@@ -243,12 +247,31 @@ pub fn checker_structured_is_type_related_to(
         let cached = checker::checker_Relation_get(checker::checker_structured_relation_owner(checker, kind), key);
         if (cached != 0i64) {
             return ((cached & 1i64) != 0i64);
-        }
+        };
+        return checker::checker_structured_check_relation(
+            checker,
+            source,
+            target,
+            kind,
+            false,
+            crate::locals().list::<Id<checker::RelationMessage>>(),
+            None,
+            None,
+        );
     };
     if ((((source.get().flags as i64) | (target.get().flags as i64)) & 536346624i64) == 0i64) {
         return false;
     };
-    checker::checker_structured_check_relation(
+    let settled = checker::checker_structured_relation_owner(checker, kind).get().settled;
+    let pair = ((source.get().id as i64).checked_mul(4294967296i64).unwrap())
+        .checked_add((target.get().id as i64))
+        .unwrap();
+    let known = settled.lookup(pair);
+    if (known).is_some() {
+        return checker::same_type(Some((known).unwrap()), Some(source));
+    };
+    let before = checker::checker_unsettled_work(checker);
+    let result = checker::checker_structured_check_relation(
         checker,
         source,
         target,
@@ -257,7 +280,11 @@ pub fn checker_structured_is_type_related_to(
         crate::locals().list::<Id<checker::RelationMessage>>(),
         None,
         None,
-    )
+    );
+    if ((checker.get().open_member_lists == 0i64) && (checker::checker_unsettled_work(checker) == before)) {
+        settled.insert(pair, if result { source } else { target });
+    };
+    result
 }
 
 pub fn checker_structured_check_relation(
@@ -290,6 +317,14 @@ pub fn checker_structured_check_relation(
             34i64,
         );
         // Failed | ComplexityOverflow
+        // The next comparison reports this again.
+        put!(
+            checker.get().structured_relations,
+            open_variance_reads,
+            (checker.get().structured_relations.get().open_variance_reads)
+                .checked_add(1i64)
+                .unwrap()
+        );
         let recorder = checker.get().tracing;
         if (recorder).is_some() {
             runtime_profiling::trace_checker_instant(

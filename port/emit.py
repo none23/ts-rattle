@@ -207,14 +207,14 @@ NATIVE = {
 # Maps from a number that nothing ever lists or deletes from. They need no order.
 LINES = {
     "checker.TypeFactory": "known",
-    "checker.Relation": "results",
+    "checker.Relation": "results settled",
     "checker.SignatureInstantiator": "instantiations",
     "checker.PropertyKeyTypes": "types",
-    "checker.CheckerMemos": "member_orders property_names modules",
+    "checker.CheckerMemos": "member_orders property_names modules indexed_accesses",
 }
 
 # The largest of them grow with the program. For each of their entries, it loads about so many bytes.
-SHARES = {"checker.TypeFactory": 512, "checker.Relation": 1024}
+SHARES = {"checker.TypeFactory": {"known": 512}, "checker.Relation": {"results": 1024}}
 
 # Tables that nothing changes. A process needs each of them once.
 ONCE = [
@@ -244,7 +244,7 @@ EARLY = {
     "ast.is_dynamic_name": 1,
     "binder.bind": 2,
     "checker.ApparentTypes.get": 1,
-    "checker.CheckerTypeNormalization.get": 1,
+    "checker.CheckerTypeNormalization.get": 2,
     "checker.GenericTypeQueries.is_generic_mapped_type": 1,
     "checker.GenericTypeQueries.object_flags": 2,
     "checker.TypeOrdering.compare_types": 5,
@@ -253,6 +253,7 @@ EARLY = {
     "checker.IndexedAccessTypes.actual_type_variable": 1,
     "checker.checker_get_late_bound_symbol": 1,
     "checker.checker_identifier_declaration_modifiers": 3,
+    "checker.checker_is_const_type_variable": 1,
     "checker.checker_member_shape": 2,
     "checker.checker_resolve_structured_type_members": 2,
     "checker.checker_structured_reduced_apparent_type": 1,
@@ -367,7 +368,8 @@ FIRST = {
 # others follow in the order of the source. A type fills one line and starts one (`alloc_line`).
 ORDER = {
     "checker.Type": "flags object_flags alias data id symbol structured instantiated instantiated_by "
-    "instantiated_serial recursion_key permissive restrictive factory generic_arguments is_marker",
+    "instantiated_serial recursion_key permissive restrictive factory generic_arguments is_marker own_form "
+    "never_const",
     "ast.Node": "kind data flags parent flow_node symbol start end links",
     "ast.Symbol": "flags check_flags links value_declaration name declarations members parent exports",
 }
@@ -990,8 +992,8 @@ class Lower:
             else:
                 used.add(key)
                 val = self.port.storing(ty, key, self.value(item, schema[key], key))
-                if ty in SHARES and val.startswith("new_lines::"):
-                    val = val.replace("new_lines::", "lines_for::").replace("()", f"({SHARES[ty]})")
+                if key in SHARES.get(ty, ()) and val.startswith("new_lines::"):
+                    val = val.replace("new_lines::", "lines_for::").replace("()", f"({SHARES[ty][key]})")
                 if FIRST.get(ty) == key:
                     val = re.fullmatch(r"(checker::\w+)_data(\(.*\))", val).expand(r"\1_record\2")
                 if key in RARE.get(ty, ()):
