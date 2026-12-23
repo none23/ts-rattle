@@ -166,10 +166,64 @@ pub fn map_type_leaf(data: Variant, input: Id<checker::Type>) -> Option<Id<check
     }
 }
 
+// Results of an active mapper that types can't point to.
+#[derive(Clone, Copy)]
+pub struct SpilledInstantiations {
+    pub types: Map<i64, Id<checker::Type>>,
+    pub aliased: Map<Text, Id<checker::Type>>,
+}
 #[derive(Clone, Copy)]
 pub struct TypeMapper {
     pub data: Variant,
-    pub active: i32,
+    pub serial: i32,
+    pub spilled: Option<Id<checker::SpilledInstantiations>>,
+}
+
+pub fn checker_TypeMapper_result(
+    self_: Id<checker::TypeMapper>,
+    type_: Id<checker::Type>,
+) -> Option<Id<checker::Type>> {
+    if ((type_.get().instantiated_serial as i64) == (self_.get().serial as i64)) {
+        return type_.get().instantiated;
+    };
+    match (self_.get().spilled).map(|it| it.get().types) {
+        Some(_it1) => _it1.lookup((type_.get().id as i64)),
+        None => None,
+    }
+}
+
+pub fn checker_TypeMapper_keep(
+    self_: Id<checker::TypeMapper>,
+    type_: Id<checker::Type>,
+    result: Id<checker::Type>,
+) -> () {
+    let owner = type_.get().instantiated_by;
+    if (((owner).is_some() && (((owner).unwrap().get().serial as i64) == (type_.get().instantiated_serial as i64)))
+        && (!((owner).unwrap() == self_)))
+    {
+        checker::checker_TypeMapper_spill(self_)
+            .get()
+            .types
+            .insert((type_.get().id as i64), result);
+        return ();
+    };
+    put!(type_, instantiated_by, Some(self_));
+    put!(type_, instantiated_serial, to_i32((self_.get().serial as i64)));
+    put!(type_, instantiated, Some(result));
+    ()
+}
+
+pub fn checker_TypeMapper_spill(self_: Id<checker::TypeMapper>) -> Id<checker::SpilledInstantiations> {
+    let known = self_.get().spilled;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let spilled = alloc(checker::SpilledInstantiations {
+        types: new_map::<i64, Id<checker::Type>>(),
+        aliased: new_map::<Text, Id<checker::Type>>(),
+    });
+    put!(self_, spilled, Some(spilled));
+    spilled
 }
 
 pub fn checker_TypeMapper_is_table(self_: Id<checker::TypeMapper>) -> bool {
@@ -314,7 +368,8 @@ pub fn mapped_type(type_: Id<checker::Type>, mapper: Id<checker::TypeMapper>) ->
 
 pub fn simple_type_mapper(source: Id<checker::Type>, target: Id<checker::Type>) -> Id<checker::TypeMapper> {
     alloc(checker::TypeMapper {
-        active: 0,
+        serial: 0,
+        spilled: None,
         data: pack(alloc(checker::SimpleTypeMapper { source, target })),
     })
 }
@@ -324,7 +379,8 @@ pub fn array_type_mapper(
     targets: List<Id<checker::Type>>,
 ) -> Id<checker::TypeMapper> {
     alloc(checker::TypeMapper {
-        active: 0,
+        serial: 0,
+        spilled: None,
         data: pack(alloc(checker::ArrayTypeMapper { sources, targets })),
     })
 }
@@ -344,7 +400,8 @@ pub fn merge_type_mappers(
         return second;
     };
     alloc(checker::TypeMapper {
-        active: 0,
+        serial: 0,
+        spilled: None,
         data: pack(alloc(checker::MergedTypeMapper {
             first: (first).unwrap(),
             second,
@@ -362,7 +419,8 @@ pub fn prepend_type_mapping(
         return first;
     };
     alloc(checker::TypeMapper {
-        active: 0,
+        serial: 0,
+        spilled: None,
         data: pack(alloc(checker::MergedTypeMapper {
             first,
             second: (mapper).unwrap(),
@@ -390,7 +448,8 @@ pub fn combine_type_mappers(
         return second;
     };
     alloc(checker::TypeMapper {
-        active: 0,
+        serial: 0,
+        spilled: None,
         data: pack(alloc(checker::CompositeTypeMapper {
             host,
             first: (first).unwrap(),
