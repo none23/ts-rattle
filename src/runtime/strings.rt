@@ -1,5 +1,6 @@
 use crate::*;
 use std::num::NonZeroU64;
+use std::simd::prelude::*;
 
 // Text never changes. Its bytes may belong to another text or buffer.
 #[repr(C)]
@@ -898,4 +899,25 @@ macro_rules! bytes {
     ($slot:literal, $value:literal) => {
         Bytes::literal($slot)
     };
+}
+
+// The first byte in a comment that its scan has to look at. It reads 32 bytes at a time,
+// so it can read past the end of the text, but not past the mapping.
+pub fn plain_comment_end(source: Bytes, pos: i64, end: i64) -> i64 {
+    let text = source.0.get();
+    let mut at = pos;
+    while at < end {
+        let block = unsafe { *((text.data + at as usize) as *const [u8; 32]) };
+        let block = u8x32::from_array(block);
+        let stops = block.simd_eq(u8x32::splat(b'*'))
+            | block.simd_eq(u8x32::splat(b'@'))
+            | block.simd_eq(u8x32::splat(b'\n'))
+            | block.simd_eq(u8x32::splat(b'\r'))
+            | block.simd_ge(u8x32::splat(128));
+        if let Some(first) = stops.first_set() {
+            return (at + first as i64).min(end);
+        }
+        at += 32;
+    }
+    end
 }

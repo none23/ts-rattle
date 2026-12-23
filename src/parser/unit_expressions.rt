@@ -78,51 +78,225 @@ pub fn same_line_operand(p: Id<parser::Parser>) -> bool {
 }
 
 pub fn primary(p: Id<parser::Parser>) -> Id<ast::Node> {
-    let frame = parser::parse_frame(parser::ParseGoal::Primary);
-    let result = parser::parse_continued(p, frame);
-    match result.get().node {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537403948, "parser.primary"),
-            text!(537403952, "Required primary result missing"),
+    match p.get().token {
+        _case1 if (_case1 == ast::Kind::ClassKeyword) => parser::class_declaration(
+            p,
+            parser::parser_Parser_node_pos(p),
+            p.get().scanner.get().state.get().flags,
+            None,
+            ast::Kind::ClassExpression,
         ),
+        _case1 if (_case1 == ast::Kind::OpenParenToken) => parser::parenthesized_expression(p),
+        _case1 if (_case1 == ast::Kind::NewKeyword) => parser::new_expression(p),
+        _case1 => parser::primary_leaf(p),
     }
 }
 
-pub fn update_expression(p: Id<parser::Parser>) -> Id<ast::Node> {
-    let frame = parser::parse_frame(parser::ParseGoal::Update);
-    let result = parser::parse_continued(p, frame);
-    match result.get().node {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537403958, "parser.update_expression"),
-            text!(537403963, "Required update_expression result missing"),
+pub fn parenthesized_expression(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let jsdoc = p.get().scanner.get().state.get().flags;
+    let pos = parser::parser_Parser_node_pos(p);
+    parser::parser_Parser_next(p, true);
+    let inner = parser::expression_allow_in(p);
+    parser::expected(p, ast::Kind::CloseParenToken);
+    parser::with_jsdoc(
+        p,
+        parser::parser_Parser_finish(
+            p,
+            ast::ast_Factory_node(
+                p.get().factory,
+                ast::Kind::ParenthesizedExpression,
+                pack(alloc(ast::WrappedExpression { expression: inner })),
+                None,
+            ),
+            pos,
         ),
+        jsdoc,
+    )
+}
+
+pub fn jsx_tag_follows(p: Id<parser::Parser>) -> bool {
+    let mark = parser::parser_Parser_mark(p);
+    parser::parser_Parser_next(p, true);
+    let jsx = (scanner::is_identifier_or_keyword(p.get().token) || (p.get().token == ast::Kind::GreaterThanToken));
+    parser::parser_Parser_rewind(p, mark);
+    jsx
+}
+
+pub fn update_expression(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    if ((p.get().token == ast::Kind::PlusPlusToken) || (p.get().token == ast::Kind::MinusMinusToken)) {
+        let operator = p.get().token;
+        parser::parser_Parser_next(p, true);
+        let operand = parser::left_hand_side(p);
+        return parser::parser_Parser_finish(
+            p,
+            ast::ast_Factory_node(
+                p.get().factory,
+                ast::Kind::PrefixUnaryExpression,
+                pack(alloc(ast::UnaryExpression { operator, operand })),
+                None,
+            ),
+            pos,
+        );
+    };
+    if ((p.get().scanner.get().jsx && (p.get().token == ast::Kind::LessThanToken)) && parser::jsx_tag_follows(p)) {
+        return parser::jsx_element(p, true, (1i64).checked_neg().unwrap(), None, false);
+    };
+    let operand = parser::left_hand_side(p);
+    if (((p.get().token != ast::Kind::PlusPlusToken) && (p.get().token != ast::Kind::MinusMinusToken))
+        || parser::parser_Parser_preceding_line_break(p))
+    {
+        return operand;
+    };
+    let operator = p.get().token;
+    parser::parser_Parser_next(p, true);
+    parser::parser_Parser_finish(
+        p,
+        ast::ast_Factory_node(
+            p.get().factory,
+            ast::Kind::PostfixUnaryExpression,
+            pack(alloc(ast::UnaryExpression { operator, operand })),
+            None,
+        ),
+        pos,
+    )
+}
+
+pub fn unary_keyword_expression_kind(p: Id<parser::Parser>) -> ast::Kind {
+    match p.get().token {
+        _case1 if (_case1 == ast::Kind::DeleteKeyword) => ast::Kind::DeleteExpression,
+        _case1 if (_case1 == ast::Kind::TypeOfKeyword) => ast::Kind::TypeOfExpression,
+        _case1 if (_case1 == ast::Kind::VoidKeyword) => ast::Kind::VoidExpression,
+        _case1 if (_case1 == ast::Kind::AwaitKeyword) => {
+            if (((p.get().context_flags & 8192i64) != 0i64) || parser::same_line_operand(p)) {
+                ast::Kind::AwaitExpression
+            } else {
+                ast::Kind::Unknown
+            }
+        }
+        _case1 => ast::Kind::Unknown,
     }
 }
 
 pub fn simple_unary(p: Id<parser::Parser>) -> Id<ast::Node> {
-    let frame = parser::parse_frame(parser::ParseGoal::SimpleUnary);
-    let result = parser::parse_continued(p, frame);
-    match result.get().node {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537403971, "parser.simple_unary"),
-            text!(537403976, "Required simple_unary result missing"),
-        ),
+    let pos = parser::parser_Parser_node_pos(p);
+    match p.get().token {
+        _case1
+            if (_case1 == ast::Kind::PlusToken)
+                || (_case1 == ast::Kind::MinusToken)
+                || (_case1 == ast::Kind::TildeToken)
+                || (_case1 == ast::Kind::ExclamationToken) =>
+        {
+            let operator = p.get().token;
+            parser::parser_Parser_next(p, true);
+            let operand = parser::simple_unary(p);
+            parser::parser_Parser_finish(
+                p,
+                ast::ast_Factory_node(
+                    p.get().factory,
+                    ast::Kind::PrefixUnaryExpression,
+                    pack(alloc(ast::UnaryExpression { operator, operand })),
+                    None,
+                ),
+                pos,
+            )
+        }
+        _case1 if (_case1 == ast::Kind::LessThanToken) => {
+            if p.get().scanner.get().jsx {
+                return parser::jsx_element(p, true, (1i64).checked_neg().unwrap(), None, true);
+            };
+            parser::parser_Parser_next(p, true);
+            let type_ = parser::parse_type(p);
+            parser::expected(p, ast::Kind::GreaterThanToken);
+            let inner = parser::simple_unary(p);
+            parser::parser_Parser_finish(
+                p,
+                ast::ast_Factory_node(
+                    p.get().factory,
+                    ast::Kind::TypeAssertionExpression,
+                    pack(alloc(ast::TypedExpression {
+                        expression: inner,
+                        type_,
+                    })),
+                    None,
+                ),
+                pos,
+            )
+        }
+        _case1 => {
+            let kind = parser::unary_keyword_expression_kind(p);
+            if (kind == ast::Kind::Unknown) {
+                return parser::update_expression(p);
+            };
+            parser::parser_Parser_next(p, true);
+            let inner = parser::simple_unary(p);
+            parser::parser_Parser_finish(
+                p,
+                ast::ast_Factory_node(
+                    p.get().factory,
+                    kind,
+                    pack(alloc(ast::WrappedExpression { expression: inner })),
+                    None,
+                ),
+                pos,
+            )
+        }
     }
 }
 
 pub fn unary(p: Id<parser::Parser>) -> Id<ast::Node> {
-    let frame = parser::parse_frame(parser::ParseGoal::Unary);
-    let result = parser::parse_continued(p, frame);
-    match result.get().node {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537403983, "parser.unary"),
-            text!(537403987, "Required unary result missing"),
-        ),
-    }
+    let pos = parser::parser_Parser_node_pos(p);
+    let operator = p.get().token;
+    let simple = match operator {
+        _case1
+            if (_case1 == ast::Kind::PlusToken)
+                || (_case1 == ast::Kind::MinusToken)
+                || (_case1 == ast::Kind::TildeToken)
+                || (_case1 == ast::Kind::ExclamationToken)
+                || (_case1 == ast::Kind::DeleteKeyword)
+                || (_case1 == ast::Kind::TypeOfKeyword)
+                || (_case1 == ast::Kind::VoidKeyword)
+                || (_case1 == ast::Kind::AwaitKeyword) =>
+        {
+            true
+        }
+        _case1 if (_case1 == ast::Kind::LessThanToken) => (!p.get().scanner.get().jsx),
+        _case1 => false,
+    };
+    if (!simple) {
+        let operand = parser::update_expression(p);
+        if (p.get().token == ast::Kind::AsteriskAsteriskToken) {
+            return parser::binary_rest(p, ast::binary_precedence(p.get().token), operand, pos);
+        };
+        return operand;
+    };
+    let operand = parser::simple_unary(p);
+    if (p.get().token == ast::Kind::AsteriskAsteriskToken) {
+        let start = scanner::skip_trivia(
+            p.get().scanner.get().source,
+            operand.get().start,
+            None,
+            p.get().scanner.get().end,
+        );
+        if (operand.get().kind == ast::Kind::TypeAssertionExpression) {
+            parser::parser_Parser_report(
+                p,
+                17007i64,
+                start,
+                (operand.get().end).checked_sub(start).unwrap(),
+                new_list::<Variant>(),
+            );
+        } else {
+            parser::parser_Parser_report(
+                p,
+                17006i64,
+                start,
+                (operand.get().end).checked_sub(start).unwrap(),
+                crate::list([pack(scanner::token_text(operator))]),
+            );
+        }
+    };
+    operand
 }
 
 pub fn make_binary(
@@ -150,61 +324,217 @@ pub fn make_binary(
     )
 }
 
+pub fn binds_to_operand(op: ast::Kind, precedence: i64, minimum: i64) -> bool {
+    ((precedence > minimum) || ((precedence == minimum) && (op == ast::Kind::AsteriskAsteriskToken)))
+}
+
 pub fn binary(p: Id<parser::Parser>, precedence: i64) -> Id<ast::Node> {
-    let frame = parser::parse_frame(parser::ParseGoal::Binary);
-    put!(frame, precedence, precedence);
-    let result = parser::parse_continued(p, frame);
-    match result.get().node {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537403993, "parser.binary"),
-            text!(537403997, "Required binary result missing"),
-        ),
-    }
+    let pos = parser::parser_Parser_node_pos(p);
+    let left = parser::unary(p);
+    parser::binary_rest(p, precedence, left, pos)
 }
 
 pub fn binary_rest(p: Id<parser::Parser>, precedence: i64, left: Id<ast::Node>, pos: i64) -> Id<ast::Node> {
-    let frame = parser::parse_frame(parser::ParseGoal::BinaryRest);
-    put!(frame, precedence, precedence);
-    put!(frame, node, Some(left));
-    put!(frame, last, Some(left));
-    put!(frame, pos, pos);
-    let result = parser::parse_continued(p, frame);
-    match result.get().node {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537404003, "parser.binary_rest"),
-            text!(537404008, "Required binary_rest result missing"),
-        ),
+    let mut result = left;
+    // The following operator competes with the last binary operand even after an assertion.
+    let mut last = left;
+    while true {
+        {
+            let op = parser::greater_token(p);
+            let next = ast::binary_precedence(op);
+            if ((!parser::binds_to_operand(op, next, precedence))
+                || ((op == ast::Kind::InKeyword) && ((p.get().context_flags & 1024i64) != 0i64)))
+            {
+                break;
+            };
+            if ((op == ast::Kind::AsKeyword) || (op == ast::Kind::SatisfiesKeyword)) {
+                if parser::parser_Parser_preceding_line_break(p) {
+                    break;
+                };
+                result = parser::assertion_expression(p, result, op);
+                let data = last.get().data;
+                let last_precedence = match data {
+                    _case1 if is::<Id<ast::BinaryExpression>>(_case1) => ast::binary_precedence(
+                        unpack::<Id<ast::BinaryExpression>>(data)
+                            .get()
+                            .operator_token
+                            .get()
+                            .kind,
+                    ),
+                    _case1 => 21i64,
+                };
+                let following = parser::greater_token(p);
+                if parser::binds_to_operand(following, ast::binary_precedence(following), last_precedence) {
+                    break;
+                }
+            } else {
+                let operator_token = parser::token_node(p);
+                result = parser::make_binary(p, result, operator_token, parser::binary(p, next), pos);
+                last = result;
+            }
+        };
     }
+    result
+}
+
+pub fn assertion_expression(p: Id<parser::Parser>, left: Id<ast::Node>, op: ast::Kind) -> Id<ast::Node> {
+    parser::parser_Parser_next(p, true);
+    let type_ = parser::parse_type(p);
+    let kind = if (op == ast::Kind::AsKeyword) {
+        ast::Kind::AsExpression
+    } else {
+        ast::Kind::SatisfiesExpression
+    };
+    let result = parser::parser_Parser_finish(
+        p,
+        ast::ast_Factory_node(
+            p.get().factory,
+            kind,
+            pack(alloc(ast::TypedExpression {
+                expression: left,
+                type_,
+            })),
+            None,
+        ),
+        left.get().start,
+    );
+    if parser::check_js_node(result) {
+        parser::js_error(
+            p,
+            type_.get().start,
+            type_.get().end,
+            if (kind == ast::Kind::AsExpression) {
+                8016i64
+            } else {
+                8037i64
+            },
+            new_list::<Variant>(),
+        );
+    };
+    result
+}
+
+pub fn simple_arrow_follows_async(p: Id<parser::Parser>) -> bool {
+    let mark = parser::parser_Parser_mark(p);
+    parser::parser_Parser_next(p, true);
+    let mut matches = false;
+    if (((!parser::parser_Parser_preceding_line_break(p)) && (p.get().token != ast::Kind::EqualsGreaterThanToken))
+        && parser::parser_Parser_is_identifier(p))
+    {
+        parser::parser_Parser_next(p, false);
+        matches =
+            ((!parser::parser_Parser_preceding_line_break(p)) && (p.get().token == ast::Kind::EqualsGreaterThanToken));
+    };
+    parser::parser_Parser_rewind(p, mark);
+    matches
+}
+
+pub fn yield_expression(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    parser::parser_Parser_next(p, true);
+    let mut asterisk: Option<Id<ast::Node>> = None;
+    let mut inner: Option<Id<ast::Node>> = None;
+    if ((!parser::parser_Parser_preceding_line_break(p))
+        && ((p.get().token == ast::Kind::AsteriskToken) || parser::start_expression(p)))
+    {
+        asterisk = parser::optional_token(p, ast::Kind::AsteriskToken);
+        inner = Some(parser::assignment(p, true));
+    };
+    parser::parser_Parser_finish(
+        p,
+        ast::ast_Factory_node(
+            p.get().factory,
+            ast::Kind::YieldExpression,
+            pack(alloc(ast::YieldExpression {
+                asterisk,
+                expression: inner,
+            })),
+            None,
+        ),
+        pos,
+    )
 }
 
 pub fn assignment(p: Id<parser::Parser>, allow_return_type: bool) -> Id<ast::Node> {
-    let frame = parser::parse_frame(parser::ParseGoal::Assignment);
-    put!(frame, allow_return_type, allow_return_type);
-    let result = parser::parse_continued(p, frame);
-    match result.get().node {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537404015, "parser.assignment"),
-            text!(537404020, "Required assignment result missing"),
+    if ((p.get().token == ast::Kind::YieldKeyword)
+        && (((p.get().context_flags & 2048i64) != 0i64) || parser::same_line_operand(p)))
+    {
+        return parser::yield_expression(p);
+    };
+    let arrow = match parser::parenthesized_arrow(p, allow_return_type) {
+        Some(_value1) => Some(_value1),
+        None => parser::async_simple_arrow(p, allow_return_type),
+    };
+    if (arrow).is_some() {
+        return (arrow).unwrap();
+    };
+    let pos = parser::parser_Parser_node_pos(p);
+    let jsdoc = p.get().scanner.get().state.get().flags;
+    let node = parser::binary(p, 0i64);
+    if ((node.get().kind == ast::Kind::Identifier) && (p.get().token == ast::Kind::EqualsGreaterThanToken)) {
+        return parser::simple_arrow(p, pos, node, allow_return_type, jsdoc, None);
+    };
+    if (ast::is_left_hand_side(node.get().kind) && ast::is_assignment_operator(parser::greater_token(p))) {
+        let operator_token = parser::token_node(p);
+        let right = parser::assignment(p, allow_return_type);
+        return parser::make_binary(p, node, operator_token, right, pos);
+    };
+    if (p.get().token == ast::Kind::QuestionToken) {
+        return parser::conditional_expression(p, node, pos, allow_return_type);
+    };
+    node
+}
+
+pub fn conditional_expression(
+    p: Id<parser::Parser>,
+    condition: Id<ast::Node>,
+    pos: i64,
+    allow_return_type: bool,
+) -> Id<ast::Node> {
+    let question_token = parser::token_node(p);
+    let saved = p.get().context_flags;
+    put!(p, context_flags, (p.get().context_flags & (!1024i64)));
+    let when_true = parser::assignment(p, false);
+    put!(p, context_flags, saved);
+    let colon_token = parser::expected_token(p, ast::Kind::ColonToken);
+    let when_false = if (colon_token.get().start != colon_token.get().end) {
+        parser::assignment(p, allow_return_type)
+    } else {
+        parser::parser_Parser_missing_identifier(p)
+    };
+    parser::parser_Parser_finish(
+        p,
+        ast::ast_Factory_node(
+            p.get().factory,
+            ast::Kind::ConditionalExpression,
+            pack(alloc(ast::ConditionalExpression {
+                condition,
+                question_token,
+                when_true,
+                colon_token,
+                when_false,
+            })),
+            None,
         ),
-    }
+        pos,
+    )
 }
 
 pub fn expression(p: Id<parser::Parser>) -> Id<ast::Node> {
-    let frame = parser::parse_frame(parser::ParseGoal::Expression);
-    let result = parser::parse_continued(p, frame);
-    match result.get().node {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537404027, "parser.expression"),
-            text!(537404032, "Required expression result missing"),
-        ),
+    let saved = p.get().context_flags;
+    put!(p, context_flags, (p.get().context_flags & (!4096i64)));
+    let pos = parser::parser_Parser_node_pos(p);
+    let mut node = parser::assignment(p, true);
+    while (p.get().token == ast::Kind::CommaToken) {
+        {
+            let operator_token = parser::token_node(p);
+            node = parser::make_binary(p, node, operator_token, parser::assignment(p, true), pos);
+        };
     }
+    put!(p, context_flags, saved);
+    node
 }
 
-// Non-suspended primary alternatives retain their existing grammar workers.
 pub fn primary_leaf(p: Id<parser::Parser>) -> Id<ast::Node> {
     match p.get().token {
         _case1 if (_case1 == ast::Kind::NoSubstitutionTemplateLiteral) => {

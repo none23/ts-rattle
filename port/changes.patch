@@ -580,6 +580,30 @@ index 3aa639f..c03e813 100644
          };
          match (data) {
              SourceFile => {
+diff --git a/ns_ast/source_file.baml b/ns_ast/source_file.baml
+index bcd60d1..c92ddbe 100644
+--- a/ns_ast/source_file.baml
++++ b/ns_ast/source_file.baml
+@@ -25,6 +25,10 @@ class SourceFile {
+     jsdoc_diagnostics: root.diagnostics.Diagnostic[]?,
+     jsdoc_infos: JSDocInfo[],
+     jsdoc_cache: map<string, JSDocInfo[]>,
++    // The nodes whose comments are still to be parsed, although native's parser did that
++    // already. By node ID.
++    deferred_jsdoc: map<int, Node>,
++    characters: root.scanner.CharacterTables?,
+     jsdoc_admission: baml.sync.Semaphore,
+     reparsed_clones: Node[],
+     has_lazy_jsdoc: bool,
+@@ -117,6 +121,8 @@ function source_file_data(
+         jsdoc_diagnostics: null,
+         jsdoc_infos: [],
+         jsdoc_cache: {},
++        deferred_jsdoc: {},
++        characters: null,
+         jsdoc_admission: jsdoc_admission(),
+         reparsed_clones: [],
+         has_lazy_jsdoc: false,
 diff --git a/ns_ast/symbols.baml b/ns_ast/symbols.baml
 index 051619a..630569f 100644
 --- a/ns_ast/symbols.baml
@@ -1199,6 +1223,19 @@ index f8ce1ab..25609ab 100644
  }
  
  function reference_flow(flow: root.ast.FlowNode) -> void throws never {
+diff --git a/ns_build/build_task_statistics.baml b/ns_build/build_task_statistics.baml
+index 322e0d2..f1b5ff0 100644
+--- a/ns_build/build_task_statistics.baml
++++ b/ns_build/build_task_statistics.baml
+@@ -28,7 +28,7 @@ function statistics_from_program(program: root.incremental.Program, times: Build
+     statistics.files = 0n + files.length();
+     for (let file in files) {
+         statistics.lines += 0n + root.text.count_ecma_lines(file.text);
+-        statistics.identifiers += 0n + file.identifier_count;
++        statistics.identifiers += 0n + root.parser.file_identifier_count(file);
+         statistics.symbols += 0n + file.symbol_count;
+     }
+     let checker = program.current().checker;
 diff --git a/ns_checker/apparent_types.baml b/ns_checker/apparent_types.baml
 index f95a34e..5c17066 100644
 --- a/ns_checker/apparent_types.baml
@@ -4186,6 +4223,19 @@ index af1a05f..97ecc61 100644
          if (
              symbol != null
                  && (symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.GetAccessor)) != 0
+diff --git a/ns_checker/checker_jsdoc_heritage_checks.baml b/ns_checker/checker_jsdoc_heritage_checks.baml
+index bb78f7e..5b2ce70 100644
+--- a/ns_checker/checker_jsdoc_heritage_checks.baml
++++ b/ns_checker/checker_jsdoc_heritage_checks.baml
+@@ -16,7 +16,7 @@ function checker_check_jsdoc_augments_matches_extends(
+     if (!root.ast.is_in_js_file(node)) {
+         return;
+     }
+-    for (let doc in root.ast.eager_jsdoc(node_source_file(node), node)) {
++    for (let doc in root.parser.eager_jsdoc(node_source_file(node), node)) {
+         let syntax = doc.data;
+         let tags = match (syntax) {
+             root.ast.JSDoc => syntax.tags,
 diff --git a/ns_checker/checker_jsx_attributes.baml b/ns_checker/checker_jsx_attributes.baml
 index 7fa25d0..da1bdce 100644
 --- a/ns_checker/checker_jsx_attributes.baml
@@ -6349,6 +6399,19 @@ index 8568468..50e16f9 100644
      let context = checker_new_inference_context(
          checker,
          instantiator.type_parameters_for_mapper(signature) ?? [],
+diff --git a/ns_checker/checker_source_elements.baml b/ns_checker/checker_source_elements.baml
+index 90c25bc..851ec9e 100644
+--- a/ns_checker/checker_source_elements.baml
++++ b/ns_checker/checker_source_elements.baml
+@@ -154,7 +154,7 @@ function checker_check_source_element_remaining(checker: Checker, node: root.ast
+ }
+ 
+ function checker_check_source_jsdoc(checker: Checker, node: root.ast.Node) -> void {
+-    for (let doc in root.ast.eager_jsdoc(node_source_file(node), node)) {
++    for (let doc in root.parser.eager_jsdoc(node_source_file(node), node)) {
+         checker_check_jsdoc_comments(checker, doc);
+         let data: root.ast.JSDoc = doc.data else {
+             baml.sys.panic("JSDoc has no payload")
 diff --git a/ns_checker/checker_structured_relations.baml b/ns_checker/checker_structured_relations.baml
 index e2fc273..0ec0767 100644
 --- a/ns_checker/checker_structured_relations.baml
@@ -12063,6 +12126,197 @@ index 98bfcf6..b040b9d 100644
      }
      for (let module in checker.pattern_ambient_modules) { let symbol = checker.get_merged_symbol(module.symbol) ?? baml.sys.panic("Pattern ambient module lost its merged symbol"); if (!root.identity.contains(result, symbol)) { result.push(symbol); } } result
  }
+diff --git a/ns_parser/arrows.baml b/ns_parser/arrows.baml
+index 7a5c73a..be5f50c 100644
+--- a/ns_parser/arrows.baml
++++ b/ns_parser/arrows.baml
+@@ -137,10 +137,25 @@ function arrow_type_error(node: Node) -> bool throws never {
+ }
+ 
+ function parenthesized_arrow(p: Parser, allow_return_type: bool) -> Node? {
+-    let frame = parse_frame(ParseGoal.ArrowQuery);
+-    frame.allow_return_type = allow_return_type;
+-    let result = parse_continued(p, frame);
+-    result.node
++    let start = arrow_start(p);
++    if (start == ArrowStart.No) {
++        return null;
++    }
++    if (start == ArrowStart.Yes) {
++        // Definite arrows use both true flags, even when the enclosing conditional disallows a return type.
++        return parse_parenthesized_arrow(p, true, true);
++    }
++    let position = p.scanner.state.start;
++    if (p.not_parenthesized_arrows.has(position)) {
++        return null;
++    }
++    let mark = p.mark();
++    let result = parse_parenthesized_arrow(p, false, allow_return_type);
++    if (result == null) {
++        p.not_parenthesized_arrows[position] = true;
++        p.rewind(mark);
++    }
++    result
+ }
+ 
+ function parse_parenthesized_arrow(
+@@ -148,21 +163,95 @@ function parse_parenthesized_arrow(
+     allow_ambiguity: bool,
+     allow_return_type: bool,
+ ) -> Node? {
+-    let frame = parse_frame(ParseGoal.Arrow);
+-    frame.allow_ambiguity = allow_ambiguity;
+-    frame.allow_return_type = allow_return_type;
+-    let result = parse_continued(p, frame);
+-    result.node
++    let pos = p.node_pos();
++    let jsdoc = p.scanner.state.flags;
++    let mods = arrow_modifiers(p);
++    let is_async = mods != null;
++    let generics = type_parameters(p);
++    let params: root.ast.NodeList? = null;
++    if (expected(p, root.ast.Kind.OpenParenToken)) {
++        params = parameters_worker(p, if (is_async) { 2 } else { 0 }, allow_ambiguity);
++        if (params == null) {
++            return null;
++        }
++        if (!expected(p, root.ast.Kind.CloseParenToken) && !allow_ambiguity) {
++            return null;
++        }
++    } else {
++        if (!allow_ambiguity) {
++            return null;
++        }
++        params = root.ast.NodeList {
++            start: p.node_pos(),
++            end: p.node_pos(),
++            nodes: [],
++            missing: true,
++        };
++    }
++    let has_colon = p.token == root.ast.Kind.ColonToken;
++    let returns = return_type(p, root.ast.Kind.ColonToken, false);
++    if (returns != null && !allow_ambiguity && arrow_type_error(returns)) {
++        return null;
++    }
++    let body_follows =
++        p.token == root.ast.Kind.EqualsGreaterThanToken || p.token == root.ast.Kind.OpenBraceToken;
++    if (!allow_ambiguity && !body_follows) {
++        return null;
++    }
++    let arrow = expected_token(p, root.ast.Kind.EqualsGreaterThanToken);
++    let body = if (body_follows) {
++        arrow_body(p, is_async, allow_return_type)
++    } else {
++        p.identifier(false)
++    };
++    if (!allow_return_type && has_colon && p.token != root.ast.Kind.ColonToken) {
++        return null;
++    }
++    let node = p.finish(
++        p.factory.node(root.ast.Kind.ArrowFunction, root.ast.FunctionLike {
++            full_signature: null,
++            modifiers: mods,
++            asterisk: null,
++            name: null,
++            postfix: null,
++            type_parameters: generics,
++            parameters: params ?? baml.sys.panic("Arrow parameters missing"),
++            return_type: returns,
++            arrow,
++            body,
++        }),
++        pos,
++    );
++    with_jsdoc(p, node, jsdoc);
++    check_js_function(p, node);
++    node
+ }
+ 
+ function arrow_body(p: Parser, is_async: bool, allow_return_type: bool) -> Node {
+-    let frame = parse_frame(ParseGoal.ArrowBody);
++    let flags = if (is_async) { 2 } else { 0 };
++    if (p.token == root.ast.Kind.OpenBraceToken) {
++        return function_block(p, flags);
++    }
++    if (
++        p.token != root.ast.Kind.SemicolonToken
++            && p.token != root.ast.Kind.FunctionKeyword
++            && p.token != root.ast.Kind.ClassKeyword
++            && start_statement(p)
++            && !start_expression_statement(p)
++    ) {
++        return function_block(p, flags | 16);
++    }
++    let saved = p.context_flags;
++    p.context_flags &= ~(
++        root.ast.node_bit(root.ast.NodeFlag.AwaitContext)
++            | root.ast.node_bit(root.ast.NodeFlag.YieldContext)
++    );
+     if (is_async) {
+-        frame.flags = 2;
++        p.context_flags |= root.ast.node_bit(root.ast.NodeFlag.AwaitContext);
+     }
+-    frame.allow_return_type = allow_return_type;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required arrow_body result missing")
++    let body = assignment(p, allow_return_type = allow_return_type);
++    p.context_flags = saved;
++    body
+ }
+ 
+ function async_simple_arrow(p: Parser, allow_return_type: bool) -> Node? {
+@@ -187,12 +276,42 @@ function simple_arrow(
+     jsdoc: int,
+     mods: root.ast.NodeList?,
+ ) -> Node {
+-    let frame = parse_frame(ParseGoal.SimpleArrow);
+-    frame.pos = pos;
+-    frame.node = identifier;
+-    frame.allow_return_type = allow_return_type;
+-    frame.jsdoc = jsdoc;
+-    frame.mods = mods;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required simple_arrow result missing")
++    let parameter = p.finish(
++        p.factory.node(root.ast.Kind.Parameter, root.ast.Parameter {
++            modifiers: null,
++            rest: null,
++            name: identifier,
++            question: null,
++            type: null,
++            initializer: null,
++        }),
++        identifier.start,
++    );
++    let params = root.ast.NodeList {
++        start: parameter.start,
++        end: parameter.end,
++        nodes: [parameter],
++        missing: false,
++    };
++    let arrow = expected_token(p, root.ast.Kind.EqualsGreaterThanToken);
++    let body = arrow_body(p, mods != null, allow_return_type);
++    with_jsdoc(
++        p,
++        p.finish(
++            p.factory.node(root.ast.Kind.ArrowFunction, root.ast.FunctionLike {
++                full_signature: null,
++                modifiers: mods,
++                asterisk: null,
++                name: null,
++                postfix: null,
++                type_parameters: null,
++                parameters: params,
++                return_type: null,
++                arrow,
++                body,
++            }),
++            pos,
++        ),
++        jsdoc,
++    )
+ }
 diff --git a/ns_parser/bindings.baml b/ns_parser/bindings.baml
 index 12df4e8..39783af 100644
 --- a/ns_parser/bindings.baml
@@ -12097,14 +12351,380 @@ index 12df4e8..39783af 100644
  function parameter(p: Parser, check_js: bool = false) -> Node {
      let node = try_parameter(p);
      if (node != null) {
+diff --git a/ns_parser/classes.baml b/ns_parser/classes.baml
+index c6f0fbd..e6ea903 100644
+--- a/ns_parser/classes.baml
++++ b/ns_parser/classes.baml
+@@ -16,31 +16,303 @@ function class_member_start(p: Parser) -> bool {
+         || p.token == root.ast.Kind.ColonToken || p.token == root.ast.Kind.EqualsToken || p.token == root.ast.Kind.QuestionToken || can_semicolon(p)
+ }
+ 
++function check_js_class_heritage(p: Parser, heritage: root.ast.NodeList?) -> void throws never {
++    if (heritage == null) {
++        return;
++    }
++    for (let clause in heritage.nodes) {
++        let data = clause.data;
++        if (!(data is root.ast.HeritageClause) || data.token != root.ast.Kind.ExtendsKeyword) {
++            continue;
++        }
++        for (let expr in data.types.nodes) {
++            let inner = expr.data;
++            if (inner is root.ast.Instantiation && check_js_node(expr)) {
++                check_js_generics(p, inner.arguments, 8011);
++            }
++        }
++    }
++}
++
+ function class_declaration(p: Parser, pos: int, jsdoc: int, mods: root.ast.NodeList?, kind: Kind) -> Node {
+-    let frame = parse_frame(ParseGoal.Class);
+-    frame.pos = pos;
+-    frame.jsdoc = jsdoc;
+-    frame.mods = mods;
+-    frame.kind = kind;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required class_declaration result missing")
++    let saved_context = p.context_flags;
++    let saved_await = p.statement_has_await;
++    expected(p, root.ast.Kind.ClassKeyword);
++    let implements_clause = false;
++    if (p.token == root.ast.Kind.ImplementsKeyword) {
++        let mark = p.mark();
++        p.next();
++        implements_clause = root.scanner.is_identifier_or_keyword(p.token);
++        p.rewind(mark);
++    }
++    let name: Node? = null;
++    if (binding_identifier_start(p) && !implements_clause) {
++        name = binding_identifier(p);
++    }
++    let generics = type_parameters(p);
++    let nested = list_bit(ListContext.BlockStatements) | list_bit(ListContext.SwitchStatements);
++    if (
++        (p.parsing_contexts & list_bit(ListContext.SourceElements)) != 0
++            && (p.parsing_contexts & nested) == 0
++            && has_modifier(mods, root.ast.Kind.ExportKeyword)
++    ) {
++        p.context_flags |= root.ast.node_bit(root.ast.NodeFlag.AwaitContext);
++    }
++    let heritage = heritage_clauses(p, false);
++    let members = if (expected(p, root.ast.Kind.OpenBraceToken)) {
++        class_members(p)
++    } else {
++        root.ast.NodeList {
++            start: p.node_pos(),
++            end: p.node_pos(),
++            nodes: [],
++            missing: true,
++        }
++    };
++    p.context_flags = saved_context;
++    if (has_modifier(mods, root.ast.Kind.DeclareKeyword)) {
++        p.statement_has_await = saved_await;
++    }
++    let result = with_jsdoc(
++        p,
++        p.finish(
++            p.factory.node(kind, root.ast.ClassLike {
++                modifiers: mods,
++                name,
++                type_parameters: generics,
++                heritage,
++                members,
++            }),
++            pos,
++        ),
++        jsdoc,
++    );
++    if (check_js_node(result)) {
++        check_js_class_decorators(p, result, mods);
++        check_js_generics(p, generics, 8004);
++        check_js_modifiers(p, mods);
++        check_js_class_heritage(p, heritage);
++    }
++    result
++}
++
++function class_members(p: Parser) -> root.ast.NodeList {
++    let start = p.node_pos();
++    let saved_lists = p.parsing_contexts;
++    p.parsing_contexts |= list_bit(ListContext.ClassMembers);
++    let nodes: Node[] = [];
++    let outer = p.reparse_list;
++    p.reparse_list = [];
++    while (!list_terminator(p, ListContext.ClassMembers)) {
++        if (!list_element(p, ListContext.ClassMembers)) {
++            list_error(p, ListContext.ClassMembers);
++            if (in_list_context(p)) {
++                break;
++            }
++            p.next();
++            continue;
++        }
++        let member = class_element(p);
++        for (let reparse in p.reparse_list) {
++            match (reparse.kind) {
++                root.ast.Kind.JSTypeAliasDeclaration | root.ast.Kind.JSImportDeclaration =>
++                    outer.push(reparse),
++                _ => nodes.push(reparse),
++            };
++        }
++        p.reparse_list = [];
++        nodes.push(member);
++    }
++    p.reparse_list = outer;
++    p.parsing_contexts = saved_lists;
++    let members = root.ast.NodeList {
++        start,
++        end: p.node_pos(),
++        nodes,
++        missing: false,
++    };
++    expected(p, root.ast.Kind.CloseBraceToken);
++    members
++}
++
++function class_element_followed_by(p: Parser, kind: Kind) -> bool {
++    let mark = p.mark();
++    let follows = p.next() == kind;
++    p.rewind(mark);
++    follows
++}
++
++function class_static_block(p: Parser, pos: int, jsdoc: int, mods: root.ast.NodeList?) -> Node {
++    expected_token(p, root.ast.Kind.StaticKeyword);
++    let saved = p.context_flags;
++    p.context_flags &= ~root.ast.node_bit(root.ast.NodeFlag.YieldContext);
++    p.context_flags |= root.ast.node_bit(root.ast.NodeFlag.AwaitContext);
++    let body = block(p);
++    p.context_flags = saved;
++    with_jsdoc(
++        p,
++        p.finish(
++            p.factory.node(root.ast.Kind.ClassStaticBlockDeclaration, root.ast.ClassStaticBlock {
++                modifiers: mods,
++                body,
++            }),
++            pos,
++        ),
++        jsdoc,
++    )
+ }
+ 
+ function class_element(p: Parser) -> Node {
+-    let frame = parse_frame(ParseGoal.ClassElement);
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required class_element result missing")
++    let pos = p.node_pos();
++    let jsdoc = p.scanner.state.flags;
++    if (p.optional(root.ast.Kind.SemicolonToken)) {
++        return with_jsdoc(
++            p,
++            p.finish(
++                p.factory.node(root.ast.Kind.SemicolonClassElement, root.ast.Token {}),
++                pos,
++            ),
++            jsdoc,
++        );
++    }
++    let mods = modifiers(
++        p,
++        allow_decorators = true,
++        permit_const = true,
++        stop_at_static_block = true,
++    );
++    if (
++        p.token == root.ast.Kind.StaticKeyword
++            && class_element_followed_by(p, root.ast.Kind.OpenBraceToken)
++    ) {
++        return class_static_block(p, pos, jsdoc, mods);
++    }
++    if (contextual_modifier(p, root.ast.Kind.GetKeyword)) {
++        return accessor_declaration(p, pos, jsdoc, mods, root.ast.Kind.GetAccessor);
++    }
++    if (contextual_modifier(p, root.ast.Kind.SetKeyword)) {
++        return accessor_declaration(p, pos, jsdoc, mods, root.ast.Kind.SetAccessor);
++    }
++    let constructor = p.token == root.ast.Kind.ConstructorKeyword;
++    if (p.token == root.ast.Kind.StringLiteral && p.scanner.state.value == b"constructor") {
++        constructor = class_element_followed_by(p, root.ast.Kind.OpenParenToken);
++    }
++    if (constructor) {
++        p.next();
++        return class_function(
++            p,
++            pos,
++            jsdoc,
++            mods,
++            root.ast.Kind.Constructor,
++            null,
++            null,
++            null,
++            0,
++            1144,
++        );
++    }
++    if (index_signature_start(p)) {
++        let result = index_signature(p, pos, jsdoc, mods);
++        if (check_js_node(result)) {
++            js_error(p, result.start, result.end, 8017);
++            check_js_illegal_decorators(p, mods);
++        }
++        return result;
++    }
++    if (
++        literal_property_name(p)
++            || p.token == root.ast.Kind.AsteriskToken
++            || p.token == root.ast.Kind.OpenBracketToken
++    ) {
++        return class_property_or_method(p, pos, jsdoc, mods);
++    }
++    if (mods == null) {
++        baml.sys.panic("Should not have attempted to parse class member declaration.");
++    }
++    p.report(1146, p.node_pos(), 0);
++    let name = p.missing_identifier();
++    property_declaration(p, pos, jsdoc, mods, name, null)
++}
++
++function class_property_or_method(
++    p: Parser,
++    pos: int,
++    jsdoc: int,
++    mods: root.ast.NodeList?,
++) -> Node {
++    let saved = p.context_flags;
++    if (mods != null && has_modifier(mods, root.ast.Kind.DeclareKeyword)) {
++        for (let modifier in mods.nodes) {
++            modifier.flags |= root.ast.node_bit(root.ast.NodeFlag.Ambient);
++        }
++        p.context_flags |= root.ast.node_bit(root.ast.NodeFlag.Ambient);
++    }
++    let asterisk = optional_token(p, root.ast.Kind.AsteriskToken);
++    let name = property_name(p);
++    let question = optional_token(p, root.ast.Kind.QuestionToken);
++    let result = if (
++        asterisk != null
++            || p.token == root.ast.Kind.OpenParenToken
++            || p.token == root.ast.Kind.LessThanToken
++    ) {
++        method_declaration(p, pos, jsdoc, mods, asterisk, name, question, diagnostic = 1144)
++    } else {
++        property_declaration(p, pos, jsdoc, mods, name, question)
++    };
++    p.context_flags = saved;
++    result
+ }
+ 
+ function property_declaration(p: Parser, pos: int, jsdoc: int, mods: root.ast.NodeList?, name: Node, question: Node?) -> Node {
+-    let frame = parse_frame(ParseGoal.Property);
+-    frame.pos = pos;
+-    frame.jsdoc = jsdoc;
+-    frame.mods = mods;
+-    frame.name = name;
+-    frame.question = question;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required property_declaration result missing")
++    let postfix = question;
++    if (postfix == null && !p.preceding_line_break()) {
++        postfix = optional_token(p, root.ast.Kind.ExclamationToken);
++    }
++    let type = type_annotation(p);
++    let saved = p.context_flags;
++    p.context_flags &= ~(
++        root.ast.node_bit(root.ast.NodeFlag.YieldContext)
++            | root.ast.node_bit(root.ast.NodeFlag.AwaitContext)
++            | root.ast.node_bit(root.ast.NodeFlag.DisallowInContext)
++    );
++    let init: Node? = null;
++    if (p.optional(root.ast.Kind.EqualsToken)) {
++        init = assignment(p);
++    }
++    p.context_flags = saved;
++    property_semicolon(p, name, type, init);
++    let result = with_jsdoc(
++        p,
++        p.finish(
++            p.factory.node(
++                root.ast.Kind.PropertyDeclaration,
++                root.ast.PropertyDeclaration {
++                    modifiers: mods,
++                    name,
++                    postfix,
++                    type,
++                    initializer: init,
++                },
++            ),
++            pos,
++        ),
++        jsdoc,
++    );
++    if (check_js_node(result)) {
++        if (
++            postfix != null
++                && postfix.kind == root.ast.Kind.QuestionToken
++                && (postfix.flags & root.ast.node_bit(root.ast.NodeFlag.Reparsed)) == 0
++        ) {
++            js_error(p, postfix.start, postfix.end, 8009, arguments = ["?"]);
++        }
++        if (type != null && (type.flags & root.ast.node_bit(root.ast.NodeFlag.Reparsed)) == 0) {
++            js_error(p, type.start, type.end, 8010);
++        }
++        check_js_modifiers(p, mods);
++    }
++    result
+ }
+ 
+ function property_semicolon(p: Parser, name: Node, type: Node?, init: Node?) -> void {
 diff --git a/ns_parser/continued_arrows.baml b/ns_parser/continued_arrows.baml
-index 9a1107c..a207055 100644
+deleted file mode 100644
+index 9a1107c..0000000
 --- a/ns_parser/continued_arrows.baml
-+++ b/ns_parser/continued_arrows.baml
-@@ -40,34 +40,27 @@ function continue_arrow(p: Parser, c: ParseContinuation, f: ParseFrame) -> void
-         f.mods = arrow_modifiers(p);
-         f.generics = type_parameters(p);
-         if (expected(p, root.ast.Kind.OpenParenToken)) {
++++ /dev/null
+@@ -1,232 +0,0 @@
+-function continue_arrow_query(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        let start = arrow_start(p);
+-        if (start == ArrowStart.No) {
+-            parse_done(c);
+-            return;
+-        }
+-        let child = parse_frame(ParseGoal.Arrow);
+-        if (start == ArrowStart.Yes) {
+-            // Definite arrows use both true flags, even when the enclosing conditional disallows a return type.
+-            f.step = 2;
+-            parse_push(c, child);
+-            return;
+-        }
+-        f.mark = p.mark();
+-        f.key = `${p.scanner.state.start}`;
+-        if (p.not_parenthesized_arrows.has(f.key)) {
+-            parse_done(c);
+-            return;
+-        }
+-        child.allow_ambiguity = false;
+-        child.allow_return_type = f.allow_return_type;
+-        f.step = 1;
+-        parse_push(c, child);
+-        return;
+-    }
+-    let result = c.node;
+-    if (f.step == 1 && result == null) {
+-        p.not_parenthesized_arrows[f.key] = true;
+-        let mark: ParserState = f.mark ?? baml.sys.panic("Arrow speculation mark missing");
+-        p.rewind(mark);
+-    }
+-    parse_done(c, node = result);
+-}
+-
+-function continue_arrow(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        f.pos = p.node_pos();
+-        f.jsdoc = p.scanner.state.flags;
+-        f.mods = arrow_modifiers(p);
+-        f.generics = type_parameters(p);
+-        if (expected(p, root.ast.Kind.OpenParenToken)) {
 -            let child = arrow_child_frame(f, ParseGoal.ParametersWorker);
 -            child.allow_ambiguity = f.allow_ambiguity;
 -            f.step = 1;
@@ -12133,59 +12753,483 @@ index 9a1107c..a207055 100644
 -        if (!expected(p, root.ast.Kind.CloseParenToken) && !f.allow_ambiguity) {
 -            parse_done(c);
 -            return;
-+            let flags = if (f.mods == null) { 0 } else { 2 };
-+            f.list = parameters_worker(p, flags, f.allow_ambiguity);
-+            if (f.list == null) {
-+                parse_done(c);
-+                return;
-+            }
-+            if (!expected(p, root.ast.Kind.CloseParenToken) && !f.allow_ambiguity) {
-+                parse_done(c);
-+                return;
-+            }
-+        } else {
-+            if (!f.allow_ambiguity) {
-+                parse_done(c);
-+                return;
-+            }
-+            f.list = root.ast.NodeList {
-+                start: p.node_pos(),
-+                end: p.node_pos(),
-+                nodes: [],
-+                missing: true,
-+            };
-         }
-         f.step = 2;
-     }
+-        }
+-        f.step = 2;
+-    }
+-    if (f.step == 2) {
+-        continue_arrow_signature(p, c, f);
+-        return;
+-    }
+-    finish_arrow(p, c, f);
+-}
+-
+-function arrow_child_frame(f: ParseFrame, goal: ParseGoal) -> ParseFrame throws never {
+-    let child = parse_frame(goal);
+-    if (f.mods != null) {
+-        child.flags = 2;
+-    }
+-    child
+-}
+-
+-function arrow_body_frame(f: ParseFrame) -> ParseFrame throws never {
+-    let child = arrow_child_frame(f, ParseGoal.ArrowBody);
+-    child.allow_return_type = f.allow_return_type;
+-    child
+-}
+-
+-function continue_arrow_signature(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    f.has_colon = p.token == root.ast.Kind.ColonToken;
+-    let returns = return_type(p, root.ast.Kind.ColonToken, false);
+-    f.type = returns;
+-    if (returns != null && !f.allow_ambiguity && arrow_type_error(returns)) {
+-        parse_done(c);
+-        return;
+-    }
+-    let body_follows =
+-        p.token == root.ast.Kind.EqualsGreaterThanToken || p.token == root.ast.Kind.OpenBraceToken;
+-    if (!f.allow_ambiguity && !body_follows) {
+-        parse_done(c);
+-        return;
+-    }
+-    f.operator_token = expected_token(p, root.ast.Kind.EqualsGreaterThanToken);
+-    f.step = 3;
+-    if (body_follows) {
+-        parse_push(c, arrow_body_frame(f));
+-        return;
+-    }
+-    c.node = p.identifier(false);
+-    finish_arrow(p, c, f);
+-}
+-
+-function finish_arrow(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    let body: Node = c.node ?? baml.sys.panic("Arrow body missing");
+-    if (!f.allow_return_type && f.has_colon && p.token != root.ast.Kind.ColonToken) {
+-        parse_done(c);
+-        return;
+-    }
+-    let params: root.ast.NodeList = f.list ?? baml.sys.panic("Arrow parameters missing");
+-    let arrow: Node = f.operator_token ?? baml.sys.panic("Arrow token missing");
+-    let node = p.finish(
+-        p.factory.node(root.ast.Kind.ArrowFunction, root.ast.FunctionLike {
+-            full_signature: null,
+-            modifiers: f.mods,
+-            asterisk: null,
+-            name: null,
+-            postfix: null,
+-            type_parameters: f.generics,
+-            parameters: params,
+-            return_type: f.type,
+-            arrow,
+-            body,
+-        }),
+-        f.pos,
+-    );
+-    with_jsdoc(p, node, f.jsdoc);
+-    check_js_function(p, node);
+-    parse_done(c, node = node);
+-}
+-
+-function continue_arrow_body(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        if (p.token == root.ast.Kind.OpenBraceToken) {
+-            parse_done(c, node = function_block(p, f.flags));
+-            return;
+-        }
+-        if (
+-            p.token != root.ast.Kind.SemicolonToken
+-                && p.token != root.ast.Kind.FunctionKeyword
+-                && p.token != root.ast.Kind.ClassKeyword
+-                && start_statement(p)
+-                && !start_expression_statement(p)
+-        ) {
+-            parse_done(c, node = function_block(p, f.flags | 16));
+-            return;
+-        }
+-        f.saved_context = p.context_flags;
+-        p.context_flags &= ~(
+-            root.ast.node_bit(root.ast.NodeFlag.AwaitContext)
+-                | root.ast.node_bit(root.ast.NodeFlag.YieldContext)
+-        );
+-        if ((f.flags & 2) != 0) {
+-            p.context_flags |= root.ast.node_bit(root.ast.NodeFlag.AwaitContext);
+-        }
+-        let child = parse_frame(ParseGoal.Assignment);
+-        child.allow_return_type = f.allow_return_type;
+-        f.step = 1;
+-        parse_push(c, child);
+-        return;
+-    }
+-    p.context_flags = f.saved_context;
+-    parse_done(c, node = c.node);
+-}
+-
+-function continue_simple_arrow(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        let identifier: Node = f.node ?? baml.sys.panic("Simple arrow identifier missing");
+-        let parameter = p.finish(
+-            p.factory.node(root.ast.Kind.Parameter, root.ast.Parameter {
+-                modifiers: null,
+-                rest: null,
+-                name: identifier,
+-                question: null,
+-                type: null,
+-                initializer: null,
+-            }),
+-            identifier.start,
+-        );
+-        f.list = root.ast.NodeList {
+-            start: parameter.start,
+-            end: parameter.end,
+-            nodes: [parameter],
+-            missing: false,
+-        };
+-        f.operator_token = expected_token(p, root.ast.Kind.EqualsGreaterThanToken);
+-        let child = arrow_body_frame(f);
+-        f.step = 1;
+-        parse_push(c, child);
+-        return;
+-    }
+-    let params: root.ast.NodeList = f.list ?? baml.sys.panic("Simple arrow parameters missing");
+-    let arrow: Node = f.operator_token ?? baml.sys.panic("Simple arrow token missing");
+-    let body: Node = c.node ?? baml.sys.panic("Simple arrow body missing");
+-    parse_done(
+-        c,
+-        node = with_jsdoc(
+-            p,
+-            p.finish(
+-                p.factory.node(root.ast.Kind.ArrowFunction, root.ast.FunctionLike {
+-                    full_signature: null,
+-                    modifiers: f.mods,
+-                    asterisk: null,
+-                    name: null,
+-                    postfix: null,
+-                    type_parameters: null,
+-                    parameters: params,
+-                    return_type: null,
+-                    arrow,
+-                    body,
+-                }),
+-                f.pos,
+-            ),
+-            f.jsdoc,
+-        ),
+-    );
+-}
 diff --git a/ns_parser/continued_classes.baml b/ns_parser/continued_classes.baml
-index 013ae68..78bb0fb 100644
+deleted file mode 100644
+index 013ae68..0000000
 --- a/ns_parser/continued_classes.baml
-+++ b/ns_parser/continued_classes.baml
-@@ -167,7 +167,7 @@ function start_class_property_or_method(p: Parser, c: ParseContinuation, f: Pars
-     }
-     f.asterisk = optional_token(p, root.ast.Kind.AsteriskToken);
-     f.step = 1;
++++ /dev/null
+@@ -1,444 +0,0 @@
+-function start_class(p: Parser, f: ParseFrame) -> void {
+-    f.saved_context = p.context_flags;
+-    f.saved_await = p.statement_has_await;
+-    expected(p, root.ast.Kind.ClassKeyword);
+-    let implements_clause = false;
+-    if (p.token == root.ast.Kind.ImplementsKeyword) {
+-        let mark = p.mark();
+-        p.next();
+-        implements_clause = root.scanner.is_identifier_or_keyword(p.token);
+-        p.rewind(mark);
+-    }
+-    if (binding_identifier_start(p) && !implements_clause) {
+-        f.name = binding_identifier(p);
+-    }
+-    f.generics = type_parameters(p);
+-    let nested = list_bit(ListContext.BlockStatements) | list_bit(ListContext.SwitchStatements);
+-    if (
+-        (p.parsing_contexts & list_bit(ListContext.SourceElements)) != 0
+-            && (p.parsing_contexts & nested) == 0
+-            && has_modifier(f.mods, root.ast.Kind.ExportKeyword)
+-    ) {
+-        p.context_flags |= root.ast.node_bit(root.ast.NodeFlag.AwaitContext);
+-    }
+-    f.heritage = heritage_clauses(p, false);
+-    if (!expected(p, root.ast.Kind.OpenBraceToken)) {
+-        f.list = root.ast.NodeList {
+-            start: p.node_pos(),
+-            end: p.node_pos(),
+-            nodes: [],
+-            missing: true,
+-        };
+-        f.step = 3;
+-    } else {
+-        f.list_start = p.node_pos();
+-        f.saved_lists = p.parsing_contexts;
+-        p.parsing_contexts |= list_bit(ListContext.ClassMembers);
+-        f.nodes = [];
+-        f.outer_reparse = p.reparse_list;
+-        p.reparse_list = [];
+-        f.step = 1;
+-    }
+-}
+-
+-function append_class_member(p: Parser, c: ParseContinuation, f: ParseFrame) -> void throws never {
+-    let child: Node = c.node ?? baml.sys.panic("Class member missing");
+-    let nodes = f.nodes ?? baml.sys.panic("Missing class member list");
+-    let outer = f.outer_reparse ?? baml.sys.panic("Missing outer class reparses");
+-    for (let reparse in p.reparse_list) {
+-        match (reparse.kind) {
+-            root.ast.Kind.JSTypeAliasDeclaration | root.ast.Kind.JSImportDeclaration =>
+-                outer.push(reparse),
+-            _ => nodes.push(reparse),
+-        };
+-    }
+-    p.reparse_list = [];
+-    nodes.push(child);
+-    f.step = 1;
+-}
+-
+-function check_js_class_heritage(p: Parser, heritage: root.ast.NodeList?) -> void throws never {
+-    if (heritage == null) {
+-        return;
+-    }
+-    for (let clause in heritage.nodes) {
+-        let data = clause.data;
+-        if (!(data is root.ast.HeritageClause) || data.token != root.ast.Kind.ExtendsKeyword) {
+-            continue;
+-        }
+-        for (let expr in data.types.nodes) {
+-            let inner = expr.data;
+-            if (inner is root.ast.Instantiation && check_js_node(expr)) {
+-                check_js_generics(p, inner.arguments, 8011);
+-            }
+-        }
+-    }
+-}
+-
+-function continue_class(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        start_class(p, f);
+-    }
+-    if (f.step == 2) {
+-        append_class_member(p, c, f);
+-    }
+-    if (f.step == 1 && !list_terminator(p, ListContext.ClassMembers)) {
+-        if (list_element(p, ListContext.ClassMembers)) {
+-            f.step = 2;
+-            parse_push(c, parse_frame(ParseGoal.ClassElement));
+-            return;
+-        }
+-        list_error(p, ListContext.ClassMembers);
+-        if (!in_list_context(p)) {
+-            p.next();
+-            return;
+-        }
+-    }
+-    if (f.step == 1) {
+-        p.reparse_list = f.outer_reparse ?? baml.sys.panic("Missing outer class reparses");
+-        p.parsing_contexts = f.saved_lists;
+-        f.list = root.ast.NodeList {
+-            start: f.list_start,
+-            end: p.node_pos(),
+-            nodes: f.nodes ?? baml.sys.panic("Missing class member list"),
+-            missing: false,
+-        };
+-        expected(p, root.ast.Kind.CloseBraceToken);
+-        f.step = 3;
+-    }
+-    p.context_flags = f.saved_context;
+-    if (has_modifier(f.mods, root.ast.Kind.DeclareKeyword)) {
+-        p.statement_has_await = f.saved_await;
+-    }
+-    let members: root.ast.NodeList = f.list ?? baml.sys.panic("Class members missing");
+-    let result = with_jsdoc(
+-        p,
+-        p.finish(
+-            p.factory.node(f.kind, root.ast.ClassLike {
+-                modifiers: f.mods,
+-                name: f.name,
+-                type_parameters: f.generics,
+-                heritage: f.heritage,
+-                members,
+-            }),
+-            f.pos,
+-        ),
+-        f.jsdoc,
+-    );
+-    if (check_js_node(result)) {
+-        check_js_class_decorators(p, result, f.mods);
+-        check_js_generics(p, f.generics, 8004);
+-        check_js_modifiers(p, f.mods);
+-        check_js_class_heritage(p, f.heritage);
+-    }
+-    parse_done(c, node = result);
+-}
+-
+-function class_element_followed_by(p: Parser, kind: Kind) -> bool {
+-    let mark = p.mark();
+-    let follows = p.next() == kind;
+-    p.rewind(mark);
+-    follows
+-}
+-
+-function start_class_property_or_method(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (
+-        !literal_property_name(p)
+-            && p.token != root.ast.Kind.AsteriskToken
+-            && p.token != root.ast.Kind.OpenBracketToken
+-    ) {
+-        if (f.mods == null) {
+-            baml.sys.panic(
+-                "Should not have attempted to parse class member declaration.",
+-            );
+-        }
+-        p.report(1146, p.node_pos(), 0);
+-        f.name = p.missing_identifier();
+-        f.goal = ParseGoal.Property;
+-        return;
+-    }
+-    f.saved_context = p.context_flags;
+-    let mods = f.mods;
+-    if (mods != null && has_modifier(mods, root.ast.Kind.DeclareKeyword)) {
+-        for (let modifier in mods.nodes) {
+-            modifier.flags |= root.ast.node_bit(root.ast.NodeFlag.Ambient);
+-        }
+-        p.context_flags |= root.ast.node_bit(root.ast.NodeFlag.Ambient);
+-    }
+-    f.asterisk = optional_token(p, root.ast.Kind.AsteriskToken);
+-    f.step = 1;
 -    parse_push(c, parse_frame(ParseGoal.PropertyName));
-+    c.node = property_name(p);
- }
- 
- function start_class_element(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
-@@ -299,28 +299,14 @@ function method_flags(asterisk: Node?, mods: root.ast.NodeList?) -> int throws n
- }
- 
- function continue_class_function(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-}
+-
+-function start_class_element(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    f.pos = p.node_pos();
+-    f.jsdoc = p.scanner.state.flags;
+-    if (p.optional(root.ast.Kind.SemicolonToken)) {
+-        parse_done(
+-            c,
+-            node = with_jsdoc(
+-                p,
+-                p.finish(
+-                    p.factory.node(root.ast.Kind.SemicolonClassElement, root.ast.Token {}),
+-                    f.pos,
+-                ),
+-                f.jsdoc,
+-            ),
+-        );
+-        return;
+-    }
+-    f.mods = modifiers(
+-        p,
+-        allow_decorators = true,
+-        permit_const = true,
+-        stop_at_static_block = true,
+-    );
+-    if (
+-        p.token == root.ast.Kind.StaticKeyword
+-            && class_element_followed_by(p, root.ast.Kind.OpenBraceToken)
+-    ) {
+-        expected_token(p, root.ast.Kind.StaticKeyword);
+-        let saved = p.context_flags;
+-        p.context_flags &= ~root.ast.node_bit(root.ast.NodeFlag.YieldContext);
+-        p.context_flags |= root.ast.node_bit(root.ast.NodeFlag.AwaitContext);
+-        let body = block(p);
+-        p.context_flags = saved;
+-        parse_done(
+-            c,
+-            node = with_jsdoc(
+-                p,
+-                p.finish(
+-                    p.factory.node(
+-                        root.ast.Kind.ClassStaticBlockDeclaration,
+-                        root.ast.ClassStaticBlock {
+-                            modifiers: f.mods,
+-                            body,
+-                        },
+-                    ),
+-                    f.pos,
+-                ),
+-                f.jsdoc,
+-            ),
+-        );
+-        return;
+-    }
+-    if (contextual_modifier(p, root.ast.Kind.GetKeyword)) {
+-        f.goal = ParseGoal.Accessor;
+-        f.kind = root.ast.Kind.GetAccessor;
+-        return;
+-    }
+-    if (contextual_modifier(p, root.ast.Kind.SetKeyword)) {
+-        f.goal = ParseGoal.Accessor;
+-        f.kind = root.ast.Kind.SetAccessor;
+-        return;
+-    }
+-    let constructor = p.token == root.ast.Kind.ConstructorKeyword;
+-    if (p.token == root.ast.Kind.StringLiteral && p.scanner.state.value == b"constructor") {
+-        constructor = class_element_followed_by(p, root.ast.Kind.OpenParenToken);
+-    }
+-    if (constructor) {
+-        p.next();
+-        f.goal = ParseGoal.Constructor;
+-        f.kind = root.ast.Kind.Constructor;
+-        f.diagnostic = 1144;
+-        return;
+-    }
+-    if (index_signature_start(p)) {
+-        let result = index_signature(p, f.pos, f.jsdoc, f.mods);
+-        if (check_js_node(result)) {
+-            js_error(p, result.start, result.end, 8017);
+-            check_js_illegal_decorators(p, f.mods);
+-        }
+-        parse_done(c, node = result);
+-        return;
+-    }
+-    start_class_property_or_method(p, c, f);
+-}
+-
+-function continue_class_element(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        start_class_element(p, c, f);
+-        return;
+-    }
+-    if (f.step == 1) {
+-        f.name = c.node;
+-        f.question = optional_token(p, root.ast.Kind.QuestionToken);
+-        let child = parse_frame(ParseGoal.Property);
+-        if (
+-            f.asterisk != null
+-                || p.token == root.ast.Kind.OpenParenToken
+-                || p.token == root.ast.Kind.LessThanToken
+-        ) {
+-            child.goal = ParseGoal.Method;
+-            child.kind = root.ast.Kind.MethodDeclaration;
+-            child.diagnostic = 1144;
+-        }
+-        child.pos = f.pos;
+-        child.jsdoc = f.jsdoc;
+-        child.mods = f.mods;
+-        child.name = f.name;
+-        child.asterisk = f.asterisk;
+-        child.question = f.question;
+-        f.step = 2;
+-        parse_push(c, child);
+-        return;
+-    }
+-    p.context_flags = f.saved_context;
+-    parse_done(c, node = c.node);
+-}
+-
+-function method_flags(asterisk: Node?, mods: root.ast.NodeList?) -> int throws never {
+-    let flags = 0;
+-    if (asterisk != null) {
+-        flags |= 1;
+-    }
+-    if (has_modifier(mods, root.ast.Kind.AsyncKeyword)) {
+-        flags |= 2;
+-    }
+-    flags
+-}
+-
+-function continue_class_function(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
 -    if (f.step == 0 && f.goal == ParseGoal.Accessor) {
 -        f.step = 1;
 -        parse_push(c, parse_frame(ParseGoal.PropertyName));
 -        return;
-+    if (f.goal == ParseGoal.Accessor) {
-+        f.name = property_name(p);
-     }
+-    }
 -    if (f.step == 1) {
 -        f.name = c.node;
-+    if (f.goal == ParseGoal.Method) {
-+        f.flags = method_flags(f.asterisk, f.mods);
-     }
+-    }
 -    if (f.step == 0 || f.step == 1) {
 -        if (f.goal == ParseGoal.Method) {
 -            f.flags = method_flags(f.asterisk, f.mods);
@@ -12200,15 +13244,91 @@ index 013ae68..78bb0fb 100644
 -        return;
 -    }
 -    let params: root.ast.NodeList = c.list ?? baml.sys.panic("Function parameters missing");
-+    f.generics = type_parameters(p);
-+    let params = parameters(p, flags = if (f.goal == ParseGoal.Accessor) { 0 } else { f.flags });
-     let returns = return_type(p, root.ast.Kind.ColonToken, false);
-     let body = function_block_or_semicolon(p, f.flags, diagnostic = f.diagnostic);
-     let result = with_jsdoc(
-@@ -406,39 +392,3 @@ function continue_class_property(p: Parser, c: ParseContinuation, f: ParseFrame)
-     parse_done(c, node = result);
- }
- 
+-    let returns = return_type(p, root.ast.Kind.ColonToken, false);
+-    let body = function_block_or_semicolon(p, f.flags, diagnostic = f.diagnostic);
+-    let result = with_jsdoc(
+-        p,
+-        p.finish(
+-            p.factory.node(f.kind, root.ast.FunctionLike {
+-                full_signature: null,
+-                modifiers: f.mods,
+-                asterisk: f.asterisk,
+-                name: f.name,
+-                postfix: f.question,
+-                type_parameters: f.generics,
+-                parameters: params,
+-                return_type: returns,
+-                arrow: null,
+-                body,
+-            }),
+-            f.pos,
+-        ),
+-        f.jsdoc,
+-    );
+-    if (f.goal != ParseGoal.Accessor || (f.flags & 4) == 0) {
+-        check_js_function(p, result);
+-    }
+-    parse_done(c, node = result);
+-}
+-
+-function continue_class_property(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        if (f.question == null && !p.preceding_line_break()) {
+-            f.question = optional_token(p, root.ast.Kind.ExclamationToken);
+-        }
+-        f.type = type_annotation(p);
+-        f.saved_context = p.context_flags;
+-        p.context_flags &= ~(
+-            root.ast.node_bit(root.ast.NodeFlag.YieldContext)
+-                | root.ast.node_bit(root.ast.NodeFlag.AwaitContext)
+-                | root.ast.node_bit(root.ast.NodeFlag.DisallowInContext)
+-        );
+-        f.step = 1;
+-        if (p.optional(root.ast.Kind.EqualsToken)) {
+-            parse_push(c, parse_frame(ParseGoal.Assignment));
+-            return;
+-        }
+-        c.node = null;
+-    }
+-    let init = c.node;
+-    p.context_flags = f.saved_context;
+-    let name: Node = f.name ?? baml.sys.panic("Property name missing");
+-    property_semicolon(p, name, f.type, init);
+-    let result = with_jsdoc(
+-        p,
+-        p.finish(
+-            p.factory.node(
+-                root.ast.Kind.PropertyDeclaration,
+-                root.ast.PropertyDeclaration {
+-                    modifiers: f.mods,
+-                    name,
+-                    postfix: f.question,
+-                    type: f.type,
+-                    initializer: init,
+-                },
+-            ),
+-            f.pos,
+-        ),
+-        f.jsdoc,
+-    );
+-    if (check_js_node(result)) {
+-        let postfix = f.question;
+-        let type = f.type;
+-        if (
+-            postfix != null
+-                && postfix.kind == root.ast.Kind.QuestionToken
+-                && (postfix.flags & root.ast.node_bit(root.ast.NodeFlag.Reparsed)) == 0
+-        ) {
+-            js_error(p, postfix.start, postfix.end, 8009, arguments = ["?"]);
+-        }
+-        if (type != null && (type.flags & root.ast.node_bit(root.ast.NodeFlag.Reparsed)) == 0) {
+-            js_error(p, type.start, type.end, 8010);
+-        }
+-        check_js_modifiers(p, f.mods);
+-    }
+-    parse_done(c, node = result);
+-}
+-
 -function continue_property_name(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
 -    if (f.step == 0) {
 -        f.saved_await = p.statement_has_await;
@@ -12245,33 +13365,944 @@ index 013ae68..78bb0fb 100644
 -    p.statement_has_await = f.saved_await;
 -    parse_done(c, node = result);
 -}
+diff --git a/ns_parser/continued_expressions.baml b/ns_parser/continued_expressions.baml
+deleted file mode 100644
+index 7b6c3d4..0000000
+--- a/ns_parser/continued_expressions.baml
++++ /dev/null
+@@ -1,541 +0,0 @@
+-function continue_expression(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    match (f.goal) {
+-        ParseGoal.Expression => continue_comma_expression(p, c, f),
+-        ParseGoal.Assignment => continue_assignment(p, c, f),
+-        ParseGoal.Binary => continue_binary(p, c, f),
+-        ParseGoal.BinaryRest => continue_binary_rest(p, c, f),
+-        ParseGoal.Unary => continue_unary(p, c, f),
+-        ParseGoal.SimpleUnary => continue_simple_unary(p, c, f),
+-        ParseGoal.Update => continue_update(p, c, f),
+-        ParseGoal.Primary => continue_primary(p, c, f),
+-        _ => baml.sys.panic("Unexpected expression continuation goal"),
+-    };
+-}
+-
+-function continue_comma_expression(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        f.saved_context = p.context_flags;
+-        p.context_flags &= ~root.ast.node_bit(root.ast.NodeFlag.DecoratorContext);
+-        f.pos = p.node_pos();
+-        f.step = 1;
+-        parse_push(c, parse_frame(ParseGoal.Assignment));
+-        return;
+-    }
+-    let child: Node = c.node ?? baml.sys.panic("Expression child missing");
+-    if (f.step == 1) {
+-        f.node = child;
+-    } else {
+-        let left: Node = f.node ?? baml.sys.panic("Comma left missing");
+-        let op: Node = f.operator_token ?? baml.sys.panic("Comma token missing");
+-        f.node = make_binary(p, left, op, child, f.pos);
+-    }
+-    if (p.token == root.ast.Kind.CommaToken) {
+-        f.operator_token = token_node(p);
+-        f.step = 2;
+-        parse_push(c, parse_frame(ParseGoal.Assignment));
+-        return;
+-    }
+-    p.context_flags = f.saved_context;
+-    parse_done(c, node = f.node);
+-}
+-
+-function continue_binary(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        f.pos = p.node_pos();
+-        f.step = 1;
+-        parse_push(c, parse_frame(ParseGoal.Unary));
+-        return;
+-    }
+-    f.node = c.node;
+-    f.last = c.node;
+-    f.goal = ParseGoal.BinaryRest;
+-    f.step = 0;
+-}
+-
+-function binds_to_operand(op: Kind, precedence: int, minimum: int) -> bool throws never {
+-    precedence > minimum || (precedence == minimum && op == root.ast.Kind.AsteriskAsteriskToken)
+-}
+-
+-function continue_binary_rest(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 1) {
+-        let left: Node = f.node ?? baml.sys.panic("Binary left missing");
+-        let op: Node = f.operator_token ?? baml.sys.panic("Binary token missing");
+-        let right: Node = c.node ?? baml.sys.panic("Binary right missing");
+-        f.node = make_binary(p, left, op, right, f.pos);
+-        f.last = f.node;
+-        f.step = 0;
+-    }
+-    let op = greater_token(p);
+-    let precedence = root.ast.binary_precedence(op);
+-    if (
+-        !binds_to_operand(op, precedence, f.precedence)
+-            || (
+-                op == root.ast.Kind.InKeyword
+-                    && (p.context_flags & root.ast.node_bit(root.ast.NodeFlag.DisallowInContext))
+-                        != 0
+-            )
+-    ) {
+-        parse_done(c, node = f.node);
+-        return;
+-    }
+-    match (op) {
+-        root.ast.Kind.AsKeyword | root.ast.Kind.SatisfiesKeyword =>
+-            continue_type_operator(p, c, f, op),
+-        _ => {
+-            f.operator_token = token_node(p);
+-            let child = parse_frame(ParseGoal.Binary);
+-            child.precedence = precedence;
+-            f.step = 1;
+-            parse_push(c, child);
+-        },
+-    };
+-}
+-
+-function continue_type_operator(p: Parser, c: ParseContinuation, f: ParseFrame, op: Kind) -> void {
+-    if (p.preceding_line_break()) {
+-        parse_done(c, node = f.node);
+-        return;
+-    }
+-    p.next();
+-    // The following operator competes with the last binary operand even after an assertion.
+-    let last: Node = f.last ?? baml.sys.panic("Binary last operand missing");
+-    let data = last.data;
+-    let last_precedence = match (data) {
+-        root.ast.BinaryExpression => root.ast.binary_precedence(data.operator_token.kind),
+-        _ => 21,
+-    };
+-    let type = parse_type(p);
+-    let kind = if (op == root.ast.Kind.AsKeyword) {
+-        root.ast.Kind.AsExpression
+-    } else {
+-        root.ast.Kind.SatisfiesExpression
+-    };
+-    let left: Node = f.node ?? baml.sys.panic("Assertion operand missing");
+-    let result = p.finish(
+-        p.factory.node(kind, root.ast.TypedExpression {
+-            expression: left,
+-            type,
+-        }),
+-        left.start,
+-    );
+-    f.node = result;
+-    if (check_js_node(result)) {
+-        js_error(
+-            p,
+-            type.start,
+-            type.end,
+-            if (kind == root.ast.Kind.AsExpression) {
+-                8016
+-            } else {
+-                8037
+-            },
+-        );
+-    }
+-    let following = greater_token(p);
+-    let next = root.ast.binary_precedence(following);
+-    if (binds_to_operand(following, next, last_precedence)) {
+-        parse_done(c, node = result);
+-    }
+-}
+-
+-function continue_unary(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        f.pos = p.node_pos();
+-        f.operator = p.token;
+-        let simple = match (p.token) {
+-            root.ast.Kind.PlusToken
+-            | root.ast.Kind.MinusToken
+-            | root.ast.Kind.TildeToken
+-            | root.ast.Kind.ExclamationToken
+-            | root.ast.Kind.DeleteKeyword
+-            | root.ast.Kind.TypeOfKeyword
+-            | root.ast.Kind.VoidKeyword
+-            | root.ast.Kind.AwaitKeyword => true,
+-            root.ast.Kind.LessThanToken => !p.scanner.jsx,
+-            _ => false,
+-        };
+-        if (simple) {
+-            f.step = 2;
+-            parse_push(c, parse_frame(ParseGoal.SimpleUnary));
+-        } else {
+-            f.step = 1;
+-            parse_push(c, parse_frame(ParseGoal.Update));
+-        }
+-        return;
+-    }
+-    let child: Node = c.node ?? baml.sys.panic("Unary operand missing");
+-    if (p.token != root.ast.Kind.AsteriskAsteriskToken) {
+-        parse_done(c, node = child);
+-        return;
+-    }
+-    if (f.step == 1) {
+-        f.goal = ParseGoal.BinaryRest;
+-        f.step = 0;
+-        f.precedence = root.ast.binary_precedence(p.token);
+-        f.node = child;
+-        f.last = child;
+-        return;
+-    }
+-    if (f.step == 2) {
+-        let start = root.scanner.skip_trivia(p.scanner.source, child.start, end = p.scanner.end);
+-        if (child.kind == root.ast.Kind.TypeAssertionExpression) {
+-            p.report(17007, start, child.end - start);
+-        } else {
+-            p.report(17006, start, child.end - start, arguments = [
+-                root.scanner.token_text(f.operator),
+-            ]);
+-        }
+-    }
+-    parse_done(c, node = child);
+-}
+-
+-function continue_simple_unary(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        f.pos = p.node_pos();
+-        f.operator = p.token;
+-        match (p.token) {
+-            root.ast.Kind.PlusToken
+-            | root.ast.Kind.MinusToken
+-            | root.ast.Kind.TildeToken
+-            | root.ast.Kind.ExclamationToken => {
+-                p.next();
+-                f.step = 1;
+-            },
+-            root.ast.Kind.LessThanToken => {
+-                f.kind = root.ast.Kind.Unknown;
+-                if (p.scanner.jsx) {
+-                    parse_done(c, node = jsx_element(p, true, unary_only = true));
+-                    return;
+-                }
+-                p.next();
+-                f.type = parse_type(p);
+-                expected(p, root.ast.Kind.GreaterThanToken);
+-                f.step = 3;
+-            },
+-            _ => {
+-                f.kind = unary_keyword_expression_kind(p);
+-                if (f.kind == root.ast.Kind.Unknown) {
+-                    f.goal = ParseGoal.Update;
+-                    return;
+-                }
+-                p.next();
+-                f.step = 2;
+-            },
+-        };
+-        parse_push(c, parse_frame(ParseGoal.SimpleUnary));
+-        return;
+-    }
+-    let child: Node = c.node ?? baml.sys.panic("Simple unary operand missing");
+-    let node = match (f.step) {
+-        1 => p.factory.node(
+-            root.ast.Kind.PrefixUnaryExpression,
+-            root.ast.UnaryExpression {
+-                operator: f.operator,
+-                operand: child,
+-            },
+-        ),
+-        2 => p.factory.node(f.kind, root.ast.WrappedExpression { expression: child }),
+-        _ => {
+-            let type: Node = f.type ?? baml.sys.panic("Assertion type missing");
+-            p.factory.node(
+-                root.ast.Kind.TypeAssertionExpression,
+-                root.ast.TypedExpression {
+-                    expression: child,
+-                    type,
+-                },
+-            )
+-        },
+-    };
+-    parse_done(c, node = p.finish(node, f.pos));
+-}
+-
+-function unary_keyword_expression_kind(p: Parser) -> Kind {
+-    match (p.token) {
+-        root.ast.Kind.DeleteKeyword => root.ast.Kind.DeleteExpression,
+-        root.ast.Kind.TypeOfKeyword => root.ast.Kind.TypeOfExpression,
+-        root.ast.Kind.VoidKeyword => root.ast.Kind.VoidExpression,
+-        root.ast.Kind.AwaitKeyword => if (
+-            (p.context_flags & root.ast.node_bit(root.ast.NodeFlag.AwaitContext)) != 0
+-                || same_line_operand(p)
+-        ) {
+-            root.ast.Kind.AwaitExpression
+-        } else {
+-            root.ast.Kind.Unknown
+-        },
+-        _ => root.ast.Kind.Unknown,
+-    }
+-}
+-
+-function jsx_tag_follows(p: Parser) -> bool {
+-    let mark = p.mark();
+-    p.next();
+-    let jsx =
+-        root.scanner.is_identifier_or_keyword(p.token) || p.token == root.ast.Kind.GreaterThanToken;
+-    p.rewind(mark);
+-    jsx
+-}
+-
+-function continue_update(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        f.pos = p.node_pos();
+-        if (p.token == root.ast.Kind.PlusPlusToken || p.token == root.ast.Kind.MinusMinusToken) {
+-            f.operator = p.token;
+-            p.next();
+-            f.step = 1;
+-        } else if (p.scanner.jsx && p.token == root.ast.Kind.LessThanToken && jsx_tag_follows(p)) {
+-            parse_done(c, node = jsx_element(p, true));
+-            return;
+-        } else {
+-            f.step = 2;
+-        }
+-        parse_push(c, parse_frame(ParseGoal.LeftHandSide));
+-        return;
+-    }
+-    let child: Node = c.node ?? baml.sys.panic("Update operand missing");
+-    let operator = f.operator;
+-    let kind: Kind = root.ast.Kind.PrefixUnaryExpression;
+-    if (f.step != 1) {
+-        if (
+-            (p.token != root.ast.Kind.PlusPlusToken && p.token != root.ast.Kind.MinusMinusToken)
+-                || p.preceding_line_break()
+-        ) {
+-            parse_done(c, node = child);
+-            return;
+-        }
+-        operator = p.token;
+-        p.next();
+-        kind = root.ast.Kind.PostfixUnaryExpression;
+-    }
+-    let node = p.factory.node(kind, root.ast.UnaryExpression {
+-        operator,
+-        operand: child,
+-    });
+-    parse_done(c, node = p.finish(node, f.pos));
+-}
+-
+-function continue_primary(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step != 0) {
+-        let child: Node = c.node ?? baml.sys.panic("Parenthesized expression missing");
+-        p.context_flags = f.saved_context;
+-        expected(p, root.ast.Kind.CloseParenToken);
+-        parse_done(
+-            c,
+-            node = with_jsdoc(
+-                p,
+-                p.finish(
+-                    p.factory.node(
+-                        root.ast.Kind.ParenthesizedExpression,
+-                        root.ast.WrappedExpression { expression: child },
+-                    ),
+-                    f.pos,
+-                ),
+-                f.jsdoc,
+-            ),
+-        );
+-        return;
+-    }
+-    match (p.token) {
+-        root.ast.Kind.ClassKeyword => {
+-            f.goal = ParseGoal.Class;
+-            f.pos = p.node_pos();
+-            f.jsdoc = p.scanner.state.flags;
+-            f.kind = root.ast.Kind.ClassExpression;
+-        },
+-        root.ast.Kind.OpenParenToken => {
+-            f.jsdoc = p.scanner.state.flags;
+-            f.pos = p.node_pos();
+-            p.next();
+-            f.saved_context = p.context_flags;
+-            p.context_flags &= ~root.ast.node_bit(root.ast.NodeFlag.DisallowInContext);
+-            f.step = 1;
+-            parse_push(c, parse_frame(ParseGoal.Expression));
+-        },
+-        root.ast.Kind.NewKeyword => {
+-            f.goal = ParseGoal.New;
+-        },
+-        _ => parse_done(c, node = primary_leaf(p)),
+-    };
+-}
+-
+-function continue_assignment(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    match (f.step) {
+-        0 => start_assignment(p, c, f),
+-        1 => {
+-            let arrow = c.node;
+-            if (arrow != null) {
+-                parse_done(c, node = arrow);
+-                return;
+-            }
+-            let async_arrow =
+-                p.token == root.ast.Kind.AsyncKeyword && simple_arrow_follows_async(p);
+-            f.pos = p.node_pos();
+-            f.jsdoc = p.scanner.state.flags;
+-            if (async_arrow) {
+-                f.mods = arrow_modifiers(p);
+-                f.step = 2;
+-            } else {
+-                f.step = 3;
+-            }
+-            parse_push(c, parse_frame(ParseGoal.Binary));
+-        },
+-        2 => push_simple_arrow(c, f, c.node, mods = f.mods),
+-        3 => continue_assignment_operator(p, c, f),
+-        4 => {
+-            let left: Node = f.node ?? baml.sys.panic("Assignment left missing");
+-            let op: Node = f.operator_token ?? baml.sys.panic("Assignment token missing");
+-            let right: Node = c.node ?? baml.sys.panic("Assignment right missing");
+-            parse_done(c, node = make_binary(p, left, op, right, f.pos));
+-        },
+-        5 | 6 => continue_conditional(p, c, f),
+-        7 => {
+-            parse_done(
+-                c,
+-                node = p.finish(
+-                    p.factory.node(root.ast.Kind.YieldExpression, root.ast.YieldExpression {
+-                        asterisk: f.asterisk,
+-                        expression: c.node,
+-                    }),
+-                    f.pos,
+-                ),
+-            );
+-        },
+-        _ => parse_done(c, node = c.node),
+-    };
+-}
+-
+-function start_assignment(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (
+-        p.token == root.ast.Kind.YieldKeyword
+-            && (
+-                (p.context_flags & root.ast.node_bit(root.ast.NodeFlag.YieldContext)) != 0
+-                    || same_line_operand(p)
+-            )
+-    ) {
+-        f.pos = p.node_pos();
+-        p.next();
+-        if (
+-            !p.preceding_line_break()
+-                && (p.token == root.ast.Kind.AsteriskToken || start_expression(p))
+-        ) {
+-            f.asterisk = optional_token(p, root.ast.Kind.AsteriskToken);
+-            f.step = 7;
+-            parse_push(c, parse_frame(ParseGoal.Assignment));
+-            return;
+-        }
+-        parse_done(
+-            c,
+-            node = p.finish(
+-                p.factory.node(root.ast.Kind.YieldExpression, root.ast.YieldExpression {
+-                    asterisk: null,
+-                    expression: null,
+-                }),
+-                f.pos,
+-            ),
+-        );
+-        return;
+-    }
+-    let child = parse_frame(ParseGoal.ArrowQuery);
+-    child.allow_return_type = f.allow_return_type;
+-    f.step = 1;
+-    parse_push(c, child);
+-}
+-
+-function simple_arrow_follows_async(p: Parser) -> bool {
+-    let mark = p.mark();
+-    p.next();
+-    let matches = false;
+-    if (
+-        !p.preceding_line_break()
+-            && p.token != root.ast.Kind.EqualsGreaterThanToken
+-            && p.is_identifier()
+-    ) {
+-        p.next(check_keyword = false);
+-        matches = !p.preceding_line_break() && p.token == root.ast.Kind.EqualsGreaterThanToken;
+-    }
+-    p.rewind(mark);
+-    matches
+-}
+-
+-function push_simple_arrow(
+-    c: ParseContinuation,
+-    f: ParseFrame,
+-    identifier: Node?,
+-    mods: root.ast.NodeList? = null,
+-) -> void {
+-    let child = parse_frame(ParseGoal.SimpleArrow);
+-    child.pos = f.pos;
+-    child.jsdoc = f.jsdoc;
+-    child.mods = mods;
+-    child.node = identifier;
+-    child.allow_return_type = f.allow_return_type;
+-    f.step = 8;
+-    parse_push(c, child);
+-}
+-
+-function continue_assignment_operator(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    let node: Node = c.node ?? baml.sys.panic("Assignment left missing");
+-    f.node = node;
+-    if (node.kind == root.ast.Kind.Identifier && p.token == root.ast.Kind.EqualsGreaterThanToken) {
+-        push_simple_arrow(c, f, node);
+-        return;
+-    }
+-    if (
+-        root.ast.is_left_hand_side(node.kind) && root.ast.is_assignment_operator(greater_token(p))
+-    ) {
+-        f.operator_token = token_node(p);
+-        let child = parse_frame(ParseGoal.Assignment);
+-        child.allow_return_type = f.allow_return_type;
+-        f.step = 4;
+-        parse_push(c, child);
+-        return;
+-    }
+-    if (p.token != root.ast.Kind.QuestionToken) {
+-        parse_done(c, node = node);
+-        return;
+-    }
+-    f.question = token_node(p);
+-    f.saved_context = p.context_flags;
+-    p.context_flags &= ~root.ast.node_bit(root.ast.NodeFlag.DisallowInContext);
+-    let child = parse_frame(ParseGoal.Assignment);
+-    child.allow_return_type = false;
+-    f.step = 5;
+-    parse_push(c, child);
+-}
+-
+-function continue_conditional(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 5) {
+-        f.right = c.node;
+-        p.context_flags = f.saved_context;
+-        let colon = expected_token(p, root.ast.Kind.ColonToken);
+-        f.colon = colon;
+-        f.step = 6;
+-        if (colon.start != colon.end) {
+-            let child = parse_frame(ParseGoal.Assignment);
+-            child.allow_return_type = f.allow_return_type;
+-            parse_push(c, child);
+-            return;
+-        }
+-        c.node = p.missing_identifier();
+-    }
+-    let condition: Node = f.node ?? baml.sys.panic("Conditional condition missing");
+-    let question_token: Node = f.question ?? baml.sys.panic("Conditional question missing");
+-    let when_true: Node = f.right ?? baml.sys.panic("Conditional true missing");
+-    let colon_token: Node = f.colon ?? baml.sys.panic("Conditional colon missing");
+-    let when_false: Node = c.node ?? baml.sys.panic("Conditional false missing");
+-    parse_done(
+-        c,
+-        node = p.finish(
+-            p.factory.node(
+-                root.ast.Kind.ConditionalExpression,
+-                root.ast.ConditionalExpression {
+-                    condition,
+-                    question_token,
+-                    when_true,
+-                    colon_token,
+-                    when_false,
+-                },
+-            ),
+-            f.pos,
+-        ),
+-    );
+-}
 diff --git a/ns_parser/continued_members.baml b/ns_parser/continued_members.baml
-index 67bd357..0dac76b 100644
+deleted file mode 100644
+index 67bd357..0000000
 --- a/ns_parser/continued_members.baml
-+++ b/ns_parser/continued_members.baml
-@@ -292,7 +292,7 @@ function continue_call_rest(p: Parser, c: ParseContinuation, f: ParseFrame) -> v
-         f.question = question_dot;
-         f.list = type_arguments;
-         f.step = 2;
++++ /dev/null
+@@ -1,385 +0,0 @@
+-function import_expression(p: Parser, pos: int) -> Node? {
+-    let mark = p.mark();
+-    let next = p.next();
+-    p.rewind(mark);
+-    if (next == root.ast.Kind.OpenParenToken || next == root.ast.Kind.LessThanToken) {
+-        p.source_flags |= root.ast.node_bit(root.ast.NodeFlag.PossiblyContainsDynamicImport);
+-        return token_node(p);
+-    }
+-    if (next != root.ast.Kind.DotToken) {
+-        return null;
+-    }
+-    p.next();
+-    p.next();
+-    let phase = p.token == root.ast.Kind.DeferKeyword || p.token == root.ast.Kind.SourceKeyword;
+-    if (
+-        phase
+-            && (
+-                p.scanner.state.flags
+-                    & (
+-                        root.scanner.bit(root.scanner.Flag.UnicodeEscape)
+-                            | root.scanner.bit(root.scanner.Flag.ExtendedUnicodeEscape)
+-                    )
+-            ) != 0
+-    ) {
+-        p.current_error(1260);
+-    }
+-    let name = p.identifier(true);
+-    let node = p.finish(
+-        p.factory.node(root.ast.Kind.MetaProperty, root.ast.MetaProperty {
+-            keyword: root.ast.Kind.ImportKeyword,
+-            name,
+-        }),
+-        pos,
+-    );
+-    if (!phase) {
+-        p.source_flags |= root.ast.node_bit(root.ast.NodeFlag.PossiblyContainsImportMeta);
+-    } else if (p.token == root.ast.Kind.OpenParenToken || p.token == root.ast.Kind.LessThanToken) {
+-        p.source_flags |= root.ast.node_bit(root.ast.NodeFlag.PossiblyContainsDynamicImport);
+-    }
+-    node
+-}
+-
+-function super_expression(p: Parser, pos: int) -> Node {
+-    let node = token_node(p);
+-    if (p.token == root.ast.Kind.LessThanToken) {
+-        let start = p.node_pos();
+-        let args = expression_type_arguments(p);
+-        if (args != null) {
+-            p.report(2754, start, p.node_pos() - start);
+-            if (
+-                p.token != root.ast.Kind.TemplateHead
+-                    && p.token != root.ast.Kind.NoSubstitutionTemplateLiteral
+-            ) {
+-                node = p.finish(
+-                    p.factory.node(
+-                        root.ast.Kind.ExpressionWithTypeArguments,
+-                        root.ast.Instantiation {
+-                            expression: node,
+-                            arguments: args,
+-                        },
+-                    ),
+-                    pos,
+-                );
+-            }
+-        }
+-    }
+-    if (
+-        p.token != root.ast.Kind.OpenParenToken
+-            && p.token != root.ast.Kind.DotToken
+-            && p.token != root.ast.Kind.OpenBracketToken
+-    ) {
+-        p.current_error(1034);
+-        node = p.finish(
+-            p.factory.node(
+-                root.ast.Kind.PropertyAccessExpression,
+-                root.ast.AccessExpression {
+-                    expression: node,
+-                    question_dot: null,
+-                    name: p.right_of_dot(true, true),
+-                },
+-            ),
+-            pos,
+-        );
+-    }
+-    node
+-}
+-
+-function continue_left_hand_side(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        f.pos = p.node_pos();
+-        let node = match (p.token) {
+-            root.ast.Kind.ImportKeyword => import_expression(p, f.pos),
+-            root.ast.Kind.SuperKeyword => super_expression(p, f.pos),
+-            _ => null,
+-        };
+-        if (node == null) {
+-            f.step = 1;
+-            parse_push(c, parse_frame(ParseGoal.Primary));
+-            return;
+-        }
+-        c.node = node;
+-        f.step = 3;
+-    }
+-    if (f.step == 1) {
+-        let child = parse_frame(ParseGoal.MemberRest);
+-        child.pos = f.pos;
+-        child.node = c.node;
+-        f.step = 2;
+-        parse_push(c, child);
+-        return;
+-    }
+-    if (f.step == 2 || f.step == 3) {
+-        let child = parse_frame(ParseGoal.CallRest);
+-        child.pos = f.pos;
+-        child.node = c.node;
+-        f.step = 4;
+-        parse_push(c, child);
+-        return;
+-    }
+-    parse_done(c, node = c.node);
+-}
+-
+-function finish_element_access(p: Parser, f: ParseFrame, inner: Node, name: Node) -> void {
+-    expected(p, root.ast.Kind.CloseBracketToken);
+-    f.node = chain_node(
+-        p,
+-        root.ast.Kind.ElementAccessExpression,
+-        root.ast.AccessExpression {
+-            expression: inner,
+-            question_dot: f.question,
+-            name,
+-        },
+-        f.pos,
+-        f.question != null || optional_chain(inner),
+-    );
+-}
+-
+-function continue_member_rest(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    let inner: Node = f.node ?? baml.sys.panic("Member expression missing");
+-    if (f.step == 1) {
+-        let name: Node = c.node ?? baml.sys.panic("Element expression missing");
+-        p.context_flags = f.saved_context;
+-        finish_element_access(p, f, inner, name);
+-        f.step = 0;
+-        return;
+-    }
+-    let question_dot: Node? = null;
+-    let property = false;
+-    if (f.allow_optional && optional_member_start(p)) {
+-        question_dot = token_node(p);
+-        property = root.scanner.is_identifier_or_keyword(p.token);
+-    } else {
+-        property = p.optional(root.ast.Kind.DotToken);
+-    }
+-    if (property) {
+-        f.node = property_access(p, f.pos, inner, question_dot);
+-        return;
+-    }
+-    if (
+-        (
+-            question_dot != null
+-                || (p.context_flags & root.ast.node_bit(root.ast.NodeFlag.DecoratorContext)) == 0
+-        ) && p.optional(root.ast.Kind.OpenBracketToken)
+-    ) {
+-        // Keep the existing parser's missing-identifier allocation before a nonempty index expression too.
+-        let missing = p.missing_identifier();
+-        f.question = question_dot;
+-        if (p.token == root.ast.Kind.CloseBracketToken) {
+-            p.report(1011, p.node_pos(), 0);
+-            finish_element_access(p, f, inner, missing);
+-            return;
+-        }
+-        f.saved_context = p.context_flags;
+-        p.context_flags &= ~root.ast.node_bit(root.ast.NodeFlag.DisallowInContext);
+-        f.step = 1;
+-        parse_push(c, parse_frame(ParseGoal.Expression));
+-        return;
+-    }
+-    continue_member_suffix(p, c, f, inner, question_dot);
+-}
+-
+-function continue_member_suffix(
+-    p: Parser,
+-    c: ParseContinuation,
+-    f: ParseFrame,
+-    inner: Node,
+-    question_dot: Node?,
+-) -> void {
+-    if (
+-        p.token == root.ast.Kind.TemplateHead
+-            || p.token == root.ast.Kind.NoSubstitutionTemplateLiteral
+-    ) {
+-        let data = inner.data;
+-        if (data is root.ast.Instantiation && question_dot == null) {
+-            f.node = tagged_template(
+-                p,
+-                f.pos,
+-                data.expression,
+-                question_dot,
+-                type_arguments = data.arguments,
+-            );
+-        } else {
+-            f.node = tagged_template(p, f.pos, inner, question_dot);
+-        }
+-        return;
+-    }
+-    if (
+-        question_dot == null
+-            && p.token == root.ast.Kind.ExclamationToken
+-            && !p.preceding_line_break()
+-    ) {
+-        p.next();
+-        f.node = non_null(p, inner, f.pos);
+-        return;
+-    }
+-    if (question_dot == null) {
+-        let args = expression_type_arguments(p);
+-        if (args != null) {
+-            f.node = p.finish(
+-                p.factory.node(
+-                    root.ast.Kind.ExpressionWithTypeArguments,
+-                    root.ast.Instantiation {
+-                        expression: inner,
+-                        arguments: args,
+-                    },
+-                ),
+-                f.pos,
+-            );
+-            return;
+-        }
+-    }
+-    parse_done(c, node = inner);
+-}
+-
+-function continue_call_rest(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 2) {
+-        let result: Node = f.node ?? baml.sys.panic("Call target missing");
+-        let args: root.ast.NodeList = c.list ?? baml.sys.panic("Call arguments missing");
+-        f.node = chain_node(
+-            p,
+-            root.ast.Kind.CallExpression,
+-            root.ast.CallExpression {
+-                expression: result,
+-                question_dot: f.question,
+-                type_arguments: f.list,
+-                arguments: args,
+-            },
+-            f.pos,
+-            f.question != null || optional_chain(result),
+-        );
+-        f.step = 0;
+-        return;
+-    }
+-    if (f.step == 0) {
+-        let child = parse_frame(ParseGoal.MemberRest);
+-        child.pos = f.pos;
+-        child.node = f.node;
+-        f.step = 1;
+-        parse_push(c, child);
+-        return;
+-    }
+-    let result: Node = c.node ?? baml.sys.panic("Call expression missing");
+-    let question_dot = optional_token(p, root.ast.Kind.QuestionDotToken);
+-    let type_arguments: root.ast.NodeList? = null;
+-    if (question_dot != null) {
+-        type_arguments = expression_type_arguments(p);
+-    }
+-    if (
+-        question_dot != null
+-            && (
+-                p.token == root.ast.Kind.TemplateHead
+-                    || p.token == root.ast.Kind.NoSubstitutionTemplateLiteral
+-            )
+-    ) {
+-        f.node = tagged_template(
+-            p,
+-            f.pos,
+-            result,
+-            question_dot,
+-            type_arguments = type_arguments,
+-        );
+-        f.step = 0;
+-        return;
+-    }
+-    if (type_arguments != null || p.token == root.ast.Kind.OpenParenToken) {
+-        let data = result.data;
+-        if (data is root.ast.Instantiation && question_dot == null) {
+-            type_arguments = data.arguments;
+-            result = data.expression;
+-        }
+-        f.node = result;
+-        f.question = question_dot;
+-        f.list = type_arguments;
+-        f.step = 2;
 -        parse_push(c, parse_frame(ParseGoal.Arguments));
-+        c.list = arguments(p);
-         return;
-     }
-     if (question_dot != null) {
-@@ -364,10 +364,10 @@ function continue_new(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
-         f.list = type_arguments;
-         f.step = 3;
-         if (p.token == root.ast.Kind.OpenParenToken) {
+-        return;
+-    }
+-    if (question_dot != null) {
+-        p.current_error(1003);
+-        let name = p.missing_identifier();
+-        result = chain_node(
+-            p,
+-            root.ast.Kind.PropertyAccessExpression,
+-            root.ast.AccessExpression {
+-                expression: result,
+-                question_dot,
+-                name,
+-            },
+-            f.pos,
+-            true,
+-        );
+-    }
+-    parse_done(c, node = result);
+-}
+-
+-function continue_new(p: Parser, c: ParseContinuation, f: ParseFrame) -> void {
+-    if (f.step == 0) {
+-        f.pos = p.node_pos();
+-        p.next();
+-        if (p.optional(root.ast.Kind.DotToken)) {
+-            parse_done(
+-                c,
+-                node = p.finish(
+-                    p.factory.node(root.ast.Kind.MetaProperty, root.ast.MetaProperty {
+-                        keyword: root.ast.Kind.NewKeyword,
+-                        name: p.identifier(true),
+-                    }),
+-                    f.pos,
+-                ),
+-            );
+-            return;
+-        }
+-        f.item_start = p.node_pos();
+-        f.step = 1;
+-        parse_push(c, parse_frame(ParseGoal.Primary));
+-        return;
+-    }
+-    if (f.step == 1) {
+-        let child = parse_frame(ParseGoal.MemberRest);
+-        child.pos = f.item_start;
+-        child.node = c.node;
+-        child.allow_optional = false;
+-        f.step = 2;
+-        parse_push(c, child);
+-        return;
+-    }
+-    if (f.step == 2) {
+-        let inner: Node = c.node ?? baml.sys.panic("New expression missing");
+-        let type_arguments: root.ast.NodeList? = null;
+-        let data = inner.data;
+-        match (data) {
+-            root.ast.Instantiation => {
+-                type_arguments = data.arguments;
+-                inner = data.expression;
+-            },
+-            _ => {},
+-        };
+-        if (p.token == root.ast.Kind.QuestionDotToken) {
+-            let start =
+-                root.scanner.skip_trivia(p.scanner.source, inner.start, end = p.scanner.end);
+-            p.current_error(1209, arguments = [p.scanner.source.slice(start, inner.end)]);
+-        }
+-        f.node = inner;
+-        f.list = type_arguments;
+-        f.step = 3;
+-        if (p.token == root.ast.Kind.OpenParenToken) {
 -            parse_push(c, parse_frame(ParseGoal.Arguments));
 -            return;
-+            c.list = arguments(p);
-+        } else {
-+            c.list = null;
-         }
+-        }
 -        c.list = null;
-     }
-     let inner: Node = f.node ?? baml.sys.panic("New target missing");
-     parse_done(
+-    }
+-    let inner: Node = f.node ?? baml.sys.panic("New target missing");
+-    parse_done(
+-        c,
+-        node = p.finish(
+-            p.factory.node(root.ast.Kind.NewExpression, root.ast.CallExpression {
+-                expression: inner,
+-                question_dot: null,
+-                type_arguments: f.list,
+-                arguments: c.list,
+-            }),
+-            f.pos,
+-        ),
+-    );
+-}
 diff --git a/ns_parser/continued_parameters.baml b/ns_parser/continued_parameters.baml
 deleted file mode 100644
 index d76e9b6..0000000
@@ -12631,42 +14662,649 @@ index 83e02ba..0000000
 -    parse_done(c, node = node);
 -}
 diff --git a/ns_parser/expression_class_continuation.baml b/ns_parser/expression_class_continuation.baml
-index 6c8ca5e..5e882d4 100644
+deleted file mode 100644
+index 6c8ca5e..0000000
 --- a/ns_parser/expression_class_continuation.baml
-+++ b/ns_parser/expression_class_continuation.baml
-@@ -2,10 +2,8 @@
- enum ParseGoal {
-     Expression, Assignment, Binary, BinaryRest, Unary, SimpleUnary, Update,
-     LeftHandSide, Primary, MemberRest, CallRest, New,
++++ /dev/null
+@@ -1,139 +0,0 @@
+-// Suspended grammar calls, not AST nodes. Factory work stays at grammar completion.
+-enum ParseGoal {
+-    Expression, Assignment, Binary, BinaryRest, Unary, SimpleUnary, Update,
+-    LeftHandSide, Primary, MemberRest, CallRest, New,
 -    Class, ClassElement, Constructor, Method, Accessor, Property, PropertyName,
 -    Parameters, ParametersWorker, Parameter, Arguments,
-+    Class, ClassElement, Constructor, Method, Accessor, Property,
-     ArrowQuery, Arrow, ArrowBody, SimpleArrow,
+-    ArrowQuery, Arrow, ArrowBody, SimpleArrow,
 -    Type, TypeAfterUnion, TypeContext,
- }
- 
- class ParseFrame {
-@@ -110,20 +108,12 @@ function parse_continued(p: Parser, first: ParseFrame) -> ParseContinuation {
-     while (c.frames.length() > 0) {
-         let frame = c.frames[c.frames.length() - 1];
-         match (frame.goal) {
+-}
+-
+-class ParseFrame {
+-    goal: ParseGoal,
+-    step: int,
+-    pos: int,
+-    jsdoc: int,
+-    saved_context: int,
+-    saved_await: bool,
+-    saved_lists: int,
+-    list_start: int,
+-    item_start: int,
+-    flags: int,
+-    diagnostic: int,
+-    precedence: int,
+-    allow_return_type: bool,
+-    allow_ambiguity: bool,
+-    outer_await: bool,
+-    allow_optional: bool,
+-    has_colon: bool,
+-    kind: Kind,
+-    operator: Kind,
+-    node: Node?,
+-    last: Node?,
+-    operator_token: Node?,
+-    right: Node?,
+-    name: Node?,
+-    type: Node?,
+-    asterisk: Node?,
+-    question: Node?,
+-    colon: Node?,
+-    mods: root.ast.NodeList?,
+-    generics: root.ast.NodeList?,
+-    heritage: root.ast.NodeList?,
+-    list: root.ast.NodeList?,
+-    mark: ParserState?,
+-    key: string,
+-    nodes: Node[]?,
+-    outer_reparse: Node[]?,
+-}
+-
+-class ParseContinuation {
+-    frames: ParseFrame[],
+-    node: Node?,
+-    list: root.ast.NodeList?,
+-}
+-
+-function parse_frame(goal: ParseGoal) -> ParseFrame throws never {
+-    ParseFrame {
+-        goal,
+-        step: 0,
+-        pos: 0,
+-        jsdoc: 0,
+-        saved_context: 0,
+-        saved_await: false,
+-        saved_lists: 0,
+-        list_start: 0,
+-        item_start: 0,
+-        flags: 0,
+-        diagnostic: 0,
+-        precedence: 0,
+-        allow_return_type: true,
+-        allow_ambiguity: true,
+-        outer_await: false,
+-        allow_optional: true,
+-        has_colon: false,
+-        kind: root.ast.Kind.Unknown,
+-        operator: root.ast.Kind.Unknown,
+-        node: null,
+-        last: null,
+-        operator_token: null,
+-        right: null,
+-        name: null,
+-        type: null,
+-        asterisk: null,
+-        question: null,
+-        colon: null,
+-        mods: null,
+-        generics: null,
+-        heritage: null,
+-        list: null,
+-        mark: null,
+-        key: "",
+-        nodes: null, outer_reparse: null,
+-    }
+-}
+-
+-function parse_push(c: ParseContinuation, frame: ParseFrame) -> void throws never {
+-    c.node = null;
+-    c.list = null;
+-    c.frames.push(frame);
+-}
+-
+-function parse_done(c: ParseContinuation, node: Node? = null, list: root.ast.NodeList? = null) -> void throws never {
+-    c.frames.pop();
+-    c.node = node;
+-    c.list = list;
+-}
+-
+-function parse_continued(p: Parser, first: ParseFrame) -> ParseContinuation {
+-    let c = ParseContinuation { frames: [first], node: null, list: null };
+-    while (c.frames.length() > 0) {
+-        let frame = c.frames[c.frames.length() - 1];
+-        match (frame.goal) {
 -            ParseGoal.Type => { continue_type(p, c, frame); },
 -            ParseGoal.TypeAfterUnion => { continue_type_after_union(p, c, frame); },
 -            ParseGoal.TypeContext => { continue_type_context(p, c, frame); },
-             ParseGoal.Class => { continue_class(p, c, frame); },
-             ParseGoal.ClassElement => { continue_class_element(p, c, frame); },
-             ParseGoal.Constructor => { continue_class_function(p, c, frame); },
-             ParseGoal.Method => { continue_class_function(p, c, frame); },
-             ParseGoal.Accessor => { continue_class_function(p, c, frame); },
-             ParseGoal.Property => { continue_class_property(p, c, frame); },
+-            ParseGoal.Class => { continue_class(p, c, frame); },
+-            ParseGoal.ClassElement => { continue_class_element(p, c, frame); },
+-            ParseGoal.Constructor => { continue_class_function(p, c, frame); },
+-            ParseGoal.Method => { continue_class_function(p, c, frame); },
+-            ParseGoal.Accessor => { continue_class_function(p, c, frame); },
+-            ParseGoal.Property => { continue_class_property(p, c, frame); },
 -            ParseGoal.PropertyName => { continue_property_name(p, c, frame); },
 -            ParseGoal.Parameters => { continue_parameters(p, c, frame); },
 -            ParseGoal.ParametersWorker => { continue_parameters_worker(p, c, frame); },
 -            ParseGoal.Parameter => { continue_parameter(p, c, frame); },
 -            ParseGoal.Arguments => { continue_arguments(p, c, frame); },
-             ParseGoal.ArrowQuery => { continue_arrow_query(p, c, frame); },
-             ParseGoal.Arrow => { continue_arrow(p, c, frame); },
-             ParseGoal.ArrowBody => { continue_arrow_body(p, c, frame); },
+-            ParseGoal.ArrowQuery => { continue_arrow_query(p, c, frame); },
+-            ParseGoal.Arrow => { continue_arrow(p, c, frame); },
+-            ParseGoal.ArrowBody => { continue_arrow_body(p, c, frame); },
+-            ParseGoal.SimpleArrow => { continue_simple_arrow(p, c, frame); },
+-            ParseGoal.LeftHandSide => { continue_left_hand_side(p, c, frame); },
+-            ParseGoal.MemberRest => { continue_member_rest(p, c, frame); },
+-            ParseGoal.CallRest => { continue_call_rest(p, c, frame); },
+-            ParseGoal.New => { continue_new(p, c, frame); },
+-            _ => { continue_expression(p, c, frame); },
+-        };
+-    }
+-    c
+-}
+diff --git a/ns_parser/expressions.baml b/ns_parser/expressions.baml
+index 31866cd..757ca9a 100644
+--- a/ns_parser/expressions.baml
++++ b/ns_parser/expressions.baml
+@@ -56,64 +56,387 @@ function same_line_operand(p: Parser) -> bool {
+ }
+ 
+ function primary(p: Parser) -> Node {
+-    let frame = parse_frame(ParseGoal.Primary);
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required primary result missing")
++    match (p.token) {
++        root.ast.Kind.ClassKeyword => class_declaration(
++            p,
++            p.node_pos(),
++            p.scanner.state.flags,
++            null,
++            root.ast.Kind.ClassExpression,
++        ),
++        root.ast.Kind.OpenParenToken => parenthesized_expression(p),
++        root.ast.Kind.NewKeyword => new_expression(p),
++        _ => primary_leaf(p),
++    }
++}
++
++function parenthesized_expression(p: Parser) -> Node {
++    let jsdoc = p.scanner.state.flags;
++    let pos = p.node_pos();
++    p.next();
++    let inner = expression_allow_in(p);
++    expected(p, root.ast.Kind.CloseParenToken);
++    with_jsdoc(
++        p,
++        p.finish(
++            p.factory.node(
++                root.ast.Kind.ParenthesizedExpression,
++                root.ast.WrappedExpression { expression: inner },
++            ),
++            pos,
++        ),
++        jsdoc,
++    )
++}
++
++function jsx_tag_follows(p: Parser) -> bool {
++    let mark = p.mark();
++    p.next();
++    let jsx =
++        root.scanner.is_identifier_or_keyword(p.token) || p.token == root.ast.Kind.GreaterThanToken;
++    p.rewind(mark);
++    jsx
+ }
+ 
+ function update_expression(p: Parser) -> Node {
+-    let frame = parse_frame(ParseGoal.Update);
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required update_expression result missing")
++    let pos = p.node_pos();
++    if (p.token == root.ast.Kind.PlusPlusToken || p.token == root.ast.Kind.MinusMinusToken) {
++        let operator = p.token;
++        p.next();
++        let operand = left_hand_side(p);
++        return p.finish(
++            p.factory.node(root.ast.Kind.PrefixUnaryExpression, root.ast.UnaryExpression {
++                operator,
++                operand,
++            }),
++            pos,
++        );
++    }
++    if (p.scanner.jsx && p.token == root.ast.Kind.LessThanToken && jsx_tag_follows(p)) {
++        return jsx_element(p, true);
++    }
++    let operand = left_hand_side(p);
++    if (
++        (p.token != root.ast.Kind.PlusPlusToken && p.token != root.ast.Kind.MinusMinusToken)
++            || p.preceding_line_break()
++    ) {
++        return operand;
++    }
++    let operator = p.token;
++    p.next();
++    p.finish(
++        p.factory.node(root.ast.Kind.PostfixUnaryExpression, root.ast.UnaryExpression {
++            operator,
++            operand,
++        }),
++        pos,
++    )
++}
++
++function unary_keyword_expression_kind(p: Parser) -> Kind {
++    match (p.token) {
++        root.ast.Kind.DeleteKeyword => root.ast.Kind.DeleteExpression,
++        root.ast.Kind.TypeOfKeyword => root.ast.Kind.TypeOfExpression,
++        root.ast.Kind.VoidKeyword => root.ast.Kind.VoidExpression,
++        root.ast.Kind.AwaitKeyword => if (
++            (p.context_flags & root.ast.node_bit(root.ast.NodeFlag.AwaitContext)) != 0
++                || same_line_operand(p)
++        ) {
++            root.ast.Kind.AwaitExpression
++        } else {
++            root.ast.Kind.Unknown
++        },
++        _ => root.ast.Kind.Unknown,
++    }
+ }
+ 
+ function simple_unary(p: Parser) -> Node {
+-    let frame = parse_frame(ParseGoal.SimpleUnary);
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required simple_unary result missing")
++    let pos = p.node_pos();
++    match (p.token) {
++        root.ast.Kind.PlusToken
++        | root.ast.Kind.MinusToken
++        | root.ast.Kind.TildeToken
++        | root.ast.Kind.ExclamationToken => {
++            let operator = p.token;
++            p.next();
++            let operand = simple_unary(p);
++            p.finish(
++                p.factory.node(root.ast.Kind.PrefixUnaryExpression, root.ast.UnaryExpression {
++                    operator,
++                    operand,
++                }),
++                pos,
++            )
++        },
++        root.ast.Kind.LessThanToken => {
++            if (p.scanner.jsx) {
++                return jsx_element(p, true, unary_only = true);
++            }
++            p.next();
++            let type = parse_type(p);
++            expected(p, root.ast.Kind.GreaterThanToken);
++            let inner = simple_unary(p);
++            p.finish(
++                p.factory.node(root.ast.Kind.TypeAssertionExpression, root.ast.TypedExpression {
++                    expression: inner,
++                    type,
++                }),
++                pos,
++            )
++        },
++        _ => {
++            let kind = unary_keyword_expression_kind(p);
++            if (kind == root.ast.Kind.Unknown) {
++                return update_expression(p);
++            }
++            p.next();
++            let inner = simple_unary(p);
++            p.finish(
++                p.factory.node(kind, root.ast.WrappedExpression { expression: inner }),
++                pos,
++            )
++        },
++    }
+ }
+ 
+ function unary(p: Parser) -> Node {
+-    let frame = parse_frame(ParseGoal.Unary);
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required unary result missing")
++    let pos = p.node_pos();
++    let operator = p.token;
++    let simple = match (operator) {
++        root.ast.Kind.PlusToken
++        | root.ast.Kind.MinusToken
++        | root.ast.Kind.TildeToken
++        | root.ast.Kind.ExclamationToken
++        | root.ast.Kind.DeleteKeyword
++        | root.ast.Kind.TypeOfKeyword
++        | root.ast.Kind.VoidKeyword
++        | root.ast.Kind.AwaitKeyword => true,
++        root.ast.Kind.LessThanToken => !p.scanner.jsx,
++        _ => false,
++    };
++    if (!simple) {
++        let operand = update_expression(p);
++        if (p.token == root.ast.Kind.AsteriskAsteriskToken) {
++            return binary_rest(p, root.ast.binary_precedence(p.token), operand, pos);
++        }
++        return operand;
++    }
++    let operand = simple_unary(p);
++    if (p.token == root.ast.Kind.AsteriskAsteriskToken) {
++        let start = root.scanner.skip_trivia(p.scanner.source, operand.start, end = p.scanner.end);
++        if (operand.kind == root.ast.Kind.TypeAssertionExpression) {
++            p.report(17007, start, operand.end - start);
++        } else {
++            p.report(17006, start, operand.end - start, arguments = [
++                root.scanner.token_text(operator),
++            ]);
++        }
++    }
++    operand
+ }
+ 
+ function make_binary(p: Parser, left: Node, operator_token: Node, right: Node, pos: int) -> Node throws never {
+     p.finish(p.factory.node(root.ast.Kind.BinaryExpression, root.ast.BinaryExpression { modifiers: null, type: null,  left, operator_token, right }), pos)
+ }
+ 
++function binds_to_operand(op: Kind, precedence: int, minimum: int) -> bool throws never {
++    precedence > minimum || (precedence == minimum && op == root.ast.Kind.AsteriskAsteriskToken)
++}
++
+ function binary(p: Parser, precedence: int) -> Node {
+-    let frame = parse_frame(ParseGoal.Binary);
+-    frame.precedence = precedence;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required binary result missing")
++    let pos = p.node_pos();
++    let left = unary(p);
++    binary_rest(p, precedence, left, pos)
+ }
+ 
+ function binary_rest(p: Parser, precedence: int, left: Node, pos: int) -> Node {
+-    let frame = parse_frame(ParseGoal.BinaryRest);
+-    frame.precedence = precedence;
+-    frame.node = left;
+-    frame.last = left;
+-    frame.pos = pos;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required binary_rest result missing")
++    let result = left;
++    // The following operator competes with the last binary operand even after an assertion.
++    let last = left;
++    while (true) {
++        let op = greater_token(p);
++        let next = root.ast.binary_precedence(op);
++        if (
++            !binds_to_operand(op, next, precedence)
++                || (
++                    op == root.ast.Kind.InKeyword
++                        && (
++                            p.context_flags
++                                & root.ast.node_bit(root.ast.NodeFlag.DisallowInContext)
++                        ) != 0
++                )
++        ) {
++            break;
++        }
++        if (op == root.ast.Kind.AsKeyword || op == root.ast.Kind.SatisfiesKeyword) {
++            if (p.preceding_line_break()) {
++                break;
++            }
++            result = assertion_expression(p, result, op);
++            let data = last.data;
++            let last_precedence = match (data) {
++                root.ast.BinaryExpression =>
++                    root.ast.binary_precedence(data.operator_token.kind),
++                _ => 21,
++            };
++            let following = greater_token(p);
++            if (
++                binds_to_operand(following, root.ast.binary_precedence(following), last_precedence)
++            ) {
++                break;
++            }
++        } else {
++            let operator_token = token_node(p);
++            result = make_binary(p, result, operator_token, binary(p, next), pos);
++            last = result;
++        }
++    }
++    result
++}
++
++function assertion_expression(p: Parser, left: Node, op: Kind) -> Node {
++    p.next();
++    let type = parse_type(p);
++    let kind = if (op == root.ast.Kind.AsKeyword) {
++        root.ast.Kind.AsExpression
++    } else {
++        root.ast.Kind.SatisfiesExpression
++    };
++    let result = p.finish(
++        p.factory.node(kind, root.ast.TypedExpression {
++            expression: left,
++            type,
++        }),
++        left.start,
++    );
++    if (check_js_node(result)) {
++        js_error(
++            p,
++            type.start,
++            type.end,
++            if (kind == root.ast.Kind.AsExpression) {
++                8016
++            } else {
++                8037
++            },
++        );
++    }
++    result
++}
++
++function simple_arrow_follows_async(p: Parser) -> bool {
++    let mark = p.mark();
++    p.next();
++    let matches = false;
++    if (
++        !p.preceding_line_break()
++            && p.token != root.ast.Kind.EqualsGreaterThanToken
++            && p.is_identifier()
++    ) {
++        p.next(check_keyword = false);
++        matches = !p.preceding_line_break() && p.token == root.ast.Kind.EqualsGreaterThanToken;
++    }
++    p.rewind(mark);
++    matches
++}
++
++function yield_expression(p: Parser) -> Node {
++    let pos = p.node_pos();
++    p.next();
++    let asterisk: Node? = null;
++    let inner: Node? = null;
++    if (
++        !p.preceding_line_break()
++            && (p.token == root.ast.Kind.AsteriskToken || start_expression(p))
++    ) {
++        asterisk = optional_token(p, root.ast.Kind.AsteriskToken);
++        inner = assignment(p);
++    }
++    p.finish(
++        p.factory.node(root.ast.Kind.YieldExpression, root.ast.YieldExpression {
++            asterisk,
++            expression: inner,
++        }),
++        pos,
++    )
+ }
+ 
+ function assignment(p: Parser, allow_return_type: bool = true) -> Node {
+-    let frame = parse_frame(ParseGoal.Assignment);
+-    frame.allow_return_type = allow_return_type;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required assignment result missing")
++    if (
++        p.token == root.ast.Kind.YieldKeyword
++            && (
++                (p.context_flags & root.ast.node_bit(root.ast.NodeFlag.YieldContext)) != 0
++                    || same_line_operand(p)
++            )
++    ) {
++        return yield_expression(p);
++    }
++    let arrow =
++        parenthesized_arrow(p, allow_return_type) ?? async_simple_arrow(p, allow_return_type);
++    if (arrow != null) {
++        return arrow;
++    }
++    let pos = p.node_pos();
++    let jsdoc = p.scanner.state.flags;
++    let node = binary(p, 0);
++    if (node.kind == root.ast.Kind.Identifier && p.token == root.ast.Kind.EqualsGreaterThanToken) {
++        return simple_arrow(p, pos, node, allow_return_type, jsdoc, null);
++    }
++    if (
++        root.ast.is_left_hand_side(node.kind) && root.ast.is_assignment_operator(greater_token(p))
++    ) {
++        let operator_token = token_node(p);
++        let right = assignment(p, allow_return_type = allow_return_type);
++        return make_binary(p, node, operator_token, right, pos);
++    }
++    if (p.token == root.ast.Kind.QuestionToken) {
++        return conditional_expression(p, node, pos, allow_return_type);
++    }
++    node
++}
++
++function conditional_expression(
++    p: Parser,
++    condition: Node,
++    pos: int,
++    allow_return_type: bool,
++) -> Node {
++    let question_token = token_node(p);
++    let saved = p.context_flags;
++    p.context_flags &= ~root.ast.node_bit(root.ast.NodeFlag.DisallowInContext);
++    let when_true = assignment(p, allow_return_type = false);
++    p.context_flags = saved;
++    let colon_token = expected_token(p, root.ast.Kind.ColonToken);
++    let when_false = if (colon_token.start != colon_token.end) {
++        assignment(p, allow_return_type = allow_return_type)
++    } else {
++        p.missing_identifier()
++    };
++    p.finish(
++        p.factory.node(root.ast.Kind.ConditionalExpression, root.ast.ConditionalExpression {
++            condition,
++            question_token,
++            when_true,
++            colon_token,
++            when_false,
++        }),
++        pos,
++    )
+ }
+ 
+ function expression(p: Parser) -> Node {
+-    let frame = parse_frame(ParseGoal.Expression);
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required expression result missing")
++    let saved = p.context_flags;
++    p.context_flags &= ~root.ast.node_bit(root.ast.NodeFlag.DecoratorContext);
++    let pos = p.node_pos();
++    let node = assignment(p);
++    while (p.token == root.ast.Kind.CommaToken) {
++        let operator_token = token_node(p);
++        node = make_binary(p, node, operator_token, assignment(p), pos);
++    }
++    p.context_flags = saved;
++    node
+ }
+ 
+-// Non-suspended primary alternatives retain their existing grammar workers.
+ function primary_leaf(p: Parser) -> Node {
+     match (p.token) {
+         root.ast.Kind.NoSubstitutionTemplateLiteral => {
+diff --git a/ns_parser/jsdoc.baml b/ns_parser/jsdoc.baml
+index f617341..367ff80 100644
+--- a/ns_parser/jsdoc.baml
++++ b/ns_parser/jsdoc.baml
+@@ -47,7 +47,8 @@ function parse_node_jsdoc(p: Parser, node: Node) -> Node[] {
+     result
+ }
+ 
+-// TypeScript defers comments without @see/@link until their first semantic use.
++// TypeScript defers comments without @see/@link until their first semantic use. The others
++// wait too, but eager_jsdoc and file_identifier_count answer as if they had been parsed.
+ function with_jsdoc(p: Parser, node: Node, flags: int) -> Node {
+     if ((flags & root.scanner.bit(root.scanner.Flag.PrecedingJSDocComment)) == 0) {
+         return node;
+@@ -58,9 +59,10 @@ function with_jsdoc(p: Parser, node: Node, flags: int) -> Node {
+         if ((flags & root.scanner.bit(root.scanner.Flag.PrecedingJSDocWithDeprecated)) != 0) {
+             node.flags |= root.ast.node_bit(root.ast.NodeFlag.PossiblyContainsDeprecatedTag);
+         }
+-        if ((flags & root.scanner.bit(root.scanner.Flag.PrecedingJSDocWithSeeOrLink)) == 0) {
+-            return node;
++        if ((flags & root.scanner.bit(root.scanner.Flag.PrecedingJSDocWithSeeOrLink)) != 0) {
++            p.deferred_jsdoc[node.id] = node;
+         }
++        return node;
+     }
+     p.has_deprecated_tag = false;
+     let docs = parse_node_jsdoc(p, node);
+@@ -70,9 +72,7 @@ function with_jsdoc(p: Parser, node: Node, flags: int) -> Node {
+             p.has_deprecated_tag = false;
+             node.flags |= root.ast.node_bit(root.ast.NodeFlag.PossiblyContainsDeprecatedTag);
+         }
+-        if (javascript) {
+-            reparse_tags(p, node, docs);
+-        }
++        reparse_tags(p, node, docs);
+         p.jsdoc_infos.push(root.ast.JSDocInfo { parent: node, docs });
+     }
+     node
+@@ -98,7 +98,37 @@ function resolve_jsdoc(
+     else {
+         let p = create(file.text, file.script_kind, tables);
+         let docs = parse_node_jsdoc(p, node);
++        if (deferred_jsdoc(file, node)) {
++            file.identifier_count += p.identifier_count;
++            file.deferred_jsdoc.delete(node.id);
++        }
+         root.ast.append_cached_jsdoc_unlocked(file, node, docs);
+         docs
+     }
+ }
++
++function deferred_jsdoc(file: root.ast.SourceFile, node: Node) -> bool throws never {
++    let deferred = file.deferred_jsdoc.get(node.id);
++    deferred != null && root.ast.same_node(deferred, node)
++}
++
++// The comments that native's parser parses with the file.
++function eager_jsdoc(file: root.ast.SourceFile, node: Node) -> Node[] throws never {
++    if (
++        (node.flags & root.ast.node_bit(root.ast.NodeFlag.HasJSDoc)) != 0
++            && deferred_jsdoc(file, node)
++    ) {
++        return resolve_jsdoc(file, node, file.characters ?? root.scanner.character_tables());
++    }
++    root.ast.eager_jsdoc(file, node)
++}
++
++function file_identifier_count(file: root.ast.SourceFile) -> int throws never {
++    for (let id in file.deferred_jsdoc.keys()) {
++        let node = file.deferred_jsdoc.get(id);
++        if (node != null) {
++            resolve_jsdoc(file, node, file.characters ?? root.scanner.character_tables());
++        }
++    }
++    file.identifier_count
++}
 diff --git a/ns_parser/list_items.baml b/ns_parser/list_items.baml
 new file mode 100644
 index 0000000..1153db1
@@ -12939,11 +15577,479 @@ index fe72cc0..f662a2e 100644
  function parse_list_element(
      p: Parser,
      context: ListContext,
+diff --git a/ns_parser/members.baml b/ns_parser/members.baml
+index 5d13d4a..03ff900 100644
+--- a/ns_parser/members.baml
++++ b/ns_parser/members.baml
+@@ -90,12 +90,72 @@ function optional_member_start(p: Parser) -> bool {
+ }
+ 
+ function member_rest(p: Parser, pos: int, inner: Node, allow_optional: bool) -> Node {
+-    let frame = parse_frame(ParseGoal.MemberRest);
+-    frame.pos = pos;
+-    frame.node = inner;
+-    frame.allow_optional = allow_optional;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required member_rest result missing")
++    let node = inner;
++    while (true) {
++        let question_dot: Node? = null;
++        let property = false;
++        if (allow_optional && optional_member_start(p)) {
++            question_dot = token_node(p);
++            property = root.scanner.is_identifier_or_keyword(p.token);
++        } else {
++            property = p.optional(root.ast.Kind.DotToken);
++        }
++        if (property) {
++            node = property_access(p, pos, node, question_dot);
++            continue;
++        }
++        if (
++            (
++                question_dot != null
++                    || (p.context_flags & root.ast.node_bit(root.ast.NodeFlag.DecoratorContext))
++                        == 0
++            ) && p.optional(root.ast.Kind.OpenBracketToken)
++        ) {
++            node = element_access(p, pos, node, question_dot);
++            continue;
++        }
++        if (
++            p.token == root.ast.Kind.TemplateHead
++                || p.token == root.ast.Kind.NoSubstitutionTemplateLiteral
++        ) {
++            let data = node.data;
++            node = if (data is root.ast.Instantiation && question_dot == null) {
++                tagged_template(
++                    p,
++                    pos,
++                    data.expression,
++                    question_dot,
++                    type_arguments = data.arguments,
++                )
++            } else {
++                tagged_template(p, pos, node, question_dot)
++            };
++            continue;
++        }
++        if (question_dot != null) {
++            break;
++        }
++        if (p.token == root.ast.Kind.ExclamationToken && !p.preceding_line_break()) {
++            p.next();
++            node = non_null(p, node, pos);
++            continue;
++        }
++        let args = expression_type_arguments(p);
++        if (args == null) {
++            break;
++        }
++        node = p.finish(
++            p.factory.node(
++                root.ast.Kind.ExpressionWithTypeArguments,
++                root.ast.Instantiation {
++                    expression: node,
++                    arguments: args,
++                },
++            ),
++            pos,
++        );
++    }
++    node
+ }
+ 
+ function can_follow_type_arguments(p: Parser) -> bool {
+@@ -148,22 +208,202 @@ function expression_type_arguments(p: Parser) -> root.ast.NodeList? {
+     null
+ }
+ 
++function import_expression(p: Parser, pos: int) -> Node? {
++    let mark = p.mark();
++    let next = p.next();
++    p.rewind(mark);
++    if (next == root.ast.Kind.OpenParenToken || next == root.ast.Kind.LessThanToken) {
++        p.source_flags |= root.ast.node_bit(root.ast.NodeFlag.PossiblyContainsDynamicImport);
++        return token_node(p);
++    }
++    if (next != root.ast.Kind.DotToken) {
++        return null;
++    }
++    p.next();
++    p.next();
++    let phase = p.token == root.ast.Kind.DeferKeyword || p.token == root.ast.Kind.SourceKeyword;
++    if (
++        phase
++            && (
++                p.scanner.state.flags
++                    & (
++                        root.scanner.bit(root.scanner.Flag.UnicodeEscape)
++                            | root.scanner.bit(root.scanner.Flag.ExtendedUnicodeEscape)
++                    )
++            ) != 0
++    ) {
++        p.current_error(1260);
++    }
++    let name = p.identifier(true);
++    let node = p.finish(
++        p.factory.node(root.ast.Kind.MetaProperty, root.ast.MetaProperty {
++            keyword: root.ast.Kind.ImportKeyword,
++            name,
++        }),
++        pos,
++    );
++    if (!phase) {
++        p.source_flags |= root.ast.node_bit(root.ast.NodeFlag.PossiblyContainsImportMeta);
++    } else if (p.token == root.ast.Kind.OpenParenToken || p.token == root.ast.Kind.LessThanToken) {
++        p.source_flags |= root.ast.node_bit(root.ast.NodeFlag.PossiblyContainsDynamicImport);
++    }
++    node
++}
++
++function super_expression(p: Parser, pos: int) -> Node {
++    let node = token_node(p);
++    if (p.token == root.ast.Kind.LessThanToken) {
++        let start = p.node_pos();
++        let args = expression_type_arguments(p);
++        if (args != null) {
++            p.report(2754, start, p.node_pos() - start);
++            if (
++                p.token != root.ast.Kind.TemplateHead
++                    && p.token != root.ast.Kind.NoSubstitutionTemplateLiteral
++            ) {
++                node = p.finish(
++                    p.factory.node(
++                        root.ast.Kind.ExpressionWithTypeArguments,
++                        root.ast.Instantiation {
++                            expression: node,
++                            arguments: args,
++                        },
++                    ),
++                    pos,
++                );
++            }
++        }
++    }
++    if (
++        p.token != root.ast.Kind.OpenParenToken
++            && p.token != root.ast.Kind.DotToken
++            && p.token != root.ast.Kind.OpenBracketToken
++    ) {
++        p.current_error(1034);
++        node = p.finish(
++            p.factory.node(
++                root.ast.Kind.PropertyAccessExpression,
++                root.ast.AccessExpression {
++                    expression: node,
++                    question_dot: null,
++                    name: p.right_of_dot(true, true),
++                },
++            ),
++            pos,
++        );
++    }
++    node
++}
++
+ function left_hand_side(p: Parser) -> Node {
+-    let frame = parse_frame(ParseGoal.LeftHandSide);
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required left_hand_side result missing")
++    let pos = p.node_pos();
++    let node = match (p.token) {
++        root.ast.Kind.ImportKeyword => import_expression(p, pos),
++        root.ast.Kind.SuperKeyword => super_expression(p, pos),
++        _ => null,
++    } ?? member_rest(p, pos, primary(p), true);
++    call_rest(p, pos, node)
+ }
+ 
+ function call_rest(p: Parser, pos: int, inner: Node) -> Node {
+-    let frame = parse_frame(ParseGoal.CallRest);
+-    frame.pos = pos;
+-    frame.node = inner;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required call_rest result missing")
++    let node = inner;
++    while (true) {
++        node = member_rest(p, pos, node, true);
++        let question_dot = optional_token(p, root.ast.Kind.QuestionDotToken);
++        let type_arguments: root.ast.NodeList? = null;
++        if (question_dot != null) {
++            type_arguments = expression_type_arguments(p);
++            if (
++                p.token == root.ast.Kind.TemplateHead
++                    || p.token == root.ast.Kind.NoSubstitutionTemplateLiteral
++            ) {
++                node = tagged_template(
++                    p,
++                    pos,
++                    node,
++                    question_dot,
++                    type_arguments = type_arguments,
++                );
++                continue;
++            }
++        }
++        if (type_arguments != null || p.token == root.ast.Kind.OpenParenToken) {
++            let data = node.data;
++            if (data is root.ast.Instantiation && question_dot == null) {
++                type_arguments = data.arguments;
++                node = data.expression;
++            }
++            let args = arguments(p);
++            let chain = question_dot != null || optional_chain(node);
++            node = chain_node(
++                p,
++                root.ast.Kind.CallExpression,
++                root.ast.CallExpression {
++                    expression: node,
++                    question_dot,
++                    type_arguments,
++                    arguments: args,
++                },
++                pos,
++                chain,
++            );
++            continue;
++        }
++        if (question_dot != null) {
++            p.current_error(1003);
++            let name = p.missing_identifier();
++            node = chain_node(
++                p,
++                root.ast.Kind.PropertyAccessExpression,
++                root.ast.AccessExpression {
++                    expression: node,
++                    question_dot,
++                    name,
++                },
++                pos,
++                true,
++            );
++        }
++        break;
++    }
++    node
+ }
+ 
+ function new_expression(p: Parser) -> Node {
+-    let frame = parse_frame(ParseGoal.New);
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required new_expression result missing")
++    let pos = p.node_pos();
++    p.next();
++    if (p.optional(root.ast.Kind.DotToken)) {
++        return p.finish(
++            p.factory.node(root.ast.Kind.MetaProperty, root.ast.MetaProperty {
++                keyword: root.ast.Kind.NewKeyword,
++                name: p.identifier(true),
++            }),
++            pos,
++        );
++    }
++    let start = p.node_pos();
++    let inner = member_rest(p, start, primary(p), false);
++    let type_arguments: root.ast.NodeList? = null;
++    let data = inner.data;
++    if (data is root.ast.Instantiation) {
++        type_arguments = data.arguments;
++        inner = data.expression;
++    }
++    if (p.token == root.ast.Kind.QuestionDotToken) {
++        let start = root.scanner.skip_trivia(p.scanner.source, inner.start, end = p.scanner.end);
++        p.current_error(1209, arguments = [p.scanner.source.slice(start, inner.end)]);
++    }
++    let args: root.ast.NodeList? = null;
++    if (p.token == root.ast.Kind.OpenParenToken) {
++        args = arguments(p);
++    }
++    p.finish(
++        p.factory.node(root.ast.Kind.NewExpression, root.ast.CallExpression {
++            expression: inner,
++            question_dot: null,
++            type_arguments,
++            arguments: args,
++        }),
++        pos,
++    )
+ }
+diff --git a/ns_parser/methods.baml b/ns_parser/methods.baml
+index f2e1aa2..6388586 100644
+--- a/ns_parser/methods.baml
++++ b/ns_parser/methods.baml
+@@ -1,24 +1,72 @@
++function method_flags(asterisk: Node?, mods: root.ast.NodeList?) -> int throws never {
++    let flags = 0;
++    if (asterisk != null) {
++        flags |= 1;
++    }
++    if (has_modifier(mods, root.ast.Kind.AsyncKeyword)) {
++        flags |= 2;
++    }
++    flags
++}
++
+ function method_declaration(p: Parser, pos: int, jsdoc: int, mods: root.ast.NodeList?, asterisk: Node?, name: Node, postfix: Node?, diagnostic: int = 0) -> Node {
+-    let frame = parse_frame(ParseGoal.Method);
+-    frame.pos = pos;
+-    frame.jsdoc = jsdoc;
+-    frame.mods = mods;
+-    frame.asterisk = asterisk;
+-    frame.name = name;
+-    frame.question = postfix;
+-    frame.diagnostic = diagnostic;
+-    frame.kind = root.ast.Kind.MethodDeclaration;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required method_declaration result missing")
++    class_function(
++        p,
++        pos,
++        jsdoc,
++        mods,
++        root.ast.Kind.MethodDeclaration,
++        asterisk,
++        name,
++        postfix,
++        method_flags(asterisk, mods),
++        diagnostic,
++    )
+ }
+ 
+ function accessor_declaration(p: Parser, pos: int, jsdoc: int, mods: root.ast.NodeList?, kind: Kind, flags: int = 0) -> Node {
+-    let frame = parse_frame(ParseGoal.Accessor);
+-    frame.pos = pos;
+-    frame.jsdoc = jsdoc;
+-    frame.mods = mods;
+-    frame.kind = kind;
+-    frame.flags = flags;
+-    let result = parse_continued(p, frame);
+-    result.node ?? baml.sys.panic("Required accessor_declaration result missing")
++    class_function(p, pos, jsdoc, mods, kind, null, property_name(p), null, flags, 0)
++}
++
++// What follows the name of a constructor, method or accessor.
++function class_function(
++    p: Parser,
++    pos: int,
++    jsdoc: int,
++    mods: root.ast.NodeList?,
++    kind: Kind,
++    asterisk: Node?,
++    name: Node?,
++    postfix: Node?,
++    flags: int,
++    diagnostic: int,
++) -> Node {
++    let accessor = kind == root.ast.Kind.GetAccessor || kind == root.ast.Kind.SetAccessor;
++    let generics = type_parameters(p);
++    let params = parameters(p, flags = if (accessor) { 0 } else { flags });
++    let returns = return_type(p, root.ast.Kind.ColonToken, false);
++    let body = function_block_or_semicolon(p, flags, diagnostic = diagnostic);
++    let result = with_jsdoc(
++        p,
++        p.finish(
++            p.factory.node(kind, root.ast.FunctionLike {
++                full_signature: null,
++                modifiers: mods,
++                asterisk,
++                name,
++                postfix,
++                type_parameters: generics,
++                parameters: params,
++                return_type: returns,
++                arrow: null,
++                body,
++            }),
++            pos,
++        ),
++        jsdoc,
++    );
++    if (!accessor || (flags & 4) == 0) {
++        check_js_function(p, result);
++    }
++    result
+ }
+diff --git a/ns_parser/modifiers.baml b/ns_parser/modifiers.baml
+index e964e45..ef918e8 100644
+--- a/ns_parser/modifiers.baml
++++ b/ns_parser/modifiers.baml
+@@ -81,8 +81,11 @@ function next_follows_modifier(p: Parser) -> bool {
+ }
+ 
+ function contextual_modifier(p: Parser, kind: Kind) -> bool {
++    if (!p.at_token(kind)) {
++        return false;
++    }
+     let saved = p.mark();
+-    if (p.at_token(kind) && next_follows_modifier(p)) {
++    if (next_follows_modifier(p)) {
+         return true;
+     }
+     p.rewind(saved);
+@@ -122,6 +125,9 @@ function try_modifier(
+ ) -> Node? {
+     let start = p.node_pos();
+     let kind = p.token;
++    if (!root.ast.is_modifier(kind)) {
++        return null;
++    }
+     let saved = p.mark();
+     let consumed = false;
+     if (kind == root.ast.Kind.ConstKeyword && permit_const) {
+@@ -140,7 +146,7 @@ function try_modifier(
+         }
+         consumed = !seen_static && next_follows_modifier(p);
+     } else if (
+-        !(seen_static && kind == root.ast.Kind.StaticKeyword) && root.ast.is_modifier(kind)
++        !(seen_static && kind == root.ast.Kind.StaticKeyword)
+     ) {
+         consumed = next_follows_modifier(p);
+     }
+@@ -157,6 +163,12 @@ function modifiers(
+     permit_const: bool = false,
+     stop_at_static_block: bool = false,
+ ) -> root.ast.NodeList? {
++    if (
++        !root.ast.is_modifier(p.token)
++            && !(allow_decorators && p.token == root.ast.Kind.AtToken)
++    ) {
++        return null;
++    }
+     let pos = p.node_pos();
+     let nodes: Node[] = [];
+     // Decorators can precede the first modifier and interrupt the modifiers once.
 diff --git a/ns_parser/parser.baml b/ns_parser/parser.baml
-index 09d1f20..35ff731 100644
+index 09d1f20..fca9043 100644
 --- a/ns_parser/parser.baml
 +++ b/ns_parser/parser.baml
-@@ -132,10 +132,7 @@ class Parser {
+@@ -31,10 +31,11 @@ class Parser {
+     possible_await_spans: int[],
+     jsdoc_diagnostics: root.diagnostics.Diagnostic[]?,
+     jsdoc_infos: root.ast.JSDocInfo[],
++    deferred_jsdoc: map<int, Node>,
+     reparsed_clones: Node[],
+     reparse_list: Node[],
+     has_deprecated_tag: bool,
+-    not_parenthesized_arrows: map<string, bool>,
++    not_parenthesized_arrows: map<int, bool>,
+ 
+     function report(
+         self,
+@@ -74,6 +75,12 @@ class Parser {
+     }
+ 
+     function scan_errors(self) -> void throws never {
++        if (self.scanner_diagnostics != self.scanner.diagnostics.length()) {
++            self.report_scan_errors();
++        }
++    }
++
++    function report_scan_errors(self) -> void throws never {
+         while (self.scanner_diagnostics < self.scanner.diagnostics.length()) {
+             let diagnostic = self.scanner.diagnostics[self.scanner_diagnostics];
+             let arguments: (string | uint8array)[] = [];
+@@ -132,10 +139,7 @@ class Parser {
              | root.ast.Literal
              | root.ast.JsxText => {},
              _ => {
@@ -12955,6 +16061,51 @@ index 09d1f20..35ff731 100644
              },
          };
          node
+@@ -163,8 +167,8 @@ class Parser {
+         ParserState {
+             scanner: self.scanner.mark(),
+             scanner_diagnostics: self.scanner_diagnostics,
+-            diagnostics: (self.diagnostics ?? []).length(),
+-            js_diagnostics: (self.js_diagnostics ?? []).length(),
++            diagnostics: self.diagnostics?.length() ?? 0,
++            js_diagnostics: self.js_diagnostics?.length() ?? 0,
+             jsdoc_infos: self.jsdoc_infos.length(),
+             reparsed_clones: self.reparsed_clones.length(),
+             context_flags: self.context_flags,
+@@ -384,6 +388,7 @@ function create(
+         not_parenthesized_arrows: {},
+         jsdoc_diagnostics: null,
+         jsdoc_infos: [],
++        deferred_jsdoc: {},
+         reparsed_clones: [],
+         reparse_list: [],
+         has_deprecated_tag: false,
+diff --git a/ns_parser/references.baml b/ns_parser/references.baml
+index 6c725e6..2e308ed 100644
+--- a/ns_parser/references.baml
++++ b/ns_parser/references.baml
+@@ -175,7 +175,7 @@ function reference_children(file: Node, source_file: root.ast.NodeData, current:
+     match (source_file) {
+         root.ast.SourceFile => {
+             if ((file.flags & root.ast.node_bit(root.ast.NodeFlag.JavaScriptFile)) != 0) {
+-                for (let doc in root.ast.eager_jsdoc(source_file, current)) {
++                for (let doc in eager_jsdoc(source_file, current)) {
+                     children.push(doc);
+                 }
+             }
+diff --git a/ns_parser/source_file.baml b/ns_parser/source_file.baml
+index 457e6bb..eb1ca29 100644
+--- a/ns_parser/source_file.baml
++++ b/ns_parser/source_file.baml
+@@ -116,6 +116,8 @@ function finish_source_file(
+     file.jsdoc_diagnostics = attach_file_to_diagnostics(p.jsdoc_diagnostics, file);
+     // The parser still owns the source file here. Lazy readers take the lock after publication.
+     root.ast.set_jsdoc_cache_unlocked(file, p.jsdoc_infos.slice(0, p.jsdoc_infos.length()));
++    file.deferred_jsdoc = p.deferred_jsdoc;
++    file.characters = p.scanner.characters;
+     file.has_lazy_jsdoc = p.script_kind != 1 && p.script_kind != 2;
+     root.ast.sort_node_positions(p.reparsed_clones);
+     file.reparsed_clones = p.reparsed_clones.slice(0, p.reparsed_clones.length());
 diff --git a/ns_parser/types.baml b/ns_parser/types.baml
 index af90e0c..bd6086f 100644
 --- a/ns_parser/types.baml
@@ -13127,6 +16278,19 @@ index a5f2de3..cf9418b 100644
      if (ch == 36) {
          s.state.pos += 2;
          s.state.value = root.bytes.pack(value);
+diff --git a/ns_scanner/node_ranges.baml b/ns_scanner/node_ranges.baml
+index 11af578..b65a3be 100644
+--- a/ns_scanner/node_ranges.baml
++++ b/ns_scanner/node_ranges.baml
+@@ -69,7 +69,7 @@ function originating_jsdoc_satisfies_tag(
+     let current = node.parent;
+     while (current != null) {
+         if ((current.flags & root.ast.node_bit(root.ast.NodeFlag.HasJSDoc)) != 0) {
+-            return matching_satisfies_tag(root.ast.eager_jsdoc(file, current), target_type);
++            return matching_satisfies_tag(root.parser.eager_jsdoc(file, current), target_type);
+         }
+         current = current.parent;
+     }
 diff --git a/ns_scanner/node_text.baml b/ns_scanner/node_text.baml
 index 5d3ec78..e6e5317 100644
 --- a/ns_scanner/node_text.baml
@@ -13237,10 +16401,21 @@ index d9e553f..ad6d9ea 100644
  
      function class_set_union(self, complement: bool, start: int, operand: uint8array) -> void {
 diff --git a/ns_scanner/scanner.baml b/ns_scanner/scanner.baml
-index cf3a0f3..d3373ca 100644
+index cf3a0f3..d282153 100644
 --- a/ns_scanner/scanner.baml
 +++ b/ns_scanner/scanner.baml
-@@ -55,16 +55,8 @@ class Scanner {
+@@ -25,6 +25,10 @@ class State {
+     jsdoc_asterisks: int,
+ }
+ 
++// Written in Rattle. The first byte at or after pos that a comment has to look at: an
++// asterisk, an at sign, a line feed, a carriage return, or a byte outside ASCII.
++function plain_comment_end(source: uint8array, pos: int, end: int) -> int throws never { pos }
++
+ class Escape {
+     code_point: int,
+     end: int,
+@@ -55,16 +59,8 @@ class Scanner {
      }
  
      function matches_at(self, pos: int, text: string) -> bool throws never {
@@ -13259,7 +16434,7 @@ index cf3a0f3..d3373ca 100644
      }
  
      function report(self, code: int, start: int, length: int) -> void throws never {
-@@ -112,10 +104,18 @@ class Scanner {
+@@ -112,10 +108,18 @@ class Scanner {
          }
      }
  
@@ -13281,7 +16456,7 @@ index cf3a0f3..d3373ca 100644
      }
  
      function reset_token_state(self, pos: int) -> void throws never {
-@@ -191,7 +191,8 @@ class Scanner {
+@@ -191,7 +195,8 @@ class Scanner {
      }
  
      function read_identifier(self, first: bool, variant: IdentifierVariant) -> uint8array {
@@ -13291,7 +16466,7 @@ index cf3a0f3..d3373ca 100644
          while (true) {
              let rune = self.rune_at(self.state.pos);
              let escape = self.identifier_escape(self.state.pos);
-@@ -208,16 +209,20 @@ class Scanner {
+@@ -208,16 +213,20 @@ class Scanner {
              if (!valid) {
                  break;
              }
@@ -13314,7 +16489,7 @@ index cf3a0f3..d3373ca 100644
      }
  
      function scan_identifier(
-@@ -264,7 +269,7 @@ class Scanner {
+@@ -264,7 +273,7 @@ class Scanner {
              return self.scan_identifier_text(start, identifier_start, variant);
          }
          self.state.pos = pos;
@@ -13323,7 +16498,7 @@ index cf3a0f3..d3373ca 100644
          true
      }
  
-@@ -279,7 +284,7 @@ class Scanner {
+@@ -279,7 +288,7 @@ class Scanner {
          if (text.length() == 0) {
              return false;
          }
@@ -13332,7 +16507,64 @@ index cf3a0f3..d3373ca 100644
          true
      }
  
-@@ -640,7 +645,8 @@ class Scanner {
+@@ -431,13 +440,11 @@ class Scanner {
+         let flags = self.state.flags;
+         let last_line_start = self.state.start;
+         while (pos < end) {
+-            let ch = source[pos];
+-            // All ASCII bytes of interest in a comment are at or below '@'.
+-            if (ch == 32 || (ch > 64 && ch < 0x80)) {
+-                pos += 1;
+-                continue;
++            pos = plain_comment_end(source, pos, end);
++            if (pos == end) {
++                break;
+             }
+-            match (ch) {
++            match (source[pos]) {
+                 42 if pos + 1 < end && source[pos + 1] == 47 => {
+                     break;
+                 },
+@@ -449,7 +456,7 @@ class Scanner {
+                 10 | 13 => {
+                     pos += 1;
+                 },
+-                _ if ch < 0x80 => {
++                42 | 64 => {
+                     pos += 1;
+                     continue;
+                 },
+@@ -572,19 +579,23 @@ class Scanner {
+     }
+ 
+     function scan(self) -> Kind {
++        let source = self.source;
++        let end = self.end;
+         self.state.full_start = self.state.pos;
+         self.state.flags = 0;
+         while (true) {
+             let pos = self.state.pos;
++            if (self.skip_trivia) {
++                while (pos >= 0 && pos < end && source[pos] == 32) {
++                    pos += 1;
++                }
++                self.state.pos = pos;
++            }
+             self.state.start = pos;
+-            if (pos < 0 || pos >= self.end) {
++            if (pos < 0 || pos >= end) {
+                 return self.finish(root.ast.Kind.EndOfFile, 0);
+             }
+-            let ch = self.source[pos];
+-            if (ch == 32 && self.skip_trivia) {
+-                self.state.pos += 1;
+-                continue;
+-            }
++            let ch = source[pos];
+             let lower = ch | 0x20; // Fold ASCII case for the letter range test.
+             if (
+                 ((lower >= 97 && lower <= 122) || ch == 95 || ch == 36)
+@@ -640,7 +651,8 @@ class Scanner {
          }
          for (let width = 4; width > 0; width -= 1) {
              if (self.state.start + width <= self.end) {
@@ -13342,7 +16574,7 @@ index cf3a0f3..d3373ca 100644
                      .to_string();
                  let kind = punctuation_kind(candidate);
                  if (kind != null) {
-@@ -693,17 +699,3 @@ function create(
+@@ -693,17 +705,3 @@ function create(
          diagnostics: [],
      }
  }
@@ -13360,6 +16592,711 @@ index cf3a0f3..d3373ca 100644
 -    }
 -    root.bytes.pack(token)
 -}
+diff --git a/ns_scanner/tokens_generated.baml b/ns_scanner/tokens_generated.baml
+index 3ccc67b..80b8ce4 100644
+--- a/ns_scanner/tokens_generated.baml
++++ b/ns_scanner/tokens_generated.baml
+@@ -71,7 +71,7 @@ function identifier_kind(text: string) -> Kind throws never {
+     if (length < 2 || length > 12) {
+         return root.ast.Kind.Identifier;
+     }
+-    identifier_kind_for_prefix(text, text.code_point_at(0) ?? -1, length)
++    identifier_kind_for_prefix(text.to_utf8(), text.code_point_at(0) ?? -1, length)
+ }
+ 
+ function identifier_kind_bytes(text: uint8array) -> Kind throws never {
+@@ -83,301 +83,387 @@ function identifier_kind_bytes(text: uint8array) -> Kind throws never {
+     if (first < 97 || first > 122) {
+         return root.ast.Kind.Identifier;
+     }
+-    identifier_kind_for_prefix(text.to_string(), first, length)
++    identifier_kind_for_prefix(text, first, length)
+ }
+ 
+ // Dispatch on the first ASCII byte and length before comparing the spelling.
+-function identifier_kind_for_prefix(text: string, first: int, length: int) -> Kind throws never {
++function identifier_kind_for_prefix(text: uint8array, first: int, length: int) -> Kind throws never {
+     match ((first << 4) | length) {
+-        1554 => match (text) {
+-            "as" => root.ast.Kind.AsKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1555 => match (text) {
+-            "any" => root.ast.Kind.AnyKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1557 => match (text) {
+-            "async" => root.ast.Kind.AsyncKeyword,
+-            "await" => root.ast.Kind.AwaitKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1558 => match (text) {
+-            "assert" => root.ast.Kind.AssertKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1559 => match (text) {
+-            "asserts" => root.ast.Kind.AssertsKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1560 => match (text) {
+-            "abstract" => root.ast.Kind.AbstractKeyword,
+-            "accessor" => root.ast.Kind.AccessorKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1573 => match (text) {
+-            "break" => root.ast.Kind.BreakKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1574 => match (text) {
+-            "bigint" => root.ast.Kind.BigIntKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1575 => match (text) {
+-            "boolean" => root.ast.Kind.BooleanKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1588 => match (text) {
+-            "case" => root.ast.Kind.CaseKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1589 => match (text) {
+-            "catch" => root.ast.Kind.CatchKeyword,
+-            "class" => root.ast.Kind.ClassKeyword,
+-            "const" => root.ast.Kind.ConstKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1592 => match (text) {
+-            "continue" => root.ast.Kind.ContinueKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1595 => match (text) {
+-            "constructor" => root.ast.Kind.ConstructorKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1602 => match (text) {
+-            "do" => root.ast.Kind.DoKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1605 => match (text) {
+-            "defer" => root.ast.Kind.DeferKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1606 => match (text) {
+-            "delete" => root.ast.Kind.DeleteKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1607 => match (text) {
+-            "declare" => root.ast.Kind.DeclareKeyword,
+-            "default" => root.ast.Kind.DefaultKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1608 => match (text) {
+-            "debugger" => root.ast.Kind.DebuggerKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1620 => match (text) {
+-            "else" => root.ast.Kind.ElseKeyword,
+-            "enum" => root.ast.Kind.EnumKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1622 => match (text) {
+-            "export" => root.ast.Kind.ExportKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1623 => match (text) {
+-            "extends" => root.ast.Kind.ExtendsKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1635 => match (text) {
+-            "for" => root.ast.Kind.ForKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1636 => match (text) {
+-            "from" => root.ast.Kind.FromKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1637 => match (text) {
+-            "false" => root.ast.Kind.FalseKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1639 => match (text) {
+-            "finally" => root.ast.Kind.FinallyKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1640 => match (text) {
+-            "function" => root.ast.Kind.FunctionKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1651 => match (text) {
+-            "get" => root.ast.Kind.GetKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1654 => match (text) {
+-            "global" => root.ast.Kind.GlobalKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1682 => match (text) {
+-            "if" => root.ast.Kind.IfKeyword,
+-            "in" => root.ast.Kind.InKeyword,
+-            "is" => root.ast.Kind.IsKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1685 => match (text) {
+-            "infer" => root.ast.Kind.InferKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1686 => match (text) {
+-            "import" => root.ast.Kind.ImportKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1689 => match (text) {
+-            "immediate" => root.ast.Kind.ImmediateKeyword,
+-            "interface" => root.ast.Kind.InterfaceKeyword,
+-            "intrinsic" => root.ast.Kind.IntrinsicKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1690 => match (text) {
+-            "implements" => root.ast.Kind.ImplementsKeyword,
+-            "instanceof" => root.ast.Kind.InstanceOfKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1717 => match (text) {
+-            "keyof" => root.ast.Kind.KeyOfKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1731 => match (text) {
+-            "let" => root.ast.Kind.LetKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1750 => match (text) {
+-            "module" => root.ast.Kind.ModuleKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1763 => match (text) {
+-            "new" => root.ast.Kind.NewKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1764 => match (text) {
+-            "null" => root.ast.Kind.NullKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1765 => match (text) {
+-            "never" => root.ast.Kind.NeverKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1766 => match (text) {
+-            "number" => root.ast.Kind.NumberKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1769 => match (text) {
+-            "namespace" => root.ast.Kind.NamespaceKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1778 => match (text) {
+-            "of" => root.ast.Kind.OfKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1779 => match (text) {
+-            "out" => root.ast.Kind.OutKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1782 => match (text) {
+-            "object" => root.ast.Kind.ObjectKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1784 => match (text) {
+-            "override" => root.ast.Kind.OverrideKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1798 => match (text) {
+-            "public" => root.ast.Kind.PublicKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1799 => match (text) {
+-            "package" => root.ast.Kind.PackageKeyword,
+-            "private" => root.ast.Kind.PrivateKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1801 => match (text) {
+-            "protected" => root.ast.Kind.ProtectedKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1830 => match (text) {
+-            "return" => root.ast.Kind.ReturnKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1831 => match (text) {
+-            "require" => root.ast.Kind.RequireKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1832 => match (text) {
+-            "readonly" => root.ast.Kind.ReadonlyKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1843 => match (text) {
+-            "set" => root.ast.Kind.SetKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1845 => match (text) {
+-            "super" => root.ast.Kind.SuperKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1846 => match (text) {
+-            "source" => root.ast.Kind.SourceKeyword,
+-            "static" => root.ast.Kind.StaticKeyword,
+-            "string" => root.ast.Kind.StringKeyword,
+-            "switch" => root.ast.Kind.SwitchKeyword,
+-            "symbol" => root.ast.Kind.SymbolKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1849 => match (text) {
+-            "satisfies" => root.ast.Kind.SatisfiesKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1859 => match (text) {
+-            "try" => root.ast.Kind.TryKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1860 => match (text) {
+-            "this" => root.ast.Kind.ThisKeyword,
+-            "true" => root.ast.Kind.TrueKeyword,
+-            "type" => root.ast.Kind.TypeKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1861 => match (text) {
+-            "throw" => root.ast.Kind.ThrowKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1862 => match (text) {
+-            "typeof" => root.ast.Kind.TypeOfKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1877 => match (text) {
+-            "using" => root.ast.Kind.UsingKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1878 => match (text) {
+-            "unique" => root.ast.Kind.UniqueKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1879 => match (text) {
+-            "unknown" => root.ast.Kind.UnknownKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1881 => match (text) {
+-            "undefined" => root.ast.Kind.UndefinedKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1891 => match (text) {
+-            "var" => root.ast.Kind.VarKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1892 => match (text) {
+-            "void" => root.ast.Kind.VoidKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1908 => match (text) {
+-            "with" => root.ast.Kind.WithKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1909 => match (text) {
+-            "while" => root.ast.Kind.WhileKeyword,
+-            _ => root.ast.Kind.Identifier,
+-        },
+-        1941 => match (text) {
+-            "yield" => root.ast.Kind.YieldKeyword,
+-            _ => root.ast.Kind.Identifier,
++        1554 => if (text == b"as") {
++            root.ast.Kind.AsKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1555 => if (text == b"any") {
++            root.ast.Kind.AnyKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1557 => if (text == b"async") {
++            root.ast.Kind.AsyncKeyword
++        } else if (text == b"await") {
++            root.ast.Kind.AwaitKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1558 => if (text == b"assert") {
++            root.ast.Kind.AssertKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1559 => if (text == b"asserts") {
++            root.ast.Kind.AssertsKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1560 => if (text == b"abstract") {
++            root.ast.Kind.AbstractKeyword
++        } else if (text == b"accessor") {
++            root.ast.Kind.AccessorKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1573 => if (text == b"break") {
++            root.ast.Kind.BreakKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1574 => if (text == b"bigint") {
++            root.ast.Kind.BigIntKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1575 => if (text == b"boolean") {
++            root.ast.Kind.BooleanKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1588 => if (text == b"case") {
++            root.ast.Kind.CaseKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1589 => if (text == b"catch") {
++            root.ast.Kind.CatchKeyword
++        } else if (text == b"class") {
++            root.ast.Kind.ClassKeyword
++        } else if (text == b"const") {
++            root.ast.Kind.ConstKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1592 => if (text == b"continue") {
++            root.ast.Kind.ContinueKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1595 => if (text == b"constructor") {
++            root.ast.Kind.ConstructorKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1602 => if (text == b"do") {
++            root.ast.Kind.DoKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1605 => if (text == b"defer") {
++            root.ast.Kind.DeferKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1606 => if (text == b"delete") {
++            root.ast.Kind.DeleteKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1607 => if (text == b"declare") {
++            root.ast.Kind.DeclareKeyword
++        } else if (text == b"default") {
++            root.ast.Kind.DefaultKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1608 => if (text == b"debugger") {
++            root.ast.Kind.DebuggerKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1620 => if (text == b"else") {
++            root.ast.Kind.ElseKeyword
++        } else if (text == b"enum") {
++            root.ast.Kind.EnumKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1622 => if (text == b"export") {
++            root.ast.Kind.ExportKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1623 => if (text == b"extends") {
++            root.ast.Kind.ExtendsKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1635 => if (text == b"for") {
++            root.ast.Kind.ForKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1636 => if (text == b"from") {
++            root.ast.Kind.FromKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1637 => if (text == b"false") {
++            root.ast.Kind.FalseKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1639 => if (text == b"finally") {
++            root.ast.Kind.FinallyKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1640 => if (text == b"function") {
++            root.ast.Kind.FunctionKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1651 => if (text == b"get") {
++            root.ast.Kind.GetKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1654 => if (text == b"global") {
++            root.ast.Kind.GlobalKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1682 => if (text == b"if") {
++            root.ast.Kind.IfKeyword
++        } else if (text == b"in") {
++            root.ast.Kind.InKeyword
++        } else if (text == b"is") {
++            root.ast.Kind.IsKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1685 => if (text == b"infer") {
++            root.ast.Kind.InferKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1686 => if (text == b"import") {
++            root.ast.Kind.ImportKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1689 => if (text == b"immediate") {
++            root.ast.Kind.ImmediateKeyword
++        } else if (text == b"interface") {
++            root.ast.Kind.InterfaceKeyword
++        } else if (text == b"intrinsic") {
++            root.ast.Kind.IntrinsicKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1690 => if (text == b"implements") {
++            root.ast.Kind.ImplementsKeyword
++        } else if (text == b"instanceof") {
++            root.ast.Kind.InstanceOfKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1717 => if (text == b"keyof") {
++            root.ast.Kind.KeyOfKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1731 => if (text == b"let") {
++            root.ast.Kind.LetKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1750 => if (text == b"module") {
++            root.ast.Kind.ModuleKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1763 => if (text == b"new") {
++            root.ast.Kind.NewKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1764 => if (text == b"null") {
++            root.ast.Kind.NullKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1765 => if (text == b"never") {
++            root.ast.Kind.NeverKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1766 => if (text == b"number") {
++            root.ast.Kind.NumberKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1769 => if (text == b"namespace") {
++            root.ast.Kind.NamespaceKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1778 => if (text == b"of") {
++            root.ast.Kind.OfKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1779 => if (text == b"out") {
++            root.ast.Kind.OutKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1782 => if (text == b"object") {
++            root.ast.Kind.ObjectKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1784 => if (text == b"override") {
++            root.ast.Kind.OverrideKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1798 => if (text == b"public") {
++            root.ast.Kind.PublicKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1799 => if (text == b"package") {
++            root.ast.Kind.PackageKeyword
++        } else if (text == b"private") {
++            root.ast.Kind.PrivateKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1801 => if (text == b"protected") {
++            root.ast.Kind.ProtectedKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1830 => if (text == b"return") {
++            root.ast.Kind.ReturnKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1831 => if (text == b"require") {
++            root.ast.Kind.RequireKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1832 => if (text == b"readonly") {
++            root.ast.Kind.ReadonlyKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1843 => if (text == b"set") {
++            root.ast.Kind.SetKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1845 => if (text == b"super") {
++            root.ast.Kind.SuperKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1846 => if (text == b"source") {
++            root.ast.Kind.SourceKeyword
++        } else if (text == b"static") {
++            root.ast.Kind.StaticKeyword
++        } else if (text == b"string") {
++            root.ast.Kind.StringKeyword
++        } else if (text == b"switch") {
++            root.ast.Kind.SwitchKeyword
++        } else if (text == b"symbol") {
++            root.ast.Kind.SymbolKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1849 => if (text == b"satisfies") {
++            root.ast.Kind.SatisfiesKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1859 => if (text == b"try") {
++            root.ast.Kind.TryKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1860 => if (text == b"this") {
++            root.ast.Kind.ThisKeyword
++        } else if (text == b"true") {
++            root.ast.Kind.TrueKeyword
++        } else if (text == b"type") {
++            root.ast.Kind.TypeKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1861 => if (text == b"throw") {
++            root.ast.Kind.ThrowKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1862 => if (text == b"typeof") {
++            root.ast.Kind.TypeOfKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1877 => if (text == b"using") {
++            root.ast.Kind.UsingKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1878 => if (text == b"unique") {
++            root.ast.Kind.UniqueKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1879 => if (text == b"unknown") {
++            root.ast.Kind.UnknownKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1881 => if (text == b"undefined") {
++            root.ast.Kind.UndefinedKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1891 => if (text == b"var") {
++            root.ast.Kind.VarKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1892 => if (text == b"void") {
++            root.ast.Kind.VoidKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1908 => if (text == b"with") {
++            root.ast.Kind.WithKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1909 => if (text == b"while") {
++            root.ast.Kind.WhileKeyword
++        } else {
++            root.ast.Kind.Identifier
++        },
++        1941 => if (text == b"yield") {
++            root.ast.Kind.YieldKeyword
++        } else {
++            root.ast.Kind.Identifier
+         },
+         _ => root.ast.Kind.Identifier,
+     }
+diff --git a/ns_transformers/declaration_classes_members.baml b/ns_transformers/declaration_classes_members.baml
+index 8859b4d..98e87d0 100644
+--- a/ns_transformers/declaration_classes_members.baml
++++ b/ns_transformers/declaration_classes_members.baml
+@@ -43,7 +43,7 @@ function declaration_class_property(tx: DeclarationTransformer, node: root.ast.N
+ function declaration_class_partial_jsdoc(tx: DeclarationTransformer, result: root.ast.Node, original: root.ast.Node) -> void {
+     if ((original.flags & root.ast.node_bit(root.ast.NodeFlag.Reparsed)) == 0) { return; }
+     let file = root.checker.node_source_file(original);
+-    let docs = root.ast.eager_jsdoc(file, original); if (docs.length() == 0) { return; }
++    let docs = root.parser.eager_jsdoc(file, original); if (docs.length() == 0) { return; }
+     let syntax = docs[0].data;
+     let doc = match (syntax) { root.ast.JSDoc => syntax, _ => baml.sys.panic("JSDoc has no payload") };
+     let description = root.scanner.text_of_jsdoc_comment(doc.comment); if (description.length() == 0) { return; }
 diff --git a/ns_watch_host/backend.baml b/ns_watch_host/backend.baml
 index da20d34..bea8fa3 100644
 --- a/ns_watch_host/backend.baml

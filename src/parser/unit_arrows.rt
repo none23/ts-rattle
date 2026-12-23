@@ -164,10 +164,25 @@ pub fn arrow_type_error(node: Id<ast::Node>) -> bool {
 }
 
 pub fn parenthesized_arrow(p: Id<parser::Parser>, allow_return_type: bool) -> Option<Id<ast::Node>> {
-    let frame = parser::parse_frame(parser::ParseGoal::ArrowQuery);
-    put!(frame, allow_return_type, allow_return_type);
-    let result = parser::parse_continued(p, frame);
-    result.get().node
+    let start = parser::arrow_start(p);
+    if (start == parser::ArrowStart::No) {
+        return None;
+    };
+    if (start == parser::ArrowStart::Yes) {
+        // Definite arrows use both true flags, even when the enclosing conditional disallows a return type.
+        return parser::parse_parenthesized_arrow(p, true, true);
+    };
+    let position = p.get().scanner.get().state.get().start;
+    if p.get().not_parenthesized_arrows.has(position) {
+        return None;
+    };
+    let mark = parser::parser_Parser_mark(p);
+    let result = parser::parse_parenthesized_arrow(p, false, allow_return_type);
+    if (result).is_none() {
+        p.get().not_parenthesized_arrows.insert(position, true);
+        parser::parser_Parser_rewind(p, mark);
+    };
+    result
 }
 
 pub fn parse_parenthesized_arrow(
@@ -175,27 +190,102 @@ pub fn parse_parenthesized_arrow(
     allow_ambiguity: bool,
     allow_return_type: bool,
 ) -> Option<Id<ast::Node>> {
-    let frame = parser::parse_frame(parser::ParseGoal::Arrow);
-    put!(frame, allow_ambiguity, allow_ambiguity);
-    put!(frame, allow_return_type, allow_return_type);
-    let result = parser::parse_continued(p, frame);
-    result.get().node
+    let pos = parser::parser_Parser_node_pos(p);
+    let jsdoc = p.get().scanner.get().state.get().flags;
+    let mods = parser::arrow_modifiers(p);
+    let is_async = (mods).is_some();
+    let generics = parser::type_parameters(p);
+    let mut params: Option<Id<ast::NodeList>> = None;
+    if parser::expected(p, ast::Kind::OpenParenToken) {
+        params = parser::parameters_worker(p, if is_async { 2i64 } else { 0i64 }, allow_ambiguity);
+        if (params).is_none() {
+            return None;
+        };
+        if ((!parser::expected(p, ast::Kind::CloseParenToken)) && (!allow_ambiguity)) {
+            return None;
+        }
+    } else {
+        if (!allow_ambiguity) {
+            return None;
+        };
+        params = Some(alloc(ast::NodeList {
+            start: parser::parser_Parser_node_pos(p),
+            end: parser::parser_Parser_node_pos(p),
+            nodes: new_list::<Id<ast::Node>>(),
+            missing: true,
+        }));
+    };
+    let has_colon = (p.get().token == ast::Kind::ColonToken);
+    let returns = parser::return_type(p, ast::Kind::ColonToken, false);
+    if (((returns).is_some() && (!allow_ambiguity)) && parser::arrow_type_error((returns).unwrap())) {
+        return None;
+    };
+    let body_follows =
+        ((p.get().token == ast::Kind::EqualsGreaterThanToken) || (p.get().token == ast::Kind::OpenBraceToken));
+    if ((!allow_ambiguity) && (!body_follows)) {
+        return None;
+    };
+    let arrow = parser::expected_token(p, ast::Kind::EqualsGreaterThanToken);
+    let body = if body_follows {
+        parser::arrow_body(p, is_async, allow_return_type)
+    } else {
+        parser::parser_Parser_identifier(p, false, None, 18016i64, false)
+    };
+    if (((!allow_return_type) && has_colon) && (p.get().token != ast::Kind::ColonToken)) {
+        return None;
+    };
+    let node = parser::parser_Parser_finish(
+        p,
+        ast::ast_Factory_node(
+            p.get().factory,
+            ast::Kind::ArrowFunction,
+            pack(alloc(ast::FunctionLike {
+                full_signature: None,
+                modifiers: mods,
+                asterisk: None,
+                name: None,
+                postfix: None,
+                type_parameters: generics,
+                parameters: match params {
+                    Some(_value1) => Some(_value1),
+                    None => panic_at(
+                        text!(537403445, "parser.parse_parenthesized_arrow"),
+                        text!(537403451, "Arrow parameters missing"),
+                    ),
+                },
+                return_type: returns,
+                arrow: Some(arrow),
+                body: Some(body),
+            })),
+            None,
+        ),
+        pos,
+    );
+    parser::with_jsdoc(p, node, jsdoc);
+    parser::check_js_function(p, node);
+    Some(node)
 }
 
 pub fn arrow_body(p: Id<parser::Parser>, is_async: bool, allow_return_type: bool) -> Id<ast::Node> {
-    let frame = parser::parse_frame(parser::ParseGoal::ArrowBody);
-    if is_async {
-        put!(frame, flags, 2i64);
+    let flags = if is_async { 2i64 } else { 0i64 };
+    if (p.get().token == ast::Kind::OpenBraceToken) {
+        return parser::function_block(p, flags, 0i64);
     };
-    put!(frame, allow_return_type, allow_return_type);
-    let result = parser::parse_continued(p, frame);
-    match result.get().node {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537403445, "parser.arrow_body"),
-            text!(537403450, "Required arrow_body result missing"),
-        ),
-    }
+    if (((((p.get().token != ast::Kind::SemicolonToken) && (p.get().token != ast::Kind::FunctionKeyword))
+        && (p.get().token != ast::Kind::ClassKeyword))
+        && parser::start_statement(p))
+        && (!parser::start_expression_statement(p)))
+    {
+        return parser::function_block(p, (flags | 16i64), 0i64);
+    };
+    let saved = p.get().context_flags;
+    put!(p, context_flags, (p.get().context_flags & (!(8192i64 | 2048i64))));
+    if is_async {
+        put!(p, context_flags, (p.get().context_flags | 8192i64));
+    };
+    let body = parser::assignment(p, allow_return_type);
+    put!(p, context_flags, saved);
+    body
 }
 
 pub fn async_simple_arrow(p: Id<parser::Parser>, allow_return_type: bool) -> Option<Id<ast::Node>> {
@@ -220,18 +310,54 @@ pub fn simple_arrow(
     jsdoc: i64,
     mods: Option<Id<ast::NodeList>>,
 ) -> Id<ast::Node> {
-    let frame = parser::parse_frame(parser::ParseGoal::SimpleArrow);
-    put!(frame, pos, pos);
-    put!(frame, node, Some(identifier));
-    put!(frame, allow_return_type, allow_return_type);
-    put!(frame, jsdoc, jsdoc);
-    put!(frame, mods, mods);
-    let result = parser::parse_continued(p, frame);
-    match result.get().node {
-        Some(_value1) => _value1,
-        None => panic_at(
-            text!(537403457, "parser.simple_arrow"),
-            text!(537403462, "Required simple_arrow result missing"),
+    let parameter = parser::parser_Parser_finish(
+        p,
+        ast::ast_Factory_node(
+            p.get().factory,
+            ast::Kind::Parameter,
+            pack(alloc(ast::Parameter {
+                modifiers: None,
+                rest: None,
+                name: identifier,
+                question: None,
+                type_: None,
+                initializer: None,
+            })),
+            None,
         ),
-    }
+        identifier.get().start,
+    );
+    let params = alloc(ast::NodeList {
+        start: parameter.get().start,
+        end: parameter.get().end,
+        nodes: crate::list([parameter]),
+        missing: false,
+    });
+    let arrow = parser::expected_token(p, ast::Kind::EqualsGreaterThanToken);
+    let body = parser::arrow_body(p, (mods).is_some(), allow_return_type);
+    parser::with_jsdoc(
+        p,
+        parser::parser_Parser_finish(
+            p,
+            ast::ast_Factory_node(
+                p.get().factory,
+                ast::Kind::ArrowFunction,
+                pack(alloc(ast::FunctionLike {
+                    full_signature: None,
+                    modifiers: mods,
+                    asterisk: None,
+                    name: None,
+                    postfix: None,
+                    type_parameters: None,
+                    parameters: Some(params),
+                    return_type: None,
+                    arrow: Some(arrow),
+                    body: Some(body),
+                })),
+                None,
+            ),
+            pos,
+        ),
+        jsdoc,
+    )
 }
