@@ -881,7 +881,10 @@ class Lower:
 
     def identity(self, name, args):
         if name == "key_of":
-            return Expr("int", f"({self.present(self.make(args[0][1])).code}.slot() as i64)")
+            value = self.present(self.make(args[0][1]))
+            # A union of classes holds the same handle beside its tag.
+            slot = "bits()" if self.port.dynamic(value.ty) else "slot()"
+            return Expr("int", f"({value.code}.{slot} as i64)")
         a, b = [self.make(v) for _, v in args]
         if name == "same":
             if a.ty == "null" or b.ty == "null":

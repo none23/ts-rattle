@@ -101,6 +101,13 @@ pub struct CheckerHost {
     pub files: List<Id<checker::SourceFileOrder>>,
 }
 
+pub fn checker_CheckerHost_node_links(
+    self_: Id<checker::CheckerHost>,
+    node: Id<ast::Node>,
+) -> Id<checker::CheckerNodeLinks> {
+    checker::checker_node_links(self_, node)
+}
+
 pub fn checker_CheckerHost_node_key(self_: Id<checker::CheckerHost>, node: Id<ast::Node>) -> Text {
     crate::display(checker::checker_node_identity(self_, node))
 }
@@ -362,13 +369,7 @@ pub fn checker_CheckerHost_checker_TypeResolutionLinks_symbol_has_property(
             ((links).is_some() && ((links).unwrap().get().write_type).is_some())
         }
         _case2 if (_case2 == checker::TypeResolutionProperty::AliasTarget) => {
-            let key = checker::checker_Checker_existing_key(checker, symbol);
-            let links = if (key).is_none() {
-                let _: Option<()> = { None };
-                None
-            } else {
-                checker.get().alias_symbol_links.lookup((key).unwrap())
-            };
+            let links = (checker::checker_Checker_existing_links(checker, symbol)).and_then(|it| it.get().alias);
             ((links).is_some() && ((links).unwrap().get().alias_target).is_some())
         }
         _case2 if (_case2 == checker::TypeResolutionProperty::DeclaredType) => {
@@ -459,7 +460,7 @@ pub struct Checker {
     pub variance_type_parameter: Option<Id<checker::Type>>,
     pub skip_direct_inference_nodes: Map<Text, bool>,
     pub reverse_mapped: Id<checker::CheckerReverseMappedState>,
-    pub alias_symbol_links: Map<Text, Id<checker::CheckerAliasSymbolLinks>>,
+    pub absent_alias_links: Option<Id<checker::CheckerAliasSymbolLinks>>,
     pub referenced_alias_symbols: Map<Text, bool>,
     pub import_export_emit_links: Map<Text, Id<checker::CheckerImportExportEmitLinks>>,
     pub global_abstract_module_source_type: Option<Id<checker::Type>>,
@@ -490,7 +491,6 @@ pub struct Checker {
     pub suggestion_diagnostics: Id<diagnostics::Collection>,
     pub globals: Id<ast::SymbolTable>,
     pub merged_symbols: Map<Text, Id<ast::Symbol>>,
-    pub mapped_symbol_links: Map<Text, Id<checker::CheckerMappedMemberLinks>>,
     pub instantiated_signatures: Map<Text, Id<checker::Signature>>,
     pub explicit_generic_metadata: Map<Text, bool>,
     pub explicit_generic_annotation_memos: Map<Text, Map<Text, bool>>,
@@ -513,7 +513,6 @@ pub struct Checker {
     pub global: Option<Id<checker::GlobalTypes>>,
     pub source_file_checks: List<Id<checker::SourceFileCheckRecord>>,
     pub resolutions: Id<checker::TypeResolutionStack>,
-    pub node_types: Map<Text, Id<checker::Type>>,
     pub node_signatures: Map<Text, Id<checker::Signature>>,
     pub decorator_state: Id<checker::CheckerDecoratorState>,
     pub jsx: Id<checker::CheckerJsxState>,
@@ -532,7 +531,6 @@ pub struct Checker {
     pub awaited_types: Id<checker::CheckerAwaitedTypeState>,
     pub inference_widened_types: Map<Text, Id<checker::Type>>,
     pub undefined_properties: Map<Text, Id<ast::Symbol>>,
-    pub resolved_symbols: Map<Text, Id<ast::Symbol>>,
     pub symbol_reference_kinds: Map<Text, i64>,
     pub name_scope_changes: Map<Text, i64>,
     pub relations: Id<checker::SimpleTypeRelations>,
@@ -1313,7 +1311,7 @@ pub fn new_checker(
     let host = alloc(checker::CheckerHost {
         checker: None,
         node_identity_owner: alloc(ast::NodeIdentityOwner {
-            displaced: new_map::<i64, i64>(),
+            displaced: new_map::<i64, Id<checker::CheckerNodeLinks>>(),
         }),
         next_node_id: 0i64,
         symbol_identity_owner: alloc(ast::SymbolIdentityOwner {
@@ -1409,6 +1407,7 @@ pub fn new_checker(
         data: pack(alloc(checker::IntrinsicType {
             intrinsic_name: bytes!(536888645, b"never"),
         })),
+        recursion_key: 0i64,
     });
     let unions = alloc(checker::UnionTypeConstructor {
         cache: checker::union_type_cache(factory, ordering, never_placeholder),
@@ -1683,7 +1682,7 @@ pub fn new_checker(
         variance_type_parameter: None,
         skip_direct_inference_nodes: new_map::<Text, bool>(),
         reverse_mapped: checker::checker_reverse_mapped_state(),
-        alias_symbol_links: new_map::<Text, Id<checker::CheckerAliasSymbolLinks>>(),
+        absent_alias_links: None,
         referenced_alias_symbols: new_map::<Text, bool>(),
         import_export_emit_links: new_map::<Text, Id<checker::CheckerImportExportEmitLinks>>(),
         global_abstract_module_source_type: None,
@@ -1718,7 +1717,6 @@ pub fn new_checker(
         suggestion_diagnostics: diagnostics::collection(),
         globals,
         merged_symbols: new_map::<Text, Id<ast::Symbol>>(),
-        mapped_symbol_links: new_map::<Text, Id<checker::CheckerMappedMemberLinks>>(),
         instantiated_signatures: new_map::<Text, Id<checker::Signature>>(),
         explicit_generic_metadata: new_map::<Text, bool>(),
         explicit_generic_annotation_memos: new_map::<Text, Map<Text, bool>>(),
@@ -1745,7 +1743,6 @@ pub fn new_checker(
             entries: new_list::<Id<checker::TypeResolution>>(),
             start: 0i64,
         }),
-        node_types: new_map::<Text, Id<checker::Type>>(),
         node_signatures: new_map::<Text, Id<checker::Signature>>(),
         decorator_state: checker::checker_decorator_state(),
         jsx: checker::checker_jsx_state(),
@@ -1771,7 +1768,6 @@ pub fn new_checker(
         evolving_array_types: alloc(checker::TypeIdentityMap {
             entries: new_map::<Text, List<Id<checker::TypeIdentityEntry>>>(),
         }),
-        resolved_symbols: new_map::<Text, Id<ast::Symbol>>(),
         symbol_reference_kinds: new_map::<Text, i64>(),
         name_scope_changes: new_map::<Text, i64>(),
         type_services: None,
