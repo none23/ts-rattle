@@ -1,3 +1,16 @@
+diff --git a/ns_api/diagnostics.baml b/ns_api/diagnostics.baml
+index 99d5d84..08df7b7 100644
+--- a/ns_api/diagnostics.baml
++++ b/ns_api/diagnostics.baml
+@@ -28,7 +28,7 @@ function diagnostic_response(diagnostic: root.diagnostics.Diagnostic) -> root.op
+         pos = pos.min(file.text.length()).max(0);
+         end = end.min(file.text.length()).max(pos);
+         result.set(b"fileName", file.file_name);
+-        let lines = root.text.compute_ecma_line_starts(file.text);
++        let lines = root.ast.line_starts(file);
+         let start = root.text.line_and_utf16_character(file.text, lines, pos);
+         let finish = root.text.line_and_utf16_character(file.text, lines, end);
+         result.set(b"startPosition", diagnostic_position(start));
 diff --git a/ns_api/dispatch.baml b/ns_api/dispatch.baml
 index ea6d71d..1f0771e 100644
 --- a/ns_api/dispatch.baml
@@ -527,7 +540,7 @@ index 0000000..c05a3d4
 +    };
 +}
 diff --git a/ns_ast/flow.baml b/ns_ast/flow.baml
-index 27c067b..1ecbf85 100644
+index 27c067b..a34f4d2 100644
 --- a/ns_ast/flow.baml
 +++ b/ns_ast/flow.baml
 @@ -3,6 +3,9 @@ class FlowNode {
@@ -540,7 +553,7 @@ index 27c067b..1ecbf85 100644
  }
  
  class FlowList {
-@@ -22,7 +25,14 @@ class FlowReduceLabel {
+@@ -22,9 +25,20 @@ class FlowReduceLabel {
  }
  
  function flow_node(flags: int) -> FlowNode throws never {
@@ -555,7 +568,13 @@ index 27c067b..1ecbf85 100644
 +    }
  }
  
++// A number of its own for each node of the process, also across files. Written in Rattle.
++function flow_key(flow: FlowNode) -> int throws never { 0 }
++function node_key(node: Node) -> int throws never { 0 }
++
  function same_flow(left: FlowNode?, right: FlowNode?) -> bool throws never {
+     root.identity.same(left, right)
+ }
 diff --git a/ns_ast/nodes.baml b/ns_ast/nodes.baml
 index 3aa639f..c03e813 100644
 --- a/ns_ast/nodes.baml
@@ -594,10 +613,19 @@ index 3aa639f..c03e813 100644
          match (data) {
              SourceFile => {
 diff --git a/ns_ast/source_file.baml b/ns_ast/source_file.baml
-index bcd60d1..c92ddbe 100644
+index bcd60d1..2a712e3 100644
 --- a/ns_ast/source_file.baml
 +++ b/ns_ast/source_file.baml
-@@ -25,6 +25,10 @@ class SourceFile {
+@@ -12,6 +12,8 @@ class SourceFile {
+     path_key: uint8array,
+     module_options: ExternalModuleIndicatorOptions,
+     text: uint8array,
++    // Native ECMALineMap, once somebody asked for it.
++    line_starts: int[]?,
+     statements: NodeList,
+     eof: Node,
+     script_kind: int,
+@@ -25,6 +27,10 @@ class SourceFile {
      jsdoc_diagnostics: root.diagnostics.Diagnostic[]?,
      jsdoc_infos: JSDocInfo[],
      jsdoc_cache: map<string, JSDocInfo[]>,
@@ -608,7 +636,28 @@ index bcd60d1..c92ddbe 100644
      jsdoc_admission: baml.sync.Semaphore,
      reparsed_clones: Node[],
      has_lazy_jsdoc: bool,
-@@ -117,6 +121,8 @@ function source_file_data(
+@@ -41,6 +47,12 @@ class SourceFile {
+     uses_uri_style_node_core_modules: int,
+ }
+ 
++function line_starts(file: SourceFile) -> int[] throws never {
++    let starts = file.line_starts ?? root.text.compute_ecma_line_starts(file.text);
++    file.line_starts = starts;
++    starts
++}
++
+ // Two unsigned 64-bit words supplied by the parse-cache host.
+ class SourceFileHash {
+     high: bigint,
+@@ -104,6 +116,7 @@ function source_file_data(
+         path_key: options.path_key,
+         module_options: options.module_options,
+         text: source,
++        line_starts: null,
+         statements,
+         eof,
+         script_kind: 0,
+@@ -117,6 +130,8 @@ function source_file_data(
          jsdoc_diagnostics: null,
          jsdoc_infos: [],
          jsdoc_cache: {},
@@ -684,6 +733,19 @@ index 051619a..190c8e7 100644
      }
  }
  
+diff --git a/ns_ast_navigation/context.baml b/ns_ast_navigation/context.baml
+index 7bf4bc2..bc7208e 100644
+--- a/ns_ast_navigation/context.baml
++++ b/ns_ast_navigation/context.baml
+@@ -27,7 +27,7 @@ class Context {
+         let entry = self.for_file(file);
+         let starts = entry.starts;
+         if (starts == null) {
+-            starts = root.text.compute_ecma_line_starts(file.text);
++            starts = root.ast.line_starts(file);
+             entry.starts = starts;
+         }
+         starts
 diff --git a/ns_auto_import/extract_files.baml b/ns_auto_import/extract_files.baml
 index c567ade..512fb69 100644
 --- a/ns_auto_import/extract_files.baml
@@ -1245,6 +1307,60 @@ index f8ce1ab..25609ab 100644
  }
  
  function reference_flow(flow: root.ast.FlowNode) -> void throws never {
+diff --git a/ns_binder/nameresolver.baml b/ns_binder/nameresolver.baml
+index 2fb1f4d..45e9808 100644
+--- a/ns_binder/nameresolver.baml
++++ b/ns_binder/nameresolver.baml
+@@ -620,6 +620,37 @@ class NameLookup {
+     }
+ }
+ 
++// The kinds that search_scope has something to do for, besides the nodes with locals.
++function resolver_is_scope(kind: root.ast.Kind) -> bool throws never {
++    match (kind) {
++        root.ast.Kind.SourceFile
++        | root.ast.Kind.ModuleDeclaration
++        | root.ast.Kind.EnumDeclaration
++        | root.ast.Kind.ClassDeclaration
++        | root.ast.Kind.ClassExpression
++        | root.ast.Kind.InterfaceDeclaration
++        | root.ast.Kind.TypeAliasDeclaration
++        | root.ast.Kind.JSTypeAliasDeclaration
++        | root.ast.Kind.ExpressionWithTypeArguments
++        | root.ast.Kind.ComputedPropertyName
++        | root.ast.Kind.MethodDeclaration
++        | root.ast.Kind.Constructor
++        | root.ast.Kind.GetAccessor
++        | root.ast.Kind.SetAccessor
++        | root.ast.Kind.FunctionDeclaration
++        | root.ast.Kind.FunctionExpression
++        | root.ast.Kind.ArrowFunction
++        | root.ast.Kind.InferType
++        | root.ast.Kind.TypeQuery
++        | root.ast.Kind.PropertyDeclaration
++        | root.ast.Kind.Parameter
++        | root.ast.Kind.BindingElement
++        | root.ast.Kind.Decorator
++        | root.ast.Kind.ExportSpecifier => true,
++        _ => false,
++    }
++}
++
+ function resolve_name(
+     resolver: NameResolver,
+     location: Node?,
+@@ -647,6 +678,11 @@ function resolve_name(
+     let current = lookup.next_scope;
+     while (current != null) {
+         let scope = current;
++        if (!is_const && scope.locals == null && !resolver_is_scope(scope.kind)) {
++            lookup.last = scope;
++            current = scope.parent;
++            continue;
++        }
+         if (is_const && resolver_is_const_assertion(scope)) {
+             return null;
+         }
 diff --git a/ns_binder/strict_mode.baml b/ns_binder/strict_mode.baml
 index d2a99b0..3faa01e 100644
 --- a/ns_binder/strict_mode.baml
@@ -1258,6 +1374,19 @@ index d2a99b0..3faa01e 100644
      if (keyword == root.ast.Kind.Identifier) {
          return;
      }
+diff --git a/ns_build/build_task_results.baml b/ns_build/build_task_results.baml
+index c20e3fc..0a6bf29 100644
+--- a/ns_build/build_task_results.baml
++++ b/ns_build/build_task_results.baml
+@@ -1,7 +1,7 @@
+ class BuildErrorFile { file: root.ast.SourceFile, first: root.diagnostics.Diagnostic, count: int }
+ function build_pretty_error_path(host: BuildHost, entry: BuildErrorFile) -> uint8array throws never {
+     let first = entry.first;
+-    let line = root.text.compute_line_of_position(root.text.compute_ecma_line_starts(entry.file.text), first.location.start);
++    let line = root.text.compute_line_of_position(root.ast.line_starts(entry.file), first.location.start);
+     relative_path(host_graph(host), entry.file.file_name).concat(b"\x1b[90m:").concat((line + 1).to_string().to_utf8()).concat(b"\x1b[0m")
+ }
+ function build_localized(host: BuildHost, code: int, args: (string | uint8array)[]) -> uint8array throws never {
 diff --git a/ns_build/build_task_statistics.baml b/ns_build/build_task_statistics.baml
 index 322e0d2..f1b5ff0 100644
 --- a/ns_build/build_task_statistics.baml
@@ -2644,7 +2773,7 @@ index 9e27650..c60545b 100644
 +    builder.key()
  }
 diff --git a/ns_checker/checker.baml b/ns_checker/checker.baml
-index f0c112e..e72dcb0 100644
+index f0c112e..78d5aa6 100644
 --- a/ns_checker/checker.baml
 +++ b/ns_checker/checker.baml
 @@ -93,13 +93,14 @@ class CheckerHost {
@@ -2763,23 +2892,34 @@ index f0c112e..e72dcb0 100644
      instantiated_signatures: map<string, Signature>,
      // Pure AST admission results, distinct from semantic caches.
      explicit_generic_metadata: map<string, bool>,
-@@ -387,7 +349,6 @@ class Checker {
-     source_file_checks: SourceFileCheckRecord[],
+@@ -384,10 +346,10 @@ class Checker {
+     global_this_symbol: root.ast.Symbol,
+     types: IntrinsicTypes,
+     global: GlobalTypes?,
+-    source_file_checks: SourceFileCheckRecord[],
++    // By the node_key of the file.
++    source_file_checks: map<int, SourceFileCheckRecord>,
      resolutions: TypeResolutionStack,
      // Expression types from checkExpressionCached, keyed by CheckerHost.node_id.
 -    node_types: map<string, Type>,
      node_signatures: map<string, Signature>,
      // Native signatureLinks.decoratorSignature and cached decorator-context overrides.
      decorator_state: CheckerDecoratorState,
-@@ -412,7 +373,6 @@ class Checker {
+@@ -412,8 +374,11 @@ class Checker {
      inference_widened_types: map<string, Type>,
      undefined_properties: map<string, root.ast.Symbol>,
      // getResolvedSymbol results, keyed by CheckerHost.node_id.
 -    resolved_symbols: map<string, root.ast.Symbol>,
-     symbol_reference_kinds: map<string, int>,
+-    symbol_reference_kinds: map<string, int>,
++    // By symbol ID.
++    symbol_reference_kinds: map<int, int>,
++    names: root.binder.NameResolver?,
++    // The names that have a message of their own when they aren't found.
++    known_names: map<uint8array, int>,
      name_scope_changes: map<string, int>,
      relations: SimpleTypeRelations,
-@@ -474,32 +434,24 @@ class Checker {
+     assignable_relation: Relation,
+@@ -474,32 +439,24 @@ class Checker {
          }
      }
  
@@ -2820,7 +2960,7 @@ index f0c112e..e72dcb0 100644
          }
      }
  
-@@ -850,11 +802,11 @@ class Checker {
+@@ -850,11 +807,11 @@ class Checker {
  
      function initialize_global_types(self) -> void {
          self.add_undefined_to_globals_or_error_on_redeclaration();
@@ -2836,7 +2976,7 @@ index f0c112e..e72dcb0 100644
              self.factory.new_object_type(object_bit(ObjectFlag.Anonymous), self.global_this_symbol);
          let array_type = self.get_global_type(b"Array", 1, true);
          let object_type = self.get_global_type(b"Object", 0, true);
-@@ -1049,13 +1001,10 @@ function new_checker(
+@@ -1049,13 +1006,10 @@ function new_checker(
      }
      let host = CheckerHost {
          checker: null,
@@ -2852,7 +2992,7 @@ index f0c112e..e72dcb0 100644
          files: orders,
      };
      let strict_null_checks = root.options.strict_option_value(options, options.strict_null_checks);
-@@ -1140,6 +1089,12 @@ function new_checker(
+@@ -1140,6 +1094,12 @@ function new_checker(
          data: IntrinsicType {
              intrinsic_name: b"never",
          },
@@ -2865,7 +3005,7 @@ index f0c112e..e72dcb0 100644
      };
      let unions = UnionTypeConstructor {
          cache: union_type_cache(factory, ordering, never_placeholder),
-@@ -1154,7 +1109,7 @@ function new_checker(
+@@ -1154,7 +1114,7 @@ function new_checker(
          missing_type,
          null_type,
          null_widening_type,
@@ -2874,7 +3014,7 @@ index f0c112e..e72dcb0 100644
      };
      let boolean_type = unions.get_union_type([regular_false_type, regular_true_type]);
      let es_symbol_type = factory.new_intrinsic_type(type_bit(TypeFlag.ESSymbol), b"symbol");
-@@ -1211,9 +1166,6 @@ function new_checker(
+@@ -1211,9 +1171,6 @@ function new_checker(
          unknown_type
      };
      let empty_generic_type = anonymous_type(factory, null);
@@ -2884,7 +3024,7 @@ index f0c112e..e72dcb0 100644
      let any_function_type = anonymous_type(factory, null);
      any_function_type.object_flags =
          any_function_type.object_flags | object_bit(ObjectFlag.NonInferrableType);
-@@ -1336,8 +1288,10 @@ function new_checker(
+@@ -1336,8 +1293,10 @@ function new_checker(
          serialization_level: 0,
          variance_type_parameter: null,
          skip_direct_inference_nodes: {},
@@ -2896,7 +3036,7 @@ index f0c112e..e72dcb0 100644
          referenced_alias_symbols: {},
          import_export_emit_links: {},
          global_abstract_module_source_type: null,
-@@ -1373,7 +1327,6 @@ function new_checker(
+@@ -1373,7 +1332,6 @@ function new_checker(
          suggestion_diagnostics: root.diagnostics.collection(),
          globals,
          merged_symbols: {},
@@ -2904,9 +3044,12 @@ index f0c112e..e72dcb0 100644
          instantiated_signatures: {},
          explicit_generic_metadata: {},
          explicit_generic_annotation_memos: {},
-@@ -1396,11 +1349,11 @@ function new_checker(
+@@ -1394,13 +1352,13 @@ function new_checker(
+         global_this_symbol,
+         types,
          global: null,
-         source_file_checks: [],
+-        source_file_checks: [],
++        source_file_checks: {},
          resolutions: TypeResolutionStack {
 +            cycle_count: 0,
              links: host,
@@ -2917,14 +3060,17 @@ index f0c112e..e72dcb0 100644
          node_signatures: {},
          decorator_state: checker_decorator_state(),
          jsx: checker_jsx_state(),
-@@ -1424,7 +1377,6 @@ function new_checker(
+@@ -1424,8 +1382,9 @@ function new_checker(
          constructor_flow: checker_constructor_flow_state(),
          flow_condition_inline_level: 0,
          evolving_array_types: TypeIdentityMap { entries: {} },
 -        resolved_symbols: {},
          symbol_reference_kinds: {},
++        names: null,
++        known_names: known_name_messages(),
          name_scope_changes: {},
          type_services: null,
+         declared_type_parameters: {},
 diff --git a/ns_checker/checker_accessor_value_types.baml b/ns_checker/checker_accessor_value_types.baml
 index c2eb095..e8e7371 100644
 --- a/ns_checker/checker_accessor_value_types.baml
@@ -3371,6 +3517,292 @@ index 7cfeb3c..4ce492d 100644
      value
  }
  
+diff --git a/ns_checker/checker_constructor_flow_types_super.baml b/ns_checker/checker_constructor_flow_types_super.baml
+index 8305485..5bf3c22 100644
+--- a/ns_checker/checker_constructor_flow_types_super.baml
++++ b/ns_checker/checker_constructor_flow_types_super.baml
+@@ -1,10 +1,5 @@
+ // Microsoft TypeScript, Apache-2.0; flow.go2604–2661 and checker.go18594–18639.
+ // Source revision: fed0bf24149fb1ed36039212648bafdafc1ea10e.
+-class CheckerConstructorPostSuperEntry {
+-    flow: root.ast.FlowNode,
+-    result: bool,
+-}
+-
+ const THIS_PROPERTY_NONE = 0;
+ const THIS_PROPERTY_ANNOTATED = 1;
+ const THIS_PROPERTY_IN_CONSTRUCTOR = 2;
+@@ -16,58 +11,24 @@ class CheckerConstructorThisProperty {
+ }
+ 
+ class CheckerConstructorFlowState {
+-    post_super: CheckerConstructorPostSuperEntry[],
++    // By flow_key. Only for nodes that several paths share.
++    post_super: map<int, bool>,
+     this_properties: map<string, CheckerConstructorThisProperty>,
+ }
+ 
+ function checker_constructor_flow_state() -> CheckerConstructorFlowState throws never {
+     CheckerConstructorFlowState {
+-        post_super: [],
++        post_super: {},
+         this_properties: {},
+     }
+ }
+ 
+-const POST_SUPER_VISIT = 0;
+-const POST_SUPER_CACHE_SHARED = 1;
+-const POST_SUPER_CHECK_BRANCH = 2;
+-const POST_SUPER_POP_REDUCTION = 3;
+-
+-class CheckerConstructorSuperFrame {
+-    flow: root.ast.FlowNode,
+-    no_cache_check: bool,
+-    continuation: int,
+-    branches: root.ast.FlowList?,
+-}
+-
+-function checker_constructor_super_frame(
+-    flow: root.ast.FlowNode,
+-    no_cache_check: bool = false,
+-) -> CheckerConstructorSuperFrame throws never {
+-    CheckerConstructorSuperFrame {
+-        flow,
+-        no_cache_check,
+-        continuation: POST_SUPER_VISIT,
+-        branches: null,
+-    }
+-}
+-
+ function checker_constructor_is_post_super(
+     checker: Checker,
+     flow: root.ast.FlowNode,
+     no_cache_check: bool,
+ ) -> bool {
+-    let cache = checker.flow_reachability;
+-    let state = cache.free_state
+-        ?? CheckerFlowReachabilityState {
+-            reduce_labels: [],
+-            next: null,
+-        };
+-    cache.free_state = state.next;
+-    let result = checker_constructor_is_post_super_worker(checker, state, flow, no_cache_check);
+-    state.reduce_labels = [];
+-    state.next = cache.free_state;
+-    cache.free_state = state;
+-    result
++    checker_constructor_is_post_super_worker(checker, [], flow, no_cache_check)
+ }
+ 
+ const POST_SUPER_SHARED = root.ast.flow_bit(root.ast.FlowFlag.Shared);
+@@ -76,152 +37,69 @@ const POST_SUPER_LINEAR_FLAGS = root.ast.flow_bit(root.ast.FlowFlag.Assignment)
+     | root.ast.flow_bit(root.ast.FlowFlag.ArrayMutation)
+     | root.ast.flow_bit(root.ast.FlowFlag.SwitchClause);
+ 
+-// A boolean completes the top frame. Null keeps walking, either in that frame or a new child.
++// isPostSuperFlowNode.
+ function checker_constructor_is_post_super_worker(
+     checker: Checker,
+-    state: CheckerFlowReachabilityState,
++    labels: root.ast.FlowReduceLabel[],
+     start: root.ast.FlowNode,
+     no_cache_check: bool,
+-) -> bool {
+-    let frames = [
+-        checker_constructor_super_frame(start, no_cache_check = no_cache_check),
+-    ];
+-    let result: bool? = null;
+-    while (frames.length() != 0) {
+-        let frame = frames[frames.length() - 1];
+-        result = if (result == null) {
+-            checker_constructor_post_super_step(checker, state, frames, frame)
+-        } else {
+-            checker_constructor_resume_post_super(checker, state, frames, frame, result)
+-        };
+-        if (result != null) {
+-            frames.pop();
+-        }
+-    }
+-    result ?? false
+-}
+-
+-// Flow identity, never parser node ids, owns the post-super cache.
+-function checker_constructor_post_super_entry(
+-    checker: Checker,
+-    flow: root.ast.FlowNode,
+-) -> CheckerConstructorPostSuperEntry? throws never {
+-    for (let entry in checker.constructor_flow.post_super) {
+-        if (root.ast.same_flow(entry.flow, flow)) {
+-            return entry;
++) -> bool throws never {
++    let cache = checker.constructor_flow.post_super;
++    let flow = start;
++    let skip_cache = no_cache_check;
++    while (true) {
++        let flags = flow.flags;
++        if ((flags & POST_SUPER_SHARED) != 0) {
++            if (!skip_cache) {
++                let key = root.ast.flow_key(flow);
++                let known = cache.get(key);
++                if (known != null) {
++                    return known;
++                }
++                let result = checker_constructor_is_post_super_worker(checker, labels, flow, true);
++                cache[key] = result;
++                return result;
++            }
++            skip_cache = false;
+         }
+-    }
+-    null
+-}
+-
+-function checker_constructor_resume_post_super(
+-    checker: Checker,
+-    state: CheckerFlowReachabilityState,
+-    frames: CheckerConstructorSuperFrame[],
+-    frame: CheckerConstructorSuperFrame,
+-    result: bool,
+-) -> bool? throws never {
+-    if (frame.continuation == POST_SUPER_CACHE_SHARED) {
+-        let entry = checker_constructor_post_super_entry(checker, frame.flow);
+-        if (entry == null) {
+-            checker.constructor_flow.post_super.push(CheckerConstructorPostSuperEntry {
+-                flow: frame.flow,
+-                result,
+-            });
+-        } else {
+-            entry.result = result;
+-        }
+-        // After publishing the child's result, revisit the same flow once without a cache lookup.
+-        frame.continuation = POST_SUPER_VISIT;
+-        frame.no_cache_check = true;
+-        return null;
+-    } else if (frame.continuation == POST_SUPER_CHECK_BRANCH) {
+-        let branch = frame.branches ?? baml.sys.panic("Post-super continuation has no branch");
+-        if (result && branch.next != null) {
+-            let next = branch.next ?? baml.sys.panic("Post-super branch has no next");
+-            frame.branches = next;
+-            frames.push(checker_constructor_super_frame(next.flow));
+-            return null;
+-        }
+-    } else if (frame.continuation == POST_SUPER_POP_REDUCTION) {
+-        state.reduce_labels.pop();
+-    } else {
+-        baml.sys.panic("Post-super continuation is missing");
+-    }
+-    result
+-}
+-
+-function checker_constructor_post_super_step(
+-    checker: Checker,
+-    state: CheckerFlowReachabilityState,
+-    frames: CheckerConstructorSuperFrame[],
+-    frame: CheckerConstructorSuperFrame,
+-) -> bool? throws never {
+-    let flow = frame.flow;
+-    let flags = flow.flags;
+-    let shared = (flags & POST_SUPER_SHARED) != 0;
+-    if (shared && !frame.no_cache_check) {
+-        let entry = checker_constructor_post_super_entry(checker, flow);
+-        if (entry != null) {
+-            return entry.result;
+-        }
+-        frame.continuation = POST_SUPER_CACHE_SHARED;
+-        frames.push(checker_constructor_super_frame(flow, no_cache_check = true));
+-        return null;
+-    }
+-    if (shared) {
+-        frame.no_cache_check = false;
+-    }
+-    if ((flags & POST_SUPER_LINEAR_FLAGS) != 0) {
+-        frame.flow = flow.antecedent ?? baml.sys.panic("Post-super flow has no antecedent");
+-        return null;
+-    }
+-    if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Call)) != 0) {
+-        let data = flow.data;
+-        let call = match (data) {
+-            root.ast.Node => data,
+-            _ => baml.sys.panic("Post-super call has no node"),
+-        };
+-        if ((root.ast.node_expression(call) ?? call).kind == root.ast.Kind.SuperKeyword) {
+-            return true;
+-        }
+-        frame.flow = flow.antecedent ?? baml.sys.panic("Post-super call has no antecedent");
+-        return null;
+-    }
+-    checker_constructor_post_super_label(state, frames, frame)
+-}
+-
+-function checker_constructor_post_super_label(
+-    state: CheckerFlowReachabilityState,
+-    frames: CheckerConstructorSuperFrame[],
+-    frame: CheckerConstructorSuperFrame,
+-) -> bool? throws never {
+-    let flow = frame.flow;
+-    let flags = flow.flags;
+-    if ((flags & root.ast.flow_bit(root.ast.FlowFlag.BranchLabel)) != 0) {
+-        let branch = checker_flow_branch_antecedents(flow, state.reduce_labels);
+-        if (branch == null) {
++        if ((flags & POST_SUPER_LINEAR_FLAGS) != 0) {
++            flow = flow.antecedent ?? baml.sys.panic("Post-super flow has no antecedent");
++        } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Call)) != 0) {
++            let data = flow.data;
++            let call = match (data) {
++                root.ast.Node => data,
++                _ => baml.sys.panic("Post-super call has no node"),
++            };
++            if ((root.ast.node_expression(call) ?? call).kind == root.ast.Kind.SuperKeyword) {
++                return true;
++            }
++            flow = flow.antecedent ?? baml.sys.panic("Post-super call has no antecedent");
++        } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.BranchLabel)) != 0) {
++            let branch = checker_flow_branch_antecedents(flow, labels);
++            while (branch != null) {
++                if (!checker_constructor_is_post_super_worker(checker, labels, branch.flow, false)) {
++                    return false;
++                }
++                branch = branch.next;
++            }
+             return true;
++        } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.LoopLabel)) != 0) {
++            flow = (flow.antecedents ?? baml.sys.panic("Post-super loop has no entry")).flow;
++        } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.ReduceLabel)) != 0) {
++            labels.push(flow_reduce_label(flow));
++            let result = checker_constructor_is_post_super_worker(
++                checker,
++                labels,
++                flow.antecedent ?? baml.sys.panic("Post-super reduction has no antecedent"),
++                false,
++            );
++            labels.pop();
++            return result;
++        } else {
++            return (flags & root.ast.flow_bit(root.ast.FlowFlag.Unreachable)) != 0;
+         }
+-        frame.continuation = POST_SUPER_CHECK_BRANCH;
+-        frame.branches = branch;
+-        frames.push(checker_constructor_super_frame(branch.flow));
+-    } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.LoopLabel)) != 0) {
+-        frame.flow = (flow.antecedents ?? baml.sys.panic("Post-super loop has no entry")).flow;
+-    } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.ReduceLabel)) != 0) {
+-        let data = flow.data;
+-        state.reduce_labels.push(match (data) {
+-            root.ast.FlowReduceLabel => data,
+-            _ => baml.sys.panic("Post-super reduce label has no data"),
+-        });
+-        frame.continuation = POST_SUPER_POP_REDUCTION;
+-        frames.push(checker_constructor_super_frame(
+-            flow.antecedent ?? baml.sys.panic("Post-super reduction has no antecedent"),
+-        ));
+-    } else {
+-        return (flags & root.ast.flow_bit(root.ast.FlowFlag.Unreachable)) != 0;
+     }
+-    null
++    false
+ }
+ 
+ function checker_constructor_this_property(
 diff --git a/ns_checker/checker_contextual_call_inference.baml b/ns_checker/checker_contextual_call_inference.baml
 index a0ab21e..f776962 100644
 --- a/ns_checker/checker_contextual_call_inference.baml
@@ -3527,6 +3959,19 @@ index 9286060..f66574b 100644
      }
      if (
          (source.flags & type_bit(TypeFlag.TemplateLiteral)) != 0
+diff --git a/ns_checker/checker_deferred_source_relations_conditionals.baml b/ns_checker/checker_deferred_source_relations_conditionals.baml
+index 370dd2d..5a3f981 100644
+--- a/ns_checker/checker_deferred_source_relations_conditionals.baml
++++ b/ns_checker/checker_deferred_source_relations_conditionals.baml
+@@ -12,7 +12,7 @@ function checker_deferred_source_conditional_pair(r: CheckerStructuredRelater, s
+     let mapper: TypeMapper? = null;
+     if (parameters.length() != 0) {
+         let context = checker_new_inference_context(checker, parameters, null, 0,
+-            compare_types = CheckerDeferredTemplateRelations { relater: r });
++            compare_types = r);
+         checker_infer_types(checker, context.inferences, target_extends, extends_type,
+             priority = inference_priority_value(InferencePriority.NoConstraints) | inference_priority_value(InferencePriority.AlwaysStrict));
+         let fixing = context.mapper ?? baml.sys.panic("Conditional relation inference has no mapper");
 diff --git a/ns_checker/checker_deferred_target_relations_services.baml b/ns_checker/checker_deferred_target_relations_services.baml
 index a0ec2a0..2b1161d 100644
 --- a/ns_checker/checker_deferred_target_relations_services.baml
@@ -3711,6 +4156,366 @@ index 92e1fe8..c5d21d5 100644
                      != null
          ) {
              return get_type_of_symbol(checker, symbol);
+diff --git a/ns_checker/checker_flow_reachability.baml b/ns_checker/checker_flow_reachability.baml
+index 538bc40..e5e727a 100644
+--- a/ns_checker/checker_flow_reachability.baml
++++ b/ns_checker/checker_flow_reachability.baml
+@@ -1,53 +1,31 @@
+ // Microsoft TypeScript, Apache-2.0; see third_party/.
+ // flow.go2513-2590, fed0bf24149fb1ed36039212648bafdafc1ea10e.
+-class CheckerFlowReachable {
+-    flow: root.ast.FlowNode,
+-    reachable: bool,
+-}
+-
+-// FlowNode has no id. Native keys by pointer; same_flow preserves that identity
+-// across files and Checkers, including binders that restart their AST counters.
+ class CheckerFlowReachability {
+-    shared: CheckerFlowReachable[],
++    // By flow_key. Only for nodes that several paths share.
++    shared: map<int, bool>,
+     last_node: root.ast.FlowNode?,
+     last_reachable: bool,
+     effects: map<string, Signature>,
+     resolving_explicit: root.ast.Symbol[],
+     symbol_constructor: root.ast.Symbol?,
+     symbol_constructor_resolved: bool,
+-    free_state: CheckerFlowReachabilityState?,
+-}
+-
+-class CheckerFlowReachabilityState {
+-    reduce_labels: root.ast.FlowReduceLabel[],
+-    next: CheckerFlowReachabilityState?,
+ }
+ 
+ function checker_flow_reachability() -> CheckerFlowReachability throws never {
+     CheckerFlowReachability {
+-        shared: [],
++        shared: {},
+         last_node: null,
+         last_reachable: false,
+         effects: {},
+         resolving_explicit: [],
+         symbol_constructor: null,
+         symbol_constructor_resolved: false,
+-        free_state: null,
+     }
+ }
+ 
+ function checker_is_reachable_flow_node(checker: Checker, flow: root.ast.FlowNode) -> bool {
+     let cache = checker.flow_reachability;
+-    let state = cache.free_state
+-        ?? CheckerFlowReachabilityState {
+-            reduce_labels: [],
+-            next: null,
+-        };
+-    cache.free_state = state.next;
+-    let result = checker_is_reachable_flow_node_worker(checker, cache, state, flow, false);
+-    state.reduce_labels = [];
+-    state.next = cache.free_state;
+-    cache.free_state = state;
++    let result = checker_is_reachable_flow_node_worker(checker, cache, [], flow, false);
+     cache.last_node = flow;
+     cache.last_reachable = result;
+     result
+@@ -56,39 +34,7 @@ function checker_is_reachable_flow_node(checker: Checker, flow: root.ast.FlowNod
+ // Forwarding target for contextless legacy probes. It uses the same worker and
+ // fails at the first operation that actually needs semantic Checker services.
+ function checker_is_reachable_flow_node_without_context(flow: root.ast.FlowNode) -> bool {
+-    checker_is_reachable_flow_node_worker(
+-        null,
+-        checker_flow_reachability(),
+-        CheckerFlowReachabilityState {
+-            reduce_labels: [],
+-            next: null,
+-        },
+-        flow,
+-        false,
+-    )
+-}
+-
+-// Each frame is one native recursive invocation. Linear antecedents remain in
+-// its loop; cache, branch and reduced-label calls return through its continuation.
+-class CheckerFlowReachabilityFrame {
+-    flow: root.ast.FlowNode,
+-    no_cache_check: bool,
+-    continuation: int,
+-    shared_node: root.ast.FlowNode?,
+-    branches: root.ast.FlowList?,
+-}
+-
+-function checker_flow_reachability_frame(
+-    flow: root.ast.FlowNode,
+-    no_cache_check: bool = false,
+-) -> CheckerFlowReachabilityFrame throws never {
+-    CheckerFlowReachabilityFrame {
+-        flow,
+-        no_cache_check,
+-        continuation: 0,
+-        shared_node: null,
+-        branches: null,
+-    }
++    checker_is_reachable_flow_node_worker(null, checker_flow_reachability(), [], flow, false)
+ }
+ 
+ function checker_flow_branch_antecedents(
+@@ -107,38 +53,6 @@ const REACHABILITY_LINEAR_FLAGS = root.ast.flow_bit(root.ast.FlowFlag.Assignment
+     | root.ast.flow_bit(root.ast.FlowFlag.Condition)
+     | root.ast.flow_bit(root.ast.FlowFlag.ArrayMutation);
+ 
+-const REACHABILITY_CACHE_SHARED = 1;
+-const REACHABILITY_TRY_BRANCH = 2;
+-const REACHABILITY_POP_REDUCTION = 3;
+-
+-function checker_flow_shared_entry(
+-    cache: CheckerFlowReachability,
+-    flow: root.ast.FlowNode,
+-) -> CheckerFlowReachable? throws never {
+-    for (let entry in cache.shared) {
+-        if (root.ast.same_flow(entry.flow, flow)) {
+-            return entry;
+-        }
+-    }
+-    null
+-}
+-
+-function checker_flow_cache_shared_result(
+-    cache: CheckerFlowReachability,
+-    flow: root.ast.FlowNode,
+-    result: bool,
+-) -> void throws never {
+-    let entry = checker_flow_shared_entry(cache, flow);
+-    if (entry != null) {
+-        entry.reachable = result;
+-    } else {
+-        cache.shared.push(CheckerFlowReachable {
+-            flow,
+-            reachable: result,
+-        });
+-    }
+-}
+-
+ function checker_flow_call_terminates(checker: Checker?, flow: root.ast.FlowNode) -> bool {
+     let owner = checker
+         ?? baml.sys.panic(
+@@ -180,148 +94,92 @@ function checker_flow_switch_clause_terminates(checker: Checker?, flow: root.ast
+     checker_reference_flow_is_exhaustive_switch(owner, clause.switch_statement)
+ }
+ 
+-// A boolean completes the current frame. Null continues with the top of the stack.
+-function checker_flow_try_branch(
+-    frames: CheckerFlowReachabilityFrame[],
+-    frame: CheckerFlowReachabilityFrame,
+-    branch: root.ast.FlowList?,
+-) -> bool? throws never {
+-    if (branch == null) {
+-        return false;
+-    }
+-    frame.continuation = REACHABILITY_TRY_BRANCH;
+-    frame.branches = branch.next;
+-    frames.push(checker_flow_reachability_frame(branch.flow));
+-    null
+-}
+-
+-function checker_flow_resume_reachability(
+-    frames: CheckerFlowReachabilityFrame[],
+-    cache: CheckerFlowReachability,
+-    state: CheckerFlowReachabilityState,
+-    result: bool,
+-) -> bool? throws never {
+-    let frame = frames[frames.length() - 1];
+-    if (frame.continuation == REACHABILITY_CACHE_SHARED) {
+-        checker_flow_cache_shared_result(
+-            cache,
+-            frame.shared_node ?? baml.sys.panic("Missing shared reachability node"),
+-            result,
+-        );
+-    } else if (frame.continuation == REACHABILITY_TRY_BRANCH) {
+-        if (!result) {
+-            return checker_flow_try_branch(frames, frame, frame.branches);
+-        }
+-    } else if (frame.continuation == REACHABILITY_POP_REDUCTION) {
+-        state.reduce_labels.pop();
+-    } else {
+-        return baml.sys.panic("Missing reachability continuation");
+-    }
+-    result
+-}
+-
+-function checker_flow_reachability_step(
++// isReachableFlowNodeWorker.
++function checker_is_reachable_flow_node_worker(
+     checker: Checker?,
+     cache: CheckerFlowReachability,
+-    state: CheckerFlowReachabilityState,
+-    frames: CheckerFlowReachabilityFrame[],
+-    frame: CheckerFlowReachabilityFrame,
+-) -> bool? {
+-    let flow = frame.flow;
+-    let flags = flow.flags;
+-    frame.flow = match (flags) {
+-        _ if (flags & REACHABILITY_LINEAR_FLAGS) != 0 =>
+-            flow.antecedent ?? baml.sys.panic("Missing reachability antecedent"),
+-        _ if (flags & root.ast.flow_bit(root.ast.FlowFlag.Call)) != 0 => {
++    labels: root.ast.FlowReduceLabel[],
++    start: root.ast.FlowNode,
++    no_cache_check: bool,
++) -> bool {
++    let flow = start;
++    let skip_cache = no_cache_check;
++    while (!root.ast.same_flow(flow, cache.last_node)) {
++        let flags = flow.flags;
++        if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Shared)) != 0) {
++            if (!skip_cache && labels.length() == 0) {
++                let key = root.ast.flow_key(flow);
++                let known = cache.shared.get(key);
++                if (known != null) {
++                    return known;
++                }
++                let reachable =
++                    checker_is_reachable_flow_node_worker(checker, cache, labels, flow, true);
++                cache.shared[key] = reachable;
++                return reachable;
++            }
++            skip_cache = false;
++        }
++        if ((flags & REACHABILITY_LINEAR_FLAGS) != 0) {
++            flow = flow.antecedent ?? baml.sys.panic("Missing reachability antecedent");
++        } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Call)) != 0) {
+             if (checker_flow_call_terminates(checker, flow)) {
+                 return false;
+             }
+-            flow.antecedent ?? baml.sys.panic("Call flow has no antecedent")
+-        },
+-        _ if (flags & root.ast.flow_bit(root.ast.FlowFlag.BranchLabel)) != 0 => {
+-            let branches = checker_flow_branch_antecedents(flow, state.reduce_labels);
+-            return checker_flow_try_branch(frames, frame, branches);
+-        },
+-        _ if (flags & root.ast.flow_bit(root.ast.FlowFlag.LoopLabel)) != 0 => flow.antecedents?.flow
+-            ?? {
++            flow = flow.antecedent ?? baml.sys.panic("Call flow has no antecedent");
++        } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.BranchLabel)) != 0) {
++            let branch = checker_flow_branch_antecedents(flow, labels);
++            while (branch != null) {
++                if (
++                    checker_is_reachable_flow_node_worker(
++                        checker,
++                        cache,
++                        labels,
++                        branch.flow,
++                        false,
++                    )
++                ) {
++                    return true;
++                }
++                branch = branch.next;
++            }
++            return false;
++        } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.LoopLabel)) != 0) {
++            let entry = flow.antecedents;
++            if (entry == null) {
+                 return false;
+-            },
+-        _ if (flags & root.ast.flow_bit(root.ast.FlowFlag.SwitchClause)) != 0 => {
++            }
++            flow = entry.flow;
++        } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.SwitchClause)) != 0) {
+             if (checker_flow_switch_clause_terminates(checker, flow)) {
+                 return false;
+             }
+-            flow.antecedent ?? baml.sys.panic("Switch flow has no antecedent")
+-        },
+-        _ if (flags & root.ast.flow_bit(root.ast.FlowFlag.ReduceLabel)) != 0 => {
++            flow = flow.antecedent ?? baml.sys.panic("Switch flow has no antecedent");
++        } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.ReduceLabel)) != 0) {
+             cache.last_node = null;
+-            let data = flow.data;
+-            state.reduce_labels.push(match (data) {
+-                root.ast.FlowReduceLabel => data,
+-                _ => baml.sys.panic("Reduced flow has no label"),
+-            });
+-            frame.continuation = REACHABILITY_POP_REDUCTION;
+-            frames.push(checker_flow_reachability_frame(
++            labels.push(flow_reduce_label(flow));
++            let reachable = checker_is_reachable_flow_node_worker(
++                checker,
++                cache,
++                labels,
+                 flow.antecedent ?? baml.sys.panic("Reduced flow has no antecedent"),
+-            ));
+-            return null;
+-        },
+-        _ => {
++                false,
++            );
++            labels.pop();
++            return reachable;
++        } else {
+             return (flags & root.ast.flow_bit(root.ast.FlowFlag.Unreachable)) == 0;
+-        },
+-    };
+-    null
+-}
+-
+-function checker_flow_visit_reachability(
+-    checker: Checker?,
+-    cache: CheckerFlowReachability,
+-    state: CheckerFlowReachabilityState,
+-    frames: CheckerFlowReachabilityFrame[],
+-) -> bool? {
+-    let frame = frames[frames.length() - 1];
+-    let flow = frame.flow;
+-    if (root.ast.same_flow(flow, cache.last_node)) {
+-        return cache.last_reachable;
+-    }
+-    let shared = (flow.flags & root.ast.flow_bit(root.ast.FlowFlag.Shared)) != 0;
+-    if (shared && !frame.no_cache_check && state.reduce_labels.length() == 0) {
+-        let entry = checker_flow_shared_entry(cache, flow);
+-        if (entry != null) {
+-            return entry.reachable;
+         }
+-        frame.continuation = REACHABILITY_CACHE_SHARED;
+-        frame.shared_node = flow;
+-        frames.push(checker_flow_reachability_frame(flow, no_cache_check = true));
+-        return null;
+-    }
+-    if (shared) {
+-        frame.no_cache_check = false;
+     }
+-    checker_flow_reachability_step(checker, cache, state, frames, frame)
++    cache.last_reachable
+ }
+ 
+-function checker_is_reachable_flow_node_worker(
+-    checker: Checker?,
+-    cache: CheckerFlowReachability,
+-    state: CheckerFlowReachabilityState,
+-    start: root.ast.FlowNode,
+-    no_cache_check: bool,
+-) -> bool {
+-    let frames = [
+-        checker_flow_reachability_frame(start, no_cache_check = no_cache_check),
+-    ];
+-    let result: bool? = null;
+-    while (frames.length() != 0) {
+-        result = if (result == null) {
+-            checker_flow_visit_reachability(checker, cache, state, frames)
+-        } else {
+-            checker_flow_resume_reachability(frames, cache, state, result)
+-        };
+-        if (result != null) {
+-            frames.pop();
+-        }
++function flow_reduce_label(flow: root.ast.FlowNode) -> root.ast.FlowReduceLabel throws never {
++    let data = flow.data;
++    match (data) {
++        root.ast.FlowReduceLabel => data,
++        _ => baml.sys.panic("Reduced flow has no label"),
+     }
+-    result ?? baml.sys.panic("Missing reachability result")
+ }
+ 
+ function checker_is_false_expression(expression: root.ast.Node) -> bool throws never {
 diff --git a/ns_checker/checker_function_declaration_checks_returns.baml b/ns_checker/checker_function_declaration_checks_returns.baml
 index 1c81bd2..2b3a4c5 100644
 --- a/ns_checker/checker_function_declaration_checks_returns.baml
@@ -5892,6 +6697,45 @@ index 656d79f..b171b2a 100644
      result_entry.value_type = type;
      result
  }
+diff --git a/ns_checker/checker_name_host.baml b/ns_checker/checker_name_host.baml
+index ca0a9a0..82e0aea 100644
+--- a/ns_checker/checker_name_host.baml
++++ b/ns_checker/checker_name_host.baml
+@@ -37,7 +37,7 @@ implement root.binder.NameResolutionHost for CheckerNameHost {
+         self.checker.error(location, code, arguments = arguments);
+     }
+     function referenced(self, symbol: root.ast.Symbol, meaning: int) -> void throws never {
+-        let key = self.checker.key(symbol);
++        let key = self.checker.host.symbol_id(symbol);
+         self.checker.symbol_reference_kinds[key] =
+             (self.checker.symbol_reference_kinds.get(key) ?? 0) | meaning;
+     }
+@@ -97,7 +97,11 @@ implement root.binder.NameResolutionHost for CheckerNameHost {
+ function checker_name_resolver(checker: Checker, suggestions: bool) -> root.binder.NameResolver
+     throws never
+ {
+-    root.binder.name_resolver(
++    let known = if (suggestions) { null } else { checker.names };
++    if (known != null) {
++        return known;
++    }
++    let resolver = root.binder.name_resolver(
+         checker.options,
+         globals = checker.globals,
+         arguments_symbol = checker.arguments_symbol,
+@@ -106,7 +110,11 @@ function checker_name_resolver(checker: Checker, suggestions: bool) -> root.bind
+             checker,
+             suggestions,
+         },
+-    )
++    );
++    if (!suggestions) {
++        checker.names = resolver;
++    }
++    resolver
+ }
+ 
+ function checker_name_invalid_initializer(
 diff --git a/ns_checker/checker_node_identity.baml b/ns_checker/checker_node_identity.baml
 index 1c2b5ac..4ffd9d4 100644
 --- a/ns_checker/checker_node_identity.baml
@@ -6336,10 +7180,10 @@ index 6601136..2e2f95c 100644
      }
      if ((symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Property)) != 0) {
 diff --git a/ns_checker/checker_property_access_symbols.baml b/ns_checker/checker_property_access_symbols.baml
-index a5390cf..cd43715 100644
+index a5390cf..1cfda8c 100644
 --- a/ns_checker/checker_property_access_symbols.baml
 +++ b/ns_checker/checker_property_access_symbols.baml
-@@ -103,7 +103,7 @@ function checker_property_access_mark_referenced(
+@@ -103,10 +103,10 @@ function checker_property_access_mark_referenced(
      }
      let target = property;
      if ((property.check_flags & root.ast.check_bit(root.ast.CheckFlag.Instantiated)) != 0) {
@@ -6347,7 +7191,11 @@ index a5390cf..cd43715 100644
 +        target = checker.links(property).target
              ?? baml.sys.panic("Instantiated property has no target");
      }
-     let key = checker.key(target);
+-    let key = checker.key(target);
++    let key = checker.host.symbol_id(target);
+     checker.symbol_reference_kinds[key] = (checker.symbol_reference_kinds.get(key) ?? 0)
+         | root.ast.symbol_bit(root.ast.SymbolFlag.All);
+ }
 diff --git a/ns_checker/checker_property_relations.baml b/ns_checker/checker_property_relations.baml
 index 5ae025f..1d27ffc 100644
 --- a/ns_checker/checker_property_relations.baml
@@ -15493,6 +16341,25 @@ index 0000000..44c51b8
 +    checker_deferred_target_restore_error(r, saved);
 +    checker_structured_related(r, distributive, target, 1, report_errors, 0)
 +}
+diff --git a/ns_checker/checker_unused_identifiers.baml b/ns_checker/checker_unused_identifiers.baml
+index 7ca303c..788f2ed 100644
+--- a/ns_checker/checker_unused_identifiers.baml
++++ b/ns_checker/checker_unused_identifiers.baml
+@@ -61,11 +61,11 @@ function checker_unused_check_identifier(checker: Checker, node: root.ast.Node)
+ function checker_unused_reference_kinds(checker: Checker, symbol: root.ast.Symbol) -> int
+     throws never
+ {
+-    let key = checker.existing_key(symbol);
+-    if (key == null) {
++    let links = existing_symbol_links(checker.host, symbol);
++    if (links == null) {
+         0
+     } else {
+-        checker.symbol_reference_kinds.get(key) ?? 0
++        checker.symbol_reference_kinds.get(links.key) ?? 0
+     }
+ }
+ 
 diff --git a/ns_checker/checker_value_types.baml b/ns_checker/checker_value_types.baml
 index f7b5c3b..8bc6ae6 100644
 --- a/ns_checker/checker_value_types.baml
@@ -15588,6 +16455,64 @@ index b5501a2..3a7303a 100644
  // normal variance shortcut during structural measurement.
  function checker_variance_report_marker(checker: Checker, type: Type, flag: int) -> Type throws never {
      if (same_type(type, checker.types.marker_super_type) || same_type(type, checker.types.marker_sub_type)
+diff --git a/ns_checker/deferred_void.baml b/ns_checker/deferred_void.baml
+index 8844879..3e93c9e 100644
+--- a/ns_checker/deferred_void.baml
++++ b/ns_checker/deferred_void.baml
+@@ -7,7 +7,9 @@ class SourceFileCheckRecord {
+     unused_checked: bool,
+     effect_checked: bool,
+     identifier_check_nodes: root.ast.Node[],
++    // Each node once, which is what the keys are for.
+     deferred_nodes: root.ast.Node[],
++    deferred_keys: map<int, bool>,
+     relation_errors: CheckerEffectRelationError[],
+ }
+ 
+@@ -16,16 +18,16 @@ function source_file_check_record(
+     file: root.ast.SourceFile,
+ ) -> SourceFileCheckRecord throws never {
+     let node = file.node ?? baml.sys.panic("SourceFile node is missing");
+-    for (let record in checker.source_file_checks) {
+-        if (root.ast.same_node(record.file.node, node)) {
+-            return record;
+-        }
++    let key = root.ast.node_key(node);
++    let known = checker.source_file_checks.get(key);
++    if (known != null) {
++        return known;
+     }
+     let record = SourceFileCheckRecord {
+         file, type_checked: false, unused_checked: false, effect_checked: false,
+-        identifier_check_nodes: [], deferred_nodes: [], relation_errors: [],
++        identifier_check_nodes: [], deferred_nodes: [], deferred_keys: {}, relation_errors: [],
+     };
+-    checker.source_file_checks.push(record);
++    checker.source_file_checks[key] = record;
+     record
+ }
+ 
+@@ -48,15 +50,17 @@ function drain_deferred_void(checker: Checker, record: SourceFileCheckRecord) ->
+         cursor += 1;
+     }
+     record.deferred_nodes = [];
++    record.deferred_keys = {};
+ }
+ 
+ // checkNodeDeferred shares native's live ordered, deduplicated source-file set.
+ function register_deferred_check_node(checker: Checker, node: root.ast.Node) -> void throws never {
+     let record = source_file_check_record(checker, node_source_file(node));
+     if (!record.type_checked) {
+-        for (let pending in record.deferred_nodes) {
+-            if (root.ast.same_node(pending, node)) { return; }
++        let key = root.ast.node_key(node);
++        if (!record.deferred_keys.has(key)) {
++            record.deferred_keys[key] = true;
++            record.deferred_nodes.push(node);
+         }
+-        record.deferred_nodes.push(node);
+     }
+ }
 diff --git a/ns_checker/flow_declaration_runs.baml b/ns_checker/flow_declaration_runs.baml
 new file mode 100644
 index 0000000..f962162
@@ -15706,29 +16631,102 @@ index 0000000..f962162
 +    result
 +}
 diff --git a/ns_checker/flow_loop_state.baml b/ns_checker/flow_loop_state.baml
-index d48a3bf..cceed3f 100644
+index d48a3bf..8553e8b 100644
 --- a/ns_checker/flow_loop_state.baml
 +++ b/ns_checker/flow_loop_state.baml
-@@ -24,7 +24,7 @@ function reference_flow_type(
- // Native FlowLoopKey: flow-node identity plus the serialized reference hash.
- class ReferenceLoopKey {
-     flow: root.ast.FlowNode,
--    reference_key: root.hash.Hash128,
-+    reference_key: string,
+@@ -21,19 +21,10 @@ function reference_flow_type(
+     }
  }
  
- class ReferenceLoopCacheEntry {
-@@ -107,8 +107,7 @@ function same_reference_loop_key(
-     right: ReferenceLoopKey,
- ) -> bool throws never {
-     root.ast.same_flow(left.flow, right.flow)
+-// Native FlowLoopKey: flow-node identity plus the serialized reference hash.
+-class ReferenceLoopKey {
+-    flow: root.ast.FlowNode,
+-    reference_key: root.hash.Hash128,
+-}
+-
+-class ReferenceLoopCacheEntry {
+-    key: ReferenceLoopKey,
+-    type: Type,
+-}
+-
++// Native FlowLoopKey is the flow node and the serialized reference.
+ class ReferenceLoopInfo {
+-    key: ReferenceLoopKey,
++    flow: root.ast.FlowNode,
++    reference_key: string,
+     types: Type[],
+ }
+ 
+@@ -48,7 +39,8 @@ class ReferenceExpressionType {
+ }
+ 
+ class ReferenceLoopState {
+-    cache: ReferenceLoopCacheEntry[],
++    // The types of references at a loop, by the flow_key of its label and then by reference.
++    cache: map<int, map<string, Type>>,
+     stack: ReferenceLoopInfo[],
+     shared: ReferenceSharedFlow[],
+     expression_types: map<int, ReferenceExpressionType[]>,
+@@ -59,7 +51,7 @@ class ReferenceLoopState {
+ 
+ function new_reference_loop_state() -> ReferenceLoopState throws never {
+     ReferenceLoopState {
+-        cache: [],
++        cache: {},
+         stack: [],
+         shared: [],
+         expression_types: {},
+@@ -102,39 +94,18 @@ function cache_reference_expression_type(
+     bucket.push(ReferenceExpressionType { node, type });
+ }
+ 
+-function same_reference_loop_key(
+-    left: ReferenceLoopKey,
+-    right: ReferenceLoopKey,
+-) -> bool throws never {
+-    root.ast.same_flow(left.flow, right.flow)
 -        && left.reference_key.high == right.reference_key.high
 -        && left.reference_key.low == right.reference_key.low
-+        && left.reference_key == right.reference_key
+-}
+-
+-function cached_reference_loop_type(
+-    state: ReferenceLoopState,
+-    key: ReferenceLoopKey,
+-) -> Type? throws never {
+-    for (let entry in state.cache) {
+-        if (same_reference_loop_key(entry.key, key)) {
+-            return entry.type;
+-        }
+-    }
+-    null
+-}
+-
+-function cache_reference_loop_type(
++function reference_loop_types(
+     state: ReferenceLoopState,
+-    key: ReferenceLoopKey,
+-    type: Type,
+-) -> void throws never {
+-    for (let entry in state.cache) {
+-        if (same_reference_loop_key(entry.key, key)) {
+-            entry.type = type;
+-            return;
+-        }
++    flow: root.ast.FlowNode,
++) -> map<string, Type> throws never {
++    let key = root.ast.flow_key(flow);
++    let known = state.cache.get(key);
++    if (known != null) {
++        return known;
+     }
+-    state.cache.push(ReferenceLoopCacheEntry { key, type });
++    let types: map<string, Type> = {};
++    state.cache[key] = types;
++    types
  }
  
- function cached_reference_loop_type(
-@@ -172,7 +171,7 @@ function loop_initial_type_of_variable_declaration(
+ // checkExpressionCachedEx computes permanent expression types from a fresh loop
+@@ -172,7 +143,7 @@ function loop_initial_type_of_variable_declaration(
          }
          return checker.types.error_type;
      }
@@ -15738,10 +16736,68 @@ index d48a3bf..cceed3f 100644
  }
  
 diff --git a/ns_checker/flow_narrowing_graph.baml b/ns_checker/flow_narrowing_graph.baml
-index c89db72..943b7ca 100644
+index c89db72..e0d5355 100644
 --- a/ns_checker/flow_narrowing_graph.baml
 +++ b/ns_checker/flow_narrowing_graph.baml
-@@ -80,11 +80,6 @@ function checker_report_flow_control_error(checker: Checker, node: root.ast.Node
+@@ -1,57 +1,6 @@
+ // Microsoft TypeScript, Apache-2.0; see third_party/.
+ // Source revision: fed0bf24149fb1ed36039212648bafdafc1ea10e
+ 
+-class ReferenceFlowFrame {
+-    flow: root.ast.FlowNode,
+-    depth: int,
+-    entered: bool,
+-    condition: bool,
+-    compound: bool,
+-    for_in_non_null: bool,
+-    loop_key: ReferenceLoopKey?,
+-    shared_flow: root.ast.FlowNode?,
+-    antecedents: root.ast.FlowNode[],
+-    index: int,
+-    types: ReferenceFlowType[],
+-    saved_expression_types: map<int, ReferenceExpressionType[]>?,
+-    cached_loop: Type?,
+-    call: ReferenceFlowCallStep?,
+-    array_mutation: ReferenceFlowArrayMutationStep?,
+-    switch_clause: root.ast.FlowSwitchClause?,
+-    reduced: bool,
+-    bypass: root.ast.FlowNode?,
+-
+-    function follow(self, antecedent: root.ast.FlowNode) -> void throws never {
+-        self.flow = antecedent;
+-        self.entered = false;
+-    }
+-}
+-
+-function reference_flow_frame(flow: root.ast.FlowNode, depth: int = 0) -> ReferenceFlowFrame
+-    throws never
+-{
+-    ReferenceFlowFrame {
+-        flow,
+-        depth,
+-        entered: false,
+-        condition: false,
+-        compound: false,
+-        for_in_non_null: false,
+-        loop_key: null,
+-        shared_flow: null,
+-        antecedents: [],
+-        index: 0,
+-        types: [],
+-        saved_expression_types: null,
+-        cached_loop: null,
+-        call: null,
+-        array_mutation: null,
+-        switch_clause: null,
+-        reduced: false,
+-        bypass: null,
+-    }
+-}
+-
+ // flow.go reportFlowControlError: diagnose the first token in the containing
+ // function/module statement list, rather than the reference that hit the limit.
+ function checker_report_flow_control_error(checker: Checker, node: root.ast.Node) -> void {
+@@ -80,11 +29,6 @@ function checker_report_flow_control_error(checker: Checker, node: root.ast.Node
      );
  }
  
@@ -15753,7 +16809,7 @@ index c89db72..943b7ca 100644
  // This is the common declaration-assignment case of flow_matching_reference
  // (or flow_contains_matching_reference for a plain dotted root).
  function flow_assignment_reference_root(reference: root.ast.Node) -> root.ast.Node? throws never {
-@@ -123,13 +118,11 @@ class ReferenceFlowTraversal {
+@@ -123,147 +67,160 @@ class ReferenceFlowTraversal {
      container: root.ast.Node?,
      shared_start: int,
      reduce_labels: root.ast.FlowReduceLabel[],
@@ -15767,19 +16823,283 @@ index c89db72..943b7ca 100644
 -    export_bit: int,
 -    class_member_bit: int,
  
-     function enter(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
+-    function enter(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
++    // getTypeAtFlowNode. A linear edge stays at the same depth.
++    function type_at(self, start: root.ast.FlowNode, depth: int) -> ReferenceFlowType {
          let checker = self.checker;
-@@ -163,7 +156,7 @@ class ReferenceFlowTraversal {
-         if ((flags & self.assignment_bit) != 0) {
-             return self.enter_assignment(frame);
+-        // A linear edge stays at the same depth. Only a child frame increments it.
+-        if (frame.depth == 2000) {
+-            let recorder = checker.tracing;
+-            if (recorder != null) {
+-                root.runtime_profiling.trace_checker_instant(
+-                    recorder,
+-                    b"checkTypes",
+-                    b"getTypeAtFlowNode_DepthLimit",
+-                    args = root.runtime_profiling.trace_single_argument(b"depth", 0n + frame.depth),
+-                );
++        if (depth == 2000) {
++            return self.too_deep(depth);
++        }
++        let flow = start;
++        let shared: root.ast.FlowNode? = null;
++        while (true) {
++            let flags = flow.flags;
++            if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Shared)) != 0) {
++                let cached = self.shared_type(flow);
++                if (cached != null) {
++                    return cached;
++                }
++                shared = flow;
+             }
+-            checker.flow_analysis_disabled = true;
+-            checker_report_flow_control_error(checker, self.reference);
+-            return reference_flow_type(checker, checker.types.error_type);
+-        }
+-
+-        let flags = frame.flow.flags;
+-        if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Shared)) != 0) {
+-            let cached = self.shared_type(frame.flow);
+-            if (cached != null) {
+-                frame.shared_flow = null;
+-                return cached;
++            let next: root.ast.FlowNode? = null;
++            let result: ReferenceFlowType? = null;
++            if ((flags & self.assignment_bit) != 0) {
++                next = self.past_declarations(flow);
++                if (next == null) {
++                    result = self.at_assignment(flow, depth);
++                    next = flow.antecedent;
++                }
++            } else {
++                self.assignment_symbol = null;
++                if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Condition)) != 0) {
++                    result = self.finish_condition(flow, self.before(flow, depth));
++                } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Label)) != 0) {
++                    let branches = (flags & root.ast.flow_bit(root.ast.FlowFlag.BranchLabel)) != 0;
++                    let edges = if (branches) {
++                        checker_flow_branch_antecedents(flow, self.reduce_labels)
++                    } else {
++                        flow.antecedents
++                    } ?? baml.sys.panic("Branch label has no antecedents");
++                    if (edges.next == null) {
++                        next = edges.flow;
++                    } else {
++                        result = if (branches) {
++                            self.at_branch_label(edges, depth)
++                        } else {
++                            self.at_loop_label(flow, edges, depth)
++                        };
++                    }
++                } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Call)) != 0) {
++                    let call = checker_reference_flow_call_start(checker, flow);
++                    result = call.terminal;
++                    if (call.assertion != null) {
++                        result = checker_reference_flow_call_finish(
++                            checker,
++                            self.condition(),
++                            call,
++                            self.before(flow, depth),
++                        );
++                    }
++                    next = flow.antecedent;
++                } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.ArrayMutation)) != 0) {
++                    let mutation =
++                        checker_reference_flow_array_mutation_start(checker, self.condition(), flow);
++                    if (mutation != null) {
++                        result = checker_reference_flow_array_mutation_finish(
++                            checker,
++                            mutation,
++                            self.before(flow, depth),
++                        );
++                    }
++                    next = flow.antecedent;
++                } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.SwitchClause)) != 0) {
++                    result = checker_reference_flow_switch_finish(
++                        checker,
++                        self.condition(),
++                        flow_switch_clause(flow),
++                        self.before(flow, depth),
++                    );
++                } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.ReduceLabel)) != 0) {
++                    self.reduce_labels.push(flow_reduce_label(flow));
++                    result = self.before(flow, depth);
++                    self.reduce_labels.pop();
++                } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Start)) != 0) {
++                    next = self.outer_flow(flow);
++                    if (next == null) {
++                        result = reference_flow_type(checker, self.initial_type);
++                    }
++                } else {
++                    result = reference_flow_type(
++                        checker,
++                        convert_auto_to_any(checker, self.declared_type),
++                    );
++                }
+             }
+-            frame.shared_flow = frame.flow;
++            if (result != null) {
++                if (shared != null) {
++                    checker.flow_loops.shared.push(ReferenceSharedFlow {
++                        flow: shared,
++                        type: result,
++                    });
++                }
++                return result;
++            }
++            flow = next ?? baml.sys.panic("Flow node has no antecedent");
          }
++        baml.sys.panic("Missing reference flow result")
++    }
+ 
+-        frame.entered = true;
+-        if ((flags & self.assignment_bit) != 0) {
+-            return self.enter_assignment(frame);
+-        }
 -        self.assignment_symbols = null;
+-        match (flags) {
+-            let bits if (bits & root.ast.flow_bit(root.ast.FlowFlag.Condition)) != 0 => {
+-                frame.condition = true;
+-                frame.antecedents = [
+-                    frame.flow.antecedent ?? baml.sys.panic("Condition flow has no antecedent"),
+-                ];
+-                null
+-            },
+-            let bits if (bits & root.ast.flow_bit(root.ast.FlowFlag.Label)) != 0 =>
+-                self.enter_label(frame),
+-            let bits if (bits & root.ast.flow_bit(root.ast.FlowFlag.Call)) != 0 =>
+-                self.enter_call(frame),
+-            let bits if (bits & root.ast.flow_bit(root.ast.FlowFlag.ArrayMutation)) != 0 =>
+-                self.enter_array_mutation(frame),
+-            let bits if (bits & root.ast.flow_bit(root.ast.FlowFlag.SwitchClause)) != 0 => {
+-                let data = frame.flow.data;
+-                frame.switch_clause = match (data) {
+-                    root.ast.FlowSwitchClause => data,
+-                    _ => baml.sys.panic("Switch flow has no clause"),
+-                };
+-                frame.antecedents = [
+-                    frame.flow.antecedent ?? baml.sys.panic("Switch flow has no antecedent"),
+-                ];
+-                null
+-            },
+-            let bits if (bits & root.ast.flow_bit(root.ast.FlowFlag.ReduceLabel)) != 0 => {
+-                let data = frame.flow.data;
+-                self.reduce_labels.push(match (data) {
+-                    root.ast.FlowReduceLabel => data,
+-                    _ => baml.sys.panic("Reduced flow has no label"),
+-                });
+-                frame.reduced = true;
+-                frame.antecedents = [
+-                    frame.flow.antecedent ?? baml.sys.panic("Reduced flow has no antecedent"),
+-                ];
+-                null
+-            },
+-            let bits if (bits & root.ast.flow_bit(root.ast.FlowFlag.Start)) != 0 =>
+-                self.enter_start(frame),
+-            _ => reference_flow_type(checker, convert_auto_to_any(checker, self.declared_type)),
+-        }
++    function child(self, flow: root.ast.FlowNode, depth: int) -> ReferenceFlowType {
++        let result = self.type_at(flow, depth + 1);
 +        self.assignment_symbol = null;
-         match (flags) {
-             let bits if (bits & root.ast.flow_bit(root.ast.FlowFlag.Condition)) != 0 => {
-                 frame.condition = true;
-@@ -284,13 +277,12 @@ class ReferenceFlowTraversal {
-         reference_flow_type(self.checker, self.initial_type)
++        result
+     }
+ 
+-    function shared_type(self, flow: root.ast.FlowNode) -> ReferenceFlowType? throws never {
+-        let shared = self.checker.flow_loops.shared;
+-        for (let i = self.shared_start; i < shared.length(); i += 1) {
+-            if (root.ast.same_flow(shared[i].flow, flow)) {
+-                return shared[i].type;
+-            }
+-        }
+-        null
++    function before(self, flow: root.ast.FlowNode, depth: int) -> ReferenceFlowType {
++        self.child(flow.antecedent ?? baml.sys.panic("Flow node has no antecedent"), depth)
+     }
+ 
+-    function publish_shared(self, frame: ReferenceFlowFrame, result: ReferenceFlowType) -> void {
+-        let shared = frame.shared_flow;
+-        if (shared != null) {
+-            self.checker.flow_loops.shared.push(ReferenceSharedFlow {
+-                flow: shared,
+-                type: result,
+-            });
+-        }
++    function condition(self) -> CheckerFlowCondition throws never {
++        CheckerFlowCondition { reference: self.reference, declared_type: self.declared_type }
+     }
+ 
+-    function enter_call(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
+-        let call = checker_reference_flow_call_start(self.checker, frame.flow);
+-        if (call.assertion != null) {
+-            frame.call = call;
+-            frame.antecedents = [
+-                frame.flow.antecedent ?? baml.sys.panic("Call flow has no antecedent"),
+-            ];
+-        } else if (call.terminal == null) {
+-            frame.follow(
+-                frame.flow.antecedent ?? baml.sys.panic("Call flow has no antecedent"),
++    function too_deep(self, depth: int) -> ReferenceFlowType {
++        let checker = self.checker;
++        let recorder = checker.tracing;
++        if (recorder != null) {
++            root.runtime_profiling.trace_checker_instant(
++                recorder,
++                b"checkTypes",
++                b"getTypeAtFlowNode_DepthLimit",
++                args = root.runtime_profiling.trace_single_argument(b"depth", 0n + depth),
+             );
+         }
+-        call.terminal
++        checker.flow_analysis_disabled = true;
++        checker_report_flow_control_error(checker, self.reference);
++        reference_flow_type(checker, checker.types.error_type)
+     }
+ 
+-    function enter_array_mutation(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
+-        let mutation = checker_reference_flow_array_mutation_start(
+-            self.checker,
+-            CheckerFlowCondition {
+-                reference: self.reference,
+-                declared_type: self.declared_type,
+-            },
+-            frame.flow,
+-        );
+-        let antecedent =
+-            frame.flow.antecedent ?? baml.sys.panic("Array mutation flow has no antecedent");
+-        if (mutation == null) {
+-            frame.follow(antecedent);
+-        } else {
+-            frame.array_mutation = mutation;
+-            frame.antecedents = [antecedent];
++    function shared_type(self, flow: root.ast.FlowNode) -> ReferenceFlowType? throws never {
++        let shared = self.checker.flow_loops.shared;
++        for (let i = self.shared_start; i < shared.length(); i += 1) {
++            if (root.ast.same_flow(shared[i].flow, flow)) {
++                return shared[i].type;
++            }
+         }
+         null
+     }
+ 
+-    function enter_start(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
+-        let data = frame.flow.data;
++    // Where the search goes on from the start of a function, if it does.
++    function outer_flow(self, flow: root.ast.FlowNode) -> root.ast.FlowNode? {
++        let data = flow.data;
+         let owner = match (data) {
+             root.ast.Node => data,
+             _ => null,
+@@ -276,21 +233,17 @@ class ReferenceFlowTraversal {
+                 && kind != root.ast.Kind.ElementAccessExpression
+                 && !(kind == root.ast.Kind.ThisKeyword && owner.kind != root.ast.Kind.ArrowFunction)
+         ) {
+-            frame.follow(
+-                owner.flow_node ?? baml.sys.panic("Containing function has no outer flow"),
+-            );
+-            return null;
++            return owner.flow_node ?? baml.sys.panic("Containing function has no outer flow");
+         }
+-        reference_flow_type(self.checker, self.initial_type)
++        null
      }
  
 -    // Only consecutive pure declaration skips may reuse a resolved symbol.
@@ -15798,35 +17118,13 @@ index c89db72..943b7ca 100644
          }
          if (!self.assignment_root_checked) {
              self.assignment_root = flow_assignment_reference_root(self.reference);
-@@ -298,30 +290,34 @@ class ReferenceFlowTraversal {
+@@ -298,289 +251,202 @@ class ReferenceFlowTraversal {
          }
          let base = self.assignment_root;
          if (base == null) {
 -            return false;
 +            return null;
-         }
--        let symbols = self.assignment_symbols;
--        if (symbols == null) {
--            let resolved = resolved_symbol(self.checker, base);
--            symbols = FlowAssignmentSymbols {
--                resolved,
--                identity: [resolved],
--            };
--            self.assignment_symbols = symbols;
--        }
--        let resolved = symbols.resolved;
--        let bound = target.symbol;
--        !resolved.has_merge_entry
--            && (resolved.flags & self.export_bit) == 0
--            && (
--                bound == null
--                    || (
--                        !bound.has_merge_entry
--                            && (bound.flags & self.class_member_bit) == 0
--                            && !root.identity.contains(symbols.identity, bound)
--                    )
--            )
--            && !flow_assignment_is_for_in(target)
++        }
 +        let symbol = export_symbol_of_value_symbol(
 +            self.checker,
 +            resolved_symbol(self.checker, base),
@@ -15843,11 +17141,32 @@ index c89db72..943b7ca 100644
 +        let run = flow_declaration_run(self.checker, flow);
 +        if (run == null) {
 +            return null;
-+        }
+         }
+-        let symbols = self.assignment_symbols;
+-        if (symbols == null) {
+-            let resolved = resolved_symbol(self.checker, base);
+-            symbols = FlowAssignmentSymbols {
+-                resolved,
+-                identity: [resolved],
+-            };
+-            self.assignment_symbols = symbols;
 +        let symbol = self.declared_symbol();
 +        if (symbol == null) {
 +            return null;
-+        }
+         }
+-        let resolved = symbols.resolved;
+-        let bound = target.symbol;
+-        !resolved.has_merge_entry
+-            && (resolved.flags & self.export_bit) == 0
+-            && (
+-                bound == null
+-                    || (
+-                        !bound.has_merge_entry
+-                            && (bound.flags & self.class_member_bit) == 0
+-                            && !root.identity.contains(symbols.identity, bound)
+-                    )
+-            )
+-            && !flow_assignment_is_for_in(target)
 +        let next = run.next(flow.run_position, symbol);
 +        if (root.ast.same_flow(next, flow)) {
 +            return null;
@@ -15855,8 +17174,12 @@ index c89db72..943b7ca 100644
 +        next
      }
  
-     function enter_assignment(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
-@@ -330,13 +326,12 @@ class ReferenceFlowTraversal {
+-    function enter_assignment(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
+-        let data = frame.flow.data;
++    // Null when the assignment doesn't matter.
++    function at_assignment(self, flow: root.ast.FlowNode, depth: int) -> ReferenceFlowType? {
++        let data = flow.data;
+         let target = match (data) {
              root.ast.Node => data,
              _ => baml.sys.panic("Assignment flow has no node"),
          };
@@ -15864,35 +17187,457 @@ index c89db72..943b7ca 100644
 -            frame.follow(
 -                frame.flow.antecedent ?? baml.sys.panic("Assignment flow has no antecedent"),
 -            );
-+        let next = self.past_declarations(frame.flow);
-+        if (next != null) {
-+            frame.follow(next);
-             return null;
-         }
+-            return null;
+-        }
 -        self.assignment_symbols = null;
 +        self.assignment_symbol = null;
          let checker = self.checker;
          let matches = flow_matching_reference(checker, self.reference, target);
-         frame.compound =
-@@ -394,7 +389,7 @@ class ReferenceFlowTraversal {
- 
-     function enter_loop(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
-         let hash = self.reference_key;
+-        frame.compound =
+-            matches && reference_assignment_kind(target) == ReferenceAssignmentKind.Compound;
+-        if (frame.compound) {
+-            if (!checker_is_reachable_flow_node(checker, frame.flow)) {
++        if (matches && reference_assignment_kind(target) == ReferenceAssignmentKind.Compound) {
++            if (!checker_is_reachable_flow_node(checker, flow)) {
+                 return reference_flow_type(checker, checker.types.unreachable_never_type);
+             }
+-        } else {
+-            let assigned = type_at_reference_flow_assignment(
++            let previous = self.before(flow, depth);
++            return reference_flow_type(
+                 checker,
+-                self.reference,
+-                self.declared_type,
+-                frame.flow,
+-                target,
+-                matches,
+-            );
+-            if (assigned != null) {
+-                return reference_flow_type(checker, assigned);
+-            }
+-            frame.for_in_non_null =
+-                flow_assignment_for_in_reference(checker, self.reference, target);
+-        }
+-        let antecedent =
+-            frame.flow.antecedent ?? baml.sys.panic("Assignment flow has no antecedent");
+-        if (frame.compound || frame.for_in_non_null) {
+-            frame.antecedents = [antecedent];
+-        } else {
+-            frame.follow(antecedent);
+-        }
+-        null
+-    }
+-
+-    function enter_label(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
+-        let flags = frame.flow.flags;
+-        let edges = if ((flags & root.ast.flow_bit(root.ast.FlowFlag.BranchLabel)) != 0) {
+-            checker_flow_branch_antecedents(frame.flow, self.reduce_labels)
+-        } else {
+-            frame.flow.antecedents
+-        };
+-        frame.antecedents = reference_flow_antecedent_nodes(edges);
+-        if (frame.antecedents.length() == 0) {
+-            return baml.sys.panic("Branch label has no antecedents");
+-        }
+-        if (frame.antecedents.length() == 1) {
+-            frame.follow(frame.antecedents[0]);
+-            return null;
+-        }
+-        if ((flags & root.ast.flow_bit(root.ast.FlowFlag.LoopLabel)) != 0) {
+-            return self.enter_loop(frame);
+-        }
+-        reference_flow_order_switch_bypass(frame);
+-        null
+-    }
+-
+-    function enter_loop(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
+-        let hash = self.reference_key;
 -        if (hash == null || cache_key_is_zero(hash)) {
-+        if (hash == null) {
-             hash = checker_get_flow_reference_key(
-                 self.checker,
-                 self.reference,
-@@ -429,7 +424,7 @@ class ReferenceFlowTraversal {
+-            hash = checker_get_flow_reference_key(
+-                self.checker,
+-                self.reference,
+-                self.declared_type,
+-                self.initial_type,
+-                self.container,
++                expression_base_literal_type(checker, previous.type),
++                incomplete = previous.incomplete,
+             );
+-            self.reference_key = hash;
+-        }
+-        let reference_key = hash ?? baml.sys.panic("Missing flow reference key");
+-        if (checker_flow_reference_key_is_failure(reference_key)) {
+-            return reference_flow_type(self.checker, self.declared_type);
+-        }
+-        let key = ReferenceLoopKey {
+-            flow: frame.flow,
+-            reference_key,
+-        };
+-        frame.loop_key = key;
+-        let state = self.checker.flow_loops;
+-        let cached = cached_reference_loop_type(state, key);
+-        if (cached != null) {
+-            return reference_flow_type(self.checker, cached);
+-        }
+-        for (let info in state.stack) {
+-            if (same_reference_loop_key(info.key, key) && info.types.length() != 0) {
+-                let union =
+-                    reference_flow_union(self.checker, info.types, self.declared_type, false);
+-                return reference_flow_type(self.checker, union, incomplete = true);
+-            }
+         }
+-        null
+-    }
+-
+-    function accept_child(self, frame: ReferenceFlowFrame, child: ReferenceFlowType) -> void {
+-        self.assignment_symbols = null;
+-        let key = frame.loop_key;
+-        if (key != null && frame.index != 0) {
+-            let state = self.checker.flow_loops;
+-            state.expression_types = frame.saved_expression_types
+-                ?? baml.sys.panic("Missing outer expression-type cache");
+-            state.stack.pop();
+-            frame.cached_loop = cached_reference_loop_type(state, key);
+-        }
+-        if (frame.reduced) {
+-            self.reduce_labels.pop();
+-        }
+-        let bypass = frame.bypass;
+-        if (
+-            bypass == null
+-                || frame.index != frame.antecedents.length() - 1
+-                || reference_flow_include_switch_bypass(self.checker, frame.types, child, bypass)
+-        ) {
+-            frame.types.push(child);
+-        }
+-        frame.index += 1;
+-    }
+-
+-    // A null result requests the next child at frame.index. Only labels with
+-    // multiple antecedents collect a union or short-circuit on the declared type.
+-    function advance(self, frame: ReferenceFlowFrame) -> ReferenceFlowType? {
+-        if (frame.antecedents.length() == 1) {
+-            if (frame.index == 0) {
+-                return null;
+-            }
+-            return self.finish_single(frame, frame.types[0]);
+-        }
+-        let cached = frame.cached_loop;
+-        if (cached != null) {
+-            return reference_flow_type(self.checker, cached);
++        let assigned = type_at_reference_flow_assignment(
++            checker,
++            self.reference,
++            self.declared_type,
++            flow,
++            target,
++            matches,
++        );
++        if (assigned != null) {
++            return reference_flow_type(checker, assigned);
+         }
+-        let key = frame.loop_key;
+-        let short_circuit = frame.types.length() != 0
+-            && same_type(
+-                frame.types[frame.types.length() - 1].type,
+-                self.declared_type,
+-            )
+-            && (key != null || same_type(self.declared_type, self.initial_type));
+-        if (!short_circuit && frame.index < frame.antecedents.length()) {
+-            if (key != null && frame.index != 0) {
+-                self.push_loop(frame, key);
+-            }
++        if (!flow_assignment_for_in_reference(checker, self.reference, target)) {
+             return null;
+         }
+-        if (short_circuit && key == null) {
+-            return reference_flow_type(self.checker, self.declared_type);
+-        }
+-        self.merge_label(frame)
+-    }
+-
+-    function push_loop(self, frame: ReferenceFlowFrame, key: ReferenceLoopKey) -> void {
+-        let state = self.checker.flow_loops;
+-        let types: Type[] = [];
+-        for (let previous in frame.types) {
+-            if (!root.identity.contains(types, previous.type)) {
+-                types.push(previous.type);
+-            }
++        let type = finalized_flow_type(checker, self.before(flow, depth).type);
++        if (checker_call_type_facts(checker, type, type_fact_bit(TypeFact.IsUndefinedOrNull)) != 0) {
++            type = checker_call_non_nullable(checker, type);
+         }
+-        state.stack.push(ReferenceLoopInfo { key, types });
+-        frame.saved_expression_types = state.expression_types;
+-        state.expression_types = {};
++        reference_flow_type(checker, type)
      }
  
-     function accept_child(self, frame: ReferenceFlowFrame, child: ReferenceFlowType) -> void {
--        self.assignment_symbols = null;
-+        self.assignment_symbol = null;
-         let key = frame.loop_key;
-         if (key != null && frame.index != 0) {
-             let state = self.checker.flow_loops;
-@@ -695,10 +690,8 @@ function flow_type_at_node(
+-    function merge_label(self, frame: ReferenceFlowFrame) -> ReferenceFlowType {
++    // getTypeAtFlowBranchLabel. The first empty switch clause goes last.
++    function at_branch_label(self, edges: root.ast.FlowList, depth: int) -> ReferenceFlowType {
++        let checker = self.checker;
+         let types: Type[] = [];
+         let subtype_reduction = false;
+         let incomplete = false;
+-        for (let previous in frame.types) {
+-            if (!root.identity.contains(types, previous.type)) {
+-                types.push(previous.type);
++        let short_circuit = same_type(self.declared_type, self.initial_type);
++        let bypass: root.ast.FlowNode? = null;
++        let edge: root.ast.FlowList? = edges;
++        while (edge != null) {
++            let flow = edge.flow;
++            edge = edge.next;
++            if (
++                bypass == null
++                    && (flow.flags & root.ast.flow_bit(root.ast.FlowFlag.SwitchClause)) != 0
++            ) {
++                let clause = flow_switch_clause(flow);
++                if (clause.clause_start == clause.clause_end) {
++                    bypass = flow;
++                    continue;
++                }
+             }
+-            if (!flow_type_subset_of(self.checker, previous.type, self.initial_type)) {
+-                subtype_reduction = true;
++            let part = self.child(flow, depth);
++            if (short_circuit && same_type(part.type, self.declared_type)) {
++                return reference_flow_type(checker, self.declared_type);
+             }
+-            incomplete = incomplete || previous.incomplete;
+-        }
+-        let key = frame.loop_key;
+-        if (key != null) {
+-            incomplete = frame.types[0].incomplete;
++            if (!root.identity.contains(types, part.type)) {
++                types.push(part.type);
++            }
++            subtype_reduction = subtype_reduction
++                || !flow_type_subset_of(checker, part.type, self.initial_type);
++            incomplete = incomplete || part.incomplete;
+         }
+-        let union =
+-            reference_flow_union(self.checker, types, self.declared_type, subtype_reduction);
+-        let result = reference_flow_type(self.checker, union, incomplete = incomplete);
+-        if (key != null && !incomplete) {
+-            cache_reference_loop_type(self.checker.flow_loops, key, union);
++        if (bypass != null) {
++            let part = self.child(bypass, depth);
++            if (
++                (part.type.flags & type_bit(TypeFlag.Never)) == 0
++                    && !root.identity.contains(types, part.type)
++                    && !checker_reference_flow_is_exhaustive_switch(
++                        checker,
++                        flow_switch_clause(bypass).switch_statement,
++                    )
++            ) {
++                if (short_circuit && same_type(part.type, self.declared_type)) {
++                    return reference_flow_type(checker, self.declared_type);
++                }
++                types.push(part.type);
++                subtype_reduction = subtype_reduction
++                    || !flow_type_subset_of(checker, part.type, self.initial_type);
++                incomplete = incomplete || part.incomplete;
++            }
+         }
+-        result
++        reference_flow_type(
++            checker,
++            reference_flow_union(checker, types, self.declared_type, subtype_reduction),
++            incomplete = incomplete,
++        )
+     }
+ 
+-    function finish_single(
++    // getTypeAtFlowLoopLabel.
++    function at_loop_label(
+         self,
+-        frame: ReferenceFlowFrame,
+-        previous: ReferenceFlowType,
++        flow: root.ast.FlowNode,
++        edges: root.ast.FlowList,
++        depth: int,
+     ) -> ReferenceFlowType {
+         let checker = self.checker;
+-        if (frame.condition) {
+-            return self.finish_condition(frame.flow, previous);
+-        }
+-        if (frame.reduced) {
+-            return previous;
+-        }
+-        let clause = frame.switch_clause;
+-        if (clause != null) {
+-            return checker_reference_flow_switch_finish(
+-                checker,
+-                CheckerFlowCondition {
+-                    reference: self.reference,
+-                    declared_type: self.declared_type,
+-                },
+-                clause,
+-                previous,
+-            );
+-        }
+-        let call = frame.call;
+-        if (call != null) {
+-            return checker_reference_flow_call_finish(
+-                checker,
+-                CheckerFlowCondition {
+-                    reference: self.reference,
+-                    declared_type: self.declared_type,
+-                },
+-                call,
+-                previous,
+-            );
+-        }
+-        let mutation = frame.array_mutation;
+-        if (mutation != null) {
+-            return checker_reference_flow_array_mutation_finish(checker, mutation, previous);
++        let reference_key = self.reference_key ?? checker_get_flow_reference_key(
++            checker,
++            self.reference,
++            self.declared_type,
++            self.initial_type,
++            self.container,
++        );
++        self.reference_key = reference_key;
++        if (checker_flow_reference_key_is_failure(reference_key)) {
++            return reference_flow_type(checker, self.declared_type);
+         }
+-        if (frame.compound) {
+-            return reference_flow_type(
+-                checker,
+-                expression_base_literal_type(checker, previous.type),
+-                incomplete = previous.incomplete,
+-            );
++        let state = checker.flow_loops;
++        let cache = reference_loop_types(state, flow);
++        let cached = cache.get(reference_key);
++        if (cached != null) {
++            return reference_flow_type(checker, cached);
+         }
+-        if (frame.for_in_non_null) {
+-            let type = finalized_flow_type(checker, previous.type);
++        for (let info in state.stack) {
+             if (
+-                checker_call_type_facts(checker, type, type_fact_bit(TypeFact.IsUndefinedOrNull))
+-                    != 0
++                info.types.length() != 0
++                    && root.ast.same_flow(info.flow, flow)
++                    && info.reference_key == reference_key
+             ) {
+-                type = checker_call_non_nullable(checker, type);
++                let union = reference_flow_union(checker, info.types, self.declared_type, false);
++                return reference_flow_type(checker, union, incomplete = true);
++            }
++        }
++        let first = self.child(edges.flow, depth);
++        let types = [first.type];
++        let subtype_reduction = !flow_type_subset_of(checker, first.type, self.initial_type);
++        let last = first.type;
++        let edge = edges.next;
++        // The others lead back to the loop. A cached type is a sign that a nested
++        // checkExpressionCached restarted and completed the analysis.
++        while (edge != null && !same_type(last, self.declared_type)) {
++            let saved = state.expression_types;
++            state.stack.push(ReferenceLoopInfo { flow, reference_key, types });
++            state.expression_types = {};
++            last = self.child(edge.flow, depth).type;
++            state.expression_types = saved;
++            state.stack.pop();
++            let finished = cache.get(reference_key);
++            if (finished != null) {
++                return reference_flow_type(checker, finished);
++            }
++            if (!root.identity.contains(types, last)) {
++                types.push(last);
+             }
+-            return reference_flow_type(checker, type);
++            subtype_reduction = subtype_reduction
++                || !flow_type_subset_of(checker, last, self.initial_type);
++            edge = edge.next;
++        }
++        let union = reference_flow_union(checker, types, self.declared_type, subtype_reduction);
++        if (!first.incomplete) {
++            cache[reference_key] = union;
+         }
+-        baml.sys.panic("Missing single-antecedent continuation")
++        reference_flow_type(checker, union, incomplete = first.incomplete)
+     }
+ 
+     function finish_condition(
+@@ -613,55 +479,14 @@ class ReferenceFlowTraversal {
+     }
+ }
+ 
+-// Test the first empty switch clause last, after the ordinary branch types.
+-function reference_flow_order_switch_bypass(frame: ReferenceFlowFrame) -> void throws never {
+-    let edges = frame.antecedents;
+-    for (let i = 0; i < edges.length(); i += 1) {
+-        let edge = edges[i];
+-        if ((edge.flags & root.ast.flow_bit(root.ast.FlowFlag.SwitchClause)) == 0) {
+-            continue;
+-        }
+-        let data = edge.data;
+-        let clause = match (data) {
+-            root.ast.FlowSwitchClause => data,
+-            _ => baml.sys.panic("Switch flow has no clause"),
+-        };
+-        if (clause.clause_start != clause.clause_end) {
+-            continue;
+-        }
+-        frame.bypass = edge;
+-        if (i != edges.length() - 1) {
+-            edges.remove_at(i);
+-            edges.push(edge);
+-        }
+-        break;
+-    }
+-}
+-
+-function reference_flow_include_switch_bypass(
+-    checker: Checker,
+-    types: ReferenceFlowType[],
+-    result: ReferenceFlowType,
+-    bypass: root.ast.FlowNode,
+-) -> bool {
+-    if ((result.type.flags & type_bit(TypeFlag.Never)) != 0) {
+-        return false;
+-    }
+-    for (let previous in types) {
+-        if (same_type(previous.type, result.type)) {
+-            return false;
+-        }
+-    }
+-    let data = bypass.data;
+-    let clause = match (data) {
++function flow_switch_clause(flow: root.ast.FlowNode) -> root.ast.FlowSwitchClause throws never {
++    let data = flow.data;
++    match (data) {
+         root.ast.FlowSwitchClause => data,
+-        _ => baml.sys.panic("Switch bypass has no clause"),
+-    };
+-    !checker_reference_flow_is_exhaustive_switch(checker, clause.switch_statement)
++        _ => baml.sys.panic("Switch flow has no clause"),
++    }
+ }
+ 
+-// getTypeAtFlowNode. Frames represent native recursive invocations. Linear
+-// edges reuse their frame, including its pending shared-cache publication.
+ function flow_type_at_node(
+     checker: Checker,
+     reference: root.ast.Node,
+@@ -676,7 +501,9 @@ function flow_type_at_node(
+     let stack_start = saved_stack.length();
+     let saved_expression_types = state.expression_types;
+     defer {
+-        state.shared = state.shared.slice(0, shared_start);
++        while (state.shared.length() > shared_start) {
++            state.shared.pop();
++        }
+         while (saved_stack.length() > stack_start) {
+             saved_stack.pop();
+         }
+@@ -695,37 +522,10 @@ function flow_type_at_node(
          reference_key: null,
          assignment_root: null,
          assignment_root_checked: false,
@@ -15902,8 +17647,58 @@ index c89db72..943b7ca 100644
 -        export_bit: root.ast.symbol_bit(root.ast.SymbolFlag.ExportValue),
 -        class_member_bit: root.ast.symbol_bit(root.ast.SymbolFlag.ClassMember),
      };
-     let frames = [reference_flow_frame(start)];
-     let result: ReferenceFlowType? = null;
+-    let frames = [reference_flow_frame(start)];
+-    let result: ReferenceFlowType? = null;
+-    while (frames.length() != 0) {
+-        let frame = frames[frames.length() - 1];
+-        if (result != null) {
+-            traversal.accept_child(frame, result);
+-            result = null;
+-        } else {
+-            result = traversal.enter(frame);
+-        }
+-        if (result == null && !frame.entered) {
+-            continue;
+-        }
+-        if (result == null) {
+-            result = traversal.advance(frame);
+-        }
+-        if (result == null) {
+-            frames.push(
+-                reference_flow_frame(frame.antecedents[frame.index], depth = frame.depth + 1),
+-            );
+-            continue;
+-        }
+-        traversal.publish_shared(frame, result);
+-        frames.pop();
+-    }
+-    (result ?? baml.sys.panic("Missing reference flow result")).type
++    traversal.type_at(start, 0).type
+ }
+ 
+ function flow_type_subset_of(checker: Checker, source: Type, target: Type) -> bool throws never {
+@@ -911,20 +711,9 @@ function flow_same_type_members(left: Type[], right: Type[]) -> bool throws neve
+ 
+ // Binder graphs have acyclic antecedent lists even when their flow nodes form loops.
+ function flow_antecedent_nodes(flow: root.ast.FlowNode) -> root.ast.FlowNode[] throws never {
+-    reference_flow_antecedent_nodes(flow.antecedents)
+-}
+-
+-function reference_flow_antecedent_nodes(antecedents: root.ast.FlowList?) -> root.ast.FlowNode[]
+-    throws never
+-{
+     let result: root.ast.FlowNode[] = [];
+-    let seen: root.ast.FlowList[] = [];
+-    let list = antecedents;
++    let list = flow.antecedents;
+     while (list != null) {
+-        if (root.identity.contains(seen, list)) {
+-            return baml.sys.panic("Cyclic flow antecedent list");
+-        }
+-        seen.push(list);
+         result.push(list.flow);
+         list = list.next;
+     }
 diff --git a/ns_checker/generic_types.baml b/ns_checker/generic_types.baml
 index d96b961..d447c67 100644
 --- a/ns_checker/generic_types.baml
@@ -16112,7 +17907,7 @@ index d96b961..d447c67 100644
      }
  }
 diff --git a/ns_checker/identifiers.baml b/ns_checker/identifiers.baml
-index e299f54..28b9470 100644
+index e299f54..62ee7fd 100644
 --- a/ns_checker/identifiers.baml
 +++ b/ns_checker/identifiers.baml
 @@ -4,13 +4,12 @@
@@ -16140,6 +17935,103 @@ index e299f54..28b9470 100644
      symbol
  }
  
+@@ -38,47 +37,59 @@ function resolve_name_at(
+     checker.resolve_name(location, name, meaning, message, is_use, false)
+ }
+ 
+-// getCannotFindNameDiagnosticForName, including the real types-option selection.
+-function cannot_find_name_message(checker: Checker, node: root.ast.Node) -> int {
+-    let name = identifier_text(node);
+-    if ([b"document", b"console"].includes(name)) {
+-        return 2584;
++function known_name_messages() -> map<uint8array, int> throws never {
++    let messages: map<uint8array, int> = {};
++    for (let name in [b"document", b"console"]) {
++        messages[name] = 2584;
+     }
+-    if (name == b"$") {
+-        return missing_types_diagnostic(checker, 2581, 2592);
++    messages[b"$"] = 2581;
++    for (let name in [b"beforeEach", b"describe", b"suite", b"it", b"test"]) {
++        messages[name] = 2582;
+     }
+-    if ([b"beforeEach", b"describe", b"suite", b"it", b"test"].includes(name)) {
+-        return missing_types_diagnostic(checker, 2582, 2593);
+-    }
+-    if ([b"process", b"require", b"Buffer", b"module", b"NodeJS"].includes(name)) {
+-        return missing_types_diagnostic(checker, 2580, 2591);
+-    }
+-    if (name == b"Bun") {
+-        return missing_types_diagnostic(checker, 2867, 2868);
++    for (let name in [b"process", b"require", b"Buffer", b"module", b"NodeJS"]) {
++        messages[name] = 2580;
+     }
++    messages[b"Bun"] = 2867;
+     // Native lists "ast.Symbol" verbatim.
+-    let features = [
+-        b"Map",
+-        b"Set",
+-        b"Promise",
+-        b"ast.Symbol",
+-        b"WeakMap",
+-        b"WeakSet",
+-        b"Iterator",
+-        b"AsyncIterator",
+-        b"SharedArrayBuffer",
+-        b"Atomics",
+-        b"AsyncIterable",
+-        b"AsyncIterableIterator",
+-        b"AsyncGenerator",
+-        b"AsyncGeneratorFunction",
+-        b"BigInt",
+-        b"Reflect",
+-        b"BigInt64Array",
+-        b"BigUint64Array",
+-    ];
+-    if (features.includes(name)) {
+-        return 2583;
++    for (
++        let name in [
++            b"Map",
++            b"Set",
++            b"Promise",
++            b"ast.Symbol",
++            b"WeakMap",
++            b"WeakSet",
++            b"Iterator",
++            b"AsyncIterator",
++            b"SharedArrayBuffer",
++            b"Atomics",
++            b"AsyncIterable",
++            b"AsyncIterableIterator",
++            b"AsyncGenerator",
++            b"AsyncGeneratorFunction",
++            b"BigInt",
++            b"Reflect",
++            b"BigInt64Array",
++            b"BigUint64Array",
++        ]
++    ) {
++        messages[name] = 2583;
++    }
++    messages
++}
++
++// getCannotFindNameDiagnosticForName, including the real types-option selection.
++function cannot_find_name_message(checker: Checker, node: root.ast.Node) -> int {
++    let name = identifier_text(node);
++    let known = checker.known_names.get(name);
++    if (known != null) {
++        return match (known) {
++            2581 => missing_types_diagnostic(checker, 2581, 2592),
++            2582 => missing_types_diagnostic(checker, 2582, 2593),
++            2580 => missing_types_diagnostic(checker, 2580, 2591),
++            2867 => missing_types_diagnostic(checker, 2867, 2868),
++            _ => known,
++        };
+     }
+     let parent = node.parent ?? baml.sys.panic("Identifier has no parent");
+     if (name == b"await" && parent.kind == root.ast.Kind.CallExpression) {
 diff --git a/ns_checker/index_types.baml b/ns_checker/index_types.baml
 index 33cf9df..5bfb202 100644
 --- a/ns_checker/index_types.baml
@@ -20892,6 +22784,79 @@ index 099c650..3bb56d1 100644
      );
      let system = root.watch_host.new_system(platform);
      let library_root = root.compiler.library_root(library.to_utf8(), bundled_libraries);
+diff --git a/ns_cli/command_line_types.baml b/ns_cli/command_line_types.baml
+index e760f01..d8b8a14 100644
+--- a/ns_cli/command_line_types.baml
++++ b/ns_cli/command_line_types.baml
+@@ -51,13 +51,15 @@ function command_report(plan: CommandPlan, diagnostics: root.diagnostics.Diagnos
+     locale: root.locale.Locale, options: root.options.CompilerOptions) -> void throws never {
+     let formatting = root.diagnostics.FormattingOptions { localizer: presentation.localization.for_locale(locale),
+         case_sensitivity: context.host.case_sensitivity(), current_directory: context.host.current_directory(), new_line: b"\n" };
++    let output = [plan.output];
+     for (let diagnostic in diagnostics) {
+         plan.diagnostics.push(diagnostic);
+         if (options.quiet == 2) { continue; }
+         if (command_pretty(presentation, options)) {
+-            plan.output = plan.output.concat(root.diagnostics.format_diagnostic_with_color_and_context(diagnostic, formatting)).concat(b"\n");
++            output.push(root.diagnostics.format_diagnostic_with_color_and_context(diagnostic, formatting).concat(b"\n"));
+         } else {
+-            plan.output = plan.output.concat(root.diagnostics.format_diagnostic(diagnostic, formatting));
++            output.push(root.diagnostics.format_diagnostic(diagnostic, formatting));
+         }
+     }
++    plan.output = root.bytes.join(output, b"");
+ }
+diff --git a/ns_cli/compile.baml b/ns_cli/compile.baml
+index a0de577..8c5ecbf 100644
+--- a/ns_cli/compile.baml
++++ b/ns_cli/compile.baml
+@@ -41,7 +41,7 @@ function append_diagnostics(
+             if (diagnostic.location.start >= 0) {
+                 let position = root.text.line_and_utf16_character(
+                     file.text,
+-                    root.text.compute_ecma_line_starts(file.text),
++                    root.ast.line_starts(file),
+                     diagnostic.location.start,
+                 );
+                 line = position.line + 1;
+diff --git a/ns_compiler/checker_program.baml b/ns_compiler/checker_program.baml
+index 6df1ea3..d3c35d1 100644
+--- a/ns_compiler/checker_program.baml
++++ b/ns_compiler/checker_program.baml
+@@ -9,6 +9,8 @@ class CompilerCheckerProgram {
+     resolved_modules: map<string, map<string, root.module.ResolvedModule?>?>,
+     packages_map_cache: map<string, bool>?,
+     metadata: map<string, root.ast.SourceFileMetaData>,
++    // The same by the node_key of the file, for those that somebody asked for.
++    file_metadata: map<int, root.ast.SourceFileMetaData>,
+     import_helpers_specifiers: map<string, root.ast.Node>?,
+     jsx_runtime_specifiers: map<string, JsxRuntimeImportSpecifier>?,
+     options: root.options.CompilerOptions,
+@@ -79,9 +81,14 @@ implement root.checker.CheckerProgram for CompilerCheckerProgram {
+         null
+     }
+     function source_file_metadata(self, file: root.ast.SourceFile) -> root.ast.SourceFileMetaData throws never {
+-        self.metadata.get(file.path_key.to_hex()) ?? root.ast.SourceFileMetaData {
++        let key = root.ast.node_key(file.node ?? baml.sys.panic("Source file has no node"));
++        let known = self.file_metadata.get(key);
++        if (known != null) { return known; }
++        let metadata = self.metadata.get(file.path_key.to_hex()) ?? root.ast.SourceFileMetaData {
+             package_json_type: b"", package_json_directory: b"", implied_node_format: 0,
+-        }
++        };
++        self.file_metadata[key] = metadata;
++        metadata
+     }
+     function import_helpers_import_specifier(self, file: root.ast.SourceFile) -> root.ast.Node? throws never {
+         let specifiers = self.import_helpers_specifiers;
+@@ -126,6 +133,7 @@ function checker_program(state: ProgramFileState) -> root.checker.CheckerProgram
+         resolved_modules: files.resolved_modules,
+         packages_map_cache: null,
+         metadata: files.source_file_metadata,
++        file_metadata: {},
+         import_helpers_specifiers: files.import_helpers_specifiers,
+         jsx_runtime_specifiers: files.jsx_runtime_specifiers,
+         options: state.options(), cases: state.includes.cases,
 diff --git a/ns_compiler/files_parser.baml b/ns_compiler/files_parser.baml
 index fe033ae..c37ba72 100644
 --- a/ns_compiler/files_parser.baml
@@ -20986,6 +22951,58 @@ index 20c363d..3ca052e 100644
          if (data == null) {
              return baml.sys.panic("loaded task missing from parser");
          }
+diff --git a/ns_compiler/program_diagnostics.baml b/ns_compiler/program_diagnostics.baml
+index 36c908a..c8377d1 100644
+--- a/ns_compiler/program_diagnostics.baml
++++ b/ns_compiler/program_diagnostics.baml
+@@ -53,7 +53,7 @@ function diagnostics_with_preceding_directives(
+     if (file.comment_directives.length() == 0) {
+         return PrecedingDirectivesResult { diagnostics: items, directives_by_line: null };
+     }
+-    let starts = root.text.compute_ecma_line_starts(file.text);
++    let starts = root.ast.line_starts(file);
+     let by_line: map<string, root.scanner.Directive> = {};
+     for (let directive in file.comment_directives) {
+         let line = root.text.compute_line_of_position(starts, directive.start);
+diff --git a/ns_diagnostics/writer.baml b/ns_diagnostics/writer.baml
+index d97a373..99f3fdc 100644
+--- a/ns_diagnostics/writer.baml
++++ b/ns_diagnostics/writer.baml
+@@ -44,9 +44,9 @@ function writer_location(diagnostic: Diagnostic) -> WriterLocation throws never
+     if (file == null) {
+         return result;
+     }
+-    let text = file.text;
++    let mapped_text: uint8array? = null;
+     if (diagnostic.source.length() != 0) {
+-        text = root.ast.original_text(file);
++        mapped_text = root.ast.original_text(file);
+     } else {
+         let map = root.ast.source_span_map(file);
+         if (map != null) {
+@@ -56,15 +56,19 @@ function writer_location(diagnostic: Diagnostic) -> WriterLocation throws never
+             } else {
+                 result.start = mapped.span.start;
+                 result.end = mapped.span.end;
+-                text = root.ast.original_text(file);
++                mapped_text = root.ast.original_text(file);
+             }
+         }
+     }
+     result.file
+         = WriterFile {
+             name: root.ast.original_file_name(file),
+-            text,
+-            line_starts: root.text.compute_ecma_line_starts(text),
++            text: mapped_text ?? file.text,
++            line_starts: if (mapped_text == null) {
++                root.ast.line_starts(file)
++            } else {
++                root.text.compute_ecma_line_starts(mapped_text)
++            },
+         };
+     result
+ }
 diff --git a/ns_effect_ls/document_symbols.baml b/ns_effect_ls/document_symbols.baml
 index 772a512..87183b3 100644
 --- a/ns_effect_ls/document_symbols.baml
@@ -21012,6 +23029,32 @@ index 9918f19..fab9a01 100644
      }
      modules
  }
+diff --git a/ns_effect_rules/runner.baml b/ns_effect_rules/runner.baml
+index 3dd28aa..ddb6da5 100644
+--- a/ns_effect_rules/runner.baml
++++ b/ns_effect_rules/runner.baml
+@@ -62,7 +62,7 @@ function run(tp: root.effect_typeparser.TypeParser, sf: root.ast.SourceFile,
+ function apply_rule_severities(sf: root.ast.SourceFile, all: RuleDiagnostic[], severities: map<string, root.effect_options.Severity>,
+     min_severity: root.effect_options.Severity, directives: root.effect_directives.Directive[], directive_set: root.effect_directives.DirectiveSet) -> RunResult {
+     let results: root.diagnostics.Diagnostic[] = [];
+-    let starts = root.text.compute_ecma_line_starts(sf.text);
++    let starts = root.ast.line_starts(sf);
+     for (let item in all) {
+         let line = root.text.compute_line_of_position(starts, item.diagnostic.location.start);
+         let default_severity = severities.get(item.rule.name.to_string()) ?? item.rule.default_severity;
+diff --git a/ns_effect_support/layer_format.baml b/ns_effect_support/layer_format.baml
+index 174de63..4ecf637 100644
+--- a/ns_effect_support/layer_format.baml
++++ b/ns_effect_support/layer_format.baml
+@@ -36,7 +36,7 @@ function get_node_text(node: Node?, sf: root.ast.SourceFile?) -> uint8array thro
+ function format_location(node: Node?, from_source_file: root.ast.SourceFile?) -> uint8array throws never {
+     let sf = root.checker.source_file_data(node); if (node == null || sf == null) { return "".to_utf8(); }
+     let position = if (root.ast.node_is_missing(node)) { node.start } else { root.scanner.skip_trivia(sf.text,node.start,options = root.scanner.SkipTriviaOptions { stop_after_line_break: false, stop_at_comments: root.ast.is_jsdoc_node(node) || node.kind == root.ast.Kind.JsxText, in_jsdoc: (node.flags & root.ast.node_bit(root.ast.NodeFlag.JSDoc)) != 0 }) };
+-    let lc = root.text.line_and_utf16_character(sf.text,root.text.compute_ecma_line_starts(sf.text),position);
++    let lc = root.text.line_and_utf16_character(sf.text,root.ast.line_starts(sf),position);
+     let location = "ln ".to_utf8().concat((lc.line+1).to_string().to_utf8()).concat(" col ".to_utf8()).concat(lc.character.to_string().to_utf8());
+     if (from_source_file == null || same_source_file(sf,from_source_file)) { return location; }
+     let name = sf.file_name.slice(root.path.last_index_byte(sf.file_name,47)+1,sf.file_name.length()); "in ".to_utf8().concat(name).concat(" at ".to_utf8()).concat(location)
 diff --git a/ns_effect_typeparser/api_stability_models.baml b/ns_effect_typeparser/api_stability_models.baml
 index 0c8844b..1a566b9 100644
 --- a/ns_effect_typeparser/api_stability_models.baml
@@ -21050,7 +23093,7 @@ index 8384ab9..dc3dffb 100644
              || api_stability_symbol_is_non_public(a.tp, member) || !api_stability_member_table_name_is_visible(name, member)
              || api_stability_optional_tagged_inherited_member(a, member, owner)) { continue; }
 diff --git a/ns_effect_typeparser/checker_integration.baml b/ns_effect_typeparser/checker_integration.baml
-index 0ebc4c4..88abad7 100644
+index 0ebc4c4..c778c89 100644
 --- a/ns_effect_typeparser/checker_integration.baml
 +++ b/ns_effect_typeparser/checker_integration.baml
 @@ -130,7 +130,7 @@ function get_resolved_type_from_type_node(
@@ -21107,7 +23150,21 @@ index 0ebc4c4..88abad7 100644
  }
  
  function is_source_file_type_checked(
-@@ -462,11 +450,6 @@ function is_alias_resolution_failed(
+@@ -443,12 +431,7 @@ function is_source_file_type_checked(
+     if (source_file == null) {
+         return false;
+     }
+-    for (let record in checker.source_file_checks) {
+-        if (root.ast.same_node(record.file.node, source_file)) {
+-            return record.type_checked;
+-        }
+-    }
+-    false
++    checker.source_file_checks.get(root.ast.node_key(source_file))?.type_checked ?? false
+ }
+ 
+ function is_checking_source_file(checker: root.checker.Checker) -> bool throws never {
+@@ -462,11 +445,6 @@ function is_alias_resolution_failed(
      if (symbol == null) {
          return false;
      }
@@ -25278,6 +27335,32 @@ index 83f5bd9..3fe3fad 100644
      let result: int[] = [];
      for (let i = 0; i < path.length(); i += 1) {
          result.push(if (path[i] == 92) {
+diff --git a/ns_printer/change_tracker_lines.baml b/ns_printer/change_tracker_lines.baml
+index fd5f1c4..b5d7f71 100644
+--- a/ns_printer/change_tracker_lines.baml
++++ b/ns_printer/change_tracker_lines.baml
+@@ -3,7 +3,7 @@
+ function printer_source_lines(file: root.ast.SourceFile, left: int, right: int) -> int
+     throws never
+ {
+-    let starts = root.text.compute_ecma_line_starts(file.text);
++    let starts = root.ast.line_starts(file);
+     root.text.compute_line_of_position(starts, right)
+         - root.text.compute_line_of_position(starts, left)
+ }
+diff --git a/ns_runtime_profiling/trace_types.baml b/ns_runtime_profiling/trace_types.baml
+index b8caf1f..d6594ec 100644
+--- a/ns_runtime_profiling/trace_types.baml
++++ b/ns_runtime_profiling/trace_types.baml
+@@ -62,7 +62,7 @@ function trace_source_position(source: root.ast.Node, file: root.ast.SourceFile,
+     }
+     let entry = TraceSourcePosition {
+         source,
+-        starts: root.text.compute_ecma_line_starts(file.text),
++        starts: root.ast.line_starts(file),
+         path: root.path.path_key(file.file_name, cases),
+     };
+     if (bucket == null) { positions[source.id] = [entry]; }
 diff --git a/ns_scanner/contextual.baml b/ns_scanner/contextual.baml
 index a63ed46..b7b217a 100644
 --- a/ns_scanner/contextual.baml
@@ -25387,7 +27470,7 @@ index a5f2de3..cf9418b 100644
          s.state.pos += 2;
          s.state.value = root.bytes.pack(value);
 diff --git a/ns_scanner/node_ranges.baml b/ns_scanner/node_ranges.baml
-index 11af578..b65a3be 100644
+index 11af578..9a8d974 100644
 --- a/ns_scanner/node_ranges.baml
 +++ b/ns_scanner/node_ranges.baml
 @@ -69,7 +69,7 @@ function originating_jsdoc_satisfies_tag(
@@ -25399,6 +27482,15 @@ index 11af578..b65a3be 100644
          }
          current = current.parent;
      }
+@@ -122,7 +122,7 @@ function arrow_error_range(file: root.ast.SourceFile, node: root.ast.Node) -> Te
+             end: node.end,
+         };
+     }
+-    let lines = root.text.compute_ecma_line_starts(file.text);
++    let lines = root.ast.line_starts(file);
+     let start_line = root.text.compute_line_of_position(lines, body.start);
+     if (start_line < root.text.compute_line_of_position(lines, body.end)) {
+         return TextRange {
 diff --git a/ns_scanner/node_text.baml b/ns_scanner/node_text.baml
 index 5d3ec78..e6e5317 100644
 --- a/ns_scanner/node_text.baml
@@ -26430,6 +28522,19 @@ index 8859b4d..98e87d0 100644
      let syntax = docs[0].data;
      let doc = match (syntax) { root.ast.JSDoc => syntax, _ => baml.sys.panic("JSDoc has no payload") };
      let description = root.scanner.text_of_jsdoc_comment(doc.comment); if (description.length() == 0) { return; }
+diff --git a/ns_transformers/declaration_subtrees.baml b/ns_transformers/declaration_subtrees.baml
+index 086715c..57b5650 100644
+--- a/ns_transformers/declaration_subtrees.baml
++++ b/ns_transformers/declaration_subtrees.baml
+@@ -155,7 +155,7 @@ function declaration_transform_tuple_type(tx: DeclarationTransformer, node: root
+     if (file == null) { return updated; }
+     let syntax = file.data;
+     let source = match (syntax) { root.ast.SourceFile => syntax, _ => baml.sys.panic("Tuple source has no payload") };
+-    let starts = root.text.compute_ecma_line_starts(source.text);
++    let starts = root.ast.line_starts(source);
+     if (root.text.compute_line_of_position(starts, original.start) == root.text.compute_line_of_position(starts, original.end)) {
+         tx.emit.add_emit_flags(updated, root.printer.EF_SINGLE_LINE);
+     }
 diff --git a/ns_watch_host/backend.baml b/ns_watch_host/backend.baml
 index da20d34..bea8fa3 100644
 --- a/ns_watch_host/backend.baml

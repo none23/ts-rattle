@@ -71,7 +71,16 @@ int ts_map(size_t at, size_t size) {
     void *p = mmap((void *)at, size, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (p != (void *)at) return 1;
-    madvise(p, size, MADV_HUGEPAGE);
+    // Where huge pages are for everyone, asking for them again only makes the kernel stop
+    // and move memory for each one when there are none left.
+    char modes[32] = "";
+    int file = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
+    if (file >= 0) {
+        ssize_t n = read(file, modes, sizeof modes - 1);
+        (void)n;
+        close(file);
+    }
+    if (!strstr(modes, "[always]")) madvise(p, size, MADV_HUGEPAGE);
     return 0;
 }
 

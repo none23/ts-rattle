@@ -171,6 +171,9 @@ NATIVE = {
     "checker.push_key_text": "push_key_text",
     "checker.cache_key_text": "cache_key_text",
     "checker.hash_types": "hash_types",
+    "ast.flow_key": "handle_number",
+    "bytes.join": "join_bytes",
+    "ast.node_key": "handle_number",
     "checker.same_type_lists": "same_type_lists",
     "scanner.plain_comment_end": "plain_comment_end",
 }
@@ -232,7 +235,7 @@ NARROW = {
     "ast.Node", "ast.NodeList", "ast.Symbol", "ast.FlowNode",
     "scanner.State", "scanner.Mark", "parser.ParserState", "binder.NameLookup",
     "checker.Type", "checker.StructuredType", "checker.Signature", "checker.CheckerSymbolLinks",
-    "checker.CheckerNodeLinks", "checker.ReferenceFlowFrame", "checker.ReferenceFlowTraversal",
+    "checker.CheckerNodeLinks", "checker.ReferenceFlowTraversal",
     "checker.InferenceInfo",
     "checker.CheckerInferenceState", "checker.CheckerConditionalEvaluation",
     "checker.IntersectionConstructionFrame", "checker.InterfaceType",
@@ -563,6 +566,9 @@ class Lower:
         if self.port.dynamic(ty):
             if old in self.c.enums:
                 self.port.packed_enums.add(old)
+            # An interface dispatches only to the classes that implement it.
+            if ty in self.c.faces and old in self.c.classes and old not in self.c.impls.get(ty, []):
+                self.problem("conversion " + pretty(old) + " -> " + pretty(ty), value)
             if old == "bigint":
                 value = f"alloc({value})"
             self.port.tagged(old)
