@@ -168,6 +168,7 @@ NATIVE = {
         ).split()
     },
     "checker.empty_member_list": "list_of_none",
+    "checker.empty_type_list": "list_of_none",
     "checker.type_list_prefix": "list_prefix",
     "compiler.prebuilt_files": "prebuilt_files",
     "checker.push_key_word": "push_key_word",
@@ -328,7 +329,7 @@ class Port:
     # Short immutable values have no observable object identity in either
     # source revision. A write or identity comparison would fail to compile.
     values = {
-        "text.Rune", "checker.MatchedMembers", "scanner.Mark", "scanner.ScannedToken", "parser.ParserState",
+        "text.Rune", "checker.MatchedMembers", "checker.MemberPlace", "scanner.Mark", "scanner.ScannedToken", "parser.ParserState",
         "checker.TypeOptionality", "checker.CacheKeyBuilder",
         "checker.StringIndexSignatureQueries", "checker.IndexInfoQueries",
         "checker.TypeFactsEvaluator", "checker.CheckerModuleValueSpreadFactsHost",
