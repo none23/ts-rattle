@@ -5760,7 +5760,7 @@ index f38b630..4e398fc 100644
      }
      let services = checker_type_services(checker);
 diff --git a/ns_checker/checker_host_types.baml b/ns_checker/checker_host_types.baml
-index 83e58a1..6945e96 100644
+index 83e58a1..53ad9e0 100644
 --- a/ns_checker/checker_host_types.baml
 +++ b/ns_checker/checker_host_types.baml
 @@ -17,9 +17,15 @@ class CheckerTypeServices {
@@ -5891,6 +5891,32 @@ index 83e58a1..6945e96 100644
      }
  }
  
+@@ -427,6 +448,25 @@ implement SymbolTypeWriter for CheckerHost {
+ // relations that the program checker does not yet implement. Do not infer them
+ // from fixture tables or return an empty member list for an unresolved type.
+ implement PropertyKeyTypeResolver for CheckerHost {
++    function property_names(self, type: Type, include: int) -> Type[] {
++        let checker = self.checker ?? baml.sys.panic("CheckerHost has no checker");
++        let names: Type[] = [];
++        let object = checker_structured_reduced_apparent_type(checker, type);
++        if ((object.flags & type_bit(TypeFlag.Object)) == 0) {
++            for (let property in checker_get_properties_of_type(checker, type) ?? []) {
++                names.push(checker_get_literal_type_from_property(checker, property, include, false));
++            }
++            return names;
++        }
++        let members = checker_resolve_structured_type_members(checker, object).members;
++        let shape = checker_member_shape(checker, members ?? checker.no_members);
++        root.identity.make_room(names, shape.symbols.length());
++        for (let i = 0; i < shape.symbols.length(); i += 1) {
++            let name = checker_member_name_type(checker, shape, i);
++            names.push(if ((name.flags & include) != 0) { name } else { checker.types.never_type });
++        }
++        names
++    }
+     function properties(self, type: Type) -> root.ast.Symbol[]? {
+         checker_get_properties_of_type(self.checker ?? baml.sys.panic("CheckerHost has no checker"), type)
+     }
 diff --git a/ns_checker/checker_hover_symbols.baml b/ns_checker/checker_hover_symbols.baml
 index fca4352..fe4c5c0 100644
 --- a/ns_checker/checker_hover_symbols.baml
@@ -7910,7 +7936,7 @@ index ab5f649..0000000
 -    type_instantiation_frame(state.type, mapper, null)
 -}
 diff --git a/ns_checker/checker_mapped_members.baml b/ns_checker/checker_mapped_members.baml
-index b65c295..115e02c 100644
+index b65c295..adea54d 100644
 --- a/ns_checker/checker_mapped_members.baml
 +++ b/ns_checker/checker_mapped_members.baml
 @@ -1,22 +1,5 @@
@@ -8077,7 +8103,7 @@ index b65c295..115e02c 100644
      let optional = (modifiers & mapped_modifier_bit(MappedTypeModifier.IncludeOptional)) != 0
          || (modifiers & mapped_modifier_bit(MappedTypeModifier.ExcludeOptional)) == 0
              && original != null
-@@ -174,18 +218,108 @@ function checker_mapped_member_add_property(
+@@ -174,18 +218,103 @@ function checker_mapped_member_add_property(
      if (strip_optional) {
          checks |= root.ast.check_bit(root.ast.CheckFlag.StripOptional);
      }
@@ -8107,20 +8133,14 @@ index b65c295..115e02c 100644
 +    for (let shape in known) {
 +        if (shape.modifiers == modifiers) {
 +            return shape;
-         }
-     }
--    state.members.set(name, property);
++        }
++    }
 +    let symbols: root.ast.Symbol[] = [];
 +    let names: Type[] = [];
 +    let places: int[] = [];
 +    for (let i = 0; i < from.symbols.length(); i += 1) {
 +        let property = from.symbols[i];
-+        let name = checker_get_literal_type_from_property(
-+            checker,
-+            property,
-+            type_bit(TypeFlag.StringOrNumberLiteralOrUnique),
-+            false,
-+        );
++        let name = checker_member_name_type(checker, from, i);
 +        if (is_type_usable_as_property_name(name)) {
 +            if (property_name_from_type(name) != property.name) {
 +                return null;
@@ -8128,8 +8148,9 @@ index b65c295..115e02c 100644
 +            symbols.push(checker_mapped_member_model(checker, modifiers, property, property.name));
 +            names.push(name);
 +            places.push(i);
-+        }
-+    }
+         }
+     }
+-    state.members.set(name, property);
 +    let order = checker_member_order(checker, symbols, null);
 +    let shape = new_member_shape(
 +        checker_symbols_at(symbols, order),
@@ -10276,7 +10297,7 @@ index 1351865..0000000
 -    frame.result
 -}
 diff --git a/ns_checker/checker_property_relations_indexes.baml b/ns_checker/checker_property_relations_indexes.baml
-index e74ffec..b32c5fa 100644
+index e74ffec..e0366dd 100644
 --- a/ns_checker/checker_property_relations_indexes.baml
 +++ b/ns_checker/checker_property_relations_indexes.baml
 @@ -10,7 +10,10 @@ function checker_property_relation_indexes(
@@ -10351,7 +10372,7 @@ index e74ffec..b32c5fa 100644
      }
      for (let info in checker_get_index_infos_of_type(r.checker, source) ?? []) {
          if (
-@@ -200,16 +220,79 @@ function checker_property_relation_members_to_index(
+@@ -200,16 +220,71 @@ function checker_property_relation_members_to_index(
      result
  }
  
@@ -10364,8 +10385,7 @@ index e74ffec..b32c5fa 100644
 +    )
 +}
 +
-+// As above for the members of an object type. The symbols of the shape stand for them, and
-+// once all names proved to be string literals they need no look at a string index.
++// As above for the members of an object type. The symbols of the shape stand for them.
 +function checker_property_relation_object_to_index(
 +    r: CheckerStructuredRelater,
 +    source: Type,
@@ -10377,24 +10397,18 @@ index e74ffec..b32c5fa 100644
 +) -> int {
 +    let checker = r.checker;
 +    let shape = checker_member_shape(checker, members);
-+    let string_key = same_type(key, checker.types.string_type);
-+    let string_names = true;
 +    let result = -1;
 +    for (let i = 0; i < shape.symbols.length(); i += 1) {
 +        let property = shape.symbols[i];
 +        if (is_ignored_jsx_property(source, property)) {
-+            string_names = false;
 +            continue;
 +        }
-+        if (!string_key || !shape.string_names) {
-+            // The symbols of mapped members do not have their names as types.
-+            let name = shape.names?.at(i) ?? checker_index_name_type(checker, property);
-+            if ((name.flags & type_bit(TypeFlag.StringLiteral)) == 0) {
-+                string_names = false;
-+            }
-+            if (!checker_index_queries(checker).applicable(name, key)) {
-+                continue;
-+            }
++        let name = checker_member_name_type(checker, shape, i);
++        if ((name.flags & type_bit(TypeFlag.StringOrNumberLiteralOrUnique)) == 0) {
++            name = checker.types.never_type;
++        }
++        if (!checker_index_queries(checker).applicable(name, key)) {
++            continue;
 +        }
 +        let related = checker_property_relation_member_to_index(
 +            r,
@@ -10413,7 +10427,6 @@ index e74ffec..b32c5fa 100644
 +        }
 +        result &= related;
 +    }
-+    shape.string_names = string_names;
 +    result
 +}
 +
@@ -21441,7 +21454,7 @@ index d8bb3d9..047f021 100644
                  string_info = info;
              } else if (
 diff --git a/ns_checker/index_types.baml b/ns_checker/index_types.baml
-index 33cf9df..6f999ef 100644
+index 33cf9df..b0d6086 100644
 --- a/ns_checker/index_types.baml
 +++ b/ns_checker/index_types.baml
 @@ -25,17 +25,14 @@ class TypeReductionQueries {
@@ -21470,7 +21483,7 @@ index 33cf9df..6f999ef 100644
              }
          }
          false
-@@ -50,24 +47,15 @@ function unique_literal_for_type_parameter(type: Type, unique_literal: Type) ->
+@@ -50,30 +47,24 @@ function unique_literal_for_type_parameter(type: Type, unique_literal: Type) ->
      }
  }
  
@@ -21503,7 +21516,16 @@ index 33cf9df..6f999ef 100644
          }
      }
      false
-@@ -93,7 +81,7 @@ class PropertyKeyTypes {
+ }
+ 
+ interface PropertyKeyTypeResolver {
++    // The names of the properties of a type as types. What is not included becomes never.
++    function property_names(self, type: Type, include: int) -> Type[]
++        throws baml.errors.InvalidArgument | baml.errors.ParseError;
+     function properties(self, type: Type) -> root.ast.Symbol[]?
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+     function index_infos(self, type: Type) -> IndexInfo[]?
+@@ -93,7 +84,7 @@ class PropertyKeyTypes {
      string_type: Type,
      string_or_number_type: Type,
      enum_number_index_info: IndexInfo?,
@@ -21512,7 +21534,7 @@ index 33cf9df..6f999ef 100644
  
      function index_key(self, info: IndexInfo, include: int) -> Type? throws never {
          if (root.identity.same(self.enum_number_index_info, info)) {
-@@ -110,11 +98,8 @@ class PropertyKeyTypes {
+@@ -110,11 +101,8 @@ class PropertyKeyTypes {
      }
  
      function get(self, type: Type, include: int, include_origin: bool) -> Type {
@@ -21526,7 +21548,25 @@ index 33cf9df..6f999ef 100644
          let cached = self.types.get(key);
          if (cached != null) {
              return cached;
-@@ -175,40 +160,6 @@ interface MappedIndexTypeResolver {
+@@ -133,15 +121,8 @@ class PropertyKeyTypes {
+         ) {
+             origin = self.factory.new_index_type(type, 0);
+         }
+-        let properties = self.resolver.properties(type);
+-        let indexes = self.resolver.index_infos(type);
+-        let keys: Type[] = [];
+-        for (let property in properties ?? []) {
+-            keys.push(
+-                self.resolver.literal_type_from_property(property, include, false),
+-            );
+-        }
+-        for (let info in indexes ?? []) {
++        let keys = self.resolver.property_names(type, include);
++        for (let info in self.resolver.index_infos(type) ?? []) {
+             let index_key = self.index_key(info, include);
+             if (index_key != null) {
+                 keys.push(index_key);
+@@ -175,40 +156,6 @@ interface MappedIndexTypeResolver {
          throws baml.errors.InvalidArgument | baml.errors.ParseError;
  }
  
@@ -21567,7 +21607,7 @@ index 33cf9df..6f999ef 100644
  class IndexTypeConstructor {
      generic_indices: GenericIndexTypes,
      generics: GenericTypeQueries,
-@@ -251,31 +202,29 @@ class IndexTypeConstructor {
+@@ -251,31 +198,29 @@ class IndexTypeConstructor {
          false
      }
  
@@ -21611,7 +21651,7 @@ index 33cf9df..6f999ef 100644
          }
          if ((current.object_flags & object_bit(ObjectFlag.Mapped)) != 0) {
              return self.mapped.mapped_index_type(current, flags);
-@@ -299,36 +248,4 @@ class IndexTypeConstructor {
+@@ -299,36 +244,4 @@ class IndexTypeConstructor {
          }
          self.properties.get(current, include, flags == 0)
      }
@@ -25975,10 +26015,10 @@ index 9c0607f..b881caa 100644
              first,
 diff --git a/ns_checker/type_members.baml b/ns_checker/type_members.baml
 new file mode 100644
-index 0000000..5eb6164
+index 0000000..3b0395e
 --- /dev/null
 +++ b/ns_checker/type_members.baml
-@@ -0,0 +1,622 @@
+@@ -0,0 +1,639 @@
 +// Microsoft TypeScript, Apache-2.0; see third_party/.
 +// Members of resolved structured types, from resolveObjectTypeMembers and
 +// resolveAnonymousTypeMembers in checker.go at fed0bf24149fb1ed36039212648bafdafc1ea10e.
@@ -26020,11 +26060,11 @@ index 0000000..5eb6164
 +    bases: MemberShape[]?,
 +    origins: int[]?,
 +    places: int[]?,
-+    // Of a mapped type: the names of the properties as types, and the mapped modifiers.
++    // The names of the members as types, for as many of the first as something asked. For
++    // a mapped type all of them.
 +    names: Type[]?,
++    // Of a mapped type: the mapped modifiers.
 +    modifiers: int,
-+    // Every name is known to be a string literal type.
-+    string_names: bool,
 +    // The shapes of the types that map these members, one for each set of modifiers.
 +    mapped: MemberShape[]?,
 +    // The members whose type may be a unit type, once something asked.
@@ -26326,8 +26366,25 @@ index 0000000..5eb6164
 +    origins: int[]?,
 +    places: int[]?,
 +) -> MemberShape throws never {
-+    MemberShape { symbols, positions: null, bases, origins, places, names: null, modifiers: 0, string_names: false,
++    MemberShape { symbols, positions: null, bases, origins, places, names: null, modifiers: 0,
 +        mapped: null, discriminants: null, last_match: null, matches: null }
++}
++
++// The name of a member as a type, never if it is not public. What asks for all goes in order.
++function checker_member_name_type(checker: Checker, shape: MemberShape, position: int) -> Type {
++    let names = shape.names;
++    if (names != null && position < names.length()) {
++        return names[position];
++    }
++    let type = checker_type_of_property_name(checker, shape.symbols[position], false);
++    if (names == null) {
++        names = [];
++        shape.names = names;
++    }
++    if (position == names.length()) {
++        names.push(type);
++    }
++    type
 +}
 +
 +function member_positions(shape: MemberShape) -> map<uint8array, int> throws never {
