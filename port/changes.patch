@@ -3412,18 +3412,43 @@ index 9b170ca..727cf08 100644
          expression != null
              && reference_assignment_kind(expression) != ReferenceAssignmentKind.Definite
 diff --git a/ns_checker/checker_inference_structured_objects.baml b/ns_checker/checker_inference_structured_objects.baml
-index d9f110e..bcee18e 100644
+index d9f110e..737154c 100644
 --- a/ns_checker/checker_inference_structured_objects.baml
 +++ b/ns_checker/checker_inference_structured_objects.baml
-@@ -384,7 +384,7 @@ function checker_inference_from_properties(
+@@ -92,10 +92,8 @@ function checker_inference_definitely_unrelated(
+                         || t.fixed_length < s.fixed_length
+                 );
+     }
+-    checker_property_relation_unmatched(checker, source, target, false, true, false).length() != 0
+-        && checker_property_relation_unmatched(checker, target, source, false, false, false)
+-            .length()
+-            != 0
++    checker_property_relation_has_unmatched(checker, source, target, false, true)
++        && checker_property_relation_has_unmatched(checker, target, source, false, false)
+ }
+ 
+ function checker_inference_reference_arity(type: Type) -> int throws never {
+@@ -383,9 +381,7 @@ function checker_inference_from_properties(
+     if ((target.flags & type_bit(TypeFlag.Object)) == 0) {
          return;
      }
-     for (
+-    for (
 -        let property in checker_resolve_structured_type_members(checker, target).properties ?? []
-+        let property in checker_get_properties_of_object_type(checker, target) ?? []
-     ) {
+-    ) {
++    for (let property in checker_get_properties_of_object_type(checker, target) ?? []) {
          let from = checker_get_property_of_type(checker, source, property.name);
          if (from == null || checker_inference_property_blocked(checker, from)) {
+             continue;
+@@ -402,6 +398,9 @@ function checker_inference_from_properties(
+ function checker_inference_property_blocked(checker: Checker, property: root.ast.Symbol) -> bool
+     throws never
+ {
++    if (checker.skip_direct_inference_nodes.length() == 0) {
++        return false;
++    }
+     for (let declaration in property.declarations ?? []) {
+         if (checker.skip_direct_inference_nodes.get(checker.host.node_key(declaration)) == true) {
+             return true;
 diff --git a/ns_checker/checker_inference_structured_properties.baml b/ns_checker/checker_inference_structured_properties.baml
 index 8f277be..314431d 100644
 --- a/ns_checker/checker_inference_structured_properties.baml
@@ -5025,7 +5050,7 @@ index a5390cf..cd43715 100644
      }
      let key = checker.key(target);
 diff --git a/ns_checker/checker_property_relations.baml b/ns_checker/checker_property_relations.baml
-index 5ae025f..575cdb2 100644
+index 5ae025f..929379d 100644
 --- a/ns_checker/checker_property_relations.baml
 +++ b/ns_checker/checker_property_relations.baml
 @@ -326,11 +326,11 @@ function checker_property_relation_identity_init(
@@ -5042,11 +5067,169 @@ index 5ae025f..575cdb2 100644
          frame.excluded,
      );
      if (frame.properties.length() != targets.length()) {
+@@ -366,19 +366,21 @@ function checker_property_relation_structural_init(
+     ) && !is_object_literal_type(source)
+         && !checker_structured_is_empty_array_literal_type(r.checker, source)
+         && !source.is_tuple_type();
+-    let unmatched = checker_property_relation_unmatched(
+-        r.checker,
+-        source,
+-        target,
+-        require_optional,
+-        false,
+-        false,
+-    );
+-    if (unmatched.length() != 0) {
++    if (
++        checker_property_relation_has_unmatched(r.checker, source, target, require_optional, false)
++    ) {
+         if (
+             frame.report_errors
+                 && checker_property_relation_should_report_unmatched(r.checker, source, target)
+         ) {
++            let unmatched = checker_property_relation_unmatched(
++                r.checker,
++                source,
++                target,
++                require_optional,
++                false,
++                false,
++            );
+             checker_property_relation_report_unmatched(
+                 r,
+                 source,
 diff --git a/ns_checker/checker_property_relations_lookup.baml b/ns_checker/checker_property_relations_lookup.baml
-index fd0980a..f4289c6 100644
+index fd0980a..613d979 100644
 --- a/ns_checker/checker_property_relations_lookup.baml
 +++ b/ns_checker/checker_property_relations_lookup.baml
-@@ -105,7 +105,7 @@ function checker_property_relation_should_report_unmatched(
+@@ -18,22 +18,6 @@ function checker_property_relation_exclude(
+     reduced ?? properties
+ }
+ 
+-function checker_property_relation_static_private(property: root.ast.Symbol) -> bool throws never {
+-    let declaration = property.value_declaration;
+-    if (declaration == null) {
+-        return false;
+-    }
+-    let name = root.ast.node_name(declaration);
+-    return (
+-        declaration.kind == root.ast.Kind.PropertyDeclaration
+-            || declaration.kind == root.ast.Kind.MethodDeclaration
+-            || declaration.kind == root.ast.Kind.GetAccessor
+-            || declaration.kind == root.ast.Kind.SetAccessor
+-    ) && name != null
+-        && name.kind == root.ast.Kind.PrivateIdentifier
+-        && checker_class_static(declaration);
+-}
+-
+ // collect_all=false retains the native early return after the first mismatch.
+ function checker_property_relation_unmatched(
+     checker: Checker,
+@@ -45,16 +29,11 @@ function checker_property_relation_unmatched(
+ ) -> root.ast.Symbol[] {
+     let result: root.ast.Symbol[] = [];
+     for (let expected in checker_get_properties_of_type(checker, target) ?? []) {
+-        if (checker_property_relation_static_private(expected)) {
++        if (checker_static_private_member(expected)) {
+             continue;
+         }
+         if (
+-            !require_optional
+-                && (
+-                    (expected.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Optional)) != 0
+-                        || (expected.check_flags & root.ast.check_bit(root.ast.CheckFlag.Partial))
+-                            != 0
+-                )
++            !require_optional && !checker_required_member(expected)
+         ) {
+             continue;
+         }
+@@ -76,6 +55,84 @@ function checker_property_relation_unmatched(
+     result
+ }
+ 
++// Whether the search above would find anything, from how the two member lists line up.
++function checker_property_relation_has_unmatched(
++    checker: Checker,
++    source: Type,
++    target: Type,
++    require_optional: bool,
++    match_discriminants: bool,
++) -> bool {
++    let from = checker_structured_reduced_apparent_type(checker, source);
++    let to = checker_structured_reduced_apparent_type(checker, target);
++    let owner = from.symbol;
++    if (
++        (from.flags & to.flags & type_bit(TypeFlag.Object)) == 0
++            // Exported type-only names are there but do not count.
++            || owner != null
++                && (owner.flags & root.ast.symbol_bit(root.ast.SymbolFlag.ValueModule)) != 0
++    ) {
++        return checker_property_relation_unmatched(
++            checker,
++            source,
++            target,
++            require_optional,
++            match_discriminants,
++            false,
++        ).length() != 0;
++    }
++    let expected = checker_resolve_structured_type_members(checker, to).members;
++    if (expected == null) {
++        return false;
++    }
++    let shape = checker_member_shape(checker, expected);
++    let actual = checker_resolve_structured_type_members(checker, from).members
++        ?? table_members(null, null);
++    let found = member_match(shape, checker_member_shape(checker, actual));
++    for (let position in found.missing) {
++        let symbol = shape.symbols[position];
++        if (!require_optional && !checker_required_member(symbol)) {
++            continue;
++        }
++        // Object and Function members count too.
++        let augmented = checker_get_property_of_type(checker, from, symbol.name);
++        if (
++            augmented == null
++                || match_discriminants
++                    && !checker_matches_property_discriminant(
++                        checker,
++                        augmented,
++                        checker_member_at(checker, expected, position),
++                    )
++        ) {
++            return true;
++        }
++    }
++    if (match_discriminants) {
++        for (let position in member_discriminants(shape)) {
++            let place = found.positions[position];
++            if (
++                place >= 0
++                    && (require_optional || checker_required_member(shape.symbols[position]))
++                    && !checker_static_private_member(shape.symbols[position])
++                    && !checker_matches_property_discriminant(
++                        checker,
++                        checker_member_at(checker, actual, place),
++                        checker_member_at(checker, expected, position),
++                    )
++            ) {
++                return true;
++            }
++        }
++    }
++    false
++}
++
++function checker_required_member(symbol: root.ast.Symbol) -> bool throws never {
++    (symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Optional)) == 0
++        && (symbol.check_flags & root.ast.check_bit(root.ast.CheckFlag.Partial)) == 0
++}
++
+ function checker_matches_property_discriminant(
+     checker: Checker,
+     source: root.ast.Symbol,
+@@ -105,7 +162,7 @@ function checker_property_relation_should_report_unmatched(
      let calls = data.call_signatures() ?? [];
      let constructors = data.construct_signatures() ?? [];
      if (
@@ -7830,10 +8013,10 @@ index 9c0607f..6564f78 100644
          }
 diff --git a/ns_checker/type_members.baml b/ns_checker/type_members.baml
 new file mode 100644
-index 0000000..a34d868
+index 0000000..9496ec5
 --- /dev/null
 +++ b/ns_checker/type_members.baml
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,446 @@
 +// Microsoft TypeScript, Apache-2.0; see third_party/.
 +// Members of resolved structured types, from resolveObjectTypeMembers and
 +// resolveAnonymousTypeMembers in checker.go at fed0bf24149fb1ed36039212648bafdafc1ea10e.
@@ -7848,40 +8031,64 @@ index 0000000..a34d868
 +    container: root.ast.Symbol?,
 +    // The named members in checker order. Null until something needs all of them.
 +    properties: root.ast.Symbol[]?,
++    shape: MemberShape?,
 +    // Members that come from another type. Without a mapper they are shared.
 +    source: TypeMembers?,
 +    mapper: TypeMapper?,
 +    bases: TypeMembers[]?,
-+    // The instantiated members so far, by position in the source properties.
++    // The members of a derived type so far, by position in its shape.
 +    created: root.ast.Symbol?[]?,
-+    // For a source: the position of each property by name, and the order in which
-+    // types with bases last put these properties and the inherited ones.
-+    positions: map<uint8array, int>?,
-+    order: InheritedMemberOrder?,
++    // For a source: the shape of the last derived type with bases.
++    derived_shape: MemberShape?,
 +}
 +
-+class InheritedMemberOrder {
-+    // Own properties and then the inherited ones, as collected.
-+    collected: root.ast.Symbol[],
-+    // Positions in `collected`, in checker order.
++// What the member lists of all instantiations of one type have in common.
++class MemberShape {
++    // One symbol for each member in checker order. The members have its name,
++    // declarations and symbol flags.
++    symbols: root.ast.Symbol[],
++    positions: map<uint8array, int>,
++    // With bases: where each member comes from. Origin -1 is the source itself.
++    bases: MemberShape[]?,
++    origins: int[]?,
++    places: int[]?,
++    // The members whose type may be a unit type, once something asked.
++    discriminants: int[]?,
++    // How the members line up with those of other shapes, by identity.
++    matches: map<int, MemberMatch>?,
++}
++
++class MemberMatch {
++    // For each member the position of the same name in the other shape, or -1.
 +    positions: int[],
++    missing: int[],
++}
++
++function type_members(
++    table: root.ast.SymbolTable?,
++    container: root.ast.Symbol?,
++    source: TypeMembers?,
++    mapper: TypeMapper?,
++    bases: TypeMembers[]?,
++) -> TypeMembers throws never {
++    TypeMembers {
++        table,
++        container,
++        properties: null,
++        shape: null,
++        source,
++        mapper,
++        bases,
++        created: null,
++        derived_shape: null,
++    }
 +}
 +
 +function table_members(
 +    table: root.ast.SymbolTable?,
 +    container: root.ast.Symbol?,
 +) -> TypeMembers throws never {
-+    TypeMembers {
-+        table,
-+        container,
-+        properties: null,
-+        source: null,
-+        mapper: null,
-+        bases: null,
-+        created: null,
-+        positions: null,
-+        order: null,
-+    }
++    type_members(table, container, null, null, null)
 +}
 +
 +function derived_members(
@@ -7889,17 +8096,7 @@ index 0000000..a34d868
 +    mapper: TypeMapper?,
 +    bases: TypeMembers[]?,
 +) -> TypeMembers throws never {
-+    TypeMembers {
-+        table: null,
-+        container: source.container,
-+        properties: null,
-+        source,
-+        mapper,
-+        bases,
-+        created: null,
-+        positions: null,
-+        order: null,
-+    }
++    type_members(null, source.container, source, mapper, bases)
 +}
 +
 +function checker_member(
@@ -7918,49 +8115,49 @@ index 0000000..a34d868
 +        }
 +        return table.get(name);
 +    }
-+    let own = if (members.mapper == null) {
-+        checker_member(checker, source, name)
-+    } else {
-+        let position = checker_member_positions(checker, source).get(name);
-+        if (position == null) {
-+            null
-+        } else {
-+            checker_created_member(checker, members, source, position)
-+        }
-+    };
-+    if (own != null && (own.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Value)) != 0) {
-+        return own;
++    let position = checker_member_shape(checker, members).positions.get(name);
++    if (position != null) {
++        return checker_member_at(checker, members, position);
 +    }
-+    for (let base in members.bases ?? []) {
-+        let inherited = checker_member(checker, base, name);
-+        if (
-+            inherited != null
-+                && checker_structured_is_named_member(checker, inherited, name)
-+                && !checker_static_private_member(inherited)
-+        ) {
-+            return inherited;
-+        }
++    if (members.mapper == null) {
++        return checker_member(checker, source, name);
 +    }
-+    own
++    null
 +}
 +
-+function checker_created_member(
++// The member at a position of the shape.
++function checker_member_at(
 +    checker: Checker,
 +    members: TypeMembers,
-+    source: TypeMembers,
 +    position: int,
 +) -> root.ast.Symbol {
-+    let sources = checker_member_properties(checker, source);
-+    let created = members.created ?? empty_member_list(sources.length());
++    let source = members.source;
++    if (source == null) {
++        return checker_member_properties(checker, members)[position];
++    }
++    let shape = checker_member_shape(checker, members);
++    let created = members.created ?? empty_member_list(shape.symbols.length());
 +    members.created = created;
 +    let known = created[position];
 +    if (known != null) {
 +        return known;
 +    }
-+    let symbol = checker_type_services(checker).signatures.symbols.instantiate(
-+        sources[position],
-+        members.mapper ?? baml.sys.panic("Created members have no mapper"),
-+    );
++    let origins = shape.origins;
++    let place = position;
++    if (origins != null) {
++        place = (shape.places ?? baml.sys.panic("Member shape has no places"))[position];
++        if (origins[position] >= 0) {
++            let bases = members.bases ?? baml.sys.panic("Derived members have no bases");
++            let inherited = checker_member_at(checker, bases[origins[position]], place);
++            created[position] = inherited;
++            return inherited;
++        }
++    }
++    let symbol = checker_member_at(checker, source, place);
++    let mapper = members.mapper;
++    if (mapper != null) {
++        symbol = checker_type_services(checker).signatures.symbols.instantiate(symbol, mapper);
++    }
 +    created[position] = symbol;
 +    symbol
 +}
@@ -7973,20 +8170,6 @@ index 0000000..a34d868
 +    result
 +}
 +
-+function checker_member_positions(checker: Checker, members: TypeMembers) -> map<uint8array, int> {
-+    let known = members.positions;
-+    if (known != null) {
-+        return known;
-+    }
-+    let positions: map<uint8array, int> = {};
-+    let properties = checker_member_properties(checker, members);
-+    for (let i = 0; i < properties.length(); i += 1) {
-+        positions[properties[i].name] = i;
-+    }
-+    members.positions = positions;
-+    positions
-+}
-+
 +// Every named member in checker order.
 +function checker_member_properties(checker: Checker, members: TypeMembers?) -> root.ast.Symbol[] {
 +    if (members == null) {
@@ -7996,98 +8179,149 @@ index 0000000..a34d868
 +    if (known != null) {
 +        return known;
 +    }
-+    let source = members.source;
-+    let properties = if (source == null) {
-+        checker_structured_named_members(checker, members.table, members.container)
++    let properties: root.ast.Symbol[] = [];
++    if (members.source == null) {
++        properties = checker_structured_named_members(checker, members.table, members.container);
 +    } else {
-+        checker_derived_properties(checker, members, source)
-+    };
++        let count = checker_member_shape(checker, members).symbols.length();
++        for (let i = 0; i < count; i += 1) {
++            properties.push(checker_member_at(checker, members, i));
++        }
++    }
 +    members.properties = properties;
 +    properties
 +}
 +
-+function checker_derived_properties(
++function checker_member_shape(checker: Checker, members: TypeMembers) -> MemberShape {
++    let known = members.shape;
++    if (known != null) {
++        return known;
++    }
++    let source = members.source;
++    let shape = if (source == null) {
++        new_member_shape(checker_member_properties(checker, members), null, null, null)
++    } else if (members.bases == null) {
++        checker_member_shape(checker, source)
++    } else {
++        checker_derived_member_shape(checker, source, members.bases ?? [])
++    };
++    members.shape = shape;
++    shape
++}
++
++function new_member_shape(
++    symbols: root.ast.Symbol[],
++    bases: MemberShape[]?,
++    origins: int[]?,
++    places: int[]?,
++) -> MemberShape throws never {
++    let positions: map<uint8array, int> = {};
++    for (let i = 0; i < symbols.length(); i += 1) {
++        positions[symbols[i].name] = i;
++    }
++    MemberShape { symbols, positions, bases, origins, places, discriminants: null, matches: null }
++}
++
++function checker_derived_member_shape(
 +    checker: Checker,
-+    members: TypeMembers,
 +    source: TypeMembers,
-+) -> root.ast.Symbol[] {
-+    let own = checker_member_properties(checker, source);
-+    if (members.mapper != null) {
-+        let created: root.ast.Symbol[] = [];
-+        for (let i = 0; i < own.length(); i += 1) {
-+            created.push(checker_created_member(checker, members, source, i));
-+        }
-+        own = created;
++    bases: TypeMembers[],
++) -> MemberShape {
++    let shapes: MemberShape[] = [];
++    for (let base in bases) {
++        shapes.push(checker_member_shape(checker, base));
 +    }
-+    let bases = members.bases ?? [];
-+    if (bases.length() == 0) {
-+        return own;
++    let known = source.derived_shape;
++    if (known != null && same_member_shapes(known.bases ?? [], shapes)) {
++        return known;
 +    }
-+    let collected = own.slice(0, own.length());
-+    let positions = checker_member_positions(checker, source);
-+    for (let i = 0; i < bases.length(); i += 1) {
-+        for (let symbol in checker_member_properties(checker, bases[i])) {
++    let own = checker_member_shape(checker, source);
++    let symbols = own.symbols.slice(0, own.symbols.length());
++    let origins: int[] = [];
++    let places: int[] = [];
++    for (let i = 0; i < symbols.length(); i += 1) {
++        origins.push(-1);
++        places.push(i);
++    }
++    for (let i = 0; i < shapes.length(); i += 1) {
++        let inherited = shapes[i].symbols;
++        for (let j = 0; j < inherited.length(); j += 1) {
++            let symbol = inherited[j];
 +            if (
-+                positions.get(symbol.name) == null
++                own.positions.get(symbol.name) == null
 +                    && !checker_static_private_member(symbol)
-+                    && !checker_earlier_base_has_member(checker, bases, i, symbol.name)
++                    && !earlier_base_has_member(shapes, i, symbol.name)
 +            ) {
-+                collected.push(symbol);
++                symbols.push(symbol);
++                origins.push(i);
++                places.push(j);
 +            }
 +        }
 +    }
-+    let order = source.order;
-+    if (order == null || !same_member_order(order.collected, collected)) {
-+        order = InheritedMemberOrder {
-+            collected,
-+            positions: checker_member_order(checker, collected, members.container),
-+        };
-+        source.order = order;
-+    }
-+    checker_symbols_at(collected, order.positions)
++    let order = checker_member_order(checker, symbols, source.container);
++    let shape = new_member_shape(
++        checker_symbols_at(symbols, order),
++        shapes,
++        ordered_positions(origins, order),
++        ordered_positions(places, order),
++    );
++    source.derived_shape = shape;
++    shape
 +}
 +
-+function checker_earlier_base_has_member(
-+    checker: Checker,
-+    bases: TypeMembers[],
-+    index: int,
-+    name: uint8array,
-+) -> bool {
-+    for (let i = 0; i < index; i += 1) {
-+        let symbol = checker_member(checker, bases[i], name);
-+        if (
-+            symbol != null
-+                && checker_structured_is_named_member(checker, symbol, name)
-+                && !checker_static_private_member(symbol)
-+        ) {
-+            return true;
-+        }
++function ordered_positions(values: int[], order: int[]) -> int[] throws never {
++    let result: int[] = [];
++    for (let position in order) {
++        result.push(values[position]);
 +    }
-+    false
++    result
 +}
 +
-+// The order depends only on names and declarations, which instantiation keeps.
-+function same_member_order(left: root.ast.Symbol[], right: root.ast.Symbol[]) -> bool throws never {
++function same_member_shapes(left: MemberShape[], right: MemberShape[]) -> bool throws never {
 +    if (left.length() != right.length()) {
 +        return false;
 +    }
 +    for (let i = 0; i < left.length(); i += 1) {
-+        let a = left[i];
-+        let b = right[i];
-+        if (!root.ast.same_symbol(a, b) && (a.name != b.name || !same_declarations(a, b))) {
++        if (!root.identity.same(left[i], right[i])) {
 +            return false;
 +        }
 +    }
 +    true
 +}
 +
-+function same_declarations(left: root.ast.Symbol, right: root.ast.Symbol) -> bool throws never {
-+    let a = left.declarations;
-+    let b = right.declarations;
-+    if (a == null || b == null) {
-+        return a == null && b == null;
++function earlier_base_has_member(shapes: MemberShape[], index: int, name: uint8array) -> bool
++    throws never
++{
++    for (let i = 0; i < index; i += 1) {
++        let position = shapes[i].positions.get(name);
++        if (position != null && !checker_static_private_member(shapes[i].symbols[position])) {
++            return true;
++        }
 +    }
-+    root.identity.same(a, b)
++    false
++}
++
++function member_match(shape: MemberShape, other: MemberShape) -> MemberMatch throws never {
++    let matches = shape.matches ?? {};
++    shape.matches = matches;
++    let key = root.identity.key_of(other);
++    let known = matches.get(key);
++    if (known != null) {
++        return known;
++    }
++    let positions: int[] = [];
++    let missing: int[] = [];
++    for (let i = 0; i < shape.symbols.length(); i += 1) {
++        let symbol = shape.symbols[i];
++        let position = other.positions.get(symbol.name) ?? -1;
++        positions.push(position);
++        if (position < 0 && !checker_static_private_member(symbol)) {
++            missing.push(i);
++        }
++    }
++    let match_ = MemberMatch { positions, missing };
++    matches[key] = match_;
++    match_
 +}
 +
 +// Static private names never reach a derived class.
@@ -8134,23 +8368,10 @@ index 0000000..a34d868
 +    if (members == null) {
 +        return false;
 +    }
-+    let known = members.properties;
-+    if (known != null) {
-+        return known.length() != 0;
-+    }
-+    let source = members.source;
-+    if (source == null) {
++    if (members.source == null) {
 +        return checker_member_properties(checker, members).length() != 0;
 +    }
-+    if (checker_has_properties(checker, source)) {
-+        return true;
-+    }
-+    for (let base in members.bases ?? []) {
-+        if (checker_has_properties(checker, base)) {
-+            return true;
-+        }
-+    }
-+    false
++    checker_member_shape(checker, members).symbols.length() != 0
 +}
 +
 +// Optional members stay optional when they are instantiated.
@@ -8158,13 +8379,7 @@ index 0000000..a34d868
 +    if (members == null) {
 +        return true;
 +    }
-+    let source = members.source;
-+    let bases = members.bases ?? [];
-+    let properties = if (source != null && bases.length() == 0) {
-+        checker_member_properties(checker, source)
-+    } else {
-+        checker_member_properties(checker, members)
-+    };
++    let properties = checker_member_shape(checker, members).symbols;
 +    for (let property in properties) {
 +        if ((property.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Optional)) == 0) {
 +            return false;
@@ -8192,6 +8407,61 @@ index 0000000..a34d868
 +    let members = table_members(table, null);
 +    members.properties = properties;
 +    members
++}
++
++// Members that something could tell apart by a unit type. Native resolves the type
++// of every required member to find out. A method, or a property whose annotation is
++// an object or a wide keyword type, is never one.
++function member_discriminants(shape: MemberShape) -> int[] throws never {
++    let known = shape.discriminants;
++    if (known != null) {
++        return known;
++    }
++    let result: int[] = [];
++    for (let i = 0; i < shape.symbols.length(); i += 1) {
++        if (may_have_unit_type(shape.symbols[i])) {
++            result.push(i);
++        }
++    }
++    shape.discriminants = result;
++    result
++}
++
++function may_have_unit_type(symbol: root.ast.Symbol) -> bool throws never {
++    // The type of a transient symbol need not match its declaration.
++    if ((symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Transient)) != 0) {
++        return true;
++    }
++    if ((symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Method)) != 0) {
++        return false;
++    }
++    let declaration = symbol.value_declaration;
++    if (
++        declaration == null
++            || declaration.kind != root.ast.Kind.PropertySignature
++                && declaration.kind != root.ast.Kind.PropertyDeclaration
++    ) {
++        return true;
++    }
++    let annotation = root.ast.node_type(declaration);
++    if (annotation == null) {
++        return true;
++    }
++    match (annotation.kind) {
++        root.ast.Kind.StringKeyword
++        | root.ast.Kind.NumberKeyword
++        | root.ast.Kind.BooleanKeyword
++        | root.ast.Kind.BigIntKeyword
++        | root.ast.Kind.SymbolKeyword
++        | root.ast.Kind.ObjectKeyword
++        | root.ast.Kind.ArrayType
++        | root.ast.Kind.TupleType
++        | root.ast.Kind.FunctionType
++        | root.ast.Kind.ConstructorType
++        | root.ast.Kind.TypeLiteral
++        | root.ast.Kind.MappedType => false,
++        _ => true,
++    }
 +}
 diff --git a/ns_checker/type_ordering.baml b/ns_checker/type_ordering.baml
 index 9535b06..4025fb6 100644
