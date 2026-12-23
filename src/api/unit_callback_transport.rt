@@ -4,1328 +4,1683 @@ use crate::*;
 // Pinned SyncConn.Call / AsyncConn pending-call and request lifecycle.
 #[derive(Clone, Copy)]
 pub struct CallbackPending {
-pub key: Text,
-pub token: Text,
-pub method: Text,
-pub kind: i64,
-pub result: Option<Bytes>,
-pub error: Option<Text>,
-pub active: bool,
+    pub key: Text,
+    pub token: Text,
+    pub method: Text,
+    pub kind: i64,
+    pub result: Option<Bytes>,
+    pub error: Option<Text>,
+    pub active: bool,
 }
 pub fn callback_pending_ready(pending: Option<Id<api::CallbackPending>>) -> bool {
-if (pending).is_none() {
-return false;
-
-};
-(((pending).unwrap().get().result).is_some() || ((pending).unwrap().get().error).is_some())
+    if (pending).is_none() {
+        return false;
+    };
+    (((pending).unwrap().get().result).is_some() || ((pending).unwrap().get().error).is_some())
 }
 
 // Private replies must be published before the shared read Future settles.
 // Otherwise another waiter can start the next read before its reply is visible.
 #[derive(Clone, Copy)]
 pub struct CallbackReadFrame {
-pub packet: Id<api::CallbackPacket>,
-pub decoded: Option<Id<api::CallbackMessage>>,
-pub published: bool,
-pub publication_error: Option<Text>,
+    pub packet: Id<api::CallbackPacket>,
+    pub decoded: Option<Id<api::CallbackMessage>>,
+    pub published: bool,
+    pub publication_error: Option<Text>,
 }
 #[derive(Clone, Copy)]
 pub struct CallbackReadTicket {
-pub future: Job<Option<Id<api::CallbackReadFrame>>>,
-pub generation: i64,
+    pub future: Job<Option<Id<api::CallbackReadFrame>>>,
+    pub generation: i64,
 }
 #[derive(Clone, Copy)]
 pub struct CallbackWriteTicket {
-pub future: Job<i64>,
+    pub future: Job<i64>,
 }
 #[derive(Clone, Copy)]
 pub struct CallbackTransport {
-pub owner: Option<Id<api::Session>>,
-pub io: Variant,
-pub asynchronous: bool,
-pub timing: Option<Id<api::ConnectionTiming>>,
-pub adoption_queue: Option<Variant>,
-pub sequence: Big,
-pub host_sequence: Big,
-pub write_sequence: Big,
-pub pending: List<Id<api::CallbackPending>>,
-pub waiting_writes: i64,
-pub deferred: List<Id<api::CallbackReadFrame>>,
-pub handling_depth: i64,
-pub reading: Option<Job<Option<Id<api::CallbackReadFrame>>>>,
-pub read_generation: i64,
-pub read_admission: Permit,
-pub write_admission: Permit,
-pub pending_admission: Permit,
-pub writing: Option<Job<i64>>,
-pub handlers: List<Job<i64>>,
-pub synchronous: Option<Job<Bytes>>,
-pub closed: bool,
-pub cause: Option<Text>,
-pub terminal: Option<Text>,
-pub private_error: Option<Text>,
+    pub owner: Option<Id<api::Session>>,
+    pub io: Variant,
+    pub asynchronous: bool,
+    pub timing: Option<Id<api::ConnectionTiming>>,
+    pub adoption_queue: Option<Variant>,
+    pub sequence: Big,
+    pub host_sequence: Big,
+    pub write_sequence: Big,
+    pub pending: List<Id<api::CallbackPending>>,
+    pub waiting_writes: i64,
+    pub deferred: List<Id<api::CallbackReadFrame>>,
+    pub handling_depth: i64,
+    pub reading: Option<Job<Option<Id<api::CallbackReadFrame>>>>,
+    pub read_generation: i64,
+    pub read_admission: Permit,
+    pub write_admission: Permit,
+    pub pending_admission: Permit,
+    pub writing: Option<Job<i64>>,
+    pub handlers: List<Job<i64>>,
+    pub synchronous: Option<Job<Bytes>>,
+    pub closed: bool,
+    pub cause: Option<Text>,
+    pub terminal: Option<Text>,
+    pub private_error: Option<Text>,
 }
 
-pub fn api_CallbackTransport_register(self_: Id<api::CallbackTransport>, kind: i64, key: Text, method: Text, token: Text, active: bool) -> Id<api::CallbackPending> {
+pub fn api_CallbackTransport_register(
+    self_: Id<api::CallbackTransport>,
+    kind: i64,
+    key: Text,
+    method: Text,
+    token: Text,
+    active: bool,
+) -> Id<api::CallbackPending> {
+    // A client write receipt must belong to the published writer.
+    // Otherwise the reader can await the previous writer and block
+    // on the pipe with a request still in the deferred queue.
+    if kind == 2 && shared() {
+        self_.get().write_admission.hold(|| ());
+    }
 
-                // A client write receipt must belong to the published writer.
-                // Otherwise the reader can await the previous writer and block
-                // on the pipe with a request still in the deferred queue.
-                if kind == 2 && shared() {
-                    self_.get().write_admission.hold(|| ());
+    let transport = self_;
+    let limit = self_.get().pending_admission;
+    let admitted = spawn(Some(limit), move || -> Id<api::CallbackPending> {
+        {
+            let mut identity = key;
+            let mut wire = token;
+            if (((kind == 0i64) && transport.get().asynchronous) && active) {
+                put!(
+                    transport,
+                    sequence,
+                    sourcemap::signed64(transport.get().sequence.big_add(Big(1i128)))
+                );
+                let label = crate::sum([text!(536871758, "api"), crate::display(transport.get().sequence)]);
+                identity = crate::sum([text!(536871761, "s:"), label.to_utf8().to_hex()]);
+                wire = crate::sum([text!(536871764, "\""), label, text!(536871764, "\"")]);
+            } else if (kind == 1i64) {
+                put!(
+                    transport,
+                    host_sequence,
+                    transport.get().host_sequence.big_add(Big(1i128))
+                );
+                identity = crate::display(transport.get().host_sequence);
+            } else if (kind == 2i64) {
+                put!(
+                    transport,
+                    write_sequence,
+                    transport.get().write_sequence.big_add(Big(1i128))
+                );
+                identity = crate::display(transport.get().write_sequence);
+            };
+            let mut failure = transport.get().private_error;
+            if ((kind == 0i64) && transport.get().closed) {
+                failure = match transport.get().terminal {
+                    Some(_value1) => Some(_value1),
+                    None => Some(text!(536871767, "ipc: connection closed")),
+                };
+            };
+            let pending = alloc(api::CallbackPending {
+                key: identity,
+                token: wire,
+                method,
+                kind,
+                result: None,
+                error: failure,
+                active: (active && (failure).is_none()),
+            });
+            if pending.get().active {
+                transport.get().pending.push(pending);
+                if (kind == 2i64) {
+                    put!(
+                        transport,
+                        waiting_writes,
+                        (transport.get().waiting_writes).checked_add(1i64).unwrap()
+                    );
                 }
-            
-let transport = self_;
-let limit = self_.get().pending_admission;
-let admitted = spawn(Some(limit), move || -> Id<api::CallbackPending> { {
-let mut identity = key;
-let mut wire = token;
-if (((kind == 0i64) && transport.get().asynchronous) && active) {
-put!(transport, sequence, sourcemap::signed64(transport.get().sequence.big_add(Big(1i128))));
-let label = crate::sum([text!(536871758, "api"), crate::display(transport.get().sequence)]);
-identity = crate::sum([text!(536871761, "s:"), label.to_utf8().to_hex()]);
-wire = crate::sum([text!(536871764, "\""), label, text!(536871764, "\"")]);
-} else if (kind == 1i64) {
-put!(transport, host_sequence, transport.get().host_sequence.big_add(Big(1i128)));
-identity = crate::display(transport.get().host_sequence);
-} else if (kind == 2i64) {
-put!(transport, write_sequence, transport.get().write_sequence.big_add(Big(1i128)));
-identity = crate::display(transport.get().write_sequence);
-};
-let mut failure = transport.get().private_error;
-if ((kind == 0i64) && transport.get().closed) {
-failure = match transport.get().terminal { Some(_value1) => Some(_value1), None => Some(text!(536871767, "ipc: connection closed")) };
-};
-let pending = alloc(api::CallbackPending { key: identity, token: wire, method, kind, result: None, error: failure, active: (active && (failure).is_none()) });
-if pending.get().active {
-transport.get().pending.push(pending);
-if (kind == 2i64) {
-put!(transport, waiting_writes, (transport.get().waiting_writes).checked_add(1i64).unwrap());
-}
-};
-pending
-} });
-admitted.wait()
+            };
+            pending
+        }
+    });
+    admitted.wait()
 }
 
-
-pub fn api_CallbackTransport_complete(self_: Id<api::CallbackTransport>, kind: i64, key: Text, result: Option<Bytes>, error: Option<Text>) -> () {
-let transport = self_;
-let limit = self_.get().pending_admission;
-let published = spawn(Some(limit), move || -> () { {
-for pending in transport.get().pending.walk() {
-if (((pending.get().active && (pending.get().kind == kind)) && (pending.get().key == key)) && (!api::callback_pending_ready(Some(pending)))) {
-put!(pending, result, result);
-put!(pending, error, error);
-break;
-
-}
-}
-} });
-published.wait();
-()
-}
-
-
-pub fn api_CallbackTransport_write_client_packet(self_: Id<api::CallbackTransport>, output: Variant, packet: Id<api::CallbackPacket>) -> i64 {
-let pending = api::api_CallbackTransport_register(self_, 2i64, text!(536871432, ""), text!(536871432, ""), text!(536871432, ""), true);
-put!(packet, receipt, pending.get().key);
-{
-let mut _scope1_finish = || -> () { {
-api::api_CallbackTransport_remove(self_, pending);
-}; };
-let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
-_scope1_node.enter();
-let _scope1 = (|| -> Jump<i64, i64> {
-let unavailable = pending.get().error;
-if (unavailable).is_some() {
-raise(Fault::new(Reason::InvalidArgument, (unavailable).unwrap()));
-
-};
-api::api_CallbackIO_write(output, packet);
-while (!api::callback_pending_ready(Some(pending))) {
-{
-api::api_CallbackTransport_pump(self_, true, Some(pending));
-};
-
-}
-let error = pending.get().error;
-if (error).is_some() {
-raise(Fault::new(Reason::InvalidArgument, (error).unwrap()));
-
-};
-Jump::Next(if (pending.get().result).is_some() {
-1i64
-} else {
-0i64
-})
-})();
-_scope1_node.finish();
-match _scope1 {
-Jump::Next(v) => v,
-Jump::Return(v) => return v,
-Jump::Break => unreachable!(),
-Jump::Continue => unreachable!(),
-}
-}
+pub fn api_CallbackTransport_complete(
+    self_: Id<api::CallbackTransport>,
+    kind: i64,
+    key: Text,
+    result: Option<Bytes>,
+    error: Option<Text>,
+) -> () {
+    let transport = self_;
+    let limit = self_.get().pending_admission;
+    let published = spawn(Some(limit), move || -> () {
+        {
+            for pending in transport.get().pending.walk() {
+                if (((pending.get().active && (pending.get().kind == kind)) && (pending.get().key == key))
+                    && (!api::callback_pending_ready(Some(pending))))
+                {
+                    put!(pending, result, result);
+                    put!(pending, error, error);
+                    break;
+                }
+            }
+        }
+    });
+    published.wait();
+    ()
 }
 
+pub fn api_CallbackTransport_write_client_packet(
+    self_: Id<api::CallbackTransport>,
+    output: Variant,
+    packet: Id<api::CallbackPacket>,
+) -> i64 {
+    let pending = api::api_CallbackTransport_register(
+        self_,
+        2i64,
+        text!(536871432, ""),
+        text!(536871432, ""),
+        text!(536871432, ""),
+        true,
+    );
+    put!(packet, receipt, pending.get().key);
+    {
+        let mut _scope1_finish = || -> () {
+            {
+                api::api_CallbackTransport_remove(self_, pending);
+            };
+        };
+        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+        _scope1_node.enter();
+        let _scope1 = (|| -> Jump<i64, i64> {
+            let unavailable = pending.get().error;
+            if (unavailable).is_some() {
+                raise(Fault::new(Reason::InvalidArgument, (unavailable).unwrap()));
+            };
+            api::api_CallbackIO_write(output, packet);
+            while (!api::callback_pending_ready(Some(pending))) {
+                {
+                    api::api_CallbackTransport_pump(self_, true, Some(pending));
+                };
+            }
+            let error = pending.get().error;
+            if (error).is_some() {
+                raise(Fault::new(Reason::InvalidArgument, (error).unwrap()));
+            };
+            Jump::Next(if (pending.get().result).is_some() { 1i64 } else { 0i64 })
+        })();
+        _scope1_node.finish();
+        match _scope1 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
+        }
+    }
+}
 
 pub fn api_CallbackTransport_write(self_: Id<api::CallbackTransport>, packet: Id<api::CallbackPacket>) -> bool {
-let limit = self_.get().write_admission;
-let transport = self_;
-let admitted = spawn(Some(limit), move || -> Id<api::CallbackWriteTicket> { {
-let previous = transport.get().writing;
-let output = transport.get().io;
-let next = spawn(None, move || -> i64 { {
-if (previous).is_some() {
-{
-let _scope8 = protect(|| -> Jump<i64, ()> {
-Jump::Next({ (previous).unwrap().wait(); })
-});
-match _scope8 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case7 if _case7.reason == Reason::InvalidArgument => { 0i64; },
-_ => raise(error),
-},
+    let limit = self_.get().write_admission;
+    let transport = self_;
+    let admitted = spawn(Some(limit), move || -> Id<api::CallbackWriteTicket> {
+        {
+            let previous = transport.get().writing;
+            let output = transport.get().io;
+            let next = spawn(None, move || -> i64 {
+                {
+                    if (previous).is_some() {
+                        {
+                            let _scope8 = protect(|| -> Jump<i64, ()> {
+                                Jump::Next({
+                                    (previous).unwrap().wait();
+                                })
+                            });
+                            match _scope8 {
+                                Ok(Jump::Next(v)) => v,
+                                Ok(Jump::Return(v)) => return v,
+                                Ok(Jump::Break) => unreachable!(),
+                                Ok(Jump::Continue) => unreachable!(),
+                                Err(error) => match error {
+                                    _case7 if _case7.reason == Reason::InvalidArgument => {
+                                        0i64;
+                                    }
+                                    _ => raise(error),
+                                },
+                            }
+                        };
+                    };
+                    if (packet.get().op == text!(536871772, "client_send")) {
+                        api::api_CallbackTransport_write_client_packet(transport, output, packet)
+                    } else {
+                        api::api_CallbackIO_write(output, packet);
+                        0i64
+                    }
+                }
+            });
+            put!(transport, writing, Some(next));
+            alloc(api::CallbackWriteTicket { future: next })
+        }
+    });
+    let ticket = admitted.wait();
+    return (ticket.get().future.wait() != 0i64);
 }
-};
-};
-if (packet.get().op == text!(536871772, "client_send")) {
-api::api_CallbackTransport_write_client_packet(transport, output, packet)
-} else {
-api::api_CallbackIO_write(output, packet);
-0i64
-}
-} });
-put!(transport, writing, Some(next));
-alloc(api::CallbackWriteTicket { future: next })
-} });
-let ticket = admitted.wait();
-return (ticket.get().future.wait() != 0i64);
-
-}
-
 
 pub fn api_CallbackTransport_close(self_: Id<api::CallbackTransport>, cause: Text) -> () {
-let transport = self_;
-let limit = self_.get().pending_admission;
-let closed = spawn(Some(limit), move || -> () { {
-api::callback_publish_public_close(transport, cause);
-} });
-closed.wait();
-()
+    let transport = self_;
+    let limit = self_.get().pending_admission;
+    let closed = spawn(Some(limit), move || -> () {
+        {
+            api::callback_publish_public_close(transport, cause);
+        }
+    });
+    closed.wait();
+    ()
 }
-
 
 pub fn api_CallbackTransport_close_private(self_: Id<api::CallbackTransport>, cause: Text) -> () {
-let transport = self_;
-let limit = self_.get().pending_admission;
-let closed = spawn(Some(limit), move || -> () { {
-if (transport.get().private_error).is_none() {
-put!(transport, private_error, Some(cause));
-};
-for pending in transport.get().pending.walk() {
-if (((pending.get().active && (pending.get().kind != 0i64)) && (pending.get().result).is_none()) && (pending.get().error).is_none()) {
-put!(pending, error, transport.get().private_error);
+    let transport = self_;
+    let limit = self_.get().pending_admission;
+    let closed = spawn(Some(limit), move || -> () {
+        {
+            if (transport.get().private_error).is_none() {
+                put!(transport, private_error, Some(cause));
+            };
+            for pending in transport.get().pending.walk() {
+                if (((pending.get().active && (pending.get().kind != 0i64)) && (pending.get().result).is_none())
+                    && (pending.get().error).is_none())
+                {
+                    put!(pending, error, transport.get().private_error);
+                }
+            }
+            api::callback_publish_public_close(transport, cause);
+        }
+    });
+    closed.wait();
+    ()
 }
-}
-api::callback_publish_public_close(transport, cause);
-} });
-closed.wait();
-()
-}
-
 
 pub fn api_CallbackTransport_finish_private(self_: Id<api::CallbackTransport>) -> () {
-api::api_CallbackTransport_close_private(self_, text!(536871776, "EOF"));
-let transport = self_;
-let limit = self_.get().read_admission;
-let detached = spawn(Some(limit), move || -> Option<Id<api::CallbackReadTicket>> { {
-let reading = transport.get().reading;
-let generation = transport.get().read_generation;
-put!(transport, reading, None);
-put!(transport, read_generation, (transport.get().read_generation).checked_add(1i64).unwrap());
-if (reading).is_none() { let _: Option<()> = {
-None
-}; None } else { Some({
-alloc(api::CallbackReadTicket { future: (reading).unwrap(), generation })
-}) }
-} });
-let ticket = detached.wait();
-if (ticket).is_some() {
-let reading = (ticket).unwrap().get().future;
-if (!reading.is_settled()) {
-reading.cancel();
-};
-{
-let _scope2 = protect(|| -> Jump<(), ()> {
-Jump::Next({ reading.wait(); })
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => (),
-_case1 if _case1.reason == Reason::Cancelled => (),
-_case1 if _case1.is_panic() => {
-raise(error);
-
-},
-_ => raise(error),
-},
+    api::api_CallbackTransport_close_private(self_, text!(536871776, "EOF"));
+    let transport = self_;
+    let limit = self_.get().read_admission;
+    let detached = spawn(Some(limit), move || -> Option<Id<api::CallbackReadTicket>> {
+        {
+            let reading = transport.get().reading;
+            let generation = transport.get().read_generation;
+            put!(transport, reading, None);
+            put!(
+                transport,
+                read_generation,
+                (transport.get().read_generation).checked_add(1i64).unwrap()
+            );
+            if (reading).is_none() {
+                let _: Option<()> = { None };
+                None
+            } else {
+                Some({
+                    alloc(api::CallbackReadTicket {
+                        future: (reading).unwrap(),
+                        generation,
+                    })
+                })
+            }
+        }
+    });
+    let ticket = detached.wait();
+    if (ticket).is_some() {
+        let reading = (ticket).unwrap().get().future;
+        if (!reading.is_settled()) {
+            reading.cancel();
+        };
+        {
+            let _scope2 = protect(|| -> Jump<(), ()> {
+                Jump::Next({
+                    reading.wait();
+                })
+            });
+            match _scope2 {
+                Ok(Jump::Next(v)) => v,
+                Ok(Jump::Return(v)) => return v,
+                Ok(Jump::Break) => unreachable!(),
+                Ok(Jump::Continue) => unreachable!(),
+                Err(error) => match error {
+                    _case1 if _case1.reason == Reason::InvalidArgument => (),
+                    _case1 if _case1.reason == Reason::Cancelled => (),
+                    _case1 if _case1.is_panic() => {
+                        raise(error);
+                    }
+                    _ => raise(error),
+                },
+            }
+        };
+    }
 }
-};
-}
-}
-
 
 pub fn api_CallbackTransport_remove(self_: Id<api::CallbackTransport>, pending: Id<api::CallbackPending>) -> () {
-let transport = self_;
-let limit = self_.get().pending_admission;
-let removed = spawn(Some(limit), move || -> () { {
-if pending.get().active {
-put!(pending, active, false);
-if (pending.get().kind == 2i64) {
-put!(transport, waiting_writes, (transport.get().waiting_writes).checked_sub(1i64).unwrap());
+    let transport = self_;
+    let limit = self_.get().pending_admission;
+    let removed = spawn(Some(limit), move || -> () {
+        {
+            if pending.get().active {
+                put!(pending, active, false);
+                if (pending.get().kind == 2i64) {
+                    put!(
+                        transport,
+                        waiting_writes,
+                        (transport.get().waiting_writes).checked_sub(1i64).unwrap()
+                    );
+                }
+            };
+            let retained: List<Id<api::CallbackPending>> = new_list::<Id<api::CallbackPending>>();
+            for entry in transport.get().pending.walk() {
+                if entry.get().active {
+                    retained.push(entry);
+                }
+            }
+            put!(transport, pending, retained);
+        }
+    });
+    removed.wait();
+    ()
 }
-};
-let retained: List<Id<api::CallbackPending>> = new_list::<Id<api::CallbackPending>>();
-for entry in transport.get().pending.walk() {
-if entry.get().active {
-retained.push(entry);
-}
-}
-put!(transport, pending, retained);
-} });
-removed.wait();
-()
-}
-
 
 pub fn api_CallbackTransport_prune(self_: Id<api::CallbackTransport>) -> () {
-let settled: List<Job<i64>> = new_list::<Job<i64>>();
-for handler in self_.get().handlers.walk() {
-if handler.is_settled() {
-{
-let _scope2 = protect(|| -> Jump<(), ()> {
-Jump::Next({ handler.wait(); })
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => break,
-Ok(Jump::Continue) => continue,
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => {
-api::api_CallbackTransport_close(self_, error.message);
-{ 0i64; }
-},
-_ => raise(error),
-},
+    let settled: List<Job<i64>> = new_list::<Job<i64>>();
+    for handler in self_.get().handlers.walk() {
+        if handler.is_settled() {
+            {
+                let _scope2 = protect(|| -> Jump<(), ()> {
+                    Jump::Next({
+                        handler.wait();
+                    })
+                });
+                match _scope2 {
+                    Ok(Jump::Next(v)) => v,
+                    Ok(Jump::Return(v)) => return v,
+                    Ok(Jump::Break) => break,
+                    Ok(Jump::Continue) => continue,
+                    Err(error) => match error {
+                        _case1 if _case1.reason == Reason::InvalidArgument => {
+                            api::api_CallbackTransport_close(self_, error.message);
+                            {
+                                0i64;
+                            }
+                        }
+                        _ => raise(error),
+                    },
+                }
+            };
+            settled.push(handler);
+        }
+    }
+    // Merge into the current registry after awaits, retaining newly posted
+    // handlers instead of overwriting them with an earlier array snapshot.
+    let transport = self_;
+    let limit = self_.get().pending_admission;
+    let pruned = spawn(Some(limit), move || -> () {
+        {
+            let active: List<Job<i64>> = new_list::<Job<i64>>();
+            for handler in transport.get().handlers.walk() {
+                if (!settled.identity_index(handler).is_some()) {
+                    active.push(handler);
+                }
+            }
+            put!(transport, handlers, active);
+        }
+    });
+    pruned.wait();
+    ()
 }
-};
-settled.push(handler);
-}
-}
-// Merge into the current registry after awaits, retaining newly posted
-// handlers instead of overwriting them with an earlier array snapshot.
-let transport = self_;
-let limit = self_.get().pending_admission;
-let pruned = spawn(Some(limit), move || -> () { {
-let active: List<Job<i64>> = new_list::<Job<i64>>();
-for handler in transport.get().handlers.walk() {
-if (!settled.identity_index(handler).is_some()) {
-active.push(handler);
-}
-}
-put!(transport, handlers, active);
-} });
-pruned.wait();
-()
-}
-
 
 pub fn api_CallbackTransport_has_active_call(self_: Id<api::CallbackTransport>) -> bool {
-for pending in self_.get().pending.walk() {
-if (pending.get().active && (pending.get().kind == 0i64)) {
-return true;
-
+    for pending in self_.get().pending.walk() {
+        if (pending.get().active && (pending.get().kind == 0i64)) {
+            return true;
+        }
+    }
+    false
 }
-}
-false
-}
-
 
 pub fn api_CallbackTransport_can_dispatch(self_: Id<api::CallbackTransport>) -> bool {
-if (self_.get().waiting_writes != 0i64) {
-return false;
-
-};
-((self_.get().asynchronous || (self_.get().handling_depth == 0i64)) || api::api_CallbackTransport_has_active_call(self_))
+    if (self_.get().waiting_writes != 0i64) {
+        return false;
+    };
+    ((self_.get().asynchronous || (self_.get().handling_depth == 0i64))
+        || api::api_CallbackTransport_has_active_call(self_))
 }
-
 
 pub fn api_CallbackTransport_awaiting_receipt(self_: Id<api::CallbackTransport>) -> bool {
-for pending in self_.get().pending.walk() {
-if ((pending.get().active && (pending.get().kind == 2i64)) && (!api::callback_pending_ready(Some(pending)))) {
-return true;
-
+    for pending in self_.get().pending.walk() {
+        if ((pending.get().active && (pending.get().kind == 2i64)) && (!api::callback_pending_ready(Some(pending)))) {
+            return true;
+        }
+    }
+    false
 }
-}
-false
-}
-
 
 pub fn api_CallbackTransport_await_writer(self_: Id<api::CallbackTransport>) -> () {
-let writing = self_.get().writing;
-if (writing).is_some() {
-{
-let _scope2 = protect(|| -> Jump<(), ()> {
-Jump::Next({ (writing).unwrap().wait(); })
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => {
-api::api_CallbackTransport_close(self_, error.message);
-{ 0i64; }
-},
-_ => raise(error),
-},
-}
-};
-}
-}
-
-
-pub fn api_CallbackTransport_pump(self_: Id<api::CallbackTransport>, allow_closed: bool, waiting_for: Option<Id<api::CallbackPending>>) -> () {
-if (self_.get().closed && (!allow_closed)) {
-return ();
-
-};
-api::api_CallbackTransport_prune(self_);
-// A shared reader can publish this caller's reply before it resumes.
-// A receipt writer must then return, never await its own writer chain.
-if api::callback_pending_ready(waiting_for) {
-return ();
-
-};
-// A receipt can be visible before its writer resumes. Let the writer
-// finish so deferred requests can run without another physical read.
-if ((self_.get().waiting_writes != 0i64) && (!api::api_CallbackTransport_awaiting_receipt(self_))) {
-// A receipt writer must never await itself or its successor.
-if ((waiting_for).is_some() && ((waiting_for).unwrap().get().kind == 2i64)) {
-return ();
-
-};
-api::api_CallbackTransport_await_writer(self_);
-};
-// The writer wait above may also have completed this pending call.
-// Recheck before dispatch or admitting a fresh physical read.
-if ((self_.get().closed && (!allow_closed)) || api::callback_pending_ready(waiting_for)) {
-return ();
-
-};
-if (api::api_CallbackTransport_can_dispatch(self_) && (self_.get().deferred.length() != 0i64)) {
-let frame = self_.get().deferred.item(0i64);
-put!(self_, deferred, self_.get().deferred.slice(1i64, self_.get().deferred.length()));
-api::api_CallbackTransport_publish(self_, frame.get().packet, frame.get().decoded);
-return ();
-
-};
-api::api_CallbackTransport_pump_read(self_, allow_closed, waiting_for);
-()
+    let writing = self_.get().writing;
+    if (writing).is_some() {
+        {
+            let _scope2 = protect(|| -> Jump<(), ()> {
+                Jump::Next({
+                    (writing).unwrap().wait();
+                })
+            });
+            match _scope2 {
+                Ok(Jump::Next(v)) => v,
+                Ok(Jump::Return(v)) => return v,
+                Ok(Jump::Break) => unreachable!(),
+                Ok(Jump::Continue) => unreachable!(),
+                Err(error) => match error {
+                    _case1 if _case1.reason == Reason::InvalidArgument => {
+                        api::api_CallbackTransport_close(self_, error.message);
+                        {
+                            0i64;
+                        }
+                    }
+                    _ => raise(error),
+                },
+            }
+        };
+    }
 }
 
-
-pub fn api_CallbackTransport_pump_read(self_: Id<api::CallbackTransport>, allow_closed: bool, waiting_for: Option<Id<api::CallbackPending>>) -> () {
-let ticket = api::callback_admit_read(self_, allow_closed, waiting_for);
-if (ticket).is_none() {
-return ();
-
-};
-// Starting admission may let another reader publish our reply. Leave
-// its physical Future available instead of awaiting an unrelated frame.
-if api::callback_pending_ready(waiting_for) {
-return ();
-
-};
-let packet = {
-let _scope2 = protect(|| -> Jump<(), Option<Id<api::CallbackReadFrame>>> {
-Jump::Next((ticket).unwrap().get().future.wait())
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => { let _: Option<()> = match error {
-_case1 if _case1.reason == Reason::Cancelled => None,
-_case1 if _case1.reason == Reason::InvalidArgument => {
-api::api_CallbackTransport_close_private(self_, error.message);
-None
-},
-_case1 if _case1.is_panic() => {
-raise(error);
-
-},
-_ => raise(error),
-}; None },
-}
-};
-if (!api::callback_retire_read(self_, (ticket).unwrap())) {
-return ();
-
-};
-if (self_.get().closed && (!allow_closed)) {
-return ();
-
-};
-if (packet).is_none() {
-api::api_CallbackTransport_close_private(self_, text!(536871776, "EOF"));
-return ();
-
-};
-api::api_CallbackTransport_dispatch_frame(self_, (packet).unwrap());
-()
+pub fn api_CallbackTransport_pump(
+    self_: Id<api::CallbackTransport>,
+    allow_closed: bool,
+    waiting_for: Option<Id<api::CallbackPending>>,
+) -> () {
+    if (self_.get().closed && (!allow_closed)) {
+        return ();
+    };
+    api::api_CallbackTransport_prune(self_);
+    // A shared reader can publish this caller's reply before it resumes.
+    // A receipt writer must then return, never await its own writer chain.
+    if api::callback_pending_ready(waiting_for) {
+        return ();
+    };
+    // A receipt can be visible before its writer resumes. Let the writer
+    // finish so deferred requests can run without another physical read.
+    if ((self_.get().waiting_writes != 0i64) && (!api::api_CallbackTransport_awaiting_receipt(self_))) {
+        // A receipt writer must never await itself or its successor.
+        if ((waiting_for).is_some() && ((waiting_for).unwrap().get().kind == 2i64)) {
+            return ();
+        };
+        api::api_CallbackTransport_await_writer(self_);
+    };
+    // The writer wait above may also have completed this pending call.
+    // Recheck before dispatch or admitting a fresh physical read.
+    if ((self_.get().closed && (!allow_closed)) || api::callback_pending_ready(waiting_for)) {
+        return ();
+    };
+    if (api::api_CallbackTransport_can_dispatch(self_) && (self_.get().deferred.length() != 0i64)) {
+        let frame = self_.get().deferred.item(0i64);
+        put!(
+            self_,
+            deferred,
+            self_.get().deferred.slice(1i64, self_.get().deferred.length())
+        );
+        api::api_CallbackTransport_publish(self_, frame.get().packet, frame.get().decoded);
+        return ();
+    };
+    api::api_CallbackTransport_pump_read(self_, allow_closed, waiting_for);
+    ()
 }
 
-
-pub fn api_CallbackTransport_dispatch_frame(self_: Id<api::CallbackTransport>, frame: Id<api::CallbackReadFrame>) -> () {
-let publication_error = frame.get().publication_error;
-if (publication_error).is_some() {
-raise(Fault::new(Reason::InvalidArgument, (publication_error).unwrap()));
-
-};
-if frame.get().published {
-return ();
-
-};
-let value = frame.get().packet;
-if (((value.get().op == text!(536871779, "public")) || (value.get().op == text!(536871782, "disconnect"))) && (!api::api_CallbackTransport_can_dispatch(self_))) {
-self_.get().deferred.push(frame);
-return ();
-
-};
-api::api_CallbackTransport_publish(self_, value, frame.get().decoded);
-()
+pub fn api_CallbackTransport_pump_read(
+    self_: Id<api::CallbackTransport>,
+    allow_closed: bool,
+    waiting_for: Option<Id<api::CallbackPending>>,
+) -> () {
+    let ticket = api::callback_admit_read(self_, allow_closed, waiting_for);
+    if (ticket).is_none() {
+        return ();
+    };
+    // Starting admission may let another reader publish our reply. Leave
+    // its physical Future available instead of awaiting an unrelated frame.
+    if api::callback_pending_ready(waiting_for) {
+        return ();
+    };
+    let packet = {
+        let _scope2 = protect(|| -> Jump<(), Option<Id<api::CallbackReadFrame>>> {
+            Jump::Next((ticket).unwrap().get().future.wait())
+        });
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return v,
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(error) => {
+                let _: Option<()> = match error {
+                    _case1 if _case1.reason == Reason::Cancelled => None,
+                    _case1 if _case1.reason == Reason::InvalidArgument => {
+                        api::api_CallbackTransport_close_private(self_, error.message);
+                        None
+                    }
+                    _case1 if _case1.is_panic() => {
+                        raise(error);
+                    }
+                    _ => raise(error),
+                };
+                None
+            }
+        }
+    };
+    if (!api::callback_retire_read(self_, (ticket).unwrap())) {
+        return ();
+    };
+    if (self_.get().closed && (!allow_closed)) {
+        return ();
+    };
+    if (packet).is_none() {
+        api::api_CallbackTransport_close_private(self_, text!(536871776, "EOF"));
+        return ();
+    };
+    api::api_CallbackTransport_dispatch_frame(self_, (packet).unwrap());
+    ()
 }
 
+pub fn api_CallbackTransport_dispatch_frame(
+    self_: Id<api::CallbackTransport>,
+    frame: Id<api::CallbackReadFrame>,
+) -> () {
+    let publication_error = frame.get().publication_error;
+    if (publication_error).is_some() {
+        raise(Fault::new(Reason::InvalidArgument, (publication_error).unwrap()));
+    };
+    if frame.get().published {
+        return ();
+    };
+    let value = frame.get().packet;
+    if (((value.get().op == text!(536871779, "public")) || (value.get().op == text!(536871782, "disconnect")))
+        && (!api::api_CallbackTransport_can_dispatch(self_)))
+    {
+        self_.get().deferred.push(frame);
+        return ();
+    };
+    api::api_CallbackTransport_publish(self_, value, frame.get().decoded);
+    ()
+}
 
 pub fn api_CallbackTransport_publish_private(self_: Id<api::CallbackTransport>, value: Id<api::CallbackPacket>) -> () {
-if (value.get().op == text!(536871786, "client_written")) {
-let mut result: Option<Bytes> = None;
-if (value.get().error).is_none() {
-result = Some(bytes!(536871491, b""));
-};
-api::api_CallbackTransport_complete(self_, 2i64, value.get().receipt, result, value.get().error);
-return ();
-
-};
-if (value.get().op == text!(536871782, "disconnect")) {
-api::api_CallbackTransport_close(self_, api::callback_disconnect_reason(value));
-return ();
-
-};
-if (value.get().op == text!(536871790, "host_response")) {
-api::api_CallbackTransport_complete(self_, 1i64, value.get().token, Some(ok(from_hex(value.get().payload_hex))), None);
-return ();
-
-};
-api::api_CallbackTransport_close(self_, crate::sum([text!(536871794, "Unknown private API callback frame "), value.get().op]));
-()
+    if (value.get().op == text!(536871786, "client_written")) {
+        let mut result: Option<Bytes> = None;
+        if (value.get().error).is_none() {
+            result = Some(bytes!(536871491, b""));
+        };
+        api::api_CallbackTransport_complete(self_, 2i64, value.get().receipt, result, value.get().error);
+        return ();
+    };
+    if (value.get().op == text!(536871782, "disconnect")) {
+        api::api_CallbackTransport_close(self_, api::callback_disconnect_reason(value));
+        return ();
+    };
+    if (value.get().op == text!(536871790, "host_response")) {
+        api::api_CallbackTransport_complete(
+            self_,
+            1i64,
+            value.get().token,
+            Some(ok(from_hex(value.get().payload_hex))),
+            None,
+        );
+        return ();
+    };
+    api::api_CallbackTransport_close(
+        self_,
+        crate::sum([text!(536871794, "Unknown private API callback frame "), value.get().op]),
+    );
+    ()
 }
 
-
-pub fn api_CallbackTransport_decode_public(self_: Id<api::CallbackTransport>, packet: Id<api::CallbackPacket>) -> Option<Id<api::CallbackMessage>> {
-
-{
-let _scope2 = protect(|| -> Jump<Option<Id<api::CallbackMessage>>, Option<Id<api::CallbackMessage>>> {
-Jump::Next({
-if self_.get().asynchronous {
-Some(api::callback_json_message(ok(from_hex(packet.get().raw_json))))
-} else {
-Some(api::callback_sync_message(packet))
-}
-})
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => {
-api::api_CallbackTransport_close(self_, error.message);
-None
-},
-_case1 if _case1.reason == Reason::ParseError => {
-api::api_CallbackTransport_close(self_, error.message);
-None
-},
-_ => raise(error),
-},
-}
-}
-}
-
-
-pub fn api_CallbackTransport_pending_response(self_: Id<api::CallbackTransport>, key: Text) -> Option<Id<api::CallbackPending>> {
-if self_.get().asynchronous {
-for entry in self_.get().pending.walk() {
-if ((entry.get().active && (entry.get().kind == 0i64)) && (entry.get().key == key)) {
-return Some(entry);
-
-}
-}
-return None;
-
-};
-{
-let mut i = (self_.get().pending.length()).checked_sub(1i64).unwrap();
-while (i >= 0i64) {
-{
-let entry = self_.get().pending.item(i);
-if (entry.get().active && (entry.get().kind == 0i64)) {
-return Some(entry);
-
-}
-};
-i = (i).checked_sub(1i64).unwrap();
-}
-}
-None
+pub fn api_CallbackTransport_decode_public(
+    self_: Id<api::CallbackTransport>,
+    packet: Id<api::CallbackPacket>,
+) -> Option<Id<api::CallbackMessage>> {
+    {
+        let _scope2 = protect(
+            || -> Jump<Option<Id<api::CallbackMessage>>, Option<Id<api::CallbackMessage>>> {
+                Jump::Next({
+                    if self_.get().asynchronous {
+                        Some(api::callback_json_message(ok(from_hex(packet.get().raw_json))))
+                    } else {
+                        Some(api::callback_sync_message(packet))
+                    }
+                })
+            },
+        );
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return v,
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(error) => match error {
+                _case1 if _case1.reason == Reason::InvalidArgument => {
+                    api::api_CallbackTransport_close(self_, error.message);
+                    None
+                }
+                _case1 if _case1.reason == Reason::ParseError => {
+                    api::api_CallbackTransport_close(self_, error.message);
+                    None
+                }
+                _ => raise(error),
+            },
+        }
+    }
 }
 
-
-pub fn api_CallbackTransport_complete_response(self_: Id<api::CallbackTransport>, message: Id<api::CallbackMessage>) -> () {
-let transport = self_;
-let limit = self_.get().pending_admission;
-let published = spawn(Some(limit), move || -> bool { {
-let pending = api::api_CallbackTransport_pending_response(transport, message.get().id_key);
-if ((pending).is_some() && (!api::callback_pending_ready(Some((pending).unwrap())))) {
-if ((!transport.get().asynchronous) && ((pending).unwrap().get().key != message.get().id_key)) {
-put!((pending).unwrap(), error, Some(crate::sum([text!(536871801, "ipc: unexpected message while waiting for "), text::go_quote((pending).unwrap().get().method.to_utf8(), text::go_print_tables()), text!(536871809, " response")])));
-} else if (message.get().error_code).is_some() {
-put!((pending).unwrap(), error, Some(crate::sum([text!(536871813, "ipc: remote error ["), crate::display(match message.get().error_code { Some(_value1) => _value1, None => 0i64 }), text!(536871818, "]: "), match message.get().error_message { Some(_value2) => _value2, None => text!(536871432, "") }])));
-} else {
-put!((pending).unwrap(), result, Some(message.get().result));
-};
-true
-} else {
-false
-}
-} });
-if ((!published.wait()) && (!self_.get().asynchronous)) {
-api::api_CallbackTransport_close(self_, text!(536871821, "ipc: unexpected response message in sync connection"));
-}
-}
-
-
-pub fn api_CallbackTransport_dispatch_async(self_: Id<api::CallbackTransport>, message: Id<api::CallbackMessage>) -> () {
-let transport = self_;
-let limit = self_.get().pending_admission;
-let dispatched = spawn(Some(limit), move || -> () { {
-if (!transport.get().closed) {
-transport.get().handlers.push(spawn(None, move || -> i64 { {
-{
-let _scope2 = protect(|| -> Jump<i64, i64> {
-Jump::Next(api::api_CallbackTransport_handle(transport, message))
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => {
-api::api_CallbackTransport_close(transport, error.message);
-0i64
-},
-_ => raise(error),
-},
-}
-}
-} }));
-}
-} });
-dispatched.wait();
-()
+pub fn api_CallbackTransport_pending_response(
+    self_: Id<api::CallbackTransport>,
+    key: Text,
+) -> Option<Id<api::CallbackPending>> {
+    if self_.get().asynchronous {
+        for entry in self_.get().pending.walk() {
+            if ((entry.get().active && (entry.get().kind == 0i64)) && (entry.get().key == key)) {
+                return Some(entry);
+            }
+        }
+        return None;
+    };
+    {
+        let mut i = (self_.get().pending.length()).checked_sub(1i64).unwrap();
+        while (i >= 0i64) {
+            {
+                let entry = self_.get().pending.item(i);
+                if (entry.get().active && (entry.get().kind == 0i64)) {
+                    return Some(entry);
+                }
+            };
+            i = (i).checked_sub(1i64).unwrap();
+        }
+    }
+    None
 }
 
-
-pub fn api_CallbackTransport_publish(self_: Id<api::CallbackTransport>, value: Id<api::CallbackPacket>, decoded: Option<Id<api::CallbackMessage>>) -> () {
-if (value.get().op != text!(536871779, "public")) {
-api::api_CallbackTransport_publish_private(self_, value);
-return ();
-
-};
-if self_.get().closed {
-return ();
-
-};
-let message = match decoded { Some(_value1) => Some(_value1), None => api::api_CallbackTransport_decode_public(self_, value) };
-if (message).is_none() {
-return ();
-
-};
-if ((message).unwrap().get().kind == 2i64) {
-api::api_CallbackTransport_complete_response(self_, (message).unwrap());
-return ();
-
-};
-if ((message).unwrap().get().kind == 0i64) {
-return ();
-
-};
-// Session.HandleNotification is intentionally empty.
-if ((message).unwrap().get().kind != 1i64) {
-if (!self_.get().asynchronous) {
-api::api_CallbackTransport_close(self_, text!(536871821, "ipc: unexpected response message in sync connection"));
-};
-return ();
-
-};
-if self_.get().asynchronous {
-api::api_CallbackTransport_dispatch_async(self_, (message).unwrap());
-} else {
-api::api_CallbackTransport_handle_sync(self_, (message).unwrap());
+pub fn api_CallbackTransport_complete_response(
+    self_: Id<api::CallbackTransport>,
+    message: Id<api::CallbackMessage>,
+) -> () {
+    let transport = self_;
+    let limit = self_.get().pending_admission;
+    let published = spawn(Some(limit), move || -> bool {
+        {
+            let pending = api::api_CallbackTransport_pending_response(transport, message.get().id_key);
+            if ((pending).is_some() && (!api::callback_pending_ready(Some((pending).unwrap())))) {
+                if ((!transport.get().asynchronous) && ((pending).unwrap().get().key != message.get().id_key)) {
+                    put!(
+                        (pending).unwrap(),
+                        error,
+                        Some(crate::sum([
+                            text!(536871801, "ipc: unexpected message while waiting for "),
+                            text::go_quote((pending).unwrap().get().method.to_utf8(), text::go_print_tables()),
+                            text!(536871809, " response")
+                        ]))
+                    );
+                } else if (message.get().error_code).is_some() {
+                    put!(
+                        (pending).unwrap(),
+                        error,
+                        Some(crate::sum([
+                            text!(536871813, "ipc: remote error ["),
+                            crate::display(match message.get().error_code {
+                                Some(_value1) => _value1,
+                                None => 0i64,
+                            }),
+                            text!(536871818, "]: "),
+                            match message.get().error_message {
+                                Some(_value2) => _value2,
+                                None => text!(536871432, ""),
+                            }
+                        ]))
+                    );
+                } else {
+                    put!((pending).unwrap(), result, Some(message.get().result));
+                };
+                true
+            } else {
+                false
+            }
+        }
+    });
+    if ((!published.wait()) && (!self_.get().asynchronous)) {
+        api::api_CallbackTransport_close(
+            self_,
+            text!(536871821, "ipc: unexpected response message in sync connection"),
+        );
+    }
 }
+
+pub fn api_CallbackTransport_dispatch_async(
+    self_: Id<api::CallbackTransport>,
+    message: Id<api::CallbackMessage>,
+) -> () {
+    let transport = self_;
+    let limit = self_.get().pending_admission;
+    let dispatched = spawn(Some(limit), move || -> () {
+        {
+            if (!transport.get().closed) {
+                transport.get().handlers.push(spawn(None, move || -> i64 {
+                    {
+                        {
+                            let _scope2 = protect(|| -> Jump<i64, i64> {
+                                Jump::Next(api::api_CallbackTransport_handle(transport, message))
+                            });
+                            match _scope2 {
+                                Ok(Jump::Next(v)) => v,
+                                Ok(Jump::Return(v)) => return v,
+                                Ok(Jump::Break) => unreachable!(),
+                                Ok(Jump::Continue) => unreachable!(),
+                                Err(error) => match error {
+                                    _case1 if _case1.reason == Reason::InvalidArgument => {
+                                        api::api_CallbackTransport_close(transport, error.message);
+                                        0i64
+                                    }
+                                    _ => raise(error),
+                                },
+                            }
+                        }
+                    }
+                }));
+            }
+        }
+    });
+    dispatched.wait();
+    ()
 }
 
+pub fn api_CallbackTransport_publish(
+    self_: Id<api::CallbackTransport>,
+    value: Id<api::CallbackPacket>,
+    decoded: Option<Id<api::CallbackMessage>>,
+) -> () {
+    if (value.get().op != text!(536871779, "public")) {
+        api::api_CallbackTransport_publish_private(self_, value);
+        return ();
+    };
+    if self_.get().closed {
+        return ();
+    };
+    let message = match decoded {
+        Some(_value1) => Some(_value1),
+        None => api::api_CallbackTransport_decode_public(self_, value),
+    };
+    if (message).is_none() {
+        return ();
+    };
+    if ((message).unwrap().get().kind == 2i64) {
+        api::api_CallbackTransport_complete_response(self_, (message).unwrap());
+        return ();
+    };
+    if ((message).unwrap().get().kind == 0i64) {
+        return ();
+    };
+    // Session.HandleNotification is intentionally empty.
+    if ((message).unwrap().get().kind != 1i64) {
+        if (!self_.get().asynchronous) {
+            api::api_CallbackTransport_close(
+                self_,
+                text!(536871821, "ipc: unexpected response message in sync connection"),
+            );
+        };
+        return ();
+    };
+    if self_.get().asynchronous {
+        api::api_CallbackTransport_dispatch_async(self_, (message).unwrap());
+    } else {
+        api::api_CallbackTransport_handle_sync(self_, (message).unwrap());
+    }
+}
 
 pub fn api_CallbackTransport_handle_sync(self_: Id<api::CallbackTransport>, message: Id<api::CallbackMessage>) -> () {
-// SyncConn unlocks its call mutex around nested client requests.
-let prior = self_.get().synchronous;
-put!(self_, synchronous, None);
-put!(self_, handling_depth, (self_.get().handling_depth).checked_add(1i64).unwrap());
-{
-let mut _scope1_finish = || -> () { {
-put!(self_, synchronous, prior);
-put!(self_, handling_depth, (self_.get().handling_depth).checked_sub(1i64).unwrap());
-}; };
-let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
-_scope1_node.enter();
-let _scope1 = (|| -> Jump<(), ()> {
-api::api_CallbackTransport_handle(self_, message);
-Jump::Next(())
-})();
-_scope1_node.finish();
-match _scope1 {
-Jump::Next(v) => v,
-Jump::Return(v) => return v,
-Jump::Break => unreachable!(),
-Jump::Continue => unreachable!(),
-}
-}
-}
-
-
-pub fn api_CallbackTransport_reply(self_: Id<api::CallbackTransport>, message: Id<api::CallbackMessage>, result: Id<api::TransportResponse>, failure_prefix: Text) -> bool {
-let packet = api::callback_packet(text!(536871772, "client_send"));
-put!(packet, method, message.get().method);
-put!(packet, method_hex, message.get().method_hex);
-put!(packet, token, match message.get().id_json { Some(_value1) => _value1, None => text!(536871830, "null") });
-put!(packet, kind, if (result.get().error).is_none() {
-4i64
-} else {
-5i64
-});
-let error = result.get().error;
-if (error).is_some() {
-if self_.get().asynchronous {
-let data = api::record();
-options::options_OptionObject_set(data, bytes!(536871833, b"code").suffix(0), Some(pack(alloc(Big(32603i128).negated()))));
-options::options_OptionObject_set(data, bytes!(536871836, b"message").suffix(0), Some(pack((error).unwrap().to_utf8())));
-put!(packet, payload_hex, api::callback_encode_json(Some(pack(data))).to_utf8().to_hex());
-} else {
-put!(packet, payload_hex, (error).unwrap().to_utf8().to_hex());
-}
-} else if ((!self_.get().asynchronous) && (result.get().binary).is_some()) {
-put!(packet, payload_hex, match result.get().binary { Some(_value2) => _value2, None => text!(536871432, "") });
-} else {
-put!(packet, payload_hex, match result.get().payload { Some(_value3) => _value3, None => text!(536871830, "null") }.to_utf8().to_hex());
-};
-{
-let _scope5 = protect(|| -> Jump<bool, bool> {
-Jump::Next(api::api_CallbackTransport_write(self_, packet))
-});
-match _scope5 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case4 if _case4.reason == Reason::InvalidArgument => {
-raise(Fault::new(Reason::InvalidArgument, crate::sum([failure_prefix, error.message])));
-
-},
-_ => raise(error),
-},
-}
-}
+    // SyncConn unlocks its call mutex around nested client requests.
+    let prior = self_.get().synchronous;
+    put!(self_, synchronous, None);
+    put!(
+        self_,
+        handling_depth,
+        (self_.get().handling_depth).checked_add(1i64).unwrap()
+    );
+    {
+        let mut _scope1_finish = || -> () {
+            {
+                put!(self_, synchronous, prior);
+                put!(
+                    self_,
+                    handling_depth,
+                    (self_.get().handling_depth).checked_sub(1i64).unwrap()
+                );
+            };
+        };
+        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+        _scope1_node.enter();
+        let _scope1 = (|| -> Jump<(), ()> {
+            api::api_CallbackTransport_handle(self_, message);
+            Jump::Next(())
+        })();
+        _scope1_node.finish();
+        match _scope1 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
+        }
+    }
 }
 
+pub fn api_CallbackTransport_reply(
+    self_: Id<api::CallbackTransport>,
+    message: Id<api::CallbackMessage>,
+    result: Id<api::TransportResponse>,
+    failure_prefix: Text,
+) -> bool {
+    let packet = api::callback_packet(text!(536871772, "client_send"));
+    put!(packet, method, message.get().method);
+    put!(packet, method_hex, message.get().method_hex);
+    put!(
+        packet,
+        token,
+        match message.get().id_json {
+            Some(_value1) => _value1,
+            None => text!(536871830, "null"),
+        }
+    );
+    put!(packet, kind, if (result.get().error).is_none() { 4i64 } else { 5i64 });
+    let error = result.get().error;
+    if (error).is_some() {
+        if self_.get().asynchronous {
+            let data = api::record();
+            options::options_OptionObject_set(
+                data,
+                bytes!(536871833, b"code").suffix(0),
+                Some(pack(alloc(Big(32603i128).negated()))),
+            );
+            options::options_OptionObject_set(
+                data,
+                bytes!(536871836, b"message").suffix(0),
+                Some(pack((error).unwrap().to_utf8())),
+            );
+            put!(
+                packet,
+                payload_hex,
+                api::callback_encode_json(Some(pack(data))).to_utf8().to_hex()
+            );
+        } else {
+            put!(packet, payload_hex, (error).unwrap().to_utf8().to_hex());
+        }
+    } else if ((!self_.get().asynchronous) && (result.get().binary).is_some()) {
+        put!(
+            packet,
+            payload_hex,
+            match result.get().binary {
+                Some(_value2) => _value2,
+                None => text!(536871432, ""),
+            }
+        );
+    } else {
+        put!(
+            packet,
+            payload_hex,
+            match result.get().payload {
+                Some(_value3) => _value3,
+                None => text!(536871830, "null"),
+            }
+            .to_utf8()
+            .to_hex()
+        );
+    };
+    {
+        let _scope5 = protect(|| -> Jump<bool, bool> { Jump::Next(api::api_CallbackTransport_write(self_, packet)) });
+        match _scope5 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return v,
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(error) => match error {
+                _case4 if _case4.reason == Reason::InvalidArgument => {
+                    raise(Fault::new(
+                        Reason::InvalidArgument,
+                        crate::sum([failure_prefix, error.message]),
+                    ));
+                }
+                _ => raise(error),
+            },
+        }
+    }
+}
 
 pub fn api_CallbackTransport_handle(self_: Id<api::CallbackTransport>, message: Id<api::CallbackMessage>) -> i64 {
-let meta = api::connection_timing_meta(self_.get().timing, message.get().method);
-if (meta).is_some() {
-let mut prefix = text!(536871839, "ipc: failed to write server timing response: ");
-if (message.get().method == text!(536871847, "resetServerTiming")) {
-prefix = text!(536871852, "ipc: failed to write reset server timing response: ");
-};
-api::api_CallbackTransport_reply(self_, message, (meta).unwrap(), prefix);
-return 0i64;
-
-};
-let owner = match self_.get().owner { Some(_value1) => _value1, None => panic_at(text!(536871861, "api.CallbackTransport.handle"), text!(536871867, "Public request on host-only IO multiplexer")) };
-let effects = api::response_adoptions(self_.get().adoption_queue);
-{
-let mut _scope8_finish = || -> () { {
-api::response_adoptions_cancel(effects);
-}; };
-let mut _scope8_node = Scope::deferred(&mut _scope8_finish);
-_scope8_node.enter();
-let _scope8 = (|| -> Jump<i64, i64> {
-let measurement = api::connection_measurement(self_.get().timing, message.get().method);
-let mut response: Option<Id<api::TransportResponse>> = None;
-// Cancellation is masked in defer, so even an aborted async handler can
-// send the Native context-canceled response before its resources close.
-Jump::Next({
-let mut _scope7_finish = || -> () { {
-if api::api_CallbackTransport_reply(self_, message, match response { Some(_value6) => _value6, None => alloc(api::TransportResponse { payload: None, binary: None, error: Some(text!(536871875, "context canceled")), ready: false }) }, text!(536871879, "ipc: failed to write response: ")) {
-api::response_adoptions_publish(effects);
-}
-}; };
-let mut _scope7_node = Scope::deferred(&mut _scope7_finish);
-_scope7_node.enter();
-let _scope7 = (|| -> Jump<i64, i64> {
-response = {
-let _scope5 = protect(|| -> Jump<i64, Option<Id<api::TransportResponse>>> {
-Jump::Next(Some(api::execute(owner, alloc(api::TransportRequest { method: message.get().method, params: text!(536871432, ""), params_hex: Some(message.get().params.to_hex()) }), measurement, (effects).map(|it| pack(it)))))
-});
-match _scope5 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Jump::Return(v),
-Ok(Jump::Break) => return Jump::Break,
-Ok(Jump::Continue) => return Jump::Continue,
-Err(error) => match error {
-_case2 if _case2.reason == Reason::Cancelled => {
-api::connection_measurement_done(measurement);
-Some(alloc(api::TransportResponse { payload: None, binary: None, error: Some(text!(536871875, "context canceled")), ready: false }))
-},
-_case2 if _case2.is_panic() => Some(alloc(api::TransportResponse { payload: None, binary: None, error: Some(crate::sum([text!(536871460, "panic: "), {
-let _scope4 = protect(|| -> Jump<i64, Text> {
-Jump::Next(ok(encode(error)))
-});
-match _scope4 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Jump::Return(v),
-Ok(Jump::Break) => return Jump::Break,
-Ok(Jump::Continue) => return Jump::Continue,
-Err(serialization) => match serialization {
-_case3 if _case3.reason == Reason::SerializationError => panic_at(text!(536871861, "api.CallbackTransport.handle"), serialization.message),
-_ => raise(serialization),
-},
-}
-}])), ready: false })),
-_ => raise(error),
-},
-}
-};
-Jump::Next(0i64)
-})();
-_scope7_node.finish();
-match _scope7 {
-Jump::Next(v) => v,
-Jump::Return(v) => return Jump::Return(v),
-Jump::Break => return Jump::Break,
-Jump::Continue => return Jump::Continue,
-}
-})
-})();
-_scope8_node.finish();
-match _scope8 {
-Jump::Next(v) => v,
-Jump::Return(v) => return v,
-Jump::Break => unreachable!(),
-Jump::Continue => unreachable!(),
-}
-}
-}
-
-
-pub fn api_CallbackTransport_invoke(self_: Id<api::CallbackTransport>, method: Text, params: Option<Variant>, notification: bool) -> Bytes {
-if self_.get().asynchronous {
-return api::api_CallbackTransport_invoke_unlocked(self_, method, params, notification);
-
-};
-let prior = self_.get().synchronous;
-let transport = self_;
-let next = spawn(None, move || -> Bytes { {
-if (prior).is_some() {
-{
-let _scope4 = protect(|| -> Jump<Bytes, ()> {
-Jump::Next({ (prior).unwrap().wait(); })
-});
-match _scope4 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case3 if _case3.reason == Reason::InvalidArgument => { bytes!(536871491, b""); },
-_ => raise(error),
-},
-}
-};
-};
-api::api_CallbackTransport_invoke_unlocked(transport, method, params, notification)
-} });
-put!(self_, synchronous, Some(next));
-next.wait()
-}
-
-
-pub fn api_CallbackTransport_invoke_unlocked(self_: Id<api::CallbackTransport>, method: Text, params: Option<Variant>, notification: bool) -> Bytes {
-let id = api::callback_encode_json(Some(pack(method.to_utf8())));
-let key = method.to_utf8().to_hex();
-let pending = api::api_CallbackTransport_register(self_, 0i64, key, method, id, (!notification));
-{
-let mut _scope3_finish = || -> () { {
-api::api_CallbackTransport_remove(self_, pending);
-}; };
-let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
-_scope3_node.enter();
-let _scope3 = (|| -> Jump<Bytes, Bytes> {
-let unavailable = pending.get().error;
-if (unavailable).is_some() {
-raise(Fault::new(Reason::InvalidArgument, (unavailable).unwrap()));
-
-};
-let packet = api::callback_packet(text!(536871772, "client_send"));
-put!(packet, kind, 6i64);
-put!(packet, method, method);
-put!(packet, token, if notification {
-text!(536871830, "null")
-} else {
-pending.get().token
-});
-if ((params).is_some() || (!self_.get().asynchronous)) {
-put!(packet, payload_hex, api::callback_encode_json(params).to_utf8().to_hex());
-};
-api::api_CallbackTransport_write(self_, packet);
-if notification {
-return Jump::Return(bytes!(536871491, b""));
-
-};
-while (((pending.get().result).is_none() && (pending.get().error).is_none()) && (!self_.get().closed)) {
-{
-api::api_CallbackTransport_pump(self_, false, Some(pending));
-};
-
-}
-let error = pending.get().error;
-if (error).is_some() {
-raise(Fault::new(Reason::InvalidArgument, (error).unwrap()));
-
-};
-if ((pending.get().result).is_none() && self_.get().closed) {
-raise(Fault::new(Reason::InvalidArgument, match self_.get().terminal { Some(_value1) => _value1, None => text!(536871767, "ipc: connection closed") }));
-
-};
-Jump::Next(match pending.get().result { Some(_value2) => _value2, None => panic_at(text!(536871885, "api.CallbackTransport.invoke_unlocked"), text!(536871892, "API callback ended without a response")) })
-})();
-_scope3_node.finish();
-match _scope3 {
-Jump::Next(v) => v,
-Jump::Return(v) => return v,
-Jump::Break => unreachable!(),
-Jump::Continue => unreachable!(),
-}
-}
+    let meta = api::connection_timing_meta(self_.get().timing, message.get().method);
+    if (meta).is_some() {
+        let mut prefix = text!(536871839, "ipc: failed to write server timing response: ");
+        if (message.get().method == text!(536871847, "resetServerTiming")) {
+            prefix = text!(536871852, "ipc: failed to write reset server timing response: ");
+        };
+        api::api_CallbackTransport_reply(self_, message, (meta).unwrap(), prefix);
+        return 0i64;
+    };
+    let owner = match self_.get().owner {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(536871861, "api.CallbackTransport.handle"),
+            text!(536871867, "Public request on host-only IO multiplexer"),
+        ),
+    };
+    let effects = api::response_adoptions(self_.get().adoption_queue);
+    {
+        let mut _scope8_finish = || -> () {
+            {
+                api::response_adoptions_cancel(effects);
+            };
+        };
+        let mut _scope8_node = Scope::deferred(&mut _scope8_finish);
+        _scope8_node.enter();
+        let _scope8 = (|| -> Jump<i64, i64> {
+            let measurement = api::connection_measurement(self_.get().timing, message.get().method);
+            let mut response: Option<Id<api::TransportResponse>> = None;
+            // Cancellation is masked in defer, so even an aborted async handler can
+            // send the Native context-canceled response before its resources close.
+            Jump::Next({
+                let mut _scope7_finish = || -> () {
+                    {
+                        if api::api_CallbackTransport_reply(
+                            self_,
+                            message,
+                            match response {
+                                Some(_value6) => _value6,
+                                None => alloc(api::TransportResponse {
+                                    payload: None,
+                                    binary: None,
+                                    error: Some(text!(536871875, "context canceled")),
+                                    ready: false,
+                                }),
+                            },
+                            text!(536871879, "ipc: failed to write response: "),
+                        ) {
+                            api::response_adoptions_publish(effects);
+                        }
+                    };
+                };
+                let mut _scope7_node = Scope::deferred(&mut _scope7_finish);
+                _scope7_node.enter();
+                let _scope7 = (|| -> Jump<i64, i64> {
+                    response = {
+                        let _scope5 = protect(|| -> Jump<i64, Option<Id<api::TransportResponse>>> {
+                            Jump::Next(Some(api::execute(
+                                owner,
+                                alloc(api::TransportRequest {
+                                    method: message.get().method,
+                                    params: text!(536871432, ""),
+                                    params_hex: Some(message.get().params.to_hex()),
+                                }),
+                                measurement,
+                                (effects).map(|it| pack(it)),
+                            )))
+                        });
+                        match _scope5 {
+                            Ok(Jump::Next(v)) => v,
+                            Ok(Jump::Return(v)) => return Jump::Return(v),
+                            Ok(Jump::Break) => return Jump::Break,
+                            Ok(Jump::Continue) => return Jump::Continue,
+                            Err(error) => match error {
+                                _case2 if _case2.reason == Reason::Cancelled => {
+                                    api::connection_measurement_done(measurement);
+                                    Some(alloc(api::TransportResponse {
+                                        payload: None,
+                                        binary: None,
+                                        error: Some(text!(536871875, "context canceled")),
+                                        ready: false,
+                                    }))
+                                }
+                                _case2 if _case2.is_panic() => Some(alloc(api::TransportResponse {
+                                    payload: None,
+                                    binary: None,
+                                    error: Some(crate::sum([text!(536871460, "panic: "), {
+                                        let _scope4 = protect(|| -> Jump<i64, Text> { Jump::Next(ok(encode(error))) });
+                                        match _scope4 {
+                                            Ok(Jump::Next(v)) => v,
+                                            Ok(Jump::Return(v)) => return Jump::Return(v),
+                                            Ok(Jump::Break) => return Jump::Break,
+                                            Ok(Jump::Continue) => return Jump::Continue,
+                                            Err(serialization) => match serialization {
+                                                _case3 if _case3.reason == Reason::SerializationError => panic_at(
+                                                    text!(536871861, "api.CallbackTransport.handle"),
+                                                    serialization.message,
+                                                ),
+                                                _ => raise(serialization),
+                                            },
+                                        }
+                                    }])),
+                                    ready: false,
+                                })),
+                                _ => raise(error),
+                            },
+                        }
+                    };
+                    Jump::Next(0i64)
+                })();
+                _scope7_node.finish();
+                match _scope7 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return Jump::Return(v),
+                    Jump::Break => return Jump::Break,
+                    Jump::Continue => return Jump::Continue,
+                }
+            })
+        })();
+        _scope8_node.finish();
+        match _scope8 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
+        }
+    }
 }
 
-
-pub fn api_CallbackTransport_host_call(self_: Id<api::CallbackTransport>, value: Id<watch_host::Request>) -> Id<watch_host::Reply> {
-// Public EOF does not close the private OS-facts channel: build/watch
-// disposal still needs to close its real handles before session exit.
-let pending = api::api_CallbackTransport_register(self_, 1i64, text!(536871432, ""), text!(536871432, ""), text!(536871432, ""), true);
-let key = pending.get().key;
-{
-let mut _scope6_finish = || -> () { {
-api::api_CallbackTransport_remove(self_, pending);
-}; };
-let mut _scope6_node = Scope::deferred(&mut _scope6_finish);
-_scope6_node.enter();
-let _scope6 = (|| -> Jump<Id<watch_host::Reply>, Id<watch_host::Reply>> {
-let unavailable = pending.get().error;
-if (unavailable).is_some() {
-raise(Fault::new(Reason::InvalidArgument, (unavailable).unwrap()));
-
-};
-let packet = api::callback_packet(text!(536871899, "host_call"));
-put!(packet, token, key);
-put!(packet, payload_hex, {
-let _scope2 = protect(|| -> Jump<Id<watch_host::Reply>, Text> {
-Jump::Next(ok(encode(value)))
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Jump::Return(v),
-Ok(Jump::Break) => return Jump::Break,
-Ok(Jump::Continue) => return Jump::Continue,
-Err(error) => match error {
-_case1 if _case1.reason == Reason::SerializationError => {
-raise(Fault::new(Reason::InvalidArgument, error.message));
-
-},
-_ => raise(error),
-},
+pub fn api_CallbackTransport_invoke(
+    self_: Id<api::CallbackTransport>,
+    method: Text,
+    params: Option<Variant>,
+    notification: bool,
+) -> Bytes {
+    if self_.get().asynchronous {
+        return api::api_CallbackTransport_invoke_unlocked(self_, method, params, notification);
+    };
+    let prior = self_.get().synchronous;
+    let transport = self_;
+    let next = spawn(None, move || -> Bytes {
+        {
+            if (prior).is_some() {
+                {
+                    let _scope4 = protect(|| -> Jump<Bytes, ()> {
+                        Jump::Next({
+                            (prior).unwrap().wait();
+                        })
+                    });
+                    match _scope4 {
+                        Ok(Jump::Next(v)) => v,
+                        Ok(Jump::Return(v)) => return v,
+                        Ok(Jump::Break) => unreachable!(),
+                        Ok(Jump::Continue) => unreachable!(),
+                        Err(error) => match error {
+                            _case3 if _case3.reason == Reason::InvalidArgument => {
+                                bytes!(536871491, b"");
+                            }
+                            _ => raise(error),
+                        },
+                    }
+                };
+            };
+            api::api_CallbackTransport_invoke_unlocked(transport, method, params, notification)
+        }
+    });
+    put!(self_, synchronous, Some(next));
+    next.wait()
 }
-}.to_utf8().to_hex());
-api::api_CallbackTransport_write(self_, packet);
-while ((pending.get().result).is_none() && (pending.get().error).is_none()) {
-{
-api::api_CallbackTransport_pump(self_, true, Some(pending));
-};
 
+pub fn api_CallbackTransport_invoke_unlocked(
+    self_: Id<api::CallbackTransport>,
+    method: Text,
+    params: Option<Variant>,
+    notification: bool,
+) -> Bytes {
+    let id = api::callback_encode_json(Some(pack(method.to_utf8())));
+    let key = method.to_utf8().to_hex();
+    let pending = api::api_CallbackTransport_register(self_, 0i64, key, method, id, (!notification));
+    {
+        let mut _scope3_finish = || -> () {
+            {
+                api::api_CallbackTransport_remove(self_, pending);
+            };
+        };
+        let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
+        _scope3_node.enter();
+        let _scope3 = (|| -> Jump<Bytes, Bytes> {
+            let unavailable = pending.get().error;
+            if (unavailable).is_some() {
+                raise(Fault::new(Reason::InvalidArgument, (unavailable).unwrap()));
+            };
+            let packet = api::callback_packet(text!(536871772, "client_send"));
+            put!(packet, kind, 6i64);
+            put!(packet, method, method);
+            put!(
+                packet,
+                token,
+                if notification {
+                    text!(536871830, "null")
+                } else {
+                    pending.get().token
+                }
+            );
+            if ((params).is_some() || (!self_.get().asynchronous)) {
+                put!(
+                    packet,
+                    payload_hex,
+                    api::callback_encode_json(params).to_utf8().to_hex()
+                );
+            };
+            api::api_CallbackTransport_write(self_, packet);
+            if notification {
+                return Jump::Return(bytes!(536871491, b""));
+            };
+            while (((pending.get().result).is_none() && (pending.get().error).is_none()) && (!self_.get().closed)) {
+                {
+                    api::api_CallbackTransport_pump(self_, false, Some(pending));
+                };
+            }
+            let error = pending.get().error;
+            if (error).is_some() {
+                raise(Fault::new(Reason::InvalidArgument, (error).unwrap()));
+            };
+            if ((pending.get().result).is_none() && self_.get().closed) {
+                raise(Fault::new(
+                    Reason::InvalidArgument,
+                    match self_.get().terminal {
+                        Some(_value1) => _value1,
+                        None => text!(536871767, "ipc: connection closed"),
+                    },
+                ));
+            };
+            Jump::Next(match pending.get().result {
+                Some(_value2) => _value2,
+                None => panic_at(
+                    text!(536871885, "api.CallbackTransport.invoke_unlocked"),
+                    text!(536871892, "API callback ended without a response"),
+                ),
+            })
+        })();
+        _scope3_node.finish();
+        match _scope3 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
+        }
+    }
 }
-let error = pending.get().error;
-if (error).is_some() {
-raise(Fault::new(Reason::InvalidArgument, (error).unwrap()));
 
-};
-Jump::Next({
-let _scope5 = protect(|| -> Jump<Id<watch_host::Reply>, Id<watch_host::Reply>> {
-Jump::Next(ok(decode::<Id<watch_host::Reply>>(crate::display(match pending.get().result { Some(_value3) => _value3, None => panic_at(text!(536871903, "api.CallbackTransport.host_call"), text!(536871909, "Missing API host fact reply")) }))))
-});
-match _scope5 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return Jump::Return(v),
-Ok(Jump::Break) => return Jump::Break,
-Ok(Jump::Continue) => return Jump::Continue,
-Err(error) => match error {
-_case4 if _case4.reason == Reason::ParseError => {
-raise(Fault::new(Reason::InvalidArgument, error.message));
-
-},
-_case4 if _case4.reason == Reason::DecodeError => {
-raise(Fault::new(Reason::InvalidArgument, error.message));
-
-},
-_ => raise(error),
-},
-}
-})
-})();
-_scope6_node.finish();
-match _scope6 {
-Jump::Next(v) => v,
-Jump::Return(v) => return v,
-Jump::Break => unreachable!(),
-Jump::Continue => unreachable!(),
-}
-}
+pub fn api_CallbackTransport_host_call(
+    self_: Id<api::CallbackTransport>,
+    value: Id<watch_host::Request>,
+) -> Id<watch_host::Reply> {
+    // Public EOF does not close the private OS-facts channel: build/watch
+    // disposal still needs to close its real handles before session exit.
+    let pending = api::api_CallbackTransport_register(
+        self_,
+        1i64,
+        text!(536871432, ""),
+        text!(536871432, ""),
+        text!(536871432, ""),
+        true,
+    );
+    let key = pending.get().key;
+    {
+        let mut _scope6_finish = || -> () {
+            {
+                api::api_CallbackTransport_remove(self_, pending);
+            };
+        };
+        let mut _scope6_node = Scope::deferred(&mut _scope6_finish);
+        _scope6_node.enter();
+        let _scope6 = (|| -> Jump<Id<watch_host::Reply>, Id<watch_host::Reply>> {
+            let unavailable = pending.get().error;
+            if (unavailable).is_some() {
+                raise(Fault::new(Reason::InvalidArgument, (unavailable).unwrap()));
+            };
+            let packet = api::callback_packet(text!(536871899, "host_call"));
+            put!(packet, token, key);
+            put!(
+                packet,
+                payload_hex,
+                {
+                    let _scope2 = protect(|| -> Jump<Id<watch_host::Reply>, Text> { Jump::Next(ok(encode(value))) });
+                    match _scope2 {
+                        Ok(Jump::Next(v)) => v,
+                        Ok(Jump::Return(v)) => return Jump::Return(v),
+                        Ok(Jump::Break) => return Jump::Break,
+                        Ok(Jump::Continue) => return Jump::Continue,
+                        Err(error) => match error {
+                            _case1 if _case1.reason == Reason::SerializationError => {
+                                raise(Fault::new(Reason::InvalidArgument, error.message));
+                            }
+                            _ => raise(error),
+                        },
+                    }
+                }
+                .to_utf8()
+                .to_hex()
+            );
+            api::api_CallbackTransport_write(self_, packet);
+            while ((pending.get().result).is_none() && (pending.get().error).is_none()) {
+                {
+                    api::api_CallbackTransport_pump(self_, true, Some(pending));
+                };
+            }
+            let error = pending.get().error;
+            if (error).is_some() {
+                raise(Fault::new(Reason::InvalidArgument, (error).unwrap()));
+            };
+            Jump::Next({
+                let _scope5 = protect(|| -> Jump<Id<watch_host::Reply>, Id<watch_host::Reply>> {
+                    Jump::Next(ok(decode::<Id<watch_host::Reply>>(crate::display(
+                        match pending.get().result {
+                            Some(_value3) => _value3,
+                            None => panic_at(
+                                text!(536871903, "api.CallbackTransport.host_call"),
+                                text!(536871909, "Missing API host fact reply"),
+                            ),
+                        },
+                    ))))
+                });
+                match _scope5 {
+                    Ok(Jump::Next(v)) => v,
+                    Ok(Jump::Return(v)) => return Jump::Return(v),
+                    Ok(Jump::Break) => return Jump::Break,
+                    Ok(Jump::Continue) => return Jump::Continue,
+                    Err(error) => match error {
+                        _case4 if _case4.reason == Reason::ParseError => {
+                            raise(Fault::new(Reason::InvalidArgument, error.message));
+                        }
+                        _case4 if _case4.reason == Reason::DecodeError => {
+                            raise(Fault::new(Reason::InvalidArgument, error.message));
+                        }
+                        _ => raise(error),
+                    },
+                }
+            })
+        })();
+        _scope6_node.finish();
+        match _scope6 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
+        }
+    }
 }
 
 // Called only while pending_admission is held. Closed is the final publication.
 pub fn callback_publish_public_close(transport: Id<api::CallbackTransport>, cause: Text) -> () {
-if transport.get().closed {
-// AsyncConn records the first later request error after plain EOF.
-// Remote callback errors have their own prefix and are left intact.
-if ((((!transport.get().asynchronous) || (transport.get().terminal != Some(text!(536871767, "ipc: connection closed")))) || (cause == text!(536871776, "EOF"))) || (cause.length() == 0i64)) {
-return ();
+    if transport.get().closed {
+        // AsyncConn records the first later request error after plain EOF.
+        // Remote callback errors have their own prefix and are left intact.
+        if ((((!transport.get().asynchronous)
+            || (transport.get().terminal != Some(text!(536871767, "ipc: connection closed"))))
+            || (cause == text!(536871776, "EOF")))
+            || (cause.length() == 0i64))
+        {
+            return ();
+        }
+    };
+    let mut terminal = if transport.get().asynchronous {
+        text!(536871767, "ipc: connection closed")
+    } else {
+        cause
+    };
+    if ((transport.get().asynchronous && (cause != text!(536871776, "EOF"))) && (cause.length() != 0i64)) {
+        terminal = crate::sum([terminal, crate::sum([text!(536871915, "\n"), cause])]);
+    };
+    put!(transport, cause, Some(cause));
+    put!(transport, terminal, Some(terminal));
+    for pending in transport.get().pending.walk() {
+        if (((pending.get().active && (pending.get().kind == 0i64)) && (pending.get().result).is_none())
+            && ((pending.get().error).is_none()
+                || (pending.get().error == Some(text!(536871767, "ipc: connection closed")))))
+        {
+            put!(pending, error, Some(terminal));
+        }
+    }
+    put!(transport, closed, true);
+    ()
+}
 
-}
-};
-let mut terminal = if transport.get().asynchronous {
-text!(536871767, "ipc: connection closed")
-} else {
-cause
-};
-if ((transport.get().asynchronous && (cause != text!(536871776, "EOF"))) && (cause.length() != 0i64)) {
-terminal = crate::sum([terminal, crate::sum([text!(536871915, "\n"), cause])]);
-};
-put!(transport, cause, Some(cause));
-put!(transport, terminal, Some(terminal));
-for pending in transport.get().pending.walk() {
-if (((pending.get().active && (pending.get().kind == 0i64)) && (pending.get().result).is_none()) && ((pending.get().error).is_none() || (pending.get().error == Some(text!(536871767, "ipc: connection closed"))))) {
-put!(pending, error, Some(terminal));
-}
-}
-put!(transport, closed, true);
-()
-}
-
-pub fn api_CallbackTransport_api_ModuleCallbacks_call(self_: Id<api::CallbackTransport>, method: Text, params: Option<Variant>) -> Bytes {
-
-api::api_CallbackTransport_invoke(self_, method, params, false)
+pub fn api_CallbackTransport_api_ModuleCallbacks_call(
+    self_: Id<api::CallbackTransport>,
+    method: Text,
+    params: Option<Variant>,
+) -> Bytes {
+    api::api_CallbackTransport_invoke(self_, method, params, false)
 }
 
 #[derive(Clone, Copy)]
 pub struct CallbackFacts {
-pub transport: Id<api::CallbackTransport>,
+    pub transport: Id<api::CallbackTransport>,
 }
 #[derive(Clone, Copy)]
 pub struct CallbackFactResult {
-pub reply: Option<Id<watch_host::Reply>>,
+    pub reply: Option<Id<watch_host::Reply>>,
 }
-pub fn callback_fact_result(transport: Id<api::CallbackTransport>, value: Id<watch_host::Request>) -> Id<api::CallbackFactResult> {
-let result = alloc(api::CallbackFactResult { reply: None });
-// A canceled caller must not cancel the shared single-reader Future. The
-// real host close/cancel facts wake blocking operations; this RPC completes
-// under the VM's existing defer cancellation mask before releasing state.
-{
-let mut _scope3_finish = || -> () { {
-put!(result, reply, Some({
-let _scope2 = protect(|| -> Jump<(), Id<watch_host::Reply>> {
-Jump::Next(api::api_CallbackTransport_host_call(transport, value))
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => panic_at(text!(536871918, "api.callback_fact_result"), crate::sum([text!(536871923, "API host transport: "), error.message])),
-_ => raise(error),
-},
-}
-}));
-}; };
-let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
-_scope3_node.enter();
-let _scope3 = (|| -> Jump<Id<api::CallbackFactResult>, Id<api::CallbackFactResult>> {
-Jump::Next(result)
-})();
-_scope3_node.finish();
-match _scope3 {
-Jump::Next(v) => v,
-Jump::Return(v) => return v,
-Jump::Break => unreachable!(),
-Jump::Continue => unreachable!(),
-}
-}
+pub fn callback_fact_result(
+    transport: Id<api::CallbackTransport>,
+    value: Id<watch_host::Request>,
+) -> Id<api::CallbackFactResult> {
+    let result = alloc(api::CallbackFactResult { reply: None });
+    // A canceled caller must not cancel the shared single-reader Future. The
+    // real host close/cancel facts wake blocking operations; this RPC completes
+    // under the VM's existing defer cancellation mask before releasing state.
+    {
+        let mut _scope3_finish = || -> () {
+            {
+                put!(
+                    result,
+                    reply,
+                    Some({
+                        let _scope2 = protect(|| -> Jump<(), Id<watch_host::Reply>> {
+                            Jump::Next(api::api_CallbackTransport_host_call(transport, value))
+                        });
+                        match _scope2 {
+                            Ok(Jump::Next(v)) => v,
+                            Ok(Jump::Return(v)) => return v,
+                            Ok(Jump::Break) => unreachable!(),
+                            Ok(Jump::Continue) => unreachable!(),
+                            Err(error) => match error {
+                                _case1 if _case1.reason == Reason::InvalidArgument => panic_at(
+                                    text!(536871918, "api.callback_fact_result"),
+                                    crate::sum([text!(536871923, "API host transport: "), error.message]),
+                                ),
+                                _ => raise(error),
+                            },
+                        }
+                    })
+                );
+            };
+        };
+        let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
+        _scope3_node.enter();
+        let _scope3 = (|| -> Jump<Id<api::CallbackFactResult>, Id<api::CallbackFactResult>> { Jump::Next(result) })();
+        _scope3_node.finish();
+        match _scope3 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
+        }
+    }
 }
 
-pub fn api_CallbackFacts_watch_host_IOFacts_call(self_: Id<api::CallbackFacts>, value: Id<watch_host::Request>) -> Id<watch_host::Reply> {
-
-match api::callback_fact_result(self_.get().transport, value).get().reply { Some(_value1) => _value1, None => panic_at(text!(536871928, "api.CallbackFacts.call"), text!(536871933, "Shared IO fact completed without a reply")) }
+pub fn api_CallbackFacts_watch_host_IOFacts_call(
+    self_: Id<api::CallbackFacts>,
+    value: Id<watch_host::Request>,
+) -> Id<watch_host::Reply> {
+    match api::callback_fact_result(self_.get().transport, value).get().reply {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(536871928, "api.CallbackFacts.call"),
+            text!(536871933, "Shared IO fact completed without a reply"),
+        ),
+    }
 }
 
 // Limits cover only shared Future admission/publication and retirement. A
 // physical read, public dispatch and any callback/host RPC wait hold no slot.
 pub fn callback_admission_limit() -> Permit {
+    {
+        let _scope2 = protect(|| -> Jump<Permit, Permit> { Jump::Next(ok(semaphore(1i64))) });
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return v,
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(error) => match error {
+                _case1 if _case1.reason == Reason::InvalidArgument => panic_at(
+                    text!(536871940, "api.callback_admission_limit"),
+                    crate::sum([text!(536871946, "Invalid callback admission capacity: "), error.message]),
+                ),
+                _ => raise(error),
+            },
+        }
+    }
+}
 
-{
-let _scope2 = protect(|| -> Jump<Permit, Permit> {
-Jump::Next(ok(semaphore(1i64)))
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => panic_at(text!(536871940, "api.callback_admission_limit"), crate::sum([text!(536871946, "Invalid callback admission capacity: "), error.message])),
-_ => raise(error),
-},
-}
-}
-}
-
-pub fn callback_admit_read(transport: Id<api::CallbackTransport>, allow_closed: bool, waiting_for: Option<Id<api::CallbackPending>>) -> Option<Id<api::CallbackReadTicket>> {
-let limit = transport.get().read_admission;
-let admitted = spawn(Some(limit), move || -> Option<Id<api::CallbackReadTicket>> { {
-api::callback_create_read_ticket(transport, allow_closed, waiting_for)
-} });
-admitted.wait()
+pub fn callback_admit_read(
+    transport: Id<api::CallbackTransport>,
+    allow_closed: bool,
+    waiting_for: Option<Id<api::CallbackPending>>,
+) -> Option<Id<api::CallbackReadTicket>> {
+    let limit = transport.get().read_admission;
+    let admitted = spawn(Some(limit), move || -> Option<Id<api::CallbackReadTicket>> {
+        { api::callback_create_read_ticket(transport, allow_closed, waiting_for) }
+    });
+    admitted.wait()
 }
 
 // Responses publish before the shared physical read settles. Request dispatch
 // stays after reader retirement, outside the read Future and admission slots.
-pub fn callback_read_frame(transport: Id<api::CallbackTransport>, input: Variant) -> Option<Id<api::CallbackReadFrame>> {
-let packet = api::api_CallbackIO_read(input);
-if (packet).is_none() {
-return None;
-
-};
-let frame = alloc(api::CallbackReadFrame { packet: (packet).unwrap(), decoded: None, published: false, publication_error: None });
-if ((packet).unwrap().get().op == text!(536871779, "public")) {
-put!(frame, decoded, api::api_CallbackTransport_decode_public(transport, (packet).unwrap()));
-if (frame.get().decoded).is_none() {
-put!(frame, published, true);
-return Some(frame);
-
+pub fn callback_read_frame(
+    transport: Id<api::CallbackTransport>,
+    input: Variant,
+) -> Option<Id<api::CallbackReadFrame>> {
+    let packet = api::api_CallbackIO_read(input);
+    if (packet).is_none() {
+        return None;
+    };
+    let frame = alloc(api::CallbackReadFrame {
+        packet: (packet).unwrap(),
+        decoded: None,
+        published: false,
+        publication_error: None,
+    });
+    if ((packet).unwrap().get().op == text!(536871779, "public")) {
+        put!(
+            frame,
+            decoded,
+            api::api_CallbackTransport_decode_public(transport, (packet).unwrap())
+        );
+        if (frame.get().decoded).is_none() {
+            put!(frame, published, true);
+            return Some(frame);
+        }
+    };
+    let decoded = frame.get().decoded;
+    // A disconnect wakes pending async calls just like a response. Publish it
+    // before any waiter can start another read, without overtaking earlier
+    // deferred requests or closing the private write-receipt channel.
+    let disconnect = ((((packet).unwrap().get().op == text!(536871782, "disconnect")) && transport.get().asynchronous)
+        && (transport.get().deferred.length() == 0i64));
+    if (((disconnect || ((packet).unwrap().get().op == text!(536871790, "host_response")))
+        || ((packet).unwrap().get().op == text!(536871786, "client_written")))
+        || ((decoded).is_some() && ((decoded).unwrap().get().kind == 2i64)))
+    {
+        put!(frame, published, true);
+        {
+            let _scope2 = protect(|| -> Jump<Option<Id<api::CallbackReadFrame>>, ()> {
+                Jump::Next(api::api_CallbackTransport_publish(
+                    transport,
+                    (packet).unwrap(),
+                    decoded,
+                ))
+            });
+            match _scope2 {
+                Ok(Jump::Next(v)) => v,
+                Ok(Jump::Return(v)) => return v,
+                Ok(Jump::Break) => unreachable!(),
+                Ok(Jump::Continue) => unreachable!(),
+                Err(error) => match error {
+                    _case1 if _case1.reason == Reason::InvalidArgument => {
+                        put!(frame, publication_error, Some(error.message));
+                    }
+                    _ => raise(error),
+                },
+            }
+        }
+    };
+    Some(frame)
 }
-};
-let decoded = frame.get().decoded;
-// A disconnect wakes pending async calls just like a response. Publish it
-// before any waiter can start another read, without overtaking earlier
-// deferred requests or closing the private write-receipt channel.
-let disconnect = ((((packet).unwrap().get().op == text!(536871782, "disconnect")) && transport.get().asynchronous) && (transport.get().deferred.length() == 0i64));
-if (((disconnect || ((packet).unwrap().get().op == text!(536871790, "host_response"))) || ((packet).unwrap().get().op == text!(536871786, "client_written"))) || ((decoded).is_some() && ((decoded).unwrap().get().kind == 2i64))) {
-put!(frame, published, true);
-{
-let _scope2 = protect(|| -> Jump<Option<Id<api::CallbackReadFrame>>, ()> {
-Jump::Next(api::api_CallbackTransport_publish(transport, (packet).unwrap(), decoded))
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => {
-put!(frame, publication_error, Some(error.message));
-},
-_ => raise(error),
-},
-}
-}
-};
-Some(frame)
-}
 
-pub fn callback_create_read_ticket(transport: Id<api::CallbackTransport>, allow_closed: bool, waiting_for: Option<Id<api::CallbackPending>>) -> Option<Id<api::CallbackReadTicket>> {
-if (((transport.get().private_error).is_some() || (transport.get().closed && (!allow_closed))) || api::callback_pending_ready(waiting_for)) {
-return None;
-
-};
-let generation = transport.get().read_generation;
-let existing = transport.get().reading;
-if (existing).is_some() {
-return Some(alloc(api::CallbackReadTicket { future: (existing).unwrap(), generation }));
-
-};
-let input = transport.get().io;
-let reading = spawn(None, move || -> Option<Id<api::CallbackReadFrame>> { {
-api::callback_read_frame(transport, input)
-} });
-// close() can invalidate an unpublished reader while spawn is suspended.
-if (transport.get().read_generation != generation) {
-reading.cancel();
-return None;
-
-};
-put!(transport, reading, Some(reading));
-Some(alloc(api::CallbackReadTicket { future: reading, generation }))
+pub fn callback_create_read_ticket(
+    transport: Id<api::CallbackTransport>,
+    allow_closed: bool,
+    waiting_for: Option<Id<api::CallbackPending>>,
+) -> Option<Id<api::CallbackReadTicket>> {
+    if (((transport.get().private_error).is_some() || (transport.get().closed && (!allow_closed)))
+        || api::callback_pending_ready(waiting_for))
+    {
+        return None;
+    };
+    let generation = transport.get().read_generation;
+    let existing = transport.get().reading;
+    if (existing).is_some() {
+        return Some(alloc(api::CallbackReadTicket {
+            future: (existing).unwrap(),
+            generation,
+        }));
+    };
+    let input = transport.get().io;
+    let reading = spawn(None, move || -> Option<Id<api::CallbackReadFrame>> {
+        { api::callback_read_frame(transport, input) }
+    });
+    // close() can invalidate an unpublished reader while spawn is suspended.
+    if (transport.get().read_generation != generation) {
+        reading.cancel();
+        return None;
+    };
+    put!(transport, reading, Some(reading));
+    Some(alloc(api::CallbackReadTicket {
+        future: reading,
+        generation,
+    }))
 }
 
 pub fn callback_retire_read(transport: Id<api::CallbackTransport>, ticket: Id<api::CallbackReadTicket>) -> bool {
-let limit = transport.get().read_admission;
-let retired = spawn(Some(limit), move || -> bool { {
-let mut claimed = false;
-if (transport.get().read_generation == ticket.get().generation) {
-put!(transport, read_generation, (transport.get().read_generation).checked_add(1i64).unwrap());
-put!(transport, reading, None);
-claimed = true;
-};
-claimed
-} });
-retired.wait()
+    let limit = transport.get().read_admission;
+    let retired = spawn(Some(limit), move || -> bool {
+        {
+            let mut claimed = false;
+            if (transport.get().read_generation == ticket.get().generation) {
+                put!(
+                    transport,
+                    read_generation,
+                    (transport.get().read_generation).checked_add(1i64).unwrap()
+                );
+                put!(transport, reading, None);
+                claimed = true;
+            };
+            claimed
+        }
+    });
+    retired.wait()
 }
 
-pub fn callback_transport(owner: Option<Id<api::Session>>, io: Variant, asynchronous: bool) -> Id<api::CallbackTransport> {
-
-alloc(api::CallbackTransport { owner, io, asynchronous, timing: None, adoption_queue: None, sequence: Big(0i128), host_sequence: Big(0i128), write_sequence: Big(0i128), pending: new_list::<Id<api::CallbackPending>>(), waiting_writes: 0i64, deferred: new_list::<Id<api::CallbackReadFrame>>(), handling_depth: 0i64, reading: None, read_generation: 0i64, read_admission: api::callback_admission_limit(), write_admission: api::callback_admission_limit(), pending_admission: api::callback_admission_limit(), writing: None, handlers: new_list::<Job<i64>>(), synchronous: None, closed: false, cause: None, terminal: None, private_error: None })
+pub fn callback_transport(
+    owner: Option<Id<api::Session>>,
+    io: Variant,
+    asynchronous: bool,
+) -> Id<api::CallbackTransport> {
+    alloc(api::CallbackTransport {
+        owner,
+        io,
+        asynchronous,
+        timing: None,
+        adoption_queue: None,
+        sequence: Big(0i128),
+        host_sequence: Big(0i128),
+        write_sequence: Big(0i128),
+        pending: new_list::<Id<api::CallbackPending>>(),
+        waiting_writes: 0i64,
+        deferred: new_list::<Id<api::CallbackReadFrame>>(),
+        handling_depth: 0i64,
+        reading: None,
+        read_generation: 0i64,
+        read_admission: api::callback_admission_limit(),
+        write_admission: api::callback_admission_limit(),
+        pending_admission: api::callback_admission_limit(),
+        writing: None,
+        handlers: new_list::<Job<i64>>(),
+        synchronous: None,
+        closed: false,
+        cause: None,
+        terminal: None,
+        private_error: None,
+    })
 }
 
 pub fn callback_stop_handlers(transport: Id<api::CallbackTransport>) -> () {
-// Native closes pending callback channels before canceling handler
-// contexts. Let those awakened calls publish their failure first.
-while ((transport.get().handlers.length() > 0i64) && api::api_CallbackTransport_has_active_call(transport)) {
-{
-await_one(transport.get().handlers);
-api::api_CallbackTransport_prune(transport);
-};
-
-}
-for handler in transport.get().handlers.walk() {
-if (!handler.is_settled()) {
-handler.cancel();
-}
-}
-()
+    // Native closes pending callback channels before canceling handler
+    // contexts. Let those awakened calls publish their failure first.
+    while ((transport.get().handlers.length() > 0i64) && api::api_CallbackTransport_has_active_call(transport)) {
+        {
+            await_one(transport.get().handlers);
+            api::api_CallbackTransport_prune(transport);
+        };
+    }
+    for handler in transport.get().handlers.walk() {
+        if (!handler.is_settled()) {
+            handler.cancel();
+        }
+    }
+    ()
 }
 
 pub fn callback_run(transport: Id<api::CallbackTransport>) -> Text {
-while (!transport.get().closed) {
-{
-api::api_CallbackTransport_pump(transport, false, None);
-};
-
-}
-let owner = transport.get().owner;
-if ((transport.get().asynchronous && (owner).is_some()) && ((owner).unwrap().get().build_state).is_some()) {
-// Wake real watch waits before canceling their BAML request tasks.
-api::api_CallbackTransport_host_call(transport, watch_host::request(text!(536871953, "close"), bytes!(536871491, b""), text!(536871432, ""), 0i64, Big(0i128)));
-};
-if transport.get().asynchronous {
-api::callback_stop_handlers(transport);
-};
-settle_all(transport.get().handlers).wait();
-put!(transport, handlers, new_list::<Job<i64>>());
-let writing = transport.get().writing;
-if (writing).is_some() {
-{
-let _scope2 = protect(|| -> Jump<Text, ()> {
-Jump::Next({ (writing).unwrap().wait(); })
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => { 0i64; },
-_ => raise(error),
-},
-}
-};
-};
-let cause = transport.get().cause;
-if ((cause).is_some() && ((cause).unwrap() != text!(536871776, "EOF"))) {
-raise(Fault::new(Reason::InvalidArgument, (cause).unwrap()));
-
-};
-text!(536871956, "closed")
+    while (!transport.get().closed) {
+        {
+            api::api_CallbackTransport_pump(transport, false, None);
+        };
+    }
+    let owner = transport.get().owner;
+    if ((transport.get().asynchronous && (owner).is_some()) && ((owner).unwrap().get().build_state).is_some()) {
+        // Wake real watch waits before canceling their BAML request tasks.
+        api::api_CallbackTransport_host_call(
+            transport,
+            watch_host::request(
+                text!(536871953, "close"),
+                bytes!(536871491, b""),
+                text!(536871432, ""),
+                0i64,
+                Big(0i128),
+            ),
+        );
+    };
+    if transport.get().asynchronous {
+        api::callback_stop_handlers(transport);
+    };
+    settle_all(transport.get().handlers).wait();
+    put!(transport, handlers, new_list::<Job<i64>>());
+    let writing = transport.get().writing;
+    if (writing).is_some() {
+        {
+            let _scope2 = protect(|| -> Jump<Text, ()> {
+                Jump::Next({
+                    (writing).unwrap().wait();
+                })
+            });
+            match _scope2 {
+                Ok(Jump::Next(v)) => v,
+                Ok(Jump::Return(v)) => return v,
+                Ok(Jump::Break) => unreachable!(),
+                Ok(Jump::Continue) => unreachable!(),
+                Err(error) => match error {
+                    _case1 if _case1.reason == Reason::InvalidArgument => {
+                        0i64;
+                    }
+                    _ => raise(error),
+                },
+            }
+        };
+    };
+    let cause = transport.get().cause;
+    if ((cause).is_some() && ((cause).unwrap() != text!(536871776, "EOF"))) {
+        raise(Fault::new(Reason::InvalidArgument, (cause).unwrap()));
+    };
+    text!(536871956, "closed")
 }
 
 // Transport interfaces expose client/OS failures as one raw cause.
 pub fn callback_encode_json(value: Option<Variant>) -> Text {
-
-{
-let _scope2 = protect(|| -> Jump<Text, Text> {
-Jump::Next(api::json(value))
-});
-match _scope2 {
-Ok(Jump::Next(v)) => v,
-Ok(Jump::Return(v)) => return v,
-Ok(Jump::Break) => unreachable!(),
-Ok(Jump::Continue) => unreachable!(),
-Err(error) => match error {
-_case1 if _case1.reason == Reason::InvalidArgument => {
-raise(Fault::new(Reason::InvalidArgument, error.message));
-
-},
-_case1 if _case1.reason == Reason::ParseError => {
-raise(Fault::new(Reason::InvalidArgument, error.message));
-
-},
-_ => raise(error),
-},
-}
-}
+    {
+        let _scope2 = protect(|| -> Jump<Text, Text> { Jump::Next(api::json(value)) });
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return v,
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(error) => match error {
+                _case1 if _case1.reason == Reason::InvalidArgument => {
+                    raise(Fault::new(Reason::InvalidArgument, error.message));
+                }
+                _case1 if _case1.reason == Reason::ParseError => {
+                    raise(Fault::new(Reason::InvalidArgument, error.message));
+                }
+                _ => raise(error),
+            },
+        }
+    }
 }

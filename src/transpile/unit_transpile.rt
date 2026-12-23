@@ -3,81 +3,214 @@ use crate::*;
 
 // Pinned internal/transpile/transpile.go. Each invocation constructs a fresh
 // real Program, with a minimal default library only for declaration inference.
-pub fn transpile_module(input: Bytes, options: Id<transpile::Options>, context: Id<options::ConfigParseContext>, checker_request: Option<Id<compiler::ProgramCheckerRequest>>, effect_mode: Option<Id<compiler::CompilerEffectMode>>) -> Id<transpile::Output> {
-
-transpile::transpile_worker(input, options, false, context, checker_request, effect_mode)
+pub fn transpile_module(
+    input: Bytes,
+    options: Id<transpile::Options>,
+    context: Id<options::ConfigParseContext>,
+    checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
+    effect_mode: Option<Id<compiler::CompilerEffectMode>>,
+) -> Id<transpile::Output> {
+    transpile::transpile_worker(input, options, false, context, checker_request, effect_mode)
 }
 
-pub fn transpile_declaration(input: Bytes, options: Id<transpile::Options>, context: Id<options::ConfigParseContext>, checker_request: Option<Id<compiler::ProgramCheckerRequest>>, effect_mode: Option<Id<compiler::CompilerEffectMode>>) -> Id<transpile::Output> {
-
-transpile::transpile_worker(input, options, true, context, checker_request, effect_mode)
+pub fn transpile_declaration(
+    input: Bytes,
+    options: Id<transpile::Options>,
+    context: Id<options::ConfigParseContext>,
+    checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
+    effect_mode: Option<Id<compiler::CompilerEffectMode>>,
+) -> Id<transpile::Output> {
+    transpile::transpile_worker(input, options, true, context, checker_request, effect_mode)
 }
 
-pub fn transpile_worker(input: Bytes, options: Id<transpile::Options>, declaration: bool, shared: Id<options::ConfigParseContext>, checker_request: Option<Id<compiler::ProgramCheckerRequest>>, effect_mode: Option<Id<compiler::CompilerEffectMode>>) -> Id<transpile::Output> {
-let opts = if (options.get().compiler_options).is_none() {
-options::empty_compiler_options()
-} else {
-options::clone_compiler_options(match options.get().compiler_options { Some(_value1) => _value1, None => panic_at(text!(537434472, "transpile.transpile_worker"), text!(537434478, "Missing transpile options")) })
-};
-transpile::set_options_for_transpile(opts, declaration);
-let mut file_name = options.get().file_name;
-if (file_name.length() == 0i64) {
-file_name = bytes!(537434484, b"module.ts");
-if (opts.get().jsx != 0i64) {
-file_name = bytes!(537434488, b"module.tsx");
+pub fn transpile_worker(
+    input: Bytes,
+    options: Id<transpile::Options>,
+    declaration: bool,
+    shared: Id<options::ConfigParseContext>,
+    checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
+    effect_mode: Option<Id<compiler::CompilerEffectMode>>,
+) -> Id<transpile::Output> {
+    let opts = if (options.get().compiler_options).is_none() {
+        options::empty_compiler_options()
+    } else {
+        options::clone_compiler_options(match options.get().compiler_options {
+            Some(_value1) => _value1,
+            None => panic_at(
+                text!(537434326, "transpile.transpile_worker"),
+                text!(537434332, "Missing transpile options"),
+            ),
+        })
+    };
+    transpile::set_options_for_transpile(opts, declaration);
+    let mut file_name = options.get().file_name;
+    if (file_name.length() == 0i64) {
+        file_name = bytes!(537434338, b"module.ts");
+        if (opts.get().jsx != 0i64) {
+            file_name = bytes!(537434342, b"module.tsx");
+        }
+    };
+    file_name = path::normalized_absolute_path(file_name, bytes!(536873638, b"/"));
+    let filesystem = alloc(transpile::FileSystem {
+        files: new_map::<Text, Bytes>(),
+        cases: alloc(path::CaseSensitivity {
+            sensitive: true,
+            tables: shared.get().cases,
+        }),
+    });
+    filesystem.get().files.insert(file_name.to_hex(), input);
+    if declaration {
+        filesystem.get().files.insert(
+            path::combine_paths(
+                bytes!(537434346, b"/lib").suffix(0),
+                crate::list([options::default_lib_file_name(opts).to_utf8()]),
+            )
+            .to_hex(),
+            transpile::barebones_lib_content(),
+        );
+    };
+    let context = alloc(options::ConfigParseContext {
+        host: pack(filesystem),
+        characters: shared.get().characters,
+        cases: shared.get().cases,
+        catalog: shared.get().catalog,
+        locales: shared.get().locales,
+        cache: Some(pack(alloc(options::MemoryExtendedConfigCache {
+            entries: new_map::<Text, Id<options::ExtendedConfigCacheEntry>>(),
+        }))),
+        effect_mode: None,
+    });
+    let host = compiler::compiler_host(context, bytes!(537434346, b"/lib"), None, None);
+    let config = options::new_parsed_command_line(
+        opts,
+        crate::list([file_name]),
+        None,
+        bytes!(536873638, b"/"),
+        filesystem.get().cases,
+    );
+    let loaded = compiler::process_all_program_files(
+        alloc(compiler::ProgramConfig {
+            config,
+            use_project_reference_source: false,
+            single_threaded: 2i64,
+            typings_location: bytes!(536871491, b""),
+            project_name: bytes!(536871491, b""),
+            skip_module_resolution: true,
+        }),
+        pack(host),
+        None,
+        context.get().characters,
+        diagnostics::message_catalog(),
+        None,
+    );
+    let failed = loaded.get().resolution_error;
+    if (failed).is_some() {
+        panic_at(
+            text!(537434326, "transpile.transpile_worker"),
+            crate::sum([text!(537434349, "Transpile Program: "), (failed).unwrap()]),
+        );
+    };
+    let state = compiler::program_file_state(
+        compiler::include_processor(
+            config,
+            loaded.get().files,
+            filesystem.get().cases,
+            diagnostics::message_catalog(),
+            context.get().catalog,
+        ),
+        Some(pack(host)),
+        Some(loaded.get().resolution_data),
+        None,
+        effect_mode,
+    );
+    compiler::verify_compiler_options(state, context.get().characters);
+    let mut diagnostics: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>();
+    if options.get().report_diagnostics {
+        let source = state
+            .get()
+            .includes
+            .get()
+            .files
+            .get()
+            .files_by_path
+            .lookup(file_name.to_hex());
+        diagnostics = diagnostics.concat(
+            match compiler::compiler_ProgramFileState_get_syntactic_diagnostics(state, source) {
+                Some(_value2) => _value2,
+                None => new_list::<Id<diagnostics::Diagnostic>>(),
+            },
+        );
+        diagnostics = diagnostics.concat(
+            match compiler::compiler_ProgramFileState_get_config_file_parsing_diagnostics(state) {
+                Some(_value3) => _value3,
+                None => new_list::<Id<diagnostics::Diagnostic>>(),
+            },
+        );
+        diagnostics = diagnostics.concat(match compiler::compiler_ProgramFileState_program_diagnostics(state) {
+            Some(_value4) => _value4,
+            None => new_list::<Id<diagnostics::Diagnostic>>(),
+        });
+    };
+    let writer = alloc(incremental::RecordingProgramWriter {
+        outputs: new_list::<Id<incremental::ProgramOutput>>(),
+    });
+    let result = transpile::emit_program(
+        state,
+        pack(host),
+        context.get().characters,
+        None,
+        if declaration { 2i64 } else { 0i64 },
+        declaration,
+        pack(writer),
+        None,
+        checker_request,
+    );
+    return transpile::transpile_output(writer.get().outputs, diagnostics.concat(result.get().diagnostics));
 }
-};
-file_name = path::normalized_absolute_path(file_name, bytes!(536873638, b"/"));
-let filesystem = alloc(transpile::FileSystem { files: new_map::<Text, Bytes>(), cases: alloc(path::CaseSensitivity { sensitive: true, tables: shared.get().cases }) });
-filesystem.get().files.insert(file_name.to_hex(), input);
-if declaration {
-filesystem.get().files.insert(path::combine_paths(bytes!(537434492, b"/lib").suffix(0), crate::list([options::default_lib_file_name(opts).to_utf8()])).to_hex(), transpile::barebones_lib_content());
-};
-let context = alloc(options::ConfigParseContext { host: pack(filesystem), characters: shared.get().characters, cases: shared.get().cases, catalog: shared.get().catalog, locales: shared.get().locales, cache: Some(pack(alloc(options::MemoryExtendedConfigCache { entries: new_map::<Text, Id<options::ExtendedConfigCacheEntry>>() }))), effect_mode: None });
-let host = compiler::compiler_host(context, bytes!(537434492, b"/lib"), None, None);
-let config = options::new_parsed_command_line(opts, crate::list([file_name]), None, bytes!(536873638, b"/"), filesystem.get().cases);
-let loaded = compiler::process_all_program_files(alloc(compiler::ProgramConfig { config, use_project_reference_source: false, single_threaded: 2i64, typings_location: bytes!(536871491, b""), project_name: bytes!(536871491, b""), skip_module_resolution: true }), pack(host), None, context.get().characters, diagnostics::message_catalog(), None);
-let failed = loaded.get().resolution_error;
-if (failed).is_some() {
-panic_at(text!(537434472, "transpile.transpile_worker"), crate::sum([text!(537434495, "Transpile Program: "), (failed).unwrap()]));
 
-};
-let state = compiler::program_file_state(compiler::include_processor(config, loaded.get().files, filesystem.get().cases, diagnostics::message_catalog(), context.get().catalog), Some(pack(host)), Some(loaded.get().resolution_data), None, effect_mode);
-compiler::verify_compiler_options(state, context.get().characters);
-let mut diagnostics: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>();
-if options.get().report_diagnostics {
-let source = state.get().includes.get().files.get().files_by_path.lookup(file_name.to_hex());
-diagnostics = diagnostics.concat(match compiler::compiler_ProgramFileState_get_syntactic_diagnostics(state, source) { Some(_value2) => _value2, None => new_list::<Id<diagnostics::Diagnostic>>() });
-diagnostics = diagnostics.concat(match compiler::compiler_ProgramFileState_get_config_file_parsing_diagnostics(state) { Some(_value3) => _value3, None => new_list::<Id<diagnostics::Diagnostic>>() });
-diagnostics = diagnostics.concat(match compiler::compiler_ProgramFileState_program_diagnostics(state) { Some(_value4) => _value4, None => new_list::<Id<diagnostics::Diagnostic>>() });
-};
-let writer = alloc(incremental::RecordingProgramWriter { outputs: new_list::<Id<incremental::ProgramOutput>>() });
-let result = transpile::emit_program(state, pack(host), context.get().characters, None, if declaration {
-2i64
-} else {
-0i64
-}, declaration, pack(writer), None, checker_request);
-return transpile::transpile_output(writer.get().outputs, diagnostics.concat(result.get().diagnostics));
-
-}
-
-pub fn transpile_output(outputs: List<Id<incremental::ProgramOutput>>, diagnostics: List<Id<diagnostics::Diagnostic>>) -> Id<transpile::Output> {
-let mut output_text: Option<Bytes> = None;
-let mut source_map: Option<Bytes> = None;
-for output in outputs.walk() {
-if path::file_extension_is(output.get().file_name, bytes!(537368263, b".map")) {
-if (source_map).is_some() {
-panic_at(text!(537434500, "transpile.transpile_output"), crate::sum([text!(537434506, "Unexpected multiple source map outputs, file: "), crate::display(output.get().file_name)]));
-
-};
-source_map = Some(output.get().text);
-} else {
-if (output_text).is_some() {
-panic_at(text!(537434500, "transpile.transpile_output"), crate::sum([text!(537434514, "Unexpected multiple outputs, file: "), crate::display(output.get().file_name)]));
-
-};
-output_text = Some(output.get().text);
-}
-}
-alloc(transpile::Output { output_text: match output_text { Some(_value1) => _value1, None => panic_at(text!(537434500, "transpile.transpile_output"), text!(537434521, "Output generation failed")) }, diagnostics, source_map_text: match source_map { Some(_value2) => _value2, None => bytes!(536871491, b"") } })
+pub fn transpile_output(
+    outputs: List<Id<incremental::ProgramOutput>>,
+    diagnostics: List<Id<diagnostics::Diagnostic>>,
+) -> Id<transpile::Output> {
+    let mut output_text: Option<Bytes> = None;
+    let mut source_map: Option<Bytes> = None;
+    for output in outputs.walk() {
+        if path::file_extension_is(output.get().file_name, bytes!(537368263, b".map")) {
+            if (source_map).is_some() {
+                panic_at(
+                    text!(537434354, "transpile.transpile_output"),
+                    crate::sum([
+                        text!(537434360, "Unexpected multiple source map outputs, file: "),
+                        crate::display(output.get().file_name),
+                    ]),
+                );
+            };
+            source_map = Some(output.get().text);
+        } else {
+            if (output_text).is_some() {
+                panic_at(
+                    text!(537434354, "transpile.transpile_output"),
+                    crate::sum([
+                        text!(537434368, "Unexpected multiple outputs, file: "),
+                        crate::display(output.get().file_name),
+                    ]),
+                );
+            };
+            output_text = Some(output.get().text);
+        }
+    }
+    alloc(transpile::Output {
+        output_text: match output_text {
+            Some(_value1) => _value1,
+            None => panic_at(
+                text!(537434354, "transpile.transpile_output"),
+                text!(537434375, "Output generation failed"),
+            ),
+        },
+        diagnostics,
+        source_map_text: match source_map {
+            Some(_value2) => _value2,
+            None => bytes!(536871491, b""),
+        },
+    })
 }

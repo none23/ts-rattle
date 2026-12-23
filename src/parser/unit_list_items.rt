@@ -1,0 +1,257 @@
+// Ported from ns_parser/list_items.baml
+use crate::*;
+
+// A missing comma can leave the scanner on the same token as the previous item.
+pub fn consume_list_separator(p: Id<parser::Parser>, context: parser::ListContext, item_start: i64) -> bool {
+    if parser::parser_Parser_optional(p, ast::Kind::CommaToken) {
+        return true;
+    };
+    if parser::list_terminator(p, context) {
+        return false;
+    };
+    parser::expected(p, ast::Kind::CommaToken);
+    if (parser::parser_Parser_node_pos(p) == item_start) {
+        parser::parser_Parser_next(p, true);
+    };
+    true
+}
+
+pub fn skip_invalid_list_item(p: Id<parser::Parser>, context: parser::ListContext) -> bool {
+    if parser::list_terminator(p, context) {
+        return false;
+    };
+    parser::list_error(p, context);
+    if parser::in_list_context(p) {
+        return false;
+    };
+    parser::parser_Parser_next(p, true);
+    true
+}
+
+pub fn parameters(p: Id<parser::Parser>, flags: i64) -> Id<ast::NodeList> {
+    if (!parser::expected(p, ast::Kind::OpenParenToken)) {
+        return alloc(ast::NodeList {
+            start: parser::parser_Parser_node_pos(p),
+            end: parser::parser_Parser_node_pos(p),
+            nodes: new_list::<Id<ast::Node>>(),
+            missing: true,
+        });
+    };
+    let list = parser::parameters_worker(p, flags, true);
+    parser::expected(p, ast::Kind::CloseParenToken);
+    match list {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(537434902, "parser.parameters"),
+            text!(537403570, "Non-speculative parameter parsing cannot fail"),
+        ),
+    }
+}
+
+// Flags: 1 yields, 2 awaits, 4 skips the JavaScript checks. Null rejects a speculative list.
+pub fn parameters_worker(p: Id<parser::Parser>, flags: i64, allow_ambiguity: bool) -> Option<Id<ast::NodeList>> {
+    let saved_context = p.get().context_flags;
+    let outer_await = ((saved_context & 8192i64) != 0i64);
+    put!(p, context_flags, (p.get().context_flags & (!(2048i64 | 8192i64))));
+    if ((flags & 1i64) != 0i64) {
+        put!(p, context_flags, (p.get().context_flags | 2048i64));
+    };
+    if ((flags & 2i64) != 0i64) {
+        put!(p, context_flags, (p.get().context_flags | 8192i64));
+    };
+    let start = parser::parser_Parser_node_pos(p);
+    let saved_lists = p.get().parsing_contexts;
+    put!(
+        p,
+        parsing_contexts,
+        (p.get().parsing_contexts | parser::list_bit(parser::ListContext::Parameters))
+    );
+    let nodes: List<Id<ast::Node>> = new_list::<Id<ast::Node>>();
+    let mut rejected = false;
+    while true {
+        {
+            if (!parser::list_element(p, parser::ListContext::Parameters, false)) {
+                if parser::skip_invalid_list_item(p, parser::ListContext::Parameters) {
+                    continue;
+                };
+                break;
+            };
+            let item_start = parser::parser_Parser_node_pos(p);
+            let item = parser::try_parameter(p, outer_await, allow_ambiguity);
+            if (item).is_none() {
+                rejected = true;
+                break;
+            };
+            if ((flags & 4i64) == 0i64) {
+                parser::check_js_parameter(p, (item).unwrap());
+            };
+            nodes.push((item).unwrap());
+            if (!parser::consume_list_separator(p, parser::ListContext::Parameters, item_start)) {
+                break;
+            }
+        };
+    }
+    put!(p, parsing_contexts, saved_lists);
+    let end = parser::parser_Parser_node_pos(p);
+    put!(p, context_flags, saved_context);
+    if rejected {
+        None
+    } else {
+        Some(alloc(ast::NodeList {
+            start,
+            end,
+            nodes,
+            missing: false,
+        }))
+    }
+}
+
+pub fn this_parameter(p: Id<parser::Parser>, mods: Option<Id<ast::NodeList>>, pos: i64, jsdoc: i64) -> Id<ast::Node> {
+    let name = parser::parser_Parser_identifier(p, true, None, 18016i64, false);
+    let type_ = parser::type_annotation(p);
+    let node = ast::ast_Factory_node(
+        p.get().factory,
+        ast::Kind::Parameter,
+        pack(alloc(ast::Parameter {
+            modifiers: mods,
+            rest: None,
+            name,
+            question: None,
+            type_,
+            initializer: None,
+        })),
+        None,
+    );
+    if (mods).is_some() {
+        let first = (mods).unwrap().get().nodes.item(0i64);
+        parser::parser_Parser_report(
+            p,
+            1433i64,
+            first.get().start,
+            (first.get().end).checked_sub(first.get().start).unwrap(),
+            new_list::<Variant>(),
+        );
+    };
+    parser::with_jsdoc(p, parser::parser_Parser_finish(p, node, pos), jsdoc)
+}
+
+pub fn try_parameter(p: Id<parser::Parser>, outer_await: bool, allow_ambiguity: bool) -> Option<Id<ast::Node>> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let jsdoc = p.get().scanner.get().state.get().flags;
+    let saved = p.get().context_flags;
+    put!(p, context_flags, (p.get().context_flags & (!8192i64)));
+    if outer_await {
+        put!(p, context_flags, (p.get().context_flags | 8192i64));
+    };
+    let mods = parser::modifiers(p, true, false, false);
+    put!(p, context_flags, saved);
+    if (p.get().token == ast::Kind::ThisKeyword) {
+        return Some(parser::this_parameter(p, mods, pos, jsdoc));
+    };
+    let rest = parser::optional_token(p, ast::Kind::DotDotDotToken);
+    if ((((!allow_ambiguity) && (!parser::binding_identifier_start(p)))
+        && (p.get().token != ast::Kind::OpenBracketToken))
+        && (p.get().token != ast::Kind::OpenBraceToken))
+    {
+        return None;
+    };
+    let name = parser::binding_name(p, 18009i64);
+    if (((name.get().start == name.get().end) && (mods).is_none()) && ast::is_modifier(p.get().token)) {
+        parser::parser_Parser_next(p, true);
+    };
+    let question = parser::optional_token(p, ast::Kind::QuestionToken);
+    let type_ = parser::type_annotation(p);
+    let init = parser::initializer(p);
+    Some(parser::with_jsdoc(
+        p,
+        parser::parser_Parser_finish(
+            p,
+            ast::ast_Factory_node(
+                p.get().factory,
+                ast::Kind::Parameter,
+                pack(alloc(ast::Parameter {
+                    modifiers: mods,
+                    rest,
+                    name,
+                    question,
+                    type_,
+                    initializer: init,
+                })),
+                None,
+            ),
+            pos,
+        ),
+        jsdoc,
+    ))
+}
+
+pub fn argument(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let saved = p.get().context_flags;
+    put!(p, context_flags, (p.get().context_flags & (!(1024i64 | 4096i64))));
+    let node = if parser::parser_Parser_optional(p, ast::Kind::DotDotDotToken) {
+        parser::parser_Parser_finish(
+            p,
+            ast::ast_Factory_node(
+                p.get().factory,
+                ast::Kind::SpreadElement,
+                pack(alloc(ast::WrappedExpression {
+                    expression: parser::assignment(p, true),
+                })),
+                None,
+            ),
+            pos,
+        )
+    } else if (p.get().token == ast::Kind::CommaToken) {
+        parser::parser_Parser_finish(
+            p,
+            ast::ast_Factory_node(
+                p.get().factory,
+                ast::Kind::OmittedExpression,
+                pack(alloc(ast::Token {})),
+                None,
+            ),
+            pos,
+        )
+    } else {
+        parser::assignment(p, true)
+    };
+    put!(p, context_flags, saved);
+    node
+}
+
+pub fn arguments(p: Id<parser::Parser>) -> Id<ast::NodeList> {
+    parser::expected(p, ast::Kind::OpenParenToken);
+    let start = parser::parser_Parser_node_pos(p);
+    let saved_lists = p.get().parsing_contexts;
+    put!(
+        p,
+        parsing_contexts,
+        (p.get().parsing_contexts | parser::list_bit(parser::ListContext::Arguments))
+    );
+    let nodes: List<Id<ast::Node>> = new_list::<Id<ast::Node>>();
+    while true {
+        {
+            if (!parser::list_element(p, parser::ListContext::Arguments, false)) {
+                if parser::skip_invalid_list_item(p, parser::ListContext::Arguments) {
+                    continue;
+                };
+                break;
+            };
+            let item_start = parser::parser_Parser_node_pos(p);
+            nodes.push(parser::argument(p));
+            if (!parser::consume_list_separator(p, parser::ListContext::Arguments, item_start)) {
+                break;
+            }
+        };
+    }
+    put!(p, parsing_contexts, saved_lists);
+    let list = alloc(ast::NodeList {
+        start,
+        end: parser::parser_Parser_node_pos(p),
+        nodes,
+        missing: false,
+    });
+    parser::expected(p, ast::Kind::CloseParenToken);
+    list
+}

@@ -5,262 +5,414 @@ use crate::*;
 // plain text even when the client advertises snippets, matching Native's false.
 #[derive(Clone, Copy)]
 pub struct CompletionDocAnnotation {
-pub context: Id<lsp_services::CompletionContext>,
-pub counter: Id<lsp_services::CompletionDocCounter>,
-pub emit_context: Option<Id<printer::PrinterEmitContext>>,
+    pub context: Id<lsp_services::CompletionContext>,
+    pub counter: Id<lsp_services::CompletionDocCounter>,
+    pub emit_context: Option<Id<printer::PrinterEmitContext>>,
 }
 #[derive(Clone, Copy)]
 pub struct CompletionDocPattern {
-pub path: Bytes,
-pub pattern: Id<ast::Node>,
-pub initializer: Option<Id<ast::Node>>,
-pub rest: Option<Id<ast::Node>>,
-pub stage: i64,
-pub index: i64,
-pub root: Bytes,
-pub tags: List<Bytes>,
-pub saved_counter: i64,
+    pub path: Bytes,
+    pub pattern: Id<ast::Node>,
+    pub initializer: Option<Id<ast::Node>>,
+    pub rest: Option<Id<ast::Node>>,
+    pub stage: i64,
+    pub index: i64,
+    pub root: Bytes,
+    pub tags: List<Bytes>,
+    pub saved_counter: i64,
 }
 pub fn completion_doc_trim(text: Bytes) -> Bytes {
-let mut start = 0i64;
-let mut end = 0i64;
-let mut pos = 0i64;
-while (pos < text.length()) {
-{
-let rune = text::decode_rune(text, pos, text.length());
-if (rune.width == 0i64) {
-break;
-
-};
-if (!text::unicode_space(rune.code_point)) {
-if (end == 0i64) {
-start = pos;
-};
-end = (pos).checked_add(rune.width).unwrap();
-};
-pos = (pos).checked_add(rune.width).unwrap();
-};
-
-}
-text.slice(start, end)
+    let mut start = 0i64;
+    let mut end = 0i64;
+    let mut pos = 0i64;
+    while (pos < text.length()) {
+        {
+            let rune = text::decode_rune(text, pos, text.length());
+            if (rune.width == 0i64) {
+                break;
+            };
+            if (!text::unicode_space(rune.code_point)) {
+                if (end == 0i64) {
+                    start = pos;
+                };
+                end = (pos).checked_add(rune.width).unwrap();
+            };
+            pos = (pos).checked_add(rune.width).unwrap();
+        };
+    }
+    text.slice(start, end)
 }
 
 pub fn completion_doc_initializer_name(name: Bytes, initializer: Id<ast::Node>) -> Bytes {
-let text = lsp_services::completion_doc_trim(scanner::text_of_node(initializer));
-if ((path::index_sequence(text, bytes!(536887784, b"\n").suffix(0), 0i64) >= 0i64) || (text.length() > 80i64)) {
-return bytes!(536896260, b"[").concat(name).concat(bytes!(536871551, b"]"));
-
-};
-bytes!(536896260, b"[").concat(name).concat(bytes!(537387673, b"=")).concat(text).concat(bytes!(536871551, b"]"))
+    let text = lsp_services::completion_doc_trim(scanner::text_of_node(initializer));
+    if ((path::index_sequence(text, bytes!(536887784, b"\n").suffix(0), 0i64) >= 0i64) || (text.length() > 80i64)) {
+        return bytes!(536896260, b"[").concat(name).concat(bytes!(536871551, b"]"));
+    };
+    bytes!(536896260, b"[")
+        .concat(name)
+        .concat(bytes!(537387673, b"="))
+        .concat(text)
+        .concat(bytes!(536871551, b"]"))
 }
 
-pub fn completion_doc_inferred_type(worker: Id<lsp_services::CompletionDocAnnotation>, initializer: Option<Id<ast::Node>>) -> Bytes {
-if (initializer).is_none() {
-return bytes!(536887074, b"*");
-
-};
-let context = worker.get().context;
-let inferred = checker::checker_get_type_at_location(context.get().checker, match (initializer).unwrap().get().parent { Some(_value1) => _value1, None => panic_at(text!(537388003, "lsp_services.completion_doc_inferred_type"), text!(537388011, "Initializer has no parent")) });
-if ((inferred.get().flags & (1i64 | 16i64)) != 0i64) {
-return bytes!(536887074, b"*");
-
-};
-let mut scope = (initializer).unwrap().get().parent;
-while ((scope).is_some() && (!ast::is_function_like(Some((scope).unwrap())))) {
-{
-scope = (scope).unwrap().get().parent;
-};
-
+pub fn completion_doc_inferred_type(
+    worker: Id<lsp_services::CompletionDocAnnotation>,
+    initializer: Option<Id<ast::Node>>,
+) -> Bytes {
+    if (initializer).is_none() {
+        return bytes!(536887074, b"*");
+    };
+    let context = worker.get().context;
+    let inferred = checker::checker_get_type_at_location(
+        context.get().checker,
+        match (initializer).unwrap().get().parent {
+            Some(_value1) => _value1,
+            None => panic_at(
+                text!(537388003, "lsp_services.completion_doc_inferred_type"),
+                text!(537388011, "Initializer has no parent"),
+            ),
+        },
+    );
+    if ((inferred.get().flags & (1i64 | 16i64)) != 0i64) {
+        return bytes!(536887074, b"*");
+    };
+    let mut scope = (initializer).unwrap().get().parent;
+    while ((scope).is_some() && (!ast::is_function_like(Some((scope).unwrap())))) {
+        {
+            scope = (scope).unwrap().get().parent;
+        };
+    }
+    let mut flags = 0i64;
+    if lsp_services::import_quote(
+        checker::node_source_file((initializer).unwrap()),
+        lsp_services::import_preferences(lsp_preferences::normalized_preferences(context.get().preferences)),
+    ) {
+        flags = 268435456i64;
+    };
+    // Checker.TypeToTypeNode uses getNodeBuilderEx, a fresh builder.
+    let builder = lsp_services::hover_classified_builder(context.get().checker);
+    let node = checker::checker_nodebuilder_type_to_type_node(builder, Some(inferred), scope, flags, 0i64, None);
+    if (node).is_none() {
+        return bytes!(536887074, b"*");
+    };
+    let options = printer::default_printer_options();
+    put!(options, remove_comments, true);
+    let mut emit = worker.get().emit_context;
+    if (emit).is_none() {
+        emit = Some(printer::printer_emit_context());
+        put!(worker, emit_context, emit);
+    };
+    // Native's separate printer context sets only this root's flag.
+    // Fresh builders can reuse numeric factory IDs.
+    let print_flags: Map<Text, i64> = new_map::<Text, i64>();
+    print_flags.insert(crate::display((node).unwrap().get().id), 1i64);
+    printer::print_node(
+        (node).unwrap(),
+        Some(checker::node_source_file((initializer).unwrap())),
+        options,
+        emit,
+        Some(print_flags),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
 }
-let mut flags = 0i64;
-if lsp_services::import_quote(checker::node_source_file((initializer).unwrap()), lsp_services::import_preferences(lsp_preferences::normalized_preferences(context.get().preferences))) {
-flags = 268435456i64;
-};
-// Checker.TypeToTypeNode uses getNodeBuilderEx, a fresh builder.
-let builder = lsp_services::hover_classified_builder(context.get().checker);
-let node = checker::checker_nodebuilder_type_to_type_node(builder, Some(inferred), scope, flags, 0i64, None);
-if (node).is_none() {
-return bytes!(536887074, b"*");
 
-};
-let options = printer::default_printer_options();
-put!(options, remove_comments, true);
-let mut emit = worker.get().emit_context;
-if (emit).is_none() {
-emit = Some(printer::printer_emit_context());
-put!(worker, emit_context, emit);
-};
-// Native's separate printer context sets only this root's flag.
-// Fresh builders can reuse numeric factory IDs.
-let print_flags: Map<Text, i64> = new_map::<Text, i64>();
-print_flags.insert(crate::display((node).unwrap().get().id), 1i64);
-printer::print_node((node).unwrap(), Some(checker::node_source_file((initializer).unwrap())), options, emit, Some(print_flags), None, None, None, None, None, None, None, None)
+pub fn completion_doc_parameter_type(
+    worker: Id<lsp_services::CompletionDocAnnotation>,
+    initializer: Option<Id<ast::Node>>,
+    rest: Option<Id<ast::Node>>,
+    object: bool,
+    snippet: bool,
+) -> Bytes {
+    if object {
+        if (rest).is_some() {
+            panic_at(
+                text!(537388017, "lsp_services.completion_doc_parameter_type"),
+                text!(537388025, "Cannot annotate a rest parameter with type 'object'."),
+            );
+        };
+        return bytes!(536888651, b"object");
+    };
+    let mut type_ = lsp_services::completion_doc_inferred_type(worker, initializer);
+    if (snippet && same_bytes(type_, bytes!(536887074, b"*"))) {
+        type_ = lsp_services::completion_doc_placeholder(worker.get().counter, true);
+    };
+    if (rest).is_some() {
+        return bytes!(536889582, b"...").concat(type_);
+    };
+    type_
 }
 
-pub fn completion_doc_parameter_type(worker: Id<lsp_services::CompletionDocAnnotation>, initializer: Option<Id<ast::Node>>, rest: Option<Id<ast::Node>>, object: bool, snippet: bool) -> Bytes {
-if object {
-if (rest).is_some() {
-panic_at(text!(537388017, "lsp_services.completion_doc_parameter_type"), text!(537388025, "Cannot annotate a rest parameter with type 'object'."));
-
-};
-return bytes!(536888651, b"object");
-
-};
-let mut type_ = lsp_services::completion_doc_inferred_type(worker, initializer);
-if (snippet && same_bytes(type_, bytes!(536887074, b"*"))) {
-type_ = lsp_services::completion_doc_placeholder(worker.get().counter, true);
-};
-if (rest).is_some() {
-return bytes!(536889582, b"...").concat(type_);
-
-};
-type_
-}
-
-pub fn completion_doc_annotation(worker: Id<lsp_services::CompletionDocAnnotation>, name: Bytes, initializer: Option<Id<ast::Node>>, rest: Option<Id<ast::Node>>, object: bool, snippet: bool) -> Bytes {
-let mut parameter_name = name;
-if (initializer).is_some() {
-parameter_name = lsp_services::completion_doc_initializer_name(name, (initializer).unwrap());
-};
-if snippet {
-parameter_name = lsp_services::completion_escape_snippet(parameter_name);
-};
-let mut prefix = bytes!(537388034, b"@param ").suffix(0);
-if ast::is_in_js_file(match worker.get().context.get().file.get().node { Some(_value1) => _value1, None => panic_at(text!(537388037, "lsp_services.completion_doc_annotation"), text!(537388044, "JSDoc source has no node")) }) {
-let type_ = lsp_services::completion_doc_parameter_type(worker, initializer, rest, object, snippet);
-prefix = prefix.concat(bytes!(536888733, b"{")).concat(type_).concat(bytes!(537388049, b"} "));
-};
-let mut description = bytes!(536871491, b"");
-if snippet {
-description = lsp_services::completion_doc_placeholder(worker.get().counter, false);
-};
-prefix.concat(parameter_name).concat(bytes!(536912502, b" ")).concat(description)
+pub fn completion_doc_annotation(
+    worker: Id<lsp_services::CompletionDocAnnotation>,
+    name: Bytes,
+    initializer: Option<Id<ast::Node>>,
+    rest: Option<Id<ast::Node>>,
+    object: bool,
+    snippet: bool,
+) -> Bytes {
+    let mut parameter_name = name;
+    if (initializer).is_some() {
+        parameter_name = lsp_services::completion_doc_initializer_name(name, (initializer).unwrap());
+    };
+    if snippet {
+        parameter_name = lsp_services::completion_escape_snippet(parameter_name);
+    };
+    let mut prefix = bytes!(537388034, b"@param ").suffix(0);
+    if ast::is_in_js_file(match worker.get().context.get().file.get().node {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(537388037, "lsp_services.completion_doc_annotation"),
+            text!(537388044, "JSDoc source has no node"),
+        ),
+    }) {
+        let type_ = lsp_services::completion_doc_parameter_type(worker, initializer, rest, object, snippet);
+        prefix = prefix
+            .concat(bytes!(536888733, b"{"))
+            .concat(type_)
+            .concat(bytes!(537388049, b"} "));
+    };
+    let mut description = bytes!(536871491, b"");
+    if snippet {
+        description = lsp_services::completion_doc_placeholder(worker.get().counter, false);
+    };
+    prefix
+        .concat(parameter_name)
+        .concat(bytes!(536912502, b" "))
+        .concat(description)
 }
 
 pub fn completion_doc_property_name(name: Id<ast::Node>) -> Bytes {
-if ast::kind_in(name.get().kind, crate::list([ast::Kind::Identifier, ast::Kind::PrivateIdentifier, ast::Kind::StringLiteral, ast::Kind::NumericLiteral, ast::Kind::BigIntLiteral, ast::Kind::NoSubstitutionTemplateLiteral])) {
-return ast::ast_Node_text(name);
-
-};
-if (name.get().kind == ast::Kind::ComputedPropertyName) {
-let expression = ast::node_expression(name);
-if ((expression).is_some() && ast::kind_in((expression).unwrap().get().kind, crate::list([ast::Kind::StringLiteral, ast::Kind::NumericLiteral, ast::Kind::BigIntLiteral, ast::Kind::NoSubstitutionTemplateLiteral]))) {
-return ast::ast_Node_text((expression).unwrap());
-
-}
-};
-if (name.get().kind == ast::Kind::JsxNamespacedName) {
-let data = name.get().data;
-match data {
-_case1 if is::<Id<ast::QualifiedName>>(_case1) => {
-return ast::ast_Node_text(unpack::<Id<ast::QualifiedName>>(data).get().left).concat(bytes!(536878516, b":")).concat(ast::ast_Node_text(unpack::<Id<ast::QualifiedName>>(data).get().right));
-
-},
-_case1 => {
-
-},
-};
-};
-text!(536871432, "").to_utf8()
-}
-
-pub fn completion_doc_pattern(path: Bytes, pattern: Id<ast::Node>, initializer: Option<Id<ast::Node>>, rest: Option<Id<ast::Node>>) -> Id<lsp_services::CompletionDocPattern> {
-
-alloc(lsp_services::CompletionDocPattern { path, pattern, initializer, rest, stage: 0i64, index: 0i64, root: bytes!(536871491, b""), tags: new_list::<Bytes>(), saved_counter: 0i64 })
-}
-
-pub fn completion_doc_start_pattern(worker: Id<lsp_services::CompletionDocAnnotation>, frame: Id<lsp_services::CompletionDocPattern>, snippet: bool) -> bool {
-if ((frame.get().pattern.get().kind != ast::Kind::ObjectBindingPattern) || (frame.get().rest).is_some()) {
-return false;
-
-};
-put!(frame, saved_counter, worker.get().counter.get().value);
-put!(frame, root, lsp_services::completion_doc_annotation(worker, frame.get().path, frame.get().initializer, frame.get().rest, true, snippet));
-put!(frame, stage, 1i64);
-true
-}
-
-pub fn completion_doc_pattern_child(worker: Id<lsp_services::CompletionDocAnnotation>, frame: Id<lsp_services::CompletionDocPattern>, elements: List<Id<ast::Node>>, snippet: bool) -> Option<Id<lsp_services::CompletionDocPattern>> {
-let data = elements.item(frame.get().index).get().data;
-let element = match data {
-_case1 if is::<Id<ast::BindingElement>>(_case1) => unpack::<Id<ast::BindingElement>>(data),
-_case1 => panic_at(text!(537388052, "lsp_services.completion_doc_pattern_child"), text!(537388060, "Object binding element requires BindingElement payload")),
-};
-let name = element.get().name;
-let property = element.get().property_name;
-let mut property_text = bytes!(536871491, b"");
-if (property).is_some() {
-property_text = lsp_services::completion_doc_property_name((property).unwrap());
-} else if ((name).is_some() && ((name).unwrap().get().kind == ast::Kind::Identifier)) {
-property_text = ast::ast_Node_text((name).unwrap());
-};
-if ((property_text.length() == 0i64) || (name).is_none()) {
-put!(frame, tags, new_list::<Bytes>());
-put!(frame, index, elements.length());
-return None;
-
-};
-let child_path = frame.get().path.concat(bytes!(536882650, b".")).concat(property_text);
-if ((name).unwrap().get().kind != ast::Kind::Identifier) {
-put!(frame, stage, 2i64);
-return Some(lsp_services::completion_doc_pattern(child_path, (name).unwrap(), element.get().initializer, element.get().rest));
-
-};
-frame.get().tags.push(lsp_services::completion_doc_annotation(worker, child_path, element.get().initializer, element.get().rest, false, snippet));
-put!(frame, index, (frame.get().index).checked_add(1i64).unwrap());
-None
+    if ast::kind_in(
+        name.get().kind,
+        crate::list([
+            ast::Kind::Identifier,
+            ast::Kind::PrivateIdentifier,
+            ast::Kind::StringLiteral,
+            ast::Kind::NumericLiteral,
+            ast::Kind::BigIntLiteral,
+            ast::Kind::NoSubstitutionTemplateLiteral,
+        ]),
+    ) {
+        return ast::ast_Node_text(name);
+    };
+    if (name.get().kind == ast::Kind::ComputedPropertyName) {
+        let expression = ast::node_expression(name);
+        if ((expression).is_some()
+            && ast::kind_in(
+                (expression).unwrap().get().kind,
+                crate::list([
+                    ast::Kind::StringLiteral,
+                    ast::Kind::NumericLiteral,
+                    ast::Kind::BigIntLiteral,
+                    ast::Kind::NoSubstitutionTemplateLiteral,
+                ]),
+            ))
+        {
+            return ast::ast_Node_text((expression).unwrap());
+        }
+    };
+    if (name.get().kind == ast::Kind::JsxNamespacedName) {
+        let data = name.get().data;
+        match data {
+            _case1 if is::<Id<ast::QualifiedName>>(_case1) => {
+                return ast::ast_Node_text(unpack::<Id<ast::QualifiedName>>(data).get().left)
+                    .concat(bytes!(536878516, b":"))
+                    .concat(ast::ast_Node_text(unpack::<Id<ast::QualifiedName>>(data).get().right));
+            }
+            _case1 => {}
+        };
+    };
+    text!(536871432, "").to_utf8()
 }
 
-pub fn completion_doc_finish_pattern(worker: Id<lsp_services::CompletionDocAnnotation>, frame: Id<lsp_services::CompletionDocPattern>, snippet: bool) -> List<Bytes> {
-if (frame.get().tags.length() != 0i64) {
-return crate::list([frame.get().root]).concat(frame.get().tags);
-
-};
-// The fallback tag must reuse the placeholders reserved by the abandoned object.
-put!(worker.get().counter, value, frame.get().saved_counter);
-crate::list([lsp_services::completion_doc_annotation(worker, frame.get().path, frame.get().initializer, frame.get().rest, false, snippet)])
+pub fn completion_doc_pattern(
+    path: Bytes,
+    pattern: Id<ast::Node>,
+    initializer: Option<Id<ast::Node>>,
+    rest: Option<Id<ast::Node>>,
+) -> Id<lsp_services::CompletionDocPattern> {
+    alloc(lsp_services::CompletionDocPattern {
+        path,
+        pattern,
+        initializer,
+        rest,
+        stage: 0i64,
+        index: 0i64,
+        root: bytes!(536871491, b""),
+        tags: new_list::<Bytes>(),
+        saved_counter: 0i64,
+    })
 }
 
-pub fn completion_doc_destructure(worker: Id<lsp_services::CompletionDocAnnotation>, path: Bytes, pattern: Id<ast::Node>, initializer: Option<Id<ast::Node>>, rest: Option<Id<ast::Node>>, snippet: bool) -> List<Bytes> {
-put!(worker.get().counter, value, 1i64);
-let js = ast::is_in_js_file(match worker.get().context.get().file.get().node { Some(_value1) => _value1, None => panic_at(text!(537388069, "lsp_services.completion_doc_destructure"), text!(537388076, "Missing JSDoc source node")) });
-if (!js) {
-return crate::list([lsp_services::completion_doc_annotation(worker, path, initializer, rest, false, snippet)]);
-
-};
-let stack = crate::list([lsp_services::completion_doc_pattern(path, pattern, initializer, rest)]);
-let mut result: List<Bytes> = new_list::<Bytes>();
-while (stack.length() != 0i64) {
-{
-let frame = stack.item((stack.length()).checked_sub(1i64).unwrap());
-if ((frame.get().stage == 0i64) && (!lsp_services::completion_doc_start_pattern(worker, frame, snippet))) {
-result = crate::list([lsp_services::completion_doc_annotation(worker, frame.get().path, frame.get().initializer, frame.get().rest, false, snippet)]);
-stack.pop();
-continue;
-
-};
-if (frame.get().stage == 2i64) {
-put!(frame, tags, frame.get().tags.concat(result));
-put!(frame, index, (frame.get().index).checked_add(1i64).unwrap());
-put!(frame, stage, 1i64);
-};
-let data = frame.get().pattern.get().data;
-let elements = match data {
-_case2 if is::<Id<ast::BindingPattern>>(_case2) => unpack::<Id<ast::BindingPattern>>(data).get().elements.get().nodes,
-_case2 => panic_at(text!(537388069, "lsp_services.completion_doc_destructure"), text!(537388082, "Object binding pattern requires BindingPattern payload")),
-};
-if (frame.get().index == elements.length()) {
-result = lsp_services::completion_doc_finish_pattern(worker, frame, snippet);
-stack.pop();
-continue;
-
-};
-let child = lsp_services::completion_doc_pattern_child(worker, frame, elements, snippet);
-if (child).is_some() {
-stack.push((child).unwrap());
+pub fn completion_doc_start_pattern(
+    worker: Id<lsp_services::CompletionDocAnnotation>,
+    frame: Id<lsp_services::CompletionDocPattern>,
+    snippet: bool,
+) -> bool {
+    if ((frame.get().pattern.get().kind != ast::Kind::ObjectBindingPattern) || (frame.get().rest).is_some()) {
+        return false;
+    };
+    put!(frame, saved_counter, worker.get().counter.get().value);
+    put!(
+        frame,
+        root,
+        lsp_services::completion_doc_annotation(
+            worker,
+            frame.get().path,
+            frame.get().initializer,
+            frame.get().rest,
+            true,
+            snippet
+        )
+    );
+    put!(frame, stage, 1i64);
+    true
 }
-};
 
+pub fn completion_doc_pattern_child(
+    worker: Id<lsp_services::CompletionDocAnnotation>,
+    frame: Id<lsp_services::CompletionDocPattern>,
+    elements: List<Id<ast::Node>>,
+    snippet: bool,
+) -> Option<Id<lsp_services::CompletionDocPattern>> {
+    let data = elements.item(frame.get().index).get().data;
+    let element = match data {
+        _case1 if is::<Id<ast::BindingElement>>(_case1) => unpack::<Id<ast::BindingElement>>(data),
+        _case1 => panic_at(
+            text!(537388052, "lsp_services.completion_doc_pattern_child"),
+            text!(537388060, "Object binding element requires BindingElement payload"),
+        ),
+    };
+    let name = element.get().name;
+    let property = element.get().property_name;
+    let mut property_text = bytes!(536871491, b"");
+    if (property).is_some() {
+        property_text = lsp_services::completion_doc_property_name((property).unwrap());
+    } else if ((name).is_some() && ((name).unwrap().get().kind == ast::Kind::Identifier)) {
+        property_text = ast::ast_Node_text((name).unwrap());
+    };
+    if ((property_text.length() == 0i64) || (name).is_none()) {
+        put!(frame, tags, new_list::<Bytes>());
+        put!(frame, index, elements.length());
+        return None;
+    };
+    let child_path = frame.get().path.concat(bytes!(536882650, b".")).concat(property_text);
+    if ((name).unwrap().get().kind != ast::Kind::Identifier) {
+        put!(frame, stage, 2i64);
+        return Some(lsp_services::completion_doc_pattern(
+            child_path,
+            (name).unwrap(),
+            element.get().initializer,
+            element.get().rest,
+        ));
+    };
+    frame.get().tags.push(lsp_services::completion_doc_annotation(
+        worker,
+        child_path,
+        element.get().initializer,
+        element.get().rest,
+        false,
+        snippet,
+    ));
+    put!(frame, index, (frame.get().index).checked_add(1i64).unwrap());
+    None
 }
-result
+
+pub fn completion_doc_finish_pattern(
+    worker: Id<lsp_services::CompletionDocAnnotation>,
+    frame: Id<lsp_services::CompletionDocPattern>,
+    snippet: bool,
+) -> List<Bytes> {
+    if (frame.get().tags.length() != 0i64) {
+        return crate::list([frame.get().root]).concat(frame.get().tags);
+    };
+    // The fallback tag must reuse the placeholders reserved by the abandoned object.
+    put!(worker.get().counter, value, frame.get().saved_counter);
+    crate::list([lsp_services::completion_doc_annotation(
+        worker,
+        frame.get().path,
+        frame.get().initializer,
+        frame.get().rest,
+        false,
+        snippet,
+    )])
+}
+
+pub fn completion_doc_destructure(
+    worker: Id<lsp_services::CompletionDocAnnotation>,
+    path: Bytes,
+    pattern: Id<ast::Node>,
+    initializer: Option<Id<ast::Node>>,
+    rest: Option<Id<ast::Node>>,
+    snippet: bool,
+) -> List<Bytes> {
+    put!(worker.get().counter, value, 1i64);
+    let js = ast::is_in_js_file(match worker.get().context.get().file.get().node {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(537388069, "lsp_services.completion_doc_destructure"),
+            text!(537388076, "Missing JSDoc source node"),
+        ),
+    });
+    if (!js) {
+        return crate::list([lsp_services::completion_doc_annotation(
+            worker,
+            path,
+            initializer,
+            rest,
+            false,
+            snippet,
+        )]);
+    };
+    let stack = crate::list([lsp_services::completion_doc_pattern(path, pattern, initializer, rest)]);
+    let mut result: List<Bytes> = new_list::<Bytes>();
+    while (stack.length() != 0i64) {
+        {
+            let frame = stack.item((stack.length()).checked_sub(1i64).unwrap());
+            if ((frame.get().stage == 0i64) && (!lsp_services::completion_doc_start_pattern(worker, frame, snippet))) {
+                result = crate::list([lsp_services::completion_doc_annotation(
+                    worker,
+                    frame.get().path,
+                    frame.get().initializer,
+                    frame.get().rest,
+                    false,
+                    snippet,
+                )]);
+                stack.pop();
+                continue;
+            };
+            if (frame.get().stage == 2i64) {
+                put!(frame, tags, frame.get().tags.concat(result));
+                put!(frame, index, (frame.get().index).checked_add(1i64).unwrap());
+                put!(frame, stage, 1i64);
+            };
+            let data = frame.get().pattern.get().data;
+            let elements = match data {
+                _case2 if is::<Id<ast::BindingPattern>>(_case2) => {
+                    unpack::<Id<ast::BindingPattern>>(data).get().elements.get().nodes
+                }
+                _case2 => panic_at(
+                    text!(537388069, "lsp_services.completion_doc_destructure"),
+                    text!(537388082, "Object binding pattern requires BindingPattern payload"),
+                ),
+            };
+            if (frame.get().index == elements.length()) {
+                result = lsp_services::completion_doc_finish_pattern(worker, frame, snippet);
+                stack.pop();
+                continue;
+            };
+            let child = lsp_services::completion_doc_pattern_child(worker, frame, elements, snippet);
+            if (child).is_some() {
+                stack.push((child).unwrap());
+            }
+        };
+    }
+    result
 }
