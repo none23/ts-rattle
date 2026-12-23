@@ -15,7 +15,7 @@ import re
 FUNCTION = re.compile(r"^pub (?:unsafe )?fn (\w+)(?:<[^\n(]*>)?\(([^\n]*?)\)(?: -> [^\n]*?)? \{", re.M)
 MACRO = re.compile(r"^macro_rules! (early_\w+) \{ \(([^\n]*?)\) => \{ 'early: \{$", re.M)
 CLASS = r"((?:\w+::)*[A-Z]\w*) \{"
-LIST = r"(?:crate::)?(list_to_push|new_list|new_map|list)(?:::<[^=;\n]*?>)?\("
+LIST = r"(?:crate::)?(list_to_push|list_for|new_list|new_map|list)(?:::<[^=;\n]*?>)?\("
 # Methods of lists and maps that keep neither the receiver nor a list they are given.
 METHODS = {
     "push", "pop", "item", "at", "length", "walk", "identity_index", "clear", "expect", "replace",
@@ -26,6 +26,8 @@ READS = {"concat"}
 RUNTIME = {"crate::taken", "crate::join_bytes", "join_bytes", "crate::hash_types", "crate::hash_types_and_last", "crate::hash_declarations"}
 METHOD = re.compile(r"\.(\w+)\(")
 OPENS, CLOSES = "([{", ")]}"
+PRESENT = re.compile(r" \{ Some\((_value\d+)\) => \1, None => ")
+ALIAS = re.compile(r"let (?:mut )?(\w+)(?:: [^=;\n]+)? = $")
 # A list of what a map holds, and the start of the statement that makes it.
 HELD = re.compile(r"^(?:let (\w+)(: [^=;\n]+)? = |for (\w+) in )([^;\n]*?)\.(keys|values)\(\)(;|\.walk\(\) \{)$", re.M)
 
@@ -173,7 +175,14 @@ class Proof:
             if wrapper and body.startswith(")", end):
                 start, end = start - len(wrapper[0]), end + 1
                 continue
+            # What `??` makes of it.
+            if before.endswith("match ") and PRESENT.match(body, end):
+                start, end = start - len("match "), closing(body, end + 1) + 1
+                continue
             break
+        alias = ALIAS.search(before)
+        if alias and body.startswith(";", end):
+            return self.escapes(function, alias[1], end)
         if body.startswith((".get().", ".tag.get()"), end):
             return False
         if body.startswith((").is_none()", ").is_some()"), end):
@@ -291,7 +300,7 @@ def keep(texts, macros):
                         continue
                 open_ = text.index("(", value)
                 types = re.match(r"(?:crate::)?\w+(::<.*>)?$", text[value:open_])[1] or ""
-                method = {None: "hold", "new_map": "map", "list": "items"}.get(kind, "list")
+                method = {None: "hold", "new_map": "map", "list": "items", "list_for": "list_for"}.get(kind, "list")
                 edits.append((value, open_, f"{frame}.{method}{types}"))
         for start, end, new in sorted(edits, reverse=True):
             if not new.startswith("crate::locals()") or not any(a < start < b for a, b in items):
