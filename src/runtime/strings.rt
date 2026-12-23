@@ -127,6 +127,19 @@ fn write_hex(from: usize, len: usize, to: usize) {
     let (from, to) = (from as *const u8, to as *mut u8);
     let digits = HEX.as_ptr();
     let mut i = 0;
+    while i + 16 <= len {
+        let bytes = u8x16::from_array(unsafe { *(from.add(i) as *const [u8; 16]) });
+        let digit = |value: u8x16| {
+            let letter = value.simd_gt(u8x16::splat(9));
+            value + letter.select(u8x16::splat(b'a' - 10), u8x16::splat(b'0'))
+        };
+        let (first, second) = digit(bytes >> u8x16::splat(4)).interleave(digit(bytes & u8x16::splat(15)));
+        unsafe {
+            *(to.add(2 * i) as *mut [u8; 16]) = first.to_array();
+            *(to.add(2 * i + 16) as *mut [u8; 16]) = second.to_array();
+        }
+        i += 16;
+    }
     while i < len {
         unsafe {
             let byte = *from.add(i) as usize;
@@ -457,9 +470,9 @@ impl Text {
         if s.cap & !FLAGS != 0 {
             return s.cap & !FLAGS;
         }
-        let mut short = [0u8; 128];
+        let mut short = std::mem::MaybeUninit::<[u8; 512]>::uninit();
         let len = s.len as usize;
-        let hash = if len <= 64 {
+        let hash = if len <= 256 {
             write_hex(s.data, len, &raw mut short as usize);
             hash_text(&raw const short as usize, 2 * len)
         } else {
@@ -841,19 +854,11 @@ impl Bytes {
     fn is_name(self) -> bool {
         self.0.slot() >= (NAMES >> 3) as u32
     }
-    #[inline(always)]
-    fn hash(self) -> u32 {
-        let cap = self.0.get().cap;
-        if cap & SHARED != 0 && cap & !FLAGS != 0 {
-            return cap & !FLAGS;
-        }
-        self.compute_hash()
-    }
     // The name with these bytes, if there is one.
     #[inline(never)]
     fn name(self) -> Option<Bytes> {
         let s = self.0.get();
-        find_name(s.data, s.len as usize, self.hash()).ok()
+        find_name(s.data, s.len as usize, hash_name(s.data, s.len as usize)).ok()
     }
     #[inline(never)]
     fn make_name(self) -> Bytes {
@@ -861,17 +866,9 @@ impl Bytes {
             Some(name) => name,
             None => {
                 let s = self.0.get();
-                add_name(s.data, s.len as usize, self.hash())
+                add_name(s.data, s.len as usize)
             }
         }
-    }
-    #[inline(never)]
-    fn compute_hash(self) -> u32 {
-        self.share();
-        let s = self.0.get();
-        let hash = hash_memory(s.data, s.len as usize);
-        unsafe { (*self.0.ptr()).cap = s.cap | hash };
-        hash
     }
 }
 
@@ -1085,30 +1082,115 @@ pub fn plain_string_end(source: Bytes, pos: i64, end: i64) -> i64 {
     })
 }
 
-// The first byte in a comment that its scan has to look at.
-pub fn plain_comment_end(source: Bytes, pos: i64, end: i64) -> i64 {
-    let is = |block: Block, byte: u8| block.simd_eq(Block::splat(byte));
-    first_stop(pos, end, |at| {
+// The "*/" that ends a comment, or `end`.
+pub fn comment_end(source: Bytes, pos: i64, end: i64) -> i64 {
+    let found = first_stop(pos, end - 1, |at| {
         let (here, next) = (block(source, at), block(source, at + 1));
-        is(here, b'*') & is(next, b'/')
-            | is(here, 0xe2) & is(next, 0x80)
-            | is(here, b'@')
-            | is(here, b'\n')
-            | is(here, b'\r')
+        here.simd_eq(Block::splat(b'*')) & next.simd_eq(Block::splat(b'/'))
+    });
+    if found < end - 1 { found } else { end }
+}
+
+// The position after the last line break between two positions, or -1.
+pub fn last_line_start(source: Bytes, pos: i64, end: i64) -> i64 {
+    let mut at = end;
+    while at > pos {
+        at -= 32;
+        let here = block(source, at);
+        let breaks = here.simd_eq(Block::splat(b'\n')) | here.simd_eq(Block::splat(b'\r')) | here.simd_eq(Block::splat(0xe2));
+        let mut left = breaks.to_bitmask() as u32;
+        while left != 0 {
+            let last = 31 - left.leading_zeros();
+            let start = at + last as i64;
+            if start < pos {
+                return -1;
+            }
+            let text = unsafe { *((source.0.get().data + start as usize) as *const [u8; 3]) };
+            if text[0] != 0xe2 {
+                return start + 1;
+            }
+            if text[1] == 0x80 && text[2] & 0xfe == 0xa8 && start + 3 <= end {
+                return start + 3;
+            }
+            left &= !(1 << last);
+        }
+    }
+    -1
+}
+
+// The first place of a byte from a position on, or `end`.
+#[inline(always)]
+pub fn next_byte(text: Bytes, byte: i64, pos: i64, end: i64) -> i64 {
+    first_stop(pos, end, |at| block(text, at).simd_eq(Block::splat(byte as u8)))
+}
+
+// The same or -1.
+pub fn index_byte(text: Bytes, byte: i64, pos: i64) -> i64 {
+    let end = text.length();
+    let found = next_byte(text, byte, pos, end);
+    if found < end { found } else { -1 }
+}
+
+pub fn last_index_byte(text: Bytes, byte: i64) -> i64 {
+    let mut at = text.length();
+    while at > 0 {
+        at -= 32;
+        let found = block(text, at).simd_eq(Block::splat(byte as u8)).to_bitmask() as u32;
+        if found != 0 {
+            return (at + 31 - found.leading_zeros() as i64).max(-1);
+        }
+    }
+    -1
+}
+
+// The first place at or after `pos` and up to `limit` with the bytes of `value`, which are at
+// least two. Or -1.
+pub fn index_sequence(text: Bytes, value: Bytes, pos: i64, limit: i64) -> i64 {
+    let (from, bytes) = (text.0.get().data, value.as_slice());
+    let (first, second) = (Block::splat(bytes[0]), Block::splat(bytes[1]));
+    let mut pos = pos;
+    loop {
+        pos = first_stop(pos, limit + 1, |at| block(text, at).simd_eq(first) & block(text, at + 1).simd_eq(second));
+        if pos > limit {
+            return -1;
+        }
+        if same_memory(from + pos as usize, value.0.get().data, bytes.len()) {
+            return pos;
+        }
+        pos += 1;
+    }
+}
+
+// The first byte in a JSON string that doesn't stand for itself.
+pub fn plain_json_end(text: Bytes, pos: i64) -> i64 {
+    first_stop(pos, text.length(), |at| {
+        let here = block(text, at);
+        here.simd_eq(Block::splat(b'"'))
+            | here.simd_eq(Block::splat(b'\\'))
+            | here.simd_lt(Block::splat(32))
+            | here.simd_ge(Block::splat(128))
     })
 }
 
 // The first byte that isn't a letter, a digit, an underscore or a dollar sign.
 #[inline(always)]
 pub fn plain_name_end(source: Bytes, pos: i64, end: i64) -> i64 {
-    let within = |block: Block, first: u8, count: u8| (block - Block::splat(first)).simd_lt(Block::splat(count));
-    first_stop(pos, end, |at| {
-        let here = block(source, at);
-        !(within(here | Block::splat(0x20), b'a', 26)
+    let within = |bytes: u8x16, first: u8, count: u8| (bytes - u8x16::splat(first)).simd_lt(u8x16::splat(count));
+    let mut at = pos;
+    // Most names fit into one step.
+    while at < end {
+        let here = u8x16::from_array(unsafe { *((source.0.get().data + at as usize) as *const [u8; 16]) });
+        let name = within(here | u8x16::splat(0x20), b'a', 26)
             | within(here, b'0', 10)
-            | here.simd_eq(Block::splat(b'_'))
-            | here.simd_eq(Block::splat(b'$')))
-    })
+            | here.simd_eq(u8x16::splat(b'_'))
+            | here.simd_eq(u8x16::splat(b'$'));
+        let count = (!(name.to_bitmask() as u32)).trailing_zeros() as i64;
+        if count < 16 {
+            return (at + count).min(end);
+        }
+        at += 16;
+    }
+    end
 }
 
 // The number that a text of up to 15 digits writes the way JavaScript would, or -1.
@@ -1156,11 +1238,48 @@ pub fn name_range(source: Bytes, start: i64, end: i64) -> Bytes {
         return source_range(source, start, end);
     }
     let (from, len) = (source.0.get().data + start as usize, (end - start) as usize);
-    let hash = hash_memory(from, len);
-    match find_name(from, len, hash) {
+    match find_name(from, len, hash_name(from, len)) {
         Ok(name) => name,
-        Err(_) => add_name(from, len, hash),
+        Err(_) => add_name(from, len),
     }
+}
+
+// The first bytes of a word.
+static FIRST: [u128; 17] = {
+    let mut masks = [0; 17];
+    let mut len = 1;
+    while len <= 16 {
+        masks[len] = u128::MAX >> (128 - 8 * len);
+        len += 1;
+    }
+    masks
+};
+
+// Up to 16 bytes, and zeros after them. The bytes that it reads and drops can lie past the end
+// of a text, but not past the mapping.
+#[inline(always)]
+fn short_name(from: usize, len: usize) -> u128 {
+    unsafe { (from as *const u128).read_unaligned() & *FIRST.as_ptr().add(len) }
+}
+
+#[inline(always)]
+fn hash_name(from: usize, len: usize) -> u32 {
+    if len > 16 {
+        return hash_memory(from, len);
+    }
+    let word = short_name(from, len);
+    let mixed = folded(word as u64 ^ 0xa076_1d64_78bd_642f, (word >> 64) as u64 ^ 0xe703_7ed1_a0b4_28db ^ len as u64);
+    (mixed ^ mixed >> 32) as u32 & !FLAGS | 1
+}
+
+#[inline(always)]
+fn same_name(known: &Buffer, from: usize, len: usize) -> bool {
+    known.len as usize == len
+        && if len > 16 {
+            same_memory(known.data, from, len)
+        } else {
+            short_name(known.data, len) == short_name(from, len)
+        }
 }
 
 // All names are here and nothing else is, so the place of an object tells whether it is one.
@@ -1208,8 +1327,7 @@ fn find_name(from: usize, len: usize, hash: u32) -> Result<Bytes, u32> {
         }
         if place[0].load(Ordering::Relaxed) == hash {
             let known = Bytes(Id::from_slot(name));
-            let s = known.0.get();
-            if s.len as usize == len && same_memory(s.data, from, len) {
+            if same_name(known.0.get(), from, len) {
                 return Ok(known);
             }
         }
@@ -1218,7 +1336,8 @@ fn find_name(from: usize, len: usize, hash: u32) -> Result<Bytes, u32> {
 }
 
 #[inline(never)]
-fn add_name(from: usize, len: usize, hash: u32) -> Bytes {
+fn add_name(from: usize, len: usize) -> Bytes {
+    let hash = hash_name(from, len);
     let names = unsafe { &mut (*root()).names };
     if shared() {
         while names.adding.swap(true, Ordering::Acquire) {
@@ -1231,7 +1350,7 @@ fn add_name(from: usize, len: usize, hash: u32) -> Bytes {
         let at = names.top;
         names.top = at + (NAME + len + 7 & !7);
         copy_to(from, at + NAME, len);
-        let name = Bytes::header(at, at + NAME, len, SHARED | hash);
+        let name = Bytes::header(at, at + NAME, len, SHARED);
         unsafe { *((at + 16) as *mut ast::Kind) = scanner::identifier_kind_bytes(name) };
         let table = names.table.load(Ordering::Relaxed);
         fill_name_slot(table, slot, hash, name.0.slot());
