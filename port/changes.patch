@@ -7191,7 +7191,7 @@ index a5390cf..1cfda8c 100644
          | root.ast.symbol_bit(root.ast.SymbolFlag.All);
  }
 diff --git a/ns_checker/checker_property_relations.baml b/ns_checker/checker_property_relations.baml
-index 5ae025f..1d27ffc 100644
+index 5ae025f..d3dd271 100644
 --- a/ns_checker/checker_property_relations.baml
 +++ b/ns_checker/checker_property_relations.baml
 @@ -1,43 +1,95 @@
@@ -7255,7 +7255,7 @@ index 5ae025f..1d27ffc 100644
 +            );
 +        }
 +        return 0;
-+    }
+     }
 +    if (
 +        !skip_optional
 +            && (source_prop.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Optional)) != 0
@@ -7273,7 +7273,7 @@ index 5ae025f..1d27ffc 100644
 +            });
 +        }
 +        return 0;
-     }
++    }
 +    related
  }
  
@@ -7685,7 +7685,7 @@ index 5ae025f..1d27ffc 100644
              checker_property_relation_report_unmatched(
                  r,
                  source,
-@@ -391,39 +270,78 @@ function checker_property_relation_structural_init(
+@@ -391,39 +270,90 @@ function checker_property_relation_structural_init(
      }
      if (
          is_object_literal_type(target)
@@ -7709,12 +7709,20 @@ index 5ae025f..1d27ffc 100644
 +    let numeric_only = source.is_tuple_type() && target.is_tuple_type();
 +    let skipped = root.ast.symbol_bit(root.ast.SymbolFlag.Prototype);
 +    let result = -1;
++    // Without exclusions the properties are the members of the target in their order.
++    let matched = if (excluded == null) {
++        checker_matched_members(checker, source, target)
++    } else {
++        null
++    };
++    let index = -1;
 +    for (
 +        let property in checker_property_relation_exclude(
 +            checker_get_properties_of_type(checker, target) ?? [],
 +            excluded,
 +        )
 +    ) {
++        index += 1;
 +        if (
 +            (property.flags & skipped) != 0
 +                || numeric_only
@@ -7725,7 +7733,11 @@ index 5ae025f..1d27ffc 100644
 +        ) {
 +            continue;
 +        }
-+        let source_property = checker_get_property_of_type(checker, source, property.name);
++        let source_property = if (matched != null && matched.positions[index] >= 0) {
++            checker_member_at(checker, matched.source, matched.positions[index])
++        } else {
++            checker_get_property_of_type(checker, source, property.name)
++        };
 +        if (source_property == null || root.ast.same_symbol(source_property, property)) {
 +            continue;
 +        }
@@ -7780,7 +7792,7 @@ index 5ae025f..1d27ffc 100644
                  ],
              });
          }
-@@ -432,30 +350,47 @@ function checker_property_relation_has_extra_source_property(
+@@ -432,30 +362,47 @@ function checker_property_relation_has_extra_source_property(
      false
  }
  
@@ -7844,7 +7856,7 @@ index 5ae025f..1d27ffc 100644
  }
  
  function checker_property_relation_identical_modifiers(
-@@ -488,43 +423,3 @@ function checker_property_relation_identical_modifiers(
+@@ -488,43 +435,3 @@ function checker_property_relation_identical_modifiers(
      checker_identifier_readonly_symbol(checker, source)
          == checker_identifier_readonly_symbol(checker, target)
  }
@@ -7975,7 +7987,7 @@ index 1351865..0000000
 -    frame.result
 -}
 diff --git a/ns_checker/checker_property_relations_lookup.baml b/ns_checker/checker_property_relations_lookup.baml
-index fd0980a..f1bbabf 100644
+index fd0980a..de7a5b0 100644
 --- a/ns_checker/checker_property_relations_lookup.baml
 +++ b/ns_checker/checker_property_relations_lookup.baml
 @@ -1,9 +1,9 @@
@@ -8032,18 +8044,25 @@ index fd0980a..f1bbabf 100644
          ) {
              continue;
          }
-@@ -76,6 +55,84 @@ function checker_property_relation_unmatched(
+@@ -76,6 +55,111 @@ function checker_property_relation_unmatched(
      result
  }
  
-+// Whether the search above would find anything, from how the two member lists line up.
-+function checker_property_relation_has_unmatched(
++// For each member of one object type the position of the same name in another.
++class MatchedMembers {
++    source: TypeMembers,
++    target: TypeMembers,
++    shape: MemberShape,
++    positions: int[],
++    missing: int[],
++}
++
++// Null unless both types are objects whose named members are all there is to know.
++function checker_matched_members(
 +    checker: Checker,
 +    source: Type,
 +    target: Type,
-+    require_optional: bool,
-+    match_discriminants: bool,
-+) -> bool {
++) -> MatchedMembers? {
 +    let from = checker_structured_reduced_apparent_type(checker, source);
 +    let to = checker_structured_reduced_apparent_type(checker, target);
 +    let owner = from.symbol;
@@ -8053,6 +8072,33 @@ index fd0980a..f1bbabf 100644
 +            || owner != null
 +                && (owner.flags & root.ast.symbol_bit(root.ast.SymbolFlag.ValueModule)) != 0
 +    ) {
++        return null;
++    }
++    let expected = checker_resolve_structured_type_members(checker, to).members
++        ?? table_members(null, null);
++    let actual = checker_resolve_structured_type_members(checker, from).members
++        ?? table_members(null, null);
++    let shape = checker_member_shape(checker, expected);
++    let found = member_match(shape, checker_member_shape(checker, actual));
++    MatchedMembers {
++        source: actual,
++        target: expected,
++        shape,
++        positions: found.positions,
++        missing: found.missing,
++    }
++}
++
++// Whether the search above would find anything, from how the two member lists line up.
++function checker_property_relation_has_unmatched(
++    checker: Checker,
++    source: Type,
++    target: Type,
++    require_optional: bool,
++    match_discriminants: bool,
++) -> bool {
++    let found = checker_matched_members(checker, source, target);
++    if (found == null) {
 +        return checker_property_relation_unmatched(
 +            checker,
 +            source,
@@ -8062,28 +8108,21 @@ index fd0980a..f1bbabf 100644
 +            false,
 +        ).length() != 0;
 +    }
-+    let expected = checker_resolve_structured_type_members(checker, to).members;
-+    if (expected == null) {
-+        return false;
-+    }
-+    let shape = checker_member_shape(checker, expected);
-+    let actual = checker_resolve_structured_type_members(checker, from).members
-+        ?? table_members(null, null);
-+    let found = member_match(shape, checker_member_shape(checker, actual));
++    let shape = found.shape;
 +    for (let position in found.missing) {
 +        let symbol = shape.symbols[position];
 +        if (!require_optional && !checker_required_member(symbol)) {
 +            continue;
 +        }
 +        // Object and Function members count too.
-+        let augmented = checker_get_property_of_type(checker, from, symbol.name);
++        let augmented = checker_get_property_of_type(checker, source, symbol.name);
 +        if (
 +            augmented == null
 +                || match_discriminants
 +                    && !checker_matches_property_discriminant(
 +                        checker,
 +                        augmented,
-+                        checker_member_at(checker, expected, position),
++                        checker_member_at(checker, found.target, position),
 +                    )
 +        ) {
 +            return true;
@@ -8098,8 +8137,8 @@ index fd0980a..f1bbabf 100644
 +                    && !checker_static_private_member(shape.symbols[position])
 +                    && !checker_matches_property_discriminant(
 +                        checker,
-+                        checker_member_at(checker, actual, place),
-+                        checker_member_at(checker, expected, position),
++                        checker_member_at(checker, found.source, place),
++                        checker_member_at(checker, found.target, position),
 +                    )
 +            ) {
 +                return true;
@@ -8117,7 +8156,7 @@ index fd0980a..f1bbabf 100644
  function checker_matches_property_discriminant(
      checker: Checker,
      source: root.ast.Symbol,
-@@ -105,7 +162,7 @@ function checker_property_relation_should_report_unmatched(
+@@ -105,7 +189,7 @@ function checker_property_relation_should_report_unmatched(
      let calls = data.call_signatures() ?? [];
      let constructors = data.construct_signatures() ?? [];
      if (
@@ -8126,7 +8165,7 @@ index fd0980a..f1bbabf 100644
      ) {
          return (checker_get_signatures_of_type(checker, target, SignatureKind.Call) ?? []).length()
              != 0
-@@ -335,10 +392,7 @@ function checker_property_relation_matching_discriminant(
+@@ -335,10 +419,7 @@ function checker_property_relation_matching_discriminant(
          r.checker,
          source,
          target,
@@ -20823,10 +20862,10 @@ index 9c0607f..6564f78 100644
          }
 diff --git a/ns_checker/type_members.baml b/ns_checker/type_members.baml
 new file mode 100644
-index 0000000..9496ec5
+index 0000000..783c361
 --- /dev/null
 +++ b/ns_checker/type_members.baml
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,461 @@
 +// Microsoft TypeScript, Apache-2.0; see third_party/.
 +// Members of resolved structured types, from resolveObjectTypeMembers and
 +// resolveAnonymousTypeMembers in checker.go at fed0bf24149fb1ed36039212648bafdafc1ea10e.
@@ -20925,7 +20964,8 @@ index 0000000..9496ec5
 +        }
 +        return table.get(name);
 +    }
-+    let position = checker_member_shape(checker, members).positions.get(name);
++    let shape = members.shape ?? checker_member_shape(checker, members);
++    let position = shape.positions.get(name);
 +    if (position != null) {
 +        return checker_member_at(checker, members, position);
 +    }
@@ -20941,44 +20981,56 @@ index 0000000..9496ec5
 +    members: TypeMembers,
 +    position: int,
 +) -> root.ast.Symbol {
-+    let source = members.source;
-+    if (source == null) {
++    let properties = members.properties;
++    if (properties != null) {
++        return properties[position];
++    }
++    if (members.source == null) {
 +        return checker_member_properties(checker, members)[position];
 +    }
-+    let shape = checker_member_shape(checker, members);
-+    let created = members.created ?? empty_member_list(shape.symbols.length());
-+    members.created = created;
++    let shape = members.shape ?? checker_member_shape(checker, members);
++    let created = members.created;
++    if (created == null) {
++        created = empty_member_list(shape.symbols.length());
++        members.created = created;
++    }
 +    let known = created[position];
 +    if (known != null) {
 +        return known;
 +    }
-+    let origins = shape.origins;
-+    let place = position;
-+    if (origins != null) {
-+        place = (shape.places ?? baml.sys.panic("Member shape has no places"))[position];
-+        if (origins[position] >= 0) {
-+            let bases = members.bases ?? baml.sys.panic("Derived members have no bases");
-+            let inherited = checker_member_at(checker, bases[origins[position]], place);
-+            created[position] = inherited;
-+            return inherited;
-+        }
-+    }
-+    let symbol = checker_member_at(checker, source, place);
-+    let mapper = members.mapper;
-+    if (mapper != null) {
-+        symbol = checker_type_services(checker).signatures.symbols.instantiate(symbol, mapper);
-+    }
++    let symbol = checker_create_member(checker, members, shape, position);
 +    created[position] = symbol;
 +    symbol
 +}
 +
-+function empty_member_list(length: int) -> root.ast.Symbol?[] throws never {
-+    let result: root.ast.Symbol?[] = [];
-+    for (let i = 0; i < length; i += 1) {
-+        result.push(null);
++// Instantiate or inherit a member. The caller keeps it.
++function checker_create_member(
++    checker: Checker,
++    members: TypeMembers,
++    shape: MemberShape,
++    position: int,
++) -> root.ast.Symbol {
++    let origins = shape.origins;
++    let place = position;
++    if (origins != null) {
++        place = (shape.places ?? baml.sys.panic("Member shape has no places"))[position];
++        let origin = origins[position];
++        if (origin >= 0) {
++            let bases = members.bases ?? baml.sys.panic("Derived members have no bases");
++            return checker_member_at(checker, bases[origin], place);
++        }
 +    }
-+    result
++    let source = members.source ?? baml.sys.panic("Members have no source");
++    let symbol = checker_member_at(checker, source, place);
++    let mapper = members.mapper;
++    if (mapper == null) {
++        return symbol;
++    }
++    checker_type_services(checker).signatures.symbols.instantiate(symbol, mapper)
 +}
++
++// Written in Rattle: a list of that many nulls.
++function empty_member_list(length: int) -> root.ast.Symbol?[] throws never { [] }
 +
 +// Every named member in checker order.
 +function checker_member_properties(checker: Checker, members: TypeMembers?) -> root.ast.Symbol[] {
@@ -20993,9 +21045,11 @@ index 0000000..9496ec5
 +    if (members.source == null) {
 +        properties = checker_structured_named_members(checker, members.table, members.container);
 +    } else {
-+        let count = checker_member_shape(checker, members).symbols.length();
-+        for (let i = 0; i < count; i += 1) {
-+            properties.push(checker_member_at(checker, members, i));
++        let shape = members.shape ?? checker_member_shape(checker, members);
++        let created = members.created;
++        for (let i = 0; i < shape.symbols.length(); i += 1) {
++            let known = created?.at(i);
++            properties.push(known ?? checker_create_member(checker, members, shape, i));
 +        }
 +    }
 +    members.properties = properties;

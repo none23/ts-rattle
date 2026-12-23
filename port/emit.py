@@ -167,6 +167,7 @@ NATIVE = {
             "call helper is_file is_directory read entries real_path write print"
         ).split()
     },
+    "checker.empty_member_list": "list_of_none",
     "checker.push_key_word": "push_key_word",
     "checker.push_key_text": "push_key_text",
     "checker.cache_key_text": "cache_key_text",
@@ -261,7 +262,7 @@ class Port:
     # Short immutable values have no observable object identity in either
     # source revision. A write or identity comparison would fail to compile.
     values = {
-        "text.Rune", "scanner.Mark", "scanner.ScannedToken", "parser.ParserState",
+        "text.Rune", "checker.MatchedMembers", "scanner.Mark", "scanner.ScannedToken", "parser.ParserState",
         "checker.TypeOptionality", "checker.CacheKeyBuilder",
         "checker.StringIndexSignatureQueries", "checker.IndexInfoQueries",
         "checker.TypeFactsEvaluator", "checker.CheckerModuleValueSpreadFactsHost",
