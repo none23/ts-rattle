@@ -5559,6 +5559,51 @@ index 538bc40..f896fea 100644
  }
  
  function checker_is_false_expression(expression: root.ast.Node) -> bool throws never {
+diff --git a/ns_checker/checker_function_declaration_checks_jsdoc.baml b/ns_checker/checker_function_declaration_checks_jsdoc.baml
+index 6644712..1f00cfb 100644
+--- a/ns_checker/checker_function_declaration_checks_jsdoc.baml
++++ b/ns_checker/checker_function_declaration_checks_jsdoc.baml
+@@ -26,10 +26,40 @@ function checker_function_jsdoc_tags(checker: Checker, node: root.ast.Node) -> r
+     return [];
+ }
+ 
++// Whether the comments of a function can have a parameter tag at all. Most have none, and
++// nothing else needs them parsed. An escape could spell the name of a tag.
++function checker_function_may_have_parameter_tag(node: root.ast.Node) -> bool throws never {
++    let current: root.ast.Node? = node;
++    let source = node_source_file(node).text;
++    while (current != null) {
++        if ((current.flags & root.ast.node_bit(root.ast.NodeFlag.HasJSDoc)) != 0) {
++            for (let comment in root.parser.jsdoc_comment_ranges(source, current)) {
++                let end = comment.end;
++                if (root.scanner.next_byte(source, 92, comment.start, end) < end) {
++                    return true;
++                }
++                let at = root.scanner.next_byte(source, 64, comment.start, end);
++                while (at < end) {
++                    let tag = source.slice(at + 1, at + 4);
++                    if (tag == b"par" || tag == b"arg") {
++                        return true;
++                    }
++                    at = root.scanner.next_byte(source, 64, at + 1, end);
++                }
++            }
++        }
++        current = root.ast.function_declaration_next_jsdoc_location(current);
++    }
++    false
++}
++
+ function checker_function_check_unmatched_jsdoc_parameters(
+     checker: Checker,
+     node: root.ast.Node,
+ ) -> void {
++    if (!checker_function_may_have_parameter_tag(node)) {
++        return;
++    }
+     let all_tags = checker_function_jsdoc_tags(checker, node);
+     if (all_tags.length() == 0) {
+         return;
 diff --git a/ns_checker/checker_function_declaration_checks_returns.baml b/ns_checker/checker_function_declaration_checks_returns.baml
 index 1c81bd2..c620f96 100644
 --- a/ns_checker/checker_function_declaration_checks_returns.baml
@@ -29567,7 +29612,7 @@ index 4594b89..17c6c78 100644
      result
  }
 diff --git a/ns_diagnostics/writer.baml b/ns_diagnostics/writer.baml
-index d97a373..99f3fdc 100644
+index d97a373..9e01188 100644
 --- a/ns_diagnostics/writer.baml
 +++ b/ns_diagnostics/writer.baml
 @@ -44,9 +44,9 @@ function writer_location(diagnostic: Diagnostic) -> WriterLocation throws never
@@ -29597,7 +29642,7 @@ index d97a373..99f3fdc 100644
 -            text,
 -            line_starts: root.text.compute_ecma_line_starts(text),
 +            text: mapped_text ?? file.text,
-+            line_starts: if (mapped_text == null) {
++            line_starts: if (mapped_text == null || file.content_mapper_info == null) {
 +                root.ast.line_starts(file)
 +            } else {
 +                root.text.compute_ecma_line_starts(mapped_text)
@@ -33189,6 +33234,34 @@ index 5fbdc91..197212b 100644
      if (p.token == root.ast.Kind.OpenBraceToken) {
          let saved = p.mark();
          has_name = root.scanner.is_identifier_or_keyword(p.next());
+diff --git a/ns_parser/jsdoc_text.baml b/ns_parser/jsdoc_text.baml
+index f69e2a2..cb39518 100644
+--- a/ns_parser/jsdoc_text.baml
++++ b/ns_parser/jsdoc_text.baml
+@@ -124,7 +124,11 @@ class JSDocCommentBuffer {
+         let top_level = comment_start != null;
+         while (true) {
+             self.before_token(p.token);
+-            let text = p.scanner.source.slice(p.scanner.state.start, p.scanner.state.pos);
++            let text = if (p.token == root.ast.Kind.JSDocCommentTextToken) {
++                p.scanner.state.value
++            } else {
++                p.scanner.source.slice(p.scanner.state.start, p.scanner.state.pos)
++            };
+             match (p.token) {
+                 root.ast.Kind.EndOfFile => {
+                     break;
+@@ -160,10 +164,6 @@ class JSDocCommentBuffer {
+                     self.state = if (self.state == 3) { 2 } else { 3 };
+                     self.push(text);
+                 },
+-                root.ast.Kind.JSDocCommentTextToken => {
+-                    self.save_text();
+-                    self.push(p.scanner.state.value);
+-                },
+                 _ => {
+                     self.save_text();
+                     self.push(text);
 diff --git a/ns_parser/list_items.baml b/ns_parser/list_items.baml
 new file mode 100644
 index 0000000..1153db1
@@ -34648,7 +34721,7 @@ index b8caf1f..fe0eb2a 100644
      };
      if (bucket == null) { positions[source.id] = [entry]; }
 diff --git a/ns_scanner/contextual.baml b/ns_scanner/contextual.baml
-index a63ed46..b7b217a 100644
+index a63ed46..9a514d3 100644
 --- a/ns_scanner/contextual.baml
 +++ b/ns_scanner/contextual.baml
 @@ -51,7 +51,7 @@ function scan_jsx_text(s: Scanner, multiline: bool) -> Kind throws never {
@@ -34660,7 +34733,18 @@ index a63ed46..b7b217a 100644
      s.finish(
          if (first_non_whitespace == -1) {
              root.ast.Kind.JsxTextAllWhiteSpaces
-@@ -182,7 +182,7 @@ function scan_jsdoc_text(s: Scanner, in_backticks: bool) -> Kind {
+@@ -160,6 +160,10 @@ function scan_jsdoc_text(s: Scanner, in_backticks: bool) -> Kind {
+     }
+     s.state.start = s.state.pos;
+     while (s.state.pos < s.end) {
++        s.state.pos = jsdoc_text_end(s.source, s.state.pos, s.end);
++        if (s.state.pos == s.end) {
++            break;
++        }
+         let rune = s.rune_at(s.state.pos);
+         let ch = rune.code_point;
+         if (line_break(ch) || ch == 96) {
+@@ -182,7 +186,7 @@ function scan_jsdoc_text(s: Scanner, in_backticks: bool) -> Kind {
      if (s.state.pos == s.state.start) {
          return scan_jsdoc(s);
      }
@@ -34920,10 +35004,10 @@ index d9e553f..ad6d9ea 100644
  
      function class_set_union(self, complement: bool, start: int, operand: uint8array) -> void {
 diff --git a/ns_scanner/scanner.baml b/ns_scanner/scanner.baml
-index cf3a0f3..8f7f698 100644
+index cf3a0f3..6e24972 100644
 --- a/ns_scanner/scanner.baml
 +++ b/ns_scanner/scanner.baml
-@@ -25,6 +25,87 @@ class State {
+@@ -25,6 +25,91 @@ class State {
      jsdoc_asterisks: int,
  }
  
@@ -34955,6 +35039,10 @@ index cf3a0f3..8f7f698 100644
 +
 +// Written in Rattle. The position after the last line break between pos and end, or -1.
 +function last_line_start(source: uint8array, pos: int, end: int) -> int throws never { pos }
++
++// Written in Rattle. The first position at or after pos of a line break, a backtick, an opening
++// brace, an at sign or a byte that isn't ASCII, or end.
++function jsdoc_text_end(source: uint8array, pos: int, end: int) -> int throws never { pos }
 +
 +// Written in Rattle. The first position of the byte at or after pos, or end.
 +function next_byte(source: uint8array, byte: int, pos: int, end: int) -> int throws never { pos }
@@ -35011,7 +35099,7 @@ index cf3a0f3..8f7f698 100644
  class Escape {
      code_point: int,
      end: int,
-@@ -41,6 +122,14 @@ class Scanner {
+@@ -41,6 +126,14 @@ class Scanner {
      state: State,
      directives_shared: bool,
      diagnostics: Diagnostic[],
@@ -35026,7 +35114,7 @@ index cf3a0f3..8f7f698 100644
  
      function byte_at(self, pos: int) -> int throws never {
          if (pos >= 0 && pos < self.end) {
-@@ -54,17 +143,9 @@ class Scanner {
+@@ -54,17 +147,9 @@ class Scanner {
          root.text.decode_rune(self.source, pos, self.end)
      }
  
@@ -35047,7 +35135,7 @@ index cf3a0f3..8f7f698 100644
      }
  
      function report(self, code: int, start: int, length: int) -> void throws never {
-@@ -82,6 +163,7 @@ class Scanner {
+@@ -82,6 +167,7 @@ class Scanner {
      function report_args(self, code: int, start: int, length: int, arguments: string[]) -> void
          throws never
      {
@@ -35055,7 +35143,7 @@ index cf3a0f3..8f7f698 100644
          self.diagnostics.push(Diagnostic {
              code,
              start,
-@@ -97,10 +179,11 @@ class Scanner {
+@@ -97,10 +183,11 @@ class Scanner {
      }
  
      /// Copy mutable scanner state. Diagnostics are callbacks, so rewind does not undo them.
@@ -35069,7 +35157,7 @@ index cf3a0f3..8f7f698 100644
              pos: s.pos,
              full_start: s.full_start,
              start: s.start,
-@@ -112,10 +195,18 @@ class Scanner {
+@@ -112,10 +199,18 @@ class Scanner {
          }
      }
  
@@ -35092,7 +35180,7 @@ index cf3a0f3..8f7f698 100644
      }
  
      function reset_token_state(self, pos: int) -> void throws never {
-@@ -191,7 +282,8 @@ class Scanner {
+@@ -191,7 +286,8 @@ class Scanner {
      }
  
      function read_identifier(self, first: bool, variant: IdentifierVariant) -> uint8array {
@@ -35102,7 +35190,7 @@ index cf3a0f3..8f7f698 100644
          while (true) {
              let rune = self.rune_at(self.state.pos);
              let escape = self.identifier_escape(self.state.pos);
-@@ -208,16 +300,20 @@ class Scanner {
+@@ -208,16 +304,20 @@ class Scanner {
              if (!valid) {
                  break;
              }
@@ -35125,7 +35213,7 @@ index cf3a0f3..8f7f698 100644
      }
  
      function scan_identifier(
-@@ -242,29 +338,12 @@ class Scanner {
+@@ -242,29 +342,12 @@ class Scanner {
      ) -> bool {
          // Native scanIdentifier keeps ordinary ASCII names as a source slice.
          let source = self.source;
@@ -35158,7 +35246,7 @@ index cf3a0f3..8f7f698 100644
          true
      }
  
-@@ -279,7 +358,7 @@ class Scanner {
+@@ -279,7 +362,7 @@ class Scanner {
          if (text.length() == 0) {
              return false;
          }
@@ -35167,7 +35255,7 @@ index cf3a0f3..8f7f698 100644
          true
      }
  
-@@ -308,9 +387,9 @@ class Scanner {
+@@ -308,9 +391,9 @@ class Scanner {
              return 0;
          }
          pos += 1;
@@ -35179,7 +35267,7 @@ index cf3a0f3..8f7f698 100644
              2
          } else {
              0
-@@ -328,14 +407,15 @@ class Scanner {
+@@ -328,14 +411,15 @@ class Scanner {
              self.state.directives = directives.slice(0, directives.length());
              self.directives_shared = false;
          }
@@ -35198,7 +35286,7 @@ index cf3a0f3..8f7f698 100644
          if (next == end) {
              return true;
          }
-@@ -351,21 +431,27 @@ class Scanner {
+@@ -351,21 +435,27 @@ class Scanner {
          deprecated: int,
          see_or_link: int,
      ) -> int throws never {
@@ -35240,7 +35328,7 @@ index cf3a0f3..8f7f698 100644
      }
  
      function conflict_marker(self, pos: int) -> bool throws never {
-@@ -429,42 +515,21 @@ class Scanner {
+@@ -429,42 +519,21 @@ class Scanner {
          let deprecated = bit(Flag.PrecedingJSDocWithDeprecated);
          let see_or_link = bit(Flag.PrecedingJSDocWithSeeOrLink);
          let flags = self.state.flags;
@@ -35295,7 +35383,7 @@ index cf3a0f3..8f7f698 100644
      }
  
      function finish_multiline_comment(
-@@ -537,7 +602,7 @@ class Scanner {
+@@ -537,7 +606,7 @@ class Scanner {
  
      function scan_identifier_or_rune(self) -> Kind? {
          if (self.scan_identifier(0)) {
@@ -35304,7 +35392,7 @@ index cf3a0f3..8f7f698 100644
          }
          let rune = self.rune_at(self.state.pos);
          if (rune.code_point == 0xFFFD) {
-@@ -568,34 +633,91 @@ class Scanner {
+@@ -568,34 +637,91 @@ class Scanner {
          if (ch == 13 && self.byte_at(self.state.pos) == 10) {
              self.state.pos += 1;
          }
@@ -35411,7 +35499,7 @@ index cf3a0f3..8f7f698 100644
          }
      }
  
-@@ -617,7 +739,7 @@ class Scanner {
+@@ -617,7 +743,7 @@ class Scanner {
                  self.finish(root.ast.Kind.StringLiteral, 0)
              },
              96 => self.finish(scan_template(self, false), 0),
@@ -35420,7 +35508,7 @@ index cf3a0f3..8f7f698 100644
                  self.scan_conflict();
                  self.finish_trivia(root.ast.Kind.ConflictMarkerTrivia)
              },
-@@ -640,7 +762,8 @@ class Scanner {
+@@ -640,7 +766,8 @@ class Scanner {
          }
          for (let width = 4; width > 0; width -= 1) {
              if (self.state.start + width <= self.end) {
@@ -35430,7 +35518,7 @@ index cf3a0f3..8f7f698 100644
                      .to_string();
                  let kind = punctuation_kind(candidate);
                  if (kind != null) {
-@@ -666,6 +789,18 @@ class Scanner {
+@@ -666,6 +793,18 @@ class Scanner {
      }
  }
  
@@ -35449,7 +35537,7 @@ index cf3a0f3..8f7f698 100644
  function create(
      source: uint8array,
      skip_trivia: bool,
-@@ -691,19 +826,9 @@ function create(
+@@ -691,19 +830,9 @@ function create(
          },
          directives_shared: false,
          diagnostics: [],
@@ -36165,6 +36253,28 @@ index 3ccc67b..80b8ce4 100644
          },
          _ => root.ast.Kind.Identifier,
      }
+diff --git a/ns_scanner/trivia.baml b/ns_scanner/trivia.baml
+index 7b651f3..1488a5d 100644
+--- a/ns_scanner/trivia.baml
++++ b/ns_scanner/trivia.baml
+@@ -103,15 +103,9 @@ function skip_comment(source: uint8array, pos: int, stop: int) -> int throws nev
+     if (next != 42) {
+         return pos;
+     }
+-    pos += 2;
+     // The ASCII delimiter cannot occur inside a UTF-8 sequence.
+-    while (pos + 1 < stop) {
+-        if (source[pos] == 42 && source[pos + 1] == 47) {
+-            return pos + 2;
+-        }
+-        pos += 1;
+-    }
+-    stop
++    let end = comment_end(source, pos + 2, stop);
++    if (end < stop) { end + 2 } else { stop }
+ }
+ 
+ function skip_trivia_marker(
 diff --git a/ns_text/case.baml b/ns_text/case.baml
 index cd10ee4..1c8a7b0 100644
 --- a/ns_text/case.baml
@@ -36181,6 +36291,33 @@ index cd10ee4..1c8a7b0 100644
          let rune = decode_rune(text, pos, text.length());
          root.bytes.append(result, encode_rune(tables.convert(rune.code_point, true)));
          pos += rune.width;
+diff --git a/ns_text/positions.baml b/ns_text/positions.baml
+index 5757bd8..c4dc240 100644
+--- a/ns_text/positions.baml
++++ b/ns_text/positions.baml
+@@ -6,13 +6,21 @@ class LineAndCharacter {
+     character: int,
+ }
+ 
++// Written in Rattle. The first position at or after pos of a line feed, a carriage return or
++// the byte that starts the wide line separators, or end.
++function next_line_end(text: uint8array, pos: int, end: int) -> int throws never { pos }
++
+ /// Return byte offsets for ECMAScript lines, including the final empty line.
+ /// Raw bytes preserve malformed UTF-8. BAML strings cannot represent it.
+ function compute_ecma_line_starts(text: uint8array) -> int[] throws never {
+     let starts = [0];
+     let pos = 0;
+     let length = text.length();
+-    while (pos < length) {
++    while (true) {
++        pos = next_line_end(text, pos, length);
++        if (pos >= length) {
++            break;
++        }
+         let byte = text[pos];
+         pos += 1;
+         if (byte == 13) {
 diff --git a/ns_transformers/declaration_classes_members.baml b/ns_transformers/declaration_classes_members.baml
 index 8859b4d..98e87d0 100644
 --- a/ns_transformers/declaration_classes_members.baml

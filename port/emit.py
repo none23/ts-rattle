@@ -191,6 +191,8 @@ NATIVE = {
     "scanner.comment_end": "comment_end",
     "scanner.last_line_start": "last_line_start",
     "scanner.next_byte": "next_byte",
+    "scanner.jsdoc_text_end": "jsdoc_text_end",
+    "text.next_line_end": "next_line_end",
     "path.index_byte": "index_byte",
     "path.last_index_byte": "last_index_byte",
     "path.index_multibyte_sequence": "index_sequence",
