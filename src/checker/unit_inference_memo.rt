@@ -1,0 +1,336 @@
+// Ported from ns_checker/inference_memo.baml
+use crate::*;
+
+// Not in Go. The same pairs of types meet in inference again and again: each call of one
+// generic function walks the same parameters and the same contextual return type. What one
+// action does to the inferences is a short list of steps, so the next action of the same
+// pair takes these steps without looking at the types again.
+//
+// The steps are those that ask the running traversal: a nested invoke_once, a candidate, a
+// union target, a homomorphic mapped target. Everything between them depends only on the
+// types, the priority and variance, and which type parameters are inferred.
+//
+// Steps are kept when their work left the checker as it was and read only final values:
+// checker_unsettled_work did not move, and no member list was open.
+#[derive(Clone, Copy)]
+pub struct CheckerInferenceMemo {
+    pub next: Map<i64, Id<checker::CheckerInferenceMemo>>,
+    pub works: Map<i64, Id<checker::CheckerInferenceWork>>,
+}
+#[derive(Clone, Copy)]
+pub struct CheckerInferenceWork {
+    pub mode: i64,
+    pub steps: Option<List<Id<checker::CheckerInferenceStep>>>,
+    pub next: Option<Id<checker::CheckerInferenceWork>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CheckerInferenceStepKind {
+    Candidate,
+    Invoke,
+    Multiple,
+    MappedIndex,
+}
+#[derive(Clone, Copy)]
+pub struct CheckerInferenceStep {
+    pub kind: checker::CheckerInferenceStepKind,
+    pub source: Id<checker::Type>,
+    pub target: Id<checker::Type>,
+    pub priority: i64,
+    pub contravariant: bool,
+    pub bivariant: bool,
+    pub action: checker::CheckerInferenceAction,
+    pub position: i64,
+    pub targets: List<Id<checker::Type>>,
+}
+#[derive(Clone, Copy)]
+pub struct CheckerInferenceRecord {
+    pub steps: List<Id<checker::CheckerInferenceStep>>,
+    pub work: i64,
+    pub mark: i64,
+}
+
+pub fn checker_CheckerInferenceRecord_add(
+    self_: Id<checker::CheckerInferenceRecord>,
+    state: Id<checker::CheckerInferenceState>,
+    kind: checker::CheckerInferenceStepKind,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    action: checker::CheckerInferenceAction,
+    position: i64,
+    targets: List<Id<checker::Type>>,
+) -> () {
+    self_.get().steps.push(alloc(checker::CheckerInferenceStep {
+        kind,
+        source,
+        target,
+        priority: state.get().priority,
+        contravariant: state.get().contravariant,
+        bivariant: state.get().bivariant,
+        action,
+        position,
+        targets,
+    }));
+    ()
+}
+
+// Grows when a type is made or instantiated, and when a value is read that can still change.
+pub fn checker_unsettled_work(checker: Id<checker::Checker>) -> i64 {
+    let instantiation = checker::checker_type_services(checker).get().instantiation;
+    ((((checker.get().factory.get().type_count)
+        .checked_add(instantiation.get().total_instantiation_count)
+        .unwrap())
+    .checked_add(instantiation.get().limit_count)
+    .unwrap())
+    .checked_add(checker.get().resolutions.get().cycle_count)
+    .unwrap())
+    .checked_add(checker.get().structured_relations.get().open_variance_reads)
+    .unwrap()
+}
+
+pub fn checker_inference_memo(
+    checker: Id<checker::Checker>,
+    inferences: List<Id<checker::InferenceInfo>>,
+) -> Option<Id<checker::CheckerInferenceMemo>> {
+    if (checker.get().skip_direct_inference_nodes.length() != 0i64) {
+        return None;
+    };
+    let mut memo = checker.get().inference_memo;
+    for info in inferences.walk() {
+        let next = memo.get().next.lookup(info.get().type_parameter.get().id);
+        if (next).is_none() {
+            let created = alloc(checker::CheckerInferenceMemo {
+                next: new_map::<i64, Id<checker::CheckerInferenceMemo>>(),
+                works: new_map::<i64, Id<checker::CheckerInferenceWork>>(),
+            });
+            memo.get().next.insert(info.get().type_parameter.get().id, created);
+            memo = created;
+        } else {
+            memo = (next).unwrap();
+        }
+    }
+    Some(memo)
+}
+
+pub fn checker_inference_work(
+    memo: Id<checker::CheckerInferenceMemo>,
+    state: Id<checker::CheckerInferenceState>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    action: checker::CheckerInferenceAction,
+) -> Id<checker::CheckerInferenceWork> {
+    let mut mode = ((state.get().priority).checked_mul(32i64).unwrap())
+        .checked_add(match action {
+            _case1 if (_case1 == checker::CheckerInferenceAction::Walk) => 0i64,
+            _case1 if (_case1 == checker::CheckerInferenceAction::AliasArguments) => 4i64,
+            _case1 if (_case1 == checker::CheckerInferenceAction::ReferenceArguments) => 8i64,
+            _case1 if (_case1 == checker::CheckerInferenceAction::Conditional) => 12i64,
+            _case1 if (_case1 == checker::CheckerInferenceAction::GenericMapped) => 16i64,
+            _case1 if (_case1 == checker::CheckerInferenceAction::Object) => 20i64,
+            _ => unreachable!("non-exhaustive match"),
+        })
+        .unwrap();
+    if state.get().contravariant {
+        mode = (mode).checked_add(1i64).unwrap();
+    };
+    if state.get().bivariant {
+        mode = (mode).checked_add(2i64).unwrap();
+    };
+    let key = ((source.get().id).checked_mul(4294967296i64).unwrap())
+        .checked_add(target.get().id)
+        .unwrap();
+    let first = memo.get().works.lookup(key);
+    let mut work = first;
+    while (work).is_some() {
+        {
+            if ((work).unwrap().get().mode == mode) {
+                return (work).unwrap();
+            };
+            work = (work).unwrap().get().next;
+        };
+    }
+    let created = alloc(checker::CheckerInferenceWork {
+        mode,
+        steps: None,
+        next: first,
+    });
+    memo.get().works.insert(key, created);
+    created
+}
+
+pub fn checker_inference_perform(
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    action: checker::CheckerInferenceAction,
+) -> () {
+    let memo = state.get().memo;
+    if (memo).is_none() {
+        checker::checker_inference_act(checker, state, source, target, action);
+        return ();
+    };
+    let work = checker::checker_inference_work((memo).unwrap(), state, source, target, action);
+    let steps = work.get().steps;
+    if (steps).is_some() {
+        checker::checker_inference_repeat(checker, state, (steps).unwrap());
+        return ();
+    };
+    if (checker.get().open_member_lists != 0i64) {
+        put!(state, memo, None);
+        checker::checker_inference_act(checker, state, source, target, action);
+        put!(state, memo, Some((memo).unwrap()));
+        return ();
+    };
+    let record = alloc(checker::CheckerInferenceRecord {
+        steps: new_list::<Id<checker::CheckerInferenceStep>>(),
+        work: 0i64,
+        mark: checker::checker_unsettled_work(checker),
+    });
+    put!(state, record, Some(record));
+    checker::checker_inference_act(checker, state, source, target, action);
+    checker::checker_inference_pause(checker, state);
+    if (record.get().work == 0i64) {
+        put!(work, steps, Some(record.get().steps));
+    }
+}
+
+pub fn checker_inference_act(
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    action: checker::CheckerInferenceAction,
+) -> () {
+    match action {
+        _case1 if (_case1 == checker::CheckerInferenceAction::Walk) => {
+            checker::checker_inference_walk(checker, state, source, target)
+        }
+        _case1 if (_case1 == checker::CheckerInferenceAction::AliasArguments) => {
+            checker::checker_inference_alias_arguments(checker, state, source, target)
+        }
+        _case1 if (_case1 == checker::CheckerInferenceAction::ReferenceArguments) => {
+            checker::checker_inference_reference_arguments(checker, state, source, target)
+        }
+        _case1 if (_case1 == checker::CheckerInferenceAction::Conditional) => {
+            checker::checker_inference_to_conditional(checker, state, source, target)
+        }
+        _case1 if (_case1 == checker::CheckerInferenceAction::GenericMapped) => {
+            checker::checker_inference_generic_mapped(checker, state, source, target)
+        }
+        _case1 if (_case1 == checker::CheckerInferenceAction::Object) => {
+            checker::checker_inference_from_object(checker, state, source, target)
+        }
+        _ => unreachable!("non-exhaustive match"),
+    }
+}
+
+pub fn checker_inference_repeat(
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    steps: List<Id<checker::CheckerInferenceStep>>,
+) -> () {
+    let priority = state.get().priority;
+    let contravariant = state.get().contravariant;
+    let bivariant = state.get().bivariant;
+    for step in steps.walk() {
+        put!(state, priority, step.get().priority);
+        put!(state, contravariant, step.get().contravariant);
+        put!(state, bivariant, step.get().bivariant);
+        match step.get().kind {
+            _case1 if (_case1 == checker::CheckerInferenceStepKind::Candidate) => {
+                checker::checker_inference_record_candidate(
+                    checker,
+                    state,
+                    step.get().source,
+                    step.get().target,
+                    state.get().inferences.item(step.get().position),
+                )
+            }
+            _case1 if (_case1 == checker::CheckerInferenceStepKind::Invoke) => checker::checker_inference_visit(
+                checker,
+                state,
+                step.get().source,
+                step.get().target,
+                step.get().action,
+            ),
+            _case1 if (_case1 == checker::CheckerInferenceStepKind::Multiple) => {
+                checker::checker_inference_to_multiple(
+                    checker,
+                    state,
+                    step.get().source,
+                    step.get().targets,
+                    step.get().position,
+                )
+            }
+            _case1 if (_case1 == checker::CheckerInferenceStepKind::MappedIndex) => {
+                checker::checker_inference_mapped_index(
+                    checker,
+                    state,
+                    step.get().source,
+                    step.get().target,
+                    step.get().targets.item(0i64),
+                )
+            }
+            _ => unreachable!("non-exhaustive match"),
+        };
+    }
+    put!(state, priority, priority);
+    put!(state, contravariant, contravariant);
+    put!(state, bivariant, bivariant);
+    ()
+}
+
+// The work of a step is its own, not that of the record it is in.
+pub fn checker_inference_pause(
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+) -> Option<Id<checker::CheckerInferenceRecord>> {
+    let record = state.get().record;
+    if (record).is_some() {
+        put!(
+            (record).unwrap(),
+            work,
+            ((record).unwrap().get().work)
+                .checked_add(
+                    (checker::checker_unsettled_work(checker))
+                        .checked_sub((record).unwrap().get().mark)
+                        .unwrap()
+                )
+                .unwrap()
+        );
+        put!(state, record, None);
+    };
+    record
+}
+
+pub fn checker_inference_resume(
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    record: Option<Id<checker::CheckerInferenceRecord>>,
+) -> () {
+    if (record).is_some() {
+        put!((record).unwrap(), mark, checker::checker_unsettled_work(checker));
+        put!(state, record, Some((record).unwrap()));
+    }
+}
+
+// The rest of this work depends on more than its steps say.
+pub fn checker_inference_forget(record: Option<Id<checker::CheckerInferenceRecord>>) -> () {
+    if (record).is_some() {
+        put!(
+            (record).unwrap(),
+            work,
+            ((record).unwrap().get().work).checked_add(1i64).unwrap()
+        );
+    }
+}
+
+pub fn checker_inference_position(state: Id<checker::CheckerInferenceState>, info: Id<checker::InferenceInfo>) -> i64 {
+    let mut position = 0i64;
+    while (!(state.get().inferences.item(position) == info)) {
+        {
+            position = (position).checked_add(1i64).unwrap();
+        };
+    }
+    position
+}

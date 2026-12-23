@@ -18,6 +18,8 @@ pub struct CheckerInferenceState {
     pub visits: List<Id<checker::CheckerInferenceVisits>>,
     pub source_stack: List<Id<checker::Type>>,
     pub target_stack: List<Id<checker::Type>>,
+    pub memo: Option<Id<checker::CheckerInferenceMemo>>,
+    pub record: Option<Id<checker::CheckerInferenceRecord>>,
 }
 #[derive(Clone, Copy)]
 pub struct CheckerInferenceVisits {
@@ -47,6 +49,7 @@ pub fn checker_inference_visits(state: Id<checker::CheckerInferenceState>) -> Ma
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CheckerInferenceAction {
+    Walk,
     AliasArguments,
     ReferenceArguments,
     Conditional,
@@ -70,6 +73,7 @@ pub fn checker_inference_info(
 }
 
 pub fn checker_inference_state(
+    checker: Id<checker::Checker>,
     inferences: List<Id<checker::InferenceInfo>>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
@@ -89,6 +93,8 @@ pub fn checker_inference_state(
         visits: new_list::<Id<checker::CheckerInferenceVisits>>(),
         source_stack: new_list::<Id<checker::Type>>(),
         target_stack: new_list::<Id<checker::Type>>(),
+        memo: checker::checker_inference_memo(checker, inferences),
+        record: None,
     })
 }
 
@@ -102,7 +108,7 @@ pub fn checker_infer_types(
 ) -> () {
     checker::checker_infer_from_types(
         checker,
-        checker::checker_inference_state(inferences, source, target, priority, contravariant),
+        checker::checker_inference_state(checker, inferences, source, target, priority, contravariant),
         source,
         target,
     );
@@ -123,13 +129,40 @@ pub fn checker_infer_from_types(
     {
         return ();
     };
+    if ((state.get().record).is_some() || ((input_target.get().flags & 34078720i64) != 0i64)) {
+        checker::checker_inference_walk(checker, state, input_source, input_target);
+        return ();
+    };
+    checker::checker_inference_perform(
+        checker,
+        state,
+        input_source,
+        input_target,
+        checker::CheckerInferenceAction::Walk,
+    );
+    ()
+}
+
+pub fn checker_inference_walk(
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerInferenceState>,
+    input_source: Id<checker::Type>,
+    input_target: Id<checker::Type>,
+) -> () {
+    let services = checker::checker_type_services(checker);
     if (checker::same_type(Some(input_source), Some(checker.get().types.get().wildcard_type))
         || checker::same_type(Some(input_source), Some(checker.get().types.get().blocked_string_type)))
     {
+        let paused = checker::checker_inference_pause(checker, state);
+        checker::checker_inference_forget(paused);
+        let memo = state.get().memo;
         let saved = state.get().propagation_type;
+        put!(state, memo, None);
         put!(state, propagation_type, Some(input_source));
         checker::checker_infer_from_types(checker, state, input_target, input_target);
         put!(state, propagation_type, saved);
+        put!(state, memo, memo);
+        checker::checker_inference_resume(checker, state, paused);
         return ();
     };
     let source_alias = input_source.get().alias;
@@ -329,6 +362,19 @@ pub fn checker_inference_record_candidate(
     target: Id<checker::Type>,
     info: Id<checker::InferenceInfo>,
 ) -> () {
+    let record = state.get().record;
+    if (record).is_some() {
+        checker::checker_CheckerInferenceRecord_add(
+            (record).unwrap(),
+            state,
+            checker::CheckerInferenceStepKind::Candidate,
+            source,
+            target,
+            checker::CheckerInferenceAction::Walk,
+            checker::checker_inference_position(state, info),
+            new_list::<Id<checker::Type>>(),
+        );
+    };
     if (((source.get().object_flags & 262144i64) != 0i64)
         || checker::same_type(Some(source), Some(checker.get().types.get().non_inferrable_any_type)))
     {
