@@ -25,7 +25,7 @@ index ea6d71d..1f0771e 100644
          exports.push(table.entries[key]);
      }
 diff --git a/ns_api/resources.baml b/ns_api/resources.baml
-index 211e797..83a915a 100644
+index 211e797..d98d537 100644
 --- a/ns_api/resources.baml
 +++ b/ns_api/resources.baml
 @@ -162,7 +162,7 @@ function symbol_entry_step(owner: Session, source: Source?, snapshot: Snapshot?,
@@ -37,6 +37,15 @@ index 211e797..83a915a 100644
      if (id == 0n) { id = session_reserve_symbol_step(owner); symbol.api_id = id; }
      let existing = symbol_identity_entry(entries, symbol, id);
      let entry = existing ?? SymbolEntry { id, symbol, project: "" };
+@@ -203,7 +203,7 @@ function symbol_response(owner: Session, snapshot: Snapshot?, project: string,
+     let result = record();
+     result.set(b"reference", symbol_reference(owner, snapshot, project, symbol));
+     result.set(b"name", root.ast.escape_symbol_name(symbol.name));
+-    result.set(b"flags", number(symbol.flags)); result.set(b"checkFlags", number(symbol.check_flags));
++    result.set(b"flags", number(symbol.flags)); result.set(b"checkFlags", number(symbol.check_flags & ~root.ast.PLAIN_SYMBOL));
+     let declarations: root.options.OptionValue[] = [];
+     for (let declaration in symbol.declarations ?? []) { declarations.push(node_handle(owner, declaration)); }
+     if (declarations.length() != 0) { result.set(b"declarations", array(declarations)); }
 diff --git a/ns_api/symbol_query_methods_scope.baml b/ns_api/symbol_query_methods_scope.baml
 index 6b28e01..2065fa5 100644
 --- a/ns_api/symbol_query_methods_scope.baml
@@ -698,7 +707,7 @@ index bcd60d1..9bc571d 100644
          reparsed_clones: [],
          has_lazy_jsdoc: false,
 diff --git a/ns_ast/symbols.baml b/ns_ast/symbols.baml
-index 051619a..190c8e7 100644
+index 051619a..82ec915 100644
 --- a/ns_ast/symbols.baml
 +++ b/ns_ast/symbols.baml
 @@ -1,13 +1,13 @@
@@ -719,25 +728,28 @@ index 051619a..190c8e7 100644
      }
  }
  
-@@ -15,14 +15,9 @@ function symbol_table() -> SymbolTable throws never {
+@@ -15,14 +15,13 @@ function symbol_table() -> SymbolTable throws never {
      SymbolTable { entries: {} }
  }
  
 -// Empty tokens compare by reference and retain no Checker state.
 -class SymbolIdentityOwner {}
--
++// A Checker keeps its links on the symbol itself. When another Checker needs that
++// place, the links move here, under the identity of the symbol.
++class SymbolIdentityOwner { displaced: map<int, root.checker.CheckerSymbolLinks> }
+ 
 -class SymbolIdentityMemo {
 -    owner: SymbolIdentityOwner,
 -    key: int,
 -    bucket: string,
 -}
-+// A Checker keeps its links on the symbol itself. When another Checker needs that
-+// place, the links move here, under the identity of the symbol.
-+class SymbolIdentityOwner { displaced: map<int, root.checker.CheckerSymbolLinks> }
++// Not one of native's check flags. The symbol has no accessors, and its value declaration has
++// no modifiers. The checker sets this when it has looked.
++const PLAIN_SYMBOL = 1 << 30;
  
  class Symbol {
      flags: int,
-@@ -37,12 +32,12 @@ class Symbol {
+@@ -37,12 +36,12 @@ class Symbol {
      // Optional symbol id. Checker caches own reference identities separately so
      // repeated checkers can share bound ASTs without changing each other's keys.
      id: int,
@@ -752,7 +764,7 @@ index 051619a..190c8e7 100644
  
      function combined_local_and_export_flags(self) -> int throws never {
          let exported = self.export_symbol;
-@@ -71,9 +66,9 @@ function symbol(flags: int, name: uint8array) -> Symbol throws never {
+@@ -71,9 +70,9 @@ function symbol(flags: int, name: uint8array) -> Symbol throws never {
          parent: null,
          export_symbol: null,
          id: 0,
@@ -1416,10 +1428,18 @@ index d2a99b0..3faa01e 100644
          return;
      }
 diff --git a/ns_binder/symbols.baml b/ns_binder/symbols.baml
-index 9261217..b6a1374 100644
+index 9261217..166b094 100644
 --- a/ns_binder/symbols.baml
 +++ b/ns_binder/symbols.baml
-@@ -38,11 +38,12 @@ function add_declaration_to_symbol(
+@@ -20,6 +20,7 @@ function set_value_declaration(symbol: root.ast.Symbol, node: Node) -> void thro
+             )
+     ) {
+         symbol.value_declaration = node;
++        symbol.check_flags &= ~root.ast.PLAIN_SYMBOL;
+     }
+ }
+ 
+@@ -38,11 +39,12 @@ function add_declaration_to_symbol(
  ) -> void throws never {
      symbol.flags |= flags;
      node.symbol = symbol;
@@ -2834,7 +2854,7 @@ index 9e27650..c60545b 100644
 +    builder.key()
  }
 diff --git a/ns_checker/checker.baml b/ns_checker/checker.baml
-index f0c112e..b01ba03 100644
+index f0c112e..7bfc648 100644
 --- a/ns_checker/checker.baml
 +++ b/ns_checker/checker.baml
 @@ -93,13 +93,14 @@ class CheckerHost {
@@ -3133,6 +3153,19 @@ index f0c112e..b01ba03 100644
          name_scope_changes: {},
          type_services: null,
          declared_type_parameters: {},
+@@ -1456,9 +1416,9 @@ function new_checker(
+         enum_evaluation: checker_enum_evaluation_state(),
+         global_symbol_constructor_type_symbol: null,
+         global_symbol_constructor_type_symbol_resolved: false,
+-        assignable_relation: Relation { results: null },
+-        subtype_relation: Relation { results: null },
+-        strict_subtype_relation: Relation { results: null },
++        assignable_relation: Relation { results: {}, count: 0 },
++        subtype_relation: Relation { results: {}, count: 0 },
++        strict_subtype_relation: Relation { results: {}, count: 0 },
+         structured_relations: checker_structured_relation_state(),
+         subtype_reduction_cache: {},
+         relations: SimpleTypeRelations {
 diff --git a/ns_checker/checker_accessor_value_types.baml b/ns_checker/checker_accessor_value_types.baml
 index c2eb095..e8e7371 100644
 --- a/ns_checker/checker_accessor_value_types.baml
@@ -3309,29 +3342,57 @@ index f1a3a79..a5c4cc0 100644
 -    result
 -}
 diff --git a/ns_checker/checker_assignable_boolean_relation.baml b/ns_checker/checker_assignable_boolean_relation.baml
-index ffbe19d..a38ebb9 100644
+index ffbe19d..64b96f1 100644
 --- a/ns_checker/checker_assignable_boolean_relation.baml
 +++ b/ns_checker/checker_assignable_boolean_relation.baml
-@@ -1,15 +1,15 @@
+@@ -1,18 +1,37 @@
  // Canonical Checker-owned assignable Relation state, matching native Relation.
  // Empty reads leave results nil; structured comparisons publish into this store.
++// What a relation knows of two types.
++class KnownRelation {
++    // RelationComparisonResult, or 0 until there is one.
++    flags: int,
++    // The relater that is comparing the two now and assumes that they relate.
++    assumed_by: CheckerStructuredRelater?,
++}
++
  class Relation {
 -    results: map<string, int>?,
-+    results: map<int, int>?,
++    results: map<int, KnownRelation>,
++    // How many have flags.
++    count: int,
++
++    function get(self, key: int) -> int throws never {
++        self.results.get(key)?.flags ?? 0
++    }
  
 -    function get(self, key: string) -> int throws never {
-+    function get(self, key: int) -> int throws never {
-         let results = self.results;
-         if (results == null) { return 0; }
-         results.get(key) ?? 0
+-        let results = self.results;
+-        if (results == null) { return 0; }
+-        results.get(key) ?? 0
++    function result(self, key: int) -> KnownRelation throws never {
++        let known = self.results.get(key);
++        if (known != null) {
++            return known;
++        }
++        let created = KnownRelation { flags: 0, assumed_by: null };
++        self.results[key] = created;
++        created
      }
  
 -    function set(self, key: string, result: int) -> void throws never {
-+    function set(self, key: int, result: int) -> void throws never {
-         if (self.results == null) { self.results = {}; }
-         let results = self.results ?? baml.sys.panic("Relation results not initialized");
-         results[key] = result;
-@@ -23,7 +23,7 @@ function checker_assignable_relation_key(source: Type, target: Type) -> string t
+-        if (self.results == null) { self.results = {}; }
+-        let results = self.results ?? baml.sys.panic("Relation results not initialized");
+-        results[key] = result;
++    function set(self, result: KnownRelation, flags: int) -> void throws never {
++        if (result.flags == 0) {
++            self.count += 1;
++        }
++        result.flags = flags;
+     }
+ }
+ 
+@@ -23,7 +42,7 @@ function checker_assignable_relation_key(source: Type, target: Type) -> string t
      builder.write_type(source);
      builder.write_type(target);
      builder.write_uint32(0); // IntersectionState.None
@@ -4954,6 +5015,33 @@ index fca4352..7940e16 100644
          };
          if (next != null) {
              result = next;
+diff --git a/ns_checker/checker_identifier_queries.baml b/ns_checker/checker_identifier_queries.baml
+index a1e6d96..29550eb 100644
+--- a/ns_checker/checker_identifier_queries.baml
++++ b/ns_checker/checker_identifier_queries.baml
+@@ -149,6 +149,9 @@ function checker_identifier_declaration_modifiers(symbol: root.ast.Symbol, write
+     throws never
+ {
+     let flags = symbol.check_flags;
++    if ((flags & root.ast.PLAIN_SYMBOL) != 0) {
++        return 0;
++    }
+     if ((flags & root.ast.check_bit(root.ast.CheckFlag.Synthetic)) != 0) {
+         return checker_identifier_synthetic_modifiers(flags, write);
+     }
+@@ -172,6 +175,12 @@ function checker_identifier_declaration_modifiers(symbol: root.ast.Symbol, write
+         declaration = root.ast.declaration_of_kind(symbol, root.ast.Kind.GetAccessor);
+     }
+     let modifiers = root.ast.combined_modifier_flags(declaration ?? value);
++    if (modifiers == 0) {
++        if ((symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Accessor)) == 0) {
++            symbol.check_flags |= root.ast.PLAIN_SYMBOL;
++        }
++        return 0;
++    }
+     let parent = symbol.parent;
+     if (parent != null && (parent.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Class)) != 0) {
+         return modifiers;
 diff --git a/ns_checker/checker_implied_binding_types.baml b/ns_checker/checker_implied_binding_types.baml
 index e962e72..68f87b1 100644
 --- a/ns_checker/checker_implied_binding_types.baml
@@ -8989,6 +9077,46 @@ index 6e02b30..41822e5 100644
      result
  }
  
+diff --git a/ns_checker/checker_scalar_alias_annotations.baml b/ns_checker/checker_scalar_alias_annotations.baml
+index 35adb13..4d203ba 100644
+--- a/ns_checker/checker_scalar_alias_annotations.baml
++++ b/ns_checker/checker_scalar_alias_annotations.baml
+@@ -177,7 +177,7 @@ function checker_scalar_alias_formal(parameter: root.ast.Node, owner: root.ast.N
+             || !root.ast.same_node(parameter.parent, owner)
+             || symbol == null
+             || symbol.flags != root.ast.symbol_bit(root.ast.SymbolFlag.TypeParameter)
+-            || symbol.check_flags != 0
++            || (symbol.check_flags & ~root.ast.PLAIN_SYMBOL) != 0
+     ) {
+         return false;
+     }
+@@ -249,7 +249,7 @@ function checker_scalar_alias_body(
+                         | root.ast.symbol_bit(root.ast.SymbolFlag.Alias)
+                 )
+         ) != root.ast.symbol_bit(root.ast.SymbolFlag.TypeAlias)
+-            || symbol.check_flags != 0
++            || (symbol.check_flags & ~root.ast.PLAIN_SYMBOL) != 0
+             || symbol.parent != null
+             || symbol.export_symbol != null
+             || symbol.members != null
+@@ -915,7 +915,7 @@ function checker_scalar_function_header(declaration: root.ast.Node) -> bool thro
+             || name == null
+             || !checker_scalar_identifier(name, declaration, excluded)
+             || symbol.flags != root.ast.symbol_bit(root.ast.SymbolFlag.Function)
+-            || symbol.check_flags != 0
++            || (symbol.check_flags & ~root.ast.PLAIN_SYMBOL) != 0
+             || symbol.parent != null
+             || symbol.export_symbol != null
+             || symbol.members != null
+@@ -962,7 +962,7 @@ function checker_generic_function_formal(
+     let declarations = symbol.declarations ?? [];
+     if (
+         symbol.flags != root.ast.symbol_bit(root.ast.SymbolFlag.TypeParameter)
+-            || symbol.check_flags != 0
++            || (symbol.check_flags & ~root.ast.PLAIN_SYMBOL) != 0
+             || declarations.length() != 1
+     ) {
+         return null;
 diff --git a/ns_checker/checker_scalar_literal_parameter_calls.baml b/ns_checker/checker_scalar_literal_parameter_calls.baml
 index bc4004c..9fdc33f 100644
 --- a/ns_checker/checker_scalar_literal_parameter_calls.baml
@@ -10922,10 +11050,10 @@ index 90c25bc..851ec9e 100644
          let data: root.ast.JSDoc = doc.data else {
              baml.sys.panic("JSDoc has no payload")
 diff --git a/ns_checker/checker_structured_relations.baml b/ns_checker/checker_structured_relations.baml
-index e2fc273..68a2e55 100644
+index e2fc273..14a4cca 100644
 --- a/ns_checker/checker_structured_relations.baml
 +++ b/ns_checker/checker_structured_relations.baml
-@@ -6,12 +6,19 @@ class CheckerStructuredRelationState {
+@@ -6,26 +6,36 @@ class CheckerStructuredRelationState {
      identity: Relation,
      comparable: Relation,
      reliability_flags: int,
@@ -10946,9 +11074,12 @@ index e2fc273..68a2e55 100644
  }
  
  function checker_structured_relation_state() -> CheckerStructuredRelationState throws never {
-@@ -20,12 +27,15 @@ function checker_structured_relation_state() -> CheckerStructuredRelationState t
-         identity: Relation { results: null },
-         comparable: Relation { results: null },
+     CheckerStructuredRelationState {
+         enums: null,
+-        identity: Relation { results: null },
+-        comparable: Relation { results: null },
++        identity: Relation { results: {}, count: 0 },
++        comparable: Relation { results: {}, count: 0 },
          reliability_flags: 0,
 -        marker_types: {},
          variance_stack: [],
@@ -10963,14 +11094,16 @@ index e2fc273..68a2e55 100644
      }
  }
  
-@@ -50,11 +60,31 @@ class CheckerStructuredRelater {
+@@ -50,11 +60,33 @@ class CheckerStructuredRelater {
      related_info: root.diagnostics.Diagnostic[]?,
      source_stack: Type[],
      target_stack: Type[],
 -    maybe_keys: string[],
 -    maybe_set: map<string, bool>,
-+    maybe_keys: int[],
-+    maybe_set: map<int, bool>,
++    // The comparisons in progress and those that depend on them, each with the relater that
++    // assumed it before.
++    maybe: KnownRelation[],
++    maybe_before: (CheckerStructuredRelater?)[],
      expanding_flags: int,
      overflow: bool,
      relation_count: int,
@@ -10997,7 +11130,7 @@ index e2fc273..68a2e55 100644
  }
  
  function checker_structured_relater(
-@@ -62,23 +92,55 @@ function checker_structured_relater(
+@@ -62,23 +94,55 @@ function checker_structured_relater(
      kind: TypeRelationKind,
      chain: RelationMessage[],
  ) -> CheckerStructuredRelater throws never {
@@ -11018,7 +11151,7 @@ index e2fc273..68a2e55 100644
 -        expanding_flags: 0,
 -        overflow: false,
 -        relation_count: (16000000 - size) / 8,
-+    let relation_count = (16000000 - (relation.results?.length() ?? 0)) / 8;
++    let relation_count = (16000000 - relation.count) / 8;
 +    let r = state.spare;
 +    if (r != null) {
 +        state.spare = r.spare;
@@ -11036,8 +11169,8 @@ index e2fc273..68a2e55 100644
 +            related_info: null,
 +            source_stack: [],
 +            target_stack: [],
-+            maybe_keys: [],
-+            maybe_set: {},
++            maybe: [],
++            maybe_before: [],
 +            expanding_flags: 0,
 +            overflow: false,
 +            relation_count,
@@ -11053,7 +11186,7 @@ index e2fc273..68a2e55 100644
 +
 +// Only for a relater nobody else holds, after its comparison returned normally.
 +function checker_structured_release_relater(r: CheckerStructuredRelater) -> void throws never {
-+    if (r.source_stack.length() != 0 || r.target_stack.length() != 0 || r.maybe_keys.length() != 0) {
++    if (r.source_stack.length() != 0 || r.target_stack.length() != 0 || r.maybe.length() != 0) {
 +        return;
 +    }
 +    r.chain.clear();
@@ -11068,7 +11201,7 @@ index e2fc273..68a2e55 100644
  }
  
  // Comparability also accepts the reverse relation, but only the forward check reports errors.
-@@ -98,7 +160,7 @@ function checker_structured_simple_relation(
+@@ -98,7 +162,7 @@ function checker_structured_simple_relation(
          return true;
      }
      let reporter: TypeRelationErrorReporter? = if (report_errors && r != null) {
@@ -11077,7 +11210,7 @@ index e2fc273..68a2e55 100644
      } else {
          null
      };
-@@ -160,7 +222,7 @@ function checker_structured_is_type_related_to(
+@@ -160,7 +224,7 @@ function checker_structured_is_type_related_to(
              0,
              kind == TypeRelationKind.Identity,
              false,
@@ -11086,16 +11219,18 @@ index e2fc273..68a2e55 100644
          let cached = checker_structured_relation_owner(checker, kind).get(key);
          if (cached != 0) {
              return (cached & 1) != 0;
-@@ -200,7 +262,7 @@ function checker_structured_check_relation(
+@@ -200,8 +264,8 @@ function checker_structured_check_relation(
              0,
              kind == TypeRelationKind.Identity,
              false,
 -        ).key;
+-        relater.relation.set(key, 34); // Failed | ComplexityOverflow
 +        );
-         relater.relation.set(key, 34); // Failed | ComplexityOverflow
++        relater.relation.set(relater.relation.result(key), 34); // Failed | ComplexityOverflow
          let recorder = checker.tracing;
          if (recorder != null) {
-@@ -229,31 +291,24 @@ function checker_structured_check_relation(
+             root.runtime_profiling.trace_checker_instant(
+@@ -229,31 +293,24 @@ function checker_structured_check_relation(
          ]);
      }
      if (!root.identity.same(chain, relater.chain)) {
@@ -11133,7 +11268,7 @@ index e2fc273..68a2e55 100644
  }
  
  function checker_structured_is_weak_type(checker: Checker, type: Type) -> bool {
-@@ -281,6 +336,7 @@ function checker_structured_is_weak_type(checker: Checker, type: Type) -> bool {
+@@ -281,6 +338,7 @@ function checker_structured_is_weak_type(checker: Checker, type: Type) -> bool {
      true
  }
  
@@ -11141,7 +11276,7 @@ index e2fc273..68a2e55 100644
  function checker_structured_related(
      r: CheckerStructuredRelater,
      original_source: Type,
-@@ -290,115 +346,109 @@ function checker_structured_related(
+@@ -290,115 +348,109 @@ function checker_structured_related(
      intersection_state: int,
      head_message: int? = null,
  ) -> int {
@@ -11344,7 +11479,7 @@ index e2fc273..68a2e55 100644
          );
      }
      0
-@@ -428,68 +478,6 @@ function checker_structured_non_nullable_target(
+@@ -428,68 +480,6 @@ function checker_structured_non_nullable_target(
      services.normalization.get(candidate, writing = true)
  }
  
@@ -13663,18 +13798,39 @@ index 3d1d2d8..3c43201 100644
 -    }
 -}
 diff --git a/ns_checker/checker_structured_relations_recursion.baml b/ns_checker/checker_structured_relations_recursion.baml
-index 535e769..320dacc 100644
+index 535e769..d0aef96 100644
 --- a/ns_checker/checker_structured_relations_recursion.baml
 +++ b/ns_checker/checker_structured_relations_recursion.baml
-@@ -22,6 +22,7 @@ function checker_structured_reset_maybe(
+@@ -6,22 +6,18 @@ function checker_structured_reset_maybe(
+     reliability: int,
+     succeed: bool,
+ ) -> void throws never {
+-    let keys = r.maybe_keys;
+-    let end = keys.length();
+-    for (let i = start; i < end; i += 1) {
+-        let key = keys[i];
+-        r.maybe_set.delete(key);
++    // The lists belong to the relater. Remove the processed suffix in place.
++    while (r.maybe.length() > start) {
++        let known = r.maybe.pop() ?? baml.sys.panic("Assumed relation disappeared");
++        known.assumed_by = r.maybe_before.pop() ?? null;
+         if (succeed) {
+-            r.relation.set(key, 1 | reliability);
++            r.relation.set(known, 1 | reliability);
+             r.relation_count -= 1;
+         }
      }
+-    // This stack belongs to the relater. Remove the processed suffix in place.
+-    for (let i = start; i < end; i += 1) {
+-        keys.pop();
+-    }
  }
  
 +// Native recursiveTypeRelatedTo.
  function checker_structured_recursive(
      r: CheckerStructuredRelater,
      source: Type,
-@@ -30,92 +31,98 @@ function checker_structured_recursive(
+@@ -30,92 +26,100 @@ function checker_structured_recursive(
      intersection_state: int,
      recursion_flags: int,
  ) -> int {
@@ -13713,7 +13869,8 @@ index 535e769..320dacc 100644
 +        identity,
 +        false,
 +    );
-+    let entry = r.relation.get(key);
++    let known = r.relation.result(key);
++    let entry = known.flags;
 +    // Retry a cached failure when we need its diagnostic, except for a complexity overflow.
 +    if (entry != 0 && (!report_errors || (entry & 2) == 0 || (entry & 32) != 0)) {
 +        state.reliability_flags |= entry & 24;
@@ -13733,7 +13890,7 @@ index 535e769..320dacc 100644
          return 0;
      }
 -    if (r.maybe_set.get(key.key) == true) {
-+    if (r.maybe_set.get(key) == true) {
++    if (root.identity.same(known.assumed_by, r)) {
          return 3;
      }
 -    if (key.constrained) {
@@ -13749,7 +13906,7 @@ index 535e769..320dacc 100644
 +            identity,
 +            true,
 +        );
-+        if (r.maybe_set.get(broadest) == true) {
++        if (root.identity.same(r.relation.results.get(broadest)?.assumed_by, r)) {
              return 3;
          }
      }
@@ -13762,9 +13919,10 @@ index 535e769..320dacc 100644
 -    frame.expanding = r.expanding_flags;
 -    if ((frame.recursion_flags & 1) != 0) {
 +
-+    let start = r.maybe_keys.length();
-+    r.maybe_keys.push(key);
-+    r.maybe_set[key] = true;
++    let start = r.maybe.length();
++    r.maybe.push(known);
++    r.maybe_before.push(known.assumed_by);
++    known.assumed_by = r;
 +    let expanding = r.expanding_flags;
 +    if ((recursion_flags & 1) != 0) {
          checker_structured_push_type(r, r.source_stack, source, 1);
@@ -13816,13 +13974,13 @@ index 535e769..320dacc 100644
 +    state.reliability_flags |= reliability;
 +    if ((recursion_flags & 1) != 0) {
 +        r.source_stack.pop();
-+    }
+     }
 +    if ((recursion_flags & 2) != 0) {
 +        r.target_stack.pop();
 +    }
 +    r.expanding_flags = expanding;
 +    if (result == 0) {
-+        r.relation.set(key, 2 | propagated);
++        r.relation.set(known, 2 | propagated);
 +        r.relation_count -= 1;
 +    }
 +    if (
@@ -13831,12 +13989,12 @@ index 535e769..320dacc 100644
 +            || (r.source_stack.length() == 0 && r.target_stack.length() == 0)
 +    ) {
 +        checker_structured_reset_maybe(r, start, propagated, result == -1 || result == 3);
-     }
++    }
 +    result
  }
  
  function checker_structured_push_type(
-@@ -134,90 +141,46 @@ function checker_structured_push_type(
+@@ -134,90 +138,46 @@ function checker_structured_push_type(
      }
  }
  
@@ -19604,18 +19762,20 @@ index 4987223..01a7c61 100644
          }
          // Each match resets the comparison, even when its ID decreased.
 diff --git a/ns_checker/relater.baml b/ns_checker/relater.baml
-index 5b81c5f..873e92e 100644
+index 5b81c5f..c128a0f 100644
 --- a/ns_checker/relater.baml
 +++ b/ns_checker/relater.baml
-@@ -109,7 +109,7 @@ function check_type_related_to_ex(
+@@ -109,8 +109,8 @@ function check_type_related_to_ex(
              0,
              relation == TypeRelationKind.Identity,
              false,
 -        ).key;
+-        r.relation.set(key, 34);
 +        );
-         r.relation.set(key, 34);
++        r.relation.set(r.relation.result(key), 34);
          diagnostic = checker.diagnostic_for_node(error_node ?? checker.current_node, 2859, [
              type_to_string(checker, source),
+             type_to_string(checker, target),
 @@ -120,6 +120,8 @@ function check_type_related_to_ex(
              add_related_import_diagnostic(checker, source, target, relation, r);
          }
@@ -19769,7 +19929,7 @@ index 8531664..b30f03b 100644
              pending.push(current);
              let target = current.target;
 diff --git a/ns_checker/signature_instantiation_symbols.baml b/ns_checker/signature_instantiation_symbols.baml
-index b99b826..d21376d 100644
+index b99b826..58732c0 100644
 --- a/ns_checker/signature_instantiation_symbols.baml
 +++ b/ns_checker/signature_instantiation_symbols.baml
 @@ -1,49 +1,23 @@
@@ -19833,16 +19993,19 @@ index b99b826..d21376d 100644
                  return symbol;
              }
          }
-@@ -55,7 +29,7 @@ class SignatureSymbolInstantiator {
+@@ -54,8 +28,9 @@ class SignatureSymbolInstantiator {
+         let propagated = root.ast.check_bit(root.ast.CheckFlag.Readonly)
              | root.ast.check_bit(root.ast.CheckFlag.Late)
              | root.ast.check_bit(root.ast.CheckFlag.OptionalParameter)
-             | root.ast.check_bit(root.ast.CheckFlag.RestParameter);
+-            | root.ast.check_bit(root.ast.CheckFlag.RestParameter);
 -        let result = self.factory.new_symbol(
++            | root.ast.check_bit(root.ast.CheckFlag.RestParameter)
++            | root.ast.PLAIN_SYMBOL;
 +        let result = self.checker.symbols.new_symbol(
              symbol.flags,
              symbol.name,
              check_flags = root.ast.check_bit(root.ast.CheckFlag.Instantiated) | (symbol.check_flags & propagated),
-@@ -63,32 +37,10 @@ class SignatureSymbolInstantiator {
+@@ -63,32 +38,10 @@ class SignatureSymbolInstantiator {
          result.declarations = symbol.declarations;
          result.parent = symbol.parent;
          result.value_declaration = symbol.value_declaration;
@@ -27966,7 +28129,7 @@ index e964e45..ef918e8 100644
      let nodes: Node[] = [];
      // Decorators can precede the first modifier and interrupt the modifiers once.
 diff --git a/ns_parser/parser.baml b/ns_parser/parser.baml
-index 09d1f20..76f9f64 100644
+index 09d1f20..5b7c7f1 100644
 --- a/ns_parser/parser.baml
 +++ b/ns_parser/parser.baml
 @@ -3,7 +3,7 @@ type Kind = root.ast.Kind;
@@ -28027,6 +28190,15 @@ index 09d1f20..76f9f64 100644
              jsdoc_infos: self.jsdoc_infos.length(),
              reparsed_clones: self.reparsed_clones.length(),
              context_flags: self.context_flags,
+@@ -227,7 +231,7 @@ class Parser {
+         if (text == b"await") {
+             self.statement_has_await = true;
+         }
+-        self.factory.node(root.ast.Kind.Identifier, root.ast.Identifier { text })
++        self.factory.node(root.ast.Kind.Identifier, root.ast.Identifier { text: text })
+     }
+ 
+     function missing_identifier(self) -> Node throws never {
 @@ -384,6 +388,7 @@ function create(
          not_parenthesized_arrows: {},
          jsdoc_diagnostics: null,

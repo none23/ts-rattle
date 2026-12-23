@@ -395,6 +395,8 @@ pub trait Key: Copy {
     // Zero marks a deleted entry.
     fn hashed(self) -> u32;
     fn same_key(self, other: Self) -> bool;
+    // Equal only for the same key.
+    fn bits(self) -> u64;
 }
 
 impl Key for i64 {
@@ -407,6 +409,10 @@ impl Key for i64 {
     fn same_key(self, other: Self) -> bool {
         self == other
     }
+    #[inline(always)]
+    fn bits(self) -> u64 {
+        self.cast_unsigned()
+    }
 }
 
 impl Key for Text {
@@ -417,6 +423,10 @@ impl Key for Text {
     #[inline(always)]
     fn same_key(self, other: Self) -> bool {
         self == other
+    }
+    #[inline(always)]
+    fn bits(self) -> u64 {
+        self.word()
     }
 }
 
@@ -462,6 +472,17 @@ pub fn new_map<K: Key, V: Copy>() -> Map<K, V> {
     })
 }
 
+// Code often looks a key up and then adds it. The place where the search ended is where it
+// goes, as long as the map has grown by nothing since. Only for sessions with one thread.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Missed {
+    key: u64,
+    table: u32,
+    used: u32,
+    slot: u32,
+}
+
 const SMALL: u32 = 8;
 
 // A small map has no index. In its place is one bit for the hash of every key, which rules
@@ -503,6 +524,12 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
         loop {
             let place = unsafe { *index.add(slot as usize) };
             if place == 0 {
+                if !shared() {
+                    unsafe {
+                        (*root()).missed =
+                            Missed { key: key.bits(), table: self.slot(), used: table.used, slot };
+                    }
+                }
                 return None;
             }
             let entry = unsafe { entries.add(place as usize - 1) };
@@ -514,6 +541,7 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
     }
     #[inline(never)]
     fn grow(self) {
+        unsafe { (*root()).missed.table = 0 };
         let old = *self.get();
         // Deleted entries go away here. A map that only replaces its keys
         // stays the same size.
@@ -557,6 +585,22 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
     }
     pub fn insert(self, key: K, value: V) {
         let hash = key.hashed();
+        let missed = unsafe { (*root()).missed };
+        let table = *self.get();
+        if missed.key == key.bits()
+            && missed.table == self.slot()
+            && missed.used == table.used
+            && table.used < table.cap
+            && !shared()
+        {
+            unsafe {
+                *row::<Entry<K, V>>(table.entries).add(table.used as usize) = Entry { hash, key, value };
+                (*self.ptr()).used = table.used + 1;
+                (*self.ptr()).live = table.live + 1;
+                *row::<u32>(table.index).add(missed.slot as usize) = table.used + 1;
+            }
+            return;
+        }
         let change = change();
         if let Some(entry) = self.find(key, hash) {
             unsafe { (*entry).value = value };
@@ -613,6 +657,7 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
         let change = change();
         let table = self.ptr();
         unsafe {
+            (*root()).missed.table = 0;
             if (*table).mask != 0 {
                 // Forget the index rather than write over all of it.
                 (*table).release();
