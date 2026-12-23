@@ -224,10 +224,60 @@ def terminates(block):
     return False
 
 
+# Classes with many objects keep their integers in 32 bits. A value that doesn't fit stops
+# the compiler. Bit sets have no sign.
+NARROW = {
+    "ast.Node", "ast.NodeList", "ast.Symbol", "ast.FlowNode",
+    "scanner.State", "scanner.Mark", "parser.ParserState", "binder.NameLookup",
+    "checker.Type", "checker.StructuredType", "checker.Signature", "checker.CheckerSymbolLinks",
+    "checker.CheckerNodeLinks", "checker.ReferenceFlowFrame", "checker.ReferenceFlowTraversal",
+    "checker.InferenceInfo",
+    "checker.CheckerInferenceState", "checker.CheckerConditionalEvaluation",
+    "checker.IntersectionConstructionFrame", "checker.InterfaceType",
+}
+UNSIGNED = {"flags", "check_flags", "object_flags", "id", "recursion_key", "cached_subtree_facts"}
+# Optional fields that most objects of a class never set live in a second object, which the
+# first of them allocates.
+RARE = {
+    "ast.Node": {
+        "local_symbol", "locals", "next_container", "end_flow_node", "return_flow_node",
+        "fallthrough_flow_node", "cached_subtree_facts",
+    },
+    "ast.Symbol": {"export_symbol", "api_id"},
+    "checker.CheckerSymbolLinks": {
+        "write_type", "name_type", "containing_type", "deferred_type", "key_type", "alias", "origins",
+    },
+}
+
+
 class Port:
     # Short immutable values have no observable object identity in either
     # source revision. A write or identity comparison would fail to compile.
-    values = {"text.Rune", "checker.TypeOptionality"}
+    values = {
+        "text.Rune", "scanner.Mark", "parser.ParserState",
+        "checker.TypeOptionality", "checker.CacheKeyBuilder",
+        "checker.StringIndexSignatureQueries", "checker.IndexInfoQueries",
+        "checker.TypeFactsEvaluator", "checker.CheckerModuleValueSpreadFactsHost",
+        "checker.UnionTypeMapping", "checker.SignatureArity",
+        "checker.CheckerSignatureMinimumArgumentCountHost", "checker.SignatureResolution",
+        "checker.CheckerSignatureResolutionHost",
+    }
+
+    def stored(self, owner, key):
+        """The 32-bit type that holds an integer field, if its class is a narrow one."""
+        if owner in NARROW and bare(self.c.classes[owner][key]) == "int":
+            return "u32" if key in UNSIGNED else "i32"
+        return None
+
+    def storing(self, owner, key, code):
+        """A field's value as its class stores it."""
+        small = self.stored(owner, key)
+        if not small:
+            return code
+        if self.c.classes[owner][key].endswith("?"):
+            return code if code == "None" else f"({code}).map(to_{small})"
+        number = re.fullmatch(r"(\d+)i64", code)
+        return number[1] if number else f"to_{small}({code})"
 
     def __init__(self, catalog):
         self.c = catalog
@@ -369,6 +419,59 @@ def written(node):
             yield from written(child)
 
 
+# Methods that leave a list alone and return nothing that shares it.
+READS = {"length", "slice", "concat", "at"}
+
+
+def unchanged(body):
+    """The empty lists after ?? that nothing can keep or change, so that all can be one."""
+    found = set()
+    uses = Counter()
+    reads = Counter()
+    bound = defaultdict(list)
+
+    def read(node):
+        while node[0] == "binary" and node[1] == "??":
+            if node[3] == ("list", []):
+                found.add(id(node[3]))
+            node = node[2]
+        if node[0] == "id":
+            reads[node[1]] += 1
+
+    def visit(node):
+        if not isinstance(node, (tuple, list)):
+            return
+        if isinstance(node, tuple) and node:
+            if node[0] == "id" and isinstance(node[1], str):
+                uses[node[1]] += 1
+            elif node[0] == "for":
+                read(node[2])
+            elif node[0] == "index":
+                read(node[1])
+            elif node[0] == "assign" and node[2][0] == "index":
+                uses[repr(node[2][1])] += 1
+                if node[2][1][0] == "id":
+                    uses[node[2][1][1]] += 1
+            elif node[0] == "call" and node[1][0] == "field" and node[1][2] in READS:
+                read(node[1][1])
+            elif node[0] == "call" and node[1] in IDENTITY_READS:
+                read(node[2][0][1])
+            elif node[0] == "let" and node[3][0] == "binary" and node[3][1] == "??":
+                bound[node[1]].append(node[3])
+        for child in node:
+            visit(child)
+
+    visit(body)
+    for name, values in bound.items():
+        if uses[name] == reads[name]:
+            for value in values:
+                read(value)
+    return found
+
+
+IDENTITY_READS = [("id", "root.identity.contains"), ("id", "root.identity.index_of")]
+
+
 class Lower:
     def __init__(self, port, sig, specialization=""):
         self.port = port
@@ -382,6 +485,7 @@ class Lower:
         self.env = {n: Expr(self.special(t), rust(n)) for n, t, _ in sig.args}
         self.declared = self.env.copy()
         self.flow = {}
+        self.unchanged = set()
         self.step = False
         self.control = []
         self.temp = 0
@@ -598,6 +702,8 @@ class Lower:
                 want = union(*(v.ty for v in values))
             if not want:
                 raise ValueError("array without element type")
+            if id(x) in self.unchanged:
+                return Expr(seq(want), f"no_items::<{self.rt(want)}>()")
             code = ", ".join(self.cast(v, want).code for v in values)
             return Expr(
                 seq(want),
@@ -651,7 +757,12 @@ class Lower:
         if fields is not None and key in fields:
             self.port.class_fields[(r.ty, key)] += 1
             value = r.code if r.ty in self.port.values else r.code + ".get()"
-            return Expr(fields[key], f"{value}.{rust(key)}")
+            code = f"{value}.{rust(key)}"
+            if key in RARE.get(r.ty, ()):
+                code = f"{value}.rare.and_then(|rare| rare.get().{rust(key)})"
+            if self.port.stored(r.ty, key):
+                code = f"{code}.map(|it| it as i64)" if fields[key].endswith("?") else f"({code} as i64)"
+            return Expr(fields[key], code)
         method = self.method(r.ty, key)
         if method:
             return self.fn_value(method, r)
@@ -677,6 +788,7 @@ class Lower:
             return Expr(ty, f"Fault::new(Reason::{ty.rsplit('.',1)[1]}, {self.value(message,'string')})")
         schema = self.c.classes[ty]
         args = []
+        rare = {}
         base = None
         used = set()
         for key, item in fields:
@@ -684,13 +796,24 @@ class Lower:
                 base = self.value(item, ty)
             else:
                 used.add(key)
-                val = self.value(item, schema[key], key)
+                val = self.port.storing(ty, key, self.value(item, schema[key], key))
+                if key in RARE.get(ty, ()):
+                    rare[key] = val
+                    continue
                 args.append(rust(key) if val == rust(key) else rust(key) + ": " + val)
+        if ty in RARE:
+            if base:
+                raise ValueError("a copy would share the rare fields of " + ty)
+            if all(val == "None" for val in rare.values()):
+                args.append("rare: None")
+            else:
+                names = [f"{rust(key)}: {rare.get(key, 'None')}" for key in schema if key in RARE[ty]]
+                args.append(f"rare: Some(alloc({path(ty)}Rare {{ {', '.join(names)} }}))")
         if base:
             args.append(".." + (base if ty in self.port.values else f"*{base}.get()"))
         else:
             for key in schema:
-                if key not in used:
+                if key not in used and key not in RARE.get(ty, ()):
                     if not schema[key].endswith("?"):
                         raise ValueError(f"missing {ty}.{key}")
                     args.append(rust(key) + ": None")
@@ -948,7 +1071,23 @@ class Lower:
             return Expr("bool", ("" if equal else "!") + f"equivalent({av}, {bv})")
         return Expr("bool", f"({av} {'==' if equal else '!='} {bv})")
 
+    def range(self, x):
+        """The operands of a byte slice that is only compared."""
+        if x[0] == "call" and x[1][0] == "field" and x[1][2] == "slice" and len(x[2]) == 2:
+            value = self.make(x[1][1])
+            if value.ty == "uint8array":
+                return [value.code, *(self.value(arg, "int") for _, arg in x[2])]
+        return None
+
     def binary(self, op, a, b, hint):
+        if op in ("==", "!="):
+            part, whole = self.range(a), b
+            if not part:
+                part, whole = self.range(b), a
+            if part:
+                other = self.make(whole)
+                if other.ty == "uint8array":
+                    return Expr("bool", f"{'!' if op == '!=' else ''}same_range({', '.join(part)}, {other.code})")
         left = self.make(a)
         if op == "??":
             if left.ty == "null":
@@ -1164,6 +1303,9 @@ class Lower:
             target = Expr(ty, "")
 
             def write(val):
+                val = self.port.storing(obj.ty, key, val)
+                if key in RARE.get(obj.ty, ()):
+                    return f"put_rare!({obj.code}, {rust(key)}, {val}, {path(obj.ty)}Rare);"
                 return f"put!({obj.code}, {rust(key)}, {val});"
 
         elif left[0] == "index":
@@ -1467,6 +1609,11 @@ class Lower:
                 return Expr("float", "f64::NAN" if name == "float.nan" else "f64::INFINITY")
             if name in ("float.parse", "int.parse", "bigint.parse"):
                 ty = name.split(".")[0]
+                text = args[0]
+                if ty == "float" and text[0] == "call" and text[1][0] == "field" and text[1][2] == "to_string":
+                    whole = self.make(text[1][1])
+                    if whole.ty == "int":
+                        return Expr("float", f"({whole.code} as f64)")
                 return native(ty, "parse_" + ty, "string", fail=True)
             if name in (
                 "uint8array.from_hex",
@@ -1705,6 +1852,7 @@ class Lower:
         if native:
             args = ", ".join(rust(key) for key, _, _ in sig.args)
             return f"{decl} {{ crate::{native}({args}) }}\n"
+        self.unchanged = unchanged(sig.fn.body)
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
         before = ""
         if sig.key == "api.CallbackTransport.register":
@@ -1740,8 +1888,8 @@ class Lower:
                 // Test the fixed text first, before building a relation for every pair.
                 let source = type_.get();
                 let target = pattern.get();
-                if source.flags & checker::type_bit(checker::TypeFlag::StringLiteral) != 0
-                    && target.flags & checker::type_bit(checker::TypeFlag::TemplateLiteral) != 0
+                if source.flags as i64 & checker::type_bit(checker::TypeFlag::StringLiteral) != 0
+                    && target.flags as i64 & checker::type_bit(checker::TypeFlag::TemplateLiteral) != 0
                     && is::<Id<checker::LiteralType>>(source.data)
                     && is::<Id<checker::TemplateLiteralType>>(target.data)
                 {

@@ -14,6 +14,7 @@ from emit import (
     LITERALS,
     Lower,
     Port,
+    RARE,
     ROOT,
     bare,
     element,
@@ -75,9 +76,21 @@ def dispatch(p, sig):
 
 def schema(p, sym):
     fields = p.c.classes[sym]
-    out = ["#[derive(Clone, Copy)]", "pub struct " + rust(sym.split(".")[-1]) + " {"]
-    for name, ty in fields.items():
-        out.append(f"pub {rust(name)}: {p.rt(ty)},")
+    title = rust(sym.split(".")[-1])
+
+    def struct(title, names, derived="Clone, Copy"):
+        out = [f"#[derive({derived})]", f"pub struct {title} {{"]
+        for name in names:
+            ty = p.rt(fields[name])
+            small = p.stored(sym, name)
+            out.append(f"pub {rust(name)}: {ty.replace('i64', small) if small else ty},")
+        return out
+
+    rare = RARE.get(sym, ())
+    out = struct(title, [name for name in fields if name not in rare])
+    if rare:
+        out.append(f"pub rare: Option<Id<{path(sym)}Rare>>,")
+        out += ["}", *struct(title + "Rare", [n for n in fields if n in rare], "Clone, Copy, Default")]
     out.append("}")
     return "\n".join(out)
 

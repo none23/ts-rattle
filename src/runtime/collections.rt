@@ -2,7 +2,7 @@ use crate::*;
 use std::cmp::Ordering;
 
 // The header keeps its address for the life of the list. Its items move when
-// it grows, and a reader on another thread may finish with the old ones.
+// it grows. In a shared session a reader on another thread may finish with the old ones.
 #[repr(C)]
 pub struct Array<T> {
     data: u32,
@@ -36,6 +36,12 @@ fn header<T>(data: u32, len: u32, cap: u32) -> List<T> {
 #[inline(always)]
 pub fn new_list<T>() -> List<T> {
     header(0, 0, 0)
+}
+
+// For readers only: every list that isn't there is this one.
+#[inline(always)]
+pub fn no_items<T>() -> List<T> {
+    Id::from_address(unsafe { &raw const (*root()).no_items } as usize)
 }
 
 #[inline(always)]
@@ -156,10 +162,15 @@ impl<T: Copy> Id<Array<T>> {
             let old = *head;
             let first = if size_of::<T>() > 32 { 2 } else { 4 };
             let cap = needed.max(old.cap.checked_mul(2).unwrap()).max(first);
-            let at = room::<T>(cap as usize);
+            if extend::<T>(old.data, old.cap as usize, cap as usize) {
+                (*head).cap = cap;
+                return;
+            }
+            let at = storage::<T>(cap as usize);
             if old.len != 0 {
                 std::ptr::copy_nonoverlapping(row::<T>(old.data), at as *mut T, old.len as usize);
             }
+            release::<T>(old.data, old.cap as usize);
             (*head).data = (at >> 3) as u32;
             (*head).cap = cap;
         }
@@ -420,7 +431,7 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
         // Deleted entries go away here. A map that only replaces its keys
         // stays the same size.
         let cap = if old.live * 2 >= old.cap { (old.cap * 2).max(4) } else { old.cap };
-        let at = room::<Entry<K, V>>(cap as usize);
+        let at = storage::<Entry<K, V>>(cap as usize);
         let entries = at as *mut Entry<K, V>;
         let mut used = 0u32;
         for i in 0..old.used {
@@ -441,7 +452,7 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
         };
         if cap > SMALL {
             let slots = cap * 2;
-            let index = room::<u32>(slots as usize);
+            let index = storage::<u32>(slots as usize);
             unsafe { std::ptr::write_bytes(index as *mut u32, 0, slots as usize) };
             table.index = (index >> 3) as u32;
             table.mask = slots - 1;
@@ -451,6 +462,7 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
             }
         }
         unsafe { *self.ptr() = table };
+        old.release();
     }
     pub fn insert(self, key: K, value: V) {
         let hash = key.hashed();
@@ -510,6 +522,7 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
         unsafe {
             if (*table).mask != 0 {
                 // Forget the index rather than write over all of it.
+                (*table).release();
                 (*table).entries = 0;
                 (*table).cap = 0;
                 (*table).mask = 0;
@@ -552,6 +565,12 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
 }
 
 impl<K, V> Table<K, V> {
+    fn release(&self) {
+        release::<Entry<K, V>>(self.entries, self.cap as usize);
+        if self.mask != 0 {
+            release::<u32>(self.index, self.mask as usize + 1);
+        }
+    }
     #[inline(always)]
     fn place(&self, hash: u32, position: u32) {
         let index = row::<u32>(self.index);

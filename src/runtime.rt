@@ -42,6 +42,60 @@ pub struct Root {
     pub joined_limit: usize,
     pub context: Context,
     pub case_tables: Option<Id<crate::text::JSCaseTables>>,
+    // A list header without items.
+    pub no_items: [u64; 2],
+    // Storage that collections have outgrown, in chains by size in words.
+    spare: [u32; SPARE],
+}
+
+const SPARE: usize = 257;
+const _: () = assert!(size_of::<Root>() <= LITERALS - BASE);
+
+// Storage for the items of a collection. Only collections release storage, and only in a
+// session with one thread, where no reader can still be using it.
+#[inline(always)]
+pub fn storage<T>(count: usize) -> usize {
+    let words = rounded(size_of::<T>() * count) >> 3;
+    if align_of::<T>() > 8 {
+        return room::<T>(count);
+    }
+    if words < SPARE {
+        unsafe {
+            let chain = &raw mut (*root()).spare[words];
+            let first = (*chain as usize) << 3;
+            if first != 0 {
+                *chain = *(first as *const u32);
+                return first;
+            }
+        }
+    }
+    reserve(words << 3)
+}
+
+#[inline(always)]
+pub fn release<T>(slot: u32, count: usize) {
+    let words = rounded(size_of::<T>() * count) >> 3;
+    if words != 0 && words < SPARE && align_of::<T>() <= 8 && !shared() {
+        unsafe {
+            let chain = &raw mut (*root()).spare[words];
+            *(((slot as usize) << 3) as *mut u32) = *chain;
+            *chain = slot;
+        }
+    }
+}
+
+// Whether the newest object could take that much more room where it is.
+#[inline(always)]
+pub fn extend<T>(slot: u32, count: usize, to: usize) -> bool {
+    let end = ((slot as usize) << 3) + rounded(size_of::<T>() * count);
+    unsafe {
+        let top = root() as *mut usize;
+        if shared() || slot == 0 || *top != end {
+            return false;
+        }
+        *top = ((slot as usize) << 3) + rounded(size_of::<T>() * to);
+    }
+    true
 }
 
 #[inline(always)]
@@ -204,6 +258,45 @@ macro_rules! put {
         let new_value = $value;
         unsafe { (*target.ptr()).$key = new_value };
     }};
+}
+
+// A field that most objects never set lives in a second object.
+macro_rules! put_rare {
+    ($id:expr, $key:ident, $value:expr, $rare:ty) => {{
+        let target = $id;
+        let new_value = $value;
+        if new_value.is_some() || target.get().rare.is_some() {
+            let change = change();
+            let at = unsafe { &raw mut (*target.ptr()).rare };
+            if unsafe { (*at).is_none() } {
+                unsafe { *at = Some(alloc(<$rare>::default())) };
+            }
+            unsafe { (*(*at).unwrap().ptr()).$key = new_value };
+            change.done();
+        }
+    }};
+}
+
+#[cold]
+#[inline(never)]
+fn too_wide() -> ! {
+    raise(error(Reason::Error, "an integer does not fit its field"))
+}
+#[inline(always)]
+pub fn to_i32(value: i64) -> i32 {
+    let small = value as i32;
+    if small as i64 != value {
+        too_wide();
+    }
+    small
+}
+#[inline(always)]
+pub fn to_u32(value: i64) -> u32 {
+    let small = value as u32;
+    if small as i64 != value {
+        too_wide();
+    }
+    small
 }
 
 // A tag is needed only across a union or an interface boundary. A value that
