@@ -185,6 +185,14 @@ NATIVE = {
 }
 
 
+# Maps from a number that nothing ever lists or deletes from. They need no order.
+LINES = {
+    "checker.TypeFactory": "known",
+    "checker.Relation": "results",
+    "checker.SignatureInstantiator": "instantiations",
+    "checker.PropertyKeyTypes": "types",
+}
+
 # Tables that nothing changes. A process needs each of them once.
 ONCE = [
     "text.case_tables",
@@ -339,6 +347,8 @@ class Port:
 
     def __init__(self, catalog):
         self.c = catalog
+        for owner, key in LINES.items():
+            catalog.classes[owner][key] = catalog.classes[owner][key].replace("map<", "lines<", 1)
         # Collections that go into a union, which needs a tag for each.
         self.stores = set()
         self.intrinsics = Counter()
@@ -407,6 +417,8 @@ class Port:
         if ty.startswith("map<"):
             k, v = [self.rt(t) for t in parts(ty)]
             return f"Map<{k}, {v}>"
+        if ty.startswith("lines<"):
+            return f"Lines<{self.rt(parts(ty)[1])}>"
         if ty.startswith("baml.future.Future<"):
             return f"Job<{self.rt(parts(ty)[0])}>"
         if ty == "baml.errors.StackTrace":
@@ -806,6 +818,8 @@ class Lower:
             )
         if mode == "map":
             ty = bare(hint) if hint else ""
+            if ty.startswith("lines<") and not args[0]:
+                return Expr(ty, f"new_lines::<{self.rt(parts(ty)[1])}>()")
             if not ty.startswith("map<"):
                 if not args[0] and ty in ("", "void"):
                     return UNIT
@@ -1410,7 +1424,7 @@ class Lower:
 
         elif left[0] == "index":
             obj = self.present(self.make(left[1]))
-            if obj.ty.startswith("map<"):
+            if obj.ty.startswith(("map<", "lines<")):
                 kt, ty = parts(obj.ty)
                 method = "insert"
             elif obj.ty == "uint8array":
@@ -1869,6 +1883,8 @@ class Lower:
                 return native("void", name, "int")
             if name == "join":
                 return native("string", "join", "string")
+        if t.startswith("lines<") and name == "get":
+            return native(optional(parts(t)[1]), "lookup", "int")
         if t.startswith("map<"):
             key, val = parts(t)
             if name == "get":

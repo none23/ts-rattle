@@ -20,7 +20,7 @@ pub type List<T> = Id<Array<T>>;
 
 #[inline(always)]
 fn row<T>(data: u32) -> *mut T {
-    ((data as usize) << 3) as *mut T
+    std::ptr::null_mut::<u64>().wrapping_add(data as usize) as *mut T
 }
 
 #[inline(always)]
@@ -731,6 +731,110 @@ impl<K, V> Table<K, V> {
             }
             *index.add(slot as usize) = position + 1;
         }
+    }
+}
+
+// Results by a number that says everything about them, which nothing lists or deletes. A line of
+// memory holds five numbers and their results, so most lookups read one line and no more.
+#[repr(C, align(64))]
+struct Line {
+    keys: [u64; 5],
+    values: [u32; 5],
+}
+#[repr(C)]
+pub struct Cache<V> {
+    lines: u32,
+    mask: u32,
+    used: u32,
+    marker: std::marker::PhantomData<fn() -> V>,
+}
+impl<V> Copy for Cache<V> {}
+impl<V> Clone for Cache<V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+pub type Lines<V> = Id<Cache<V>>;
+
+// New pages are zero, which stands for a place without a key.
+fn new_cache<V>(count: usize, used: u32) -> Cache<V> {
+    let at = (reserve(64 * count + 56) + 63) & !63;
+    Cache { lines: (at >> 3) as u32, mask: count as u32 - 1, used, marker: std::marker::PhantomData }
+}
+
+pub fn new_lines<V: Copy>() -> Lines<V> {
+    alloc(new_cache(16, 0))
+}
+
+impl<V> Cache<V> {
+    // The value's place, or where it belongs and that it isn't there.
+    #[inline(always)]
+    fn place(&self, key: u64) -> (*mut Line, usize, bool) {
+        let mut at = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        loop {
+            let line = unsafe { row::<Line>(self.lines).add(at as usize & self.mask as usize) };
+            let keys = unsafe { &(*line).keys };
+            let mut i = 0;
+            while i < 5 {
+                if keys[i] == key {
+                    return (line, i, true);
+                }
+                if keys[i] == 0 {
+                    return (line, i, false);
+                }
+                i += 1;
+            }
+            at += 1;
+        }
+    }
+}
+
+impl<V: Copy> Id<Cache<V>> {
+    pub fn lookup(self, key: i64) -> Option<V> {
+        assert!(size_of::<V>() == 4);
+        let change = change();
+        let (line, i, found) = self.get().place(key.cast_unsigned() ^ 1 << 63);
+        let value = found.then(|| unsafe { std::mem::transmute_copy(&(*line).values[i]) });
+        change.done();
+        value
+    }
+    pub fn insert(self, key: i64, value: V) {
+        let change = change();
+        let key = key.cast_unsigned() ^ 1 << 63;
+        let (mut line, mut i, found) = self.get().place(key);
+        if !found {
+            let table = *self.get();
+            if 2 * table.used as usize >= 7 * (table.mask as usize + 1) {
+                (line, i) = self.grow(key);
+            }
+            unsafe { (*self.ptr()).used += 1 };
+        }
+        unsafe {
+            (*line).keys[i] = key;
+            (*line).values[i] = std::mem::transmute_copy(&value);
+        }
+        change.done();
+    }
+    #[inline(never)]
+    fn grow(self, key: u64) -> (*mut Line, usize) {
+        let old = *self.get();
+        let count = old.mask as usize + 1;
+        let table = new_cache::<V>(if count < 4096 { 4 * count } else { 2 * count }, old.used);
+        for from in 0..count {
+            let line = unsafe { &*row::<Line>(old.lines).add(from) };
+            for i in 0..5 {
+                if line.keys[i] != 0 {
+                    let (to, place, _) = table.place(line.keys[i]);
+                    unsafe {
+                        (*to).keys[place] = line.keys[i];
+                        (*to).values[place] = line.values[i];
+                    }
+                }
+            }
+        }
+        unsafe { *self.ptr() = table };
+        let (line, i, _) = table.place(key);
+        (line, i)
     }
 }
 
