@@ -207,6 +207,7 @@ ONCE = [
     "scanner.character_tables",
     "diagnostics.message_catalog",
     "options.option_catalog",
+    "locale.create_tables",
 ]
 
 

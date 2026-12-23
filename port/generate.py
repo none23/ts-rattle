@@ -9,6 +9,7 @@ import re
 import sys
 import subprocess
 
+from local import keep
 from emit import (
     Expr,
     LITERALS,
@@ -28,7 +29,7 @@ from emit import (
 )
 
 SRC = ROOT / "src"
-GENERATED = []
+GENERATED = {}
 ENTRIES = [
     "compile",
     "compiler_request",
@@ -43,12 +44,22 @@ ENTRIES = [
 
 
 def write(name, body):
-    f = SRC / name
-    GENERATED.append(f)
-    f.parent.mkdir(parents=True, exist_ok=True)
-    text = body.rstrip() + "\n"
-    if not f.exists() or f.read_text() != text:
-        f.write_text(text)
+    GENERATED[name] = body.rstrip() + "\n"
+
+
+def save():
+    """Write the files that changed, after moving short-lived objects to the second stack."""
+    units = {name: text for name, text in GENERATED.items() if "/unit_" in name}
+    moved, count = keep(units, GENERATED["early.rt"])
+    for name, text in (GENERATED | moved).items():
+        f = SRC / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if not f.exists() or f.read_text() != text:
+            f.write_text(text)
+    for f in SRC.glob("*/unit_*.rt"):
+        if str(f.relative_to(SRC)) not in GENERATED:
+            f.unlink()
+    print(count, "places make a local object")
 
 
 def dispatch(p, sig):
@@ -388,9 +399,11 @@ def main():
     equality(p)
     stores(p)
     early(p)
+    save()
     if not args.no_format:
         command = ["rustfmt", "--edition=2024", "--config", "max_width=120,skip_children=true"]
-        parts = [GENERATED[start : start + 100] for start in range(0, len(GENERATED), 100)]
+        files = [SRC / name for name in GENERATED]
+        parts = [files[start : start + 100] for start in range(0, len(files), 100)]
         with ThreadPoolExecutor() as pool:
             list(pool.map(lambda part: subprocess.run([*command, *part], check=True), parts))
     print(len(modules), "namespaces,", len(p.used_ifaces), "interface methods")

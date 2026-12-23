@@ -33,6 +33,20 @@ fn header<T>(data: u32, len: u32, cap: u32) -> List<T> {
     })
 }
 
+// The header of a list whose items follow it.
+#[inline(always)]
+pub fn list_at<T>(at: usize, len: usize, cap: usize) -> List<T> {
+    unsafe {
+        *(at as *mut Array<T>) = Array {
+            data: ((at + 16) >> 3) as u32,
+            len: len as u32,
+            cap: cap as u32,
+            marker: std::marker::PhantomData,
+        };
+    }
+    Id::from_address(at)
+}
+
 #[inline(always)]
 pub fn new_list<T>() -> List<T> {
     header(0, 0, 0)
@@ -470,8 +484,8 @@ impl<K, V> Clone for Table<K, V> {
 pub type Map<K, V> = Id<Table<K, V>>;
 
 #[inline(always)]
-pub fn new_map<K: Key, V: Copy>() -> Map<K, V> {
-    alloc(Table {
+pub fn empty_table<K: Key, V: Copy>() -> Table<K, V> {
+    Table {
         entries: 0,
         used: 0,
         cap: 0,
@@ -479,7 +493,12 @@ pub fn new_map<K: Key, V: Copy>() -> Map<K, V> {
         index: 0,
         mask: 0,
         marker: std::marker::PhantomData,
-    })
+    }
+}
+
+#[inline(always)]
+pub fn new_map<K: Key, V: Copy>() -> Map<K, V> {
+    alloc(empty_table())
 }
 
 // Code often looks a key up and then adds it. The place where the search ended is where it
@@ -559,11 +578,22 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
     }
     #[inline(never)]
     fn grow(self) {
-        unsafe { (*root()).missed.table = 0 };
-        let old = *self.get();
         // Deleted entries go away here. A map that only replaces its keys
         // stays the same size.
-        let cap = if old.live * 2 >= old.cap { (old.cap * 2).max(4) } else { old.cap };
+        let old = self.get();
+        self.resize(if old.live * 2 >= old.cap { (old.cap * 2).max(4) } else { old.cap });
+    }
+    // Room for that many keys in all.
+    pub fn expect(self, count: i64) {
+        if count > self.get().cap as i64 {
+            let change = change();
+            self.resize((count as u32).max(4).next_power_of_two());
+            change.done();
+        }
+    }
+    fn resize(self, cap: u32) {
+        unsafe { (*root()).missed.table = 0 };
+        let old = *self.get();
         let at = storage::<Entry<K, V>>(cap as usize);
         let entries = at as *mut Entry<K, V>;
         let mut used = 0u32;
