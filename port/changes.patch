@@ -553,7 +553,7 @@ index 3aa639f..d453cfa 100644
          match (data) {
              SourceFile => {
 diff --git a/ns_ast/symbols.baml b/ns_ast/symbols.baml
-index 051619a..c2fbc2e 100644
+index 051619a..630569f 100644
 --- a/ns_ast/symbols.baml
 +++ b/ns_ast/symbols.baml
 @@ -1,13 +1,13 @@
@@ -586,29 +586,27 @@ index 051619a..c2fbc2e 100644
 -    key: int,
 -    bucket: string,
 -}
-+// A Checker keeps its key on the symbol itself. When another Checker needs that
-+// place, the key moves here, under the identity of the symbol.
-+class SymbolIdentityOwner { displaced: map<int, int> }
++// A Checker keeps its links on the symbol itself. When another Checker needs that
++// place, the links move here, under the identity of the symbol.
++class SymbolIdentityOwner { displaced: map<int, root.checker.CheckerSymbolLinks> }
  
  class Symbol {
      flags: int,
-@@ -37,7 +32,8 @@ class Symbol {
+@@ -37,7 +32,7 @@ class Symbol {
      // Optional symbol id. Checker caches own reference identities separately so
      // repeated checkers can share bound ASTs without changing each other's keys.
      id: int,
 -    identity_memo: SymbolIdentityMemo?,
-+    identity_owner: SymbolIdentityOwner?,
-+    identity_key: int,
++    links: root.checker.CheckerSymbolLinks?,
      // At least one Checker has recorded a merge with this symbol as the source.
      has_merge_entry: bool,
      // Public API handles belong to this object, independently of Checker keys
-@@ -71,7 +67,8 @@ function symbol(flags: int, name: uint8array) -> Symbol throws never {
+@@ -71,7 +66,7 @@ function symbol(flags: int, name: uint8array) -> Symbol throws never {
          parent: null,
          export_symbol: null,
          id: 0,
 -        identity_memo: null,
-+        identity_owner: null,
-+        identity_key: 0,
++        links: null,
          has_merge_entry: false,
          api_id: 0n,
      }
@@ -664,6 +662,20 @@ index c567ade..512fb69 100644
          let target = named.entries[key];
          let index = root.identity.index_of(all, target);
          if (index == null) {
+diff --git a/ns_auto_import/extract_symbols.baml b/ns_auto_import/extract_symbols.baml
+index 2cd3eba..e9aeeea 100644
+--- a/ns_auto_import/extract_symbols.baml
++++ b/ns_auto_import/extract_symbols.baml
+@@ -54,8 +54,7 @@ function extract_alias_declaration(symbol: root.ast.Symbol, target: root.ast.Sym
+     let declaration = root.checker.get_first_declaration(target);
+     if (declaration != null) { return declaration; }
+     if ((target.check_flags & root.ast.check_bit(root.ast.CheckFlag.Mapped)) != 0) {
+-        let entry = lease.get_checker().existing_symbol_entry(target);
+-        let links = entry?.signature_links;
++        let links = lease.get_checker().existing_links(target);
+         if (links != null) {
+             let type = links.containing_type ?? baml.sys.panic("Mapped property value links have no containing type");
+             let mapped = root.checker.first_declaration(type.symbol);
 diff --git a/ns_binder/bind.baml b/ns_binder/bind.baml
 index 05bdea2..cc82936 100644
 --- a/ns_binder/bind.baml
@@ -2426,22 +2438,22 @@ index 9e27650..ab934fd 100644
 +    builder.key()
  }
 diff --git a/ns_checker/checker.baml b/ns_checker/checker.baml
-index f0c112e..c9c121a 100644
+index f0c112e..ac7c765 100644
 --- a/ns_checker/checker.baml
 +++ b/ns_checker/checker.baml
-@@ -93,11 +93,9 @@ class CheckerHost {
+@@ -93,11 +93,8 @@ class CheckerHost {
      checker: Checker?,
      node_identity_owner: root.ast.NodeIdentityOwner,
      next_node_id: int,
 -    node_identities: map<string, CheckerNodeIdentity[]>,
      symbol_identity_owner: root.ast.SymbolIdentityOwner,
      next_symbol_id: int,
-     symbol_entries: CheckerSymbolIdentity[],
+-    symbol_entries: CheckerSymbolIdentity[],
 -    symbol_identities: map<string, CheckerSymbolIdentity[]>,
      files: SourceFileOrder[],
  
      function node_key(self, node: root.ast.Node) -> string throws never {
-@@ -107,13 +105,13 @@ class CheckerHost {
+@@ -107,47 +104,16 @@ class CheckerHost {
  
  implement CacheKeyIdentities for CheckerHost {
      // Opaque keys belong to this Checker; native node links compare pointers.
@@ -2455,19 +2467,16 @@ index f0c112e..c9c121a 100644
 -    function symbol_id(self, symbol: root.ast.Symbol) -> bigint throws never {
 -        0n + symbol_key(self, symbol)
 +    function symbol_id(self, symbol: root.ast.Symbol) -> int throws never {
-+        symbol_key(self, symbol)
++        symbol_links(self, symbol).key
      }
  }
  
-@@ -122,29 +120,16 @@ function symbol_key(host: CheckerHost, symbol: root.ast.Symbol) -> int throws ne
-     if (existing != null) {
-         return existing;
-     }
-+    let owner = symbol.identity_owner;
-+    if (owner != null) {
-+        owner.displaced[root.identity.key_of(symbol)] = symbol.identity_key;
-+    }
-     host.next_symbol_id += 1;
+-function symbol_key(host: CheckerHost, symbol: root.ast.Symbol) -> int throws never {
+-    let existing = existing_symbol_key(host, symbol);
+-    if (existing != null) {
+-        return existing;
+-    }
+-    host.next_symbol_id += 1;
 -    // A foreign memo retains the first registration bucket across renames.
 -    let memo = symbol.identity_memo;
 -    let bucket_name = if (memo == null) {
@@ -2490,15 +2499,87 @@ index f0c112e..c9c121a 100644
 -        key: host.next_symbol_id,
 -        bucket: bucket_name,
 -    };
-+    host.symbol_entries.push(
-+        CheckerSymbolIdentity { symbol, key: host.next_symbol_id, value_type: null, signature_links: null },
-+    );
-+    symbol.identity_owner = host.symbol_identity_owner;
-+    symbol.identity_key = host.next_symbol_id;
-     host.next_symbol_id
- }
+-    host.next_symbol_id
+-}
+-
+ implement UnionTypeResolver for CheckerHost {
+     function base_constraint(self, type: Type) -> Type?
+         throws baml.errors.InvalidArgument | baml.errors.ParseError
+@@ -253,14 +219,9 @@ implement TypeResolutionLinks for CheckerHost {
+     ) -> bool throws never {
+         let checker = self.checker ?? baml.sys.panic("CheckerHost has no checker");
+         match (property) {
+-            TypeResolutionProperty.Type => checker.symbol_entry(symbol).value_type != null,
++            TypeResolutionProperty.Type => checker.links(symbol).value_type != null,
+             TypeResolutionProperty.WriteType => {
+-                let entry = checker.existing_symbol_entry(symbol);
+-                let links = if (entry == null) {
+-                    null
+-                } else {
+-                    entry.signature_links
+-                };
++                let links = checker.existing_links(symbol);
+                 links != null && links.write_type != null
+             },
+             TypeResolutionProperty.AliasTarget => {
+@@ -474,32 +435,24 @@ class Checker {
+         }
+     }
  
-@@ -1049,13 +1034,11 @@ function new_checker(
+-    function symbol_entry(self, symbol: root.ast.Symbol) -> CheckerSymbolIdentity throws never {
+-        let id = symbol_key(self.host, symbol);
+-        self.host.symbol_entries[id - 1]
++    function links(self, symbol: root.ast.Symbol) -> CheckerSymbolLinks throws never {
++        symbol_links(self.host, symbol)
+     }
+ 
+-    function existing_symbol_entry(self, symbol: root.ast.Symbol) -> CheckerSymbolIdentity?
+-        throws never
+-    {
+-        let id = existing_symbol_key(self.host, symbol);
+-        if (id == null) {
+-            null
+-        } else {
+-            self.host.symbol_entries[id - 1]
+-        }
++    function existing_links(self, symbol: root.ast.Symbol) -> CheckerSymbolLinks? throws never {
++        existing_symbol_links(self.host, symbol)
+     }
+ 
+     function key(self, symbol: root.ast.Symbol) -> string throws never {
+-        symbol_key(self.host, symbol).to_string()
++        symbol_links(self.host, symbol).key.to_string()
+     }
+ 
+     function existing_key(self, symbol: root.ast.Symbol) -> string? throws never {
+-        let key = existing_symbol_key(self.host, symbol);
+-        if (key == null) {
++        let links = existing_symbol_links(self.host, symbol);
++        if (links == null) {
+             null
+         } else {
+-            key.to_string()
++            links.key.to_string()
+         }
+     }
+ 
+@@ -850,11 +803,11 @@ class Checker {
+ 
+     function initialize_global_types(self) -> void {
+         self.add_undefined_to_globals_or_error_on_redeclaration();
+-        self.symbol_entry(self.undefined_symbol).value_type = self.types.undefined_widening_type;
+-        self.symbol_entry(self.arguments_symbol).value_type =
++        self.links(self.undefined_symbol).value_type = self.types.undefined_widening_type;
++        self.links(self.arguments_symbol).value_type =
+             self.get_global_type(b"IArguments", 0, true);
+-        self.symbol_entry(self.unknown_symbol).value_type = self.types.error_type;
+-        self.symbol_entry(self.global_this_symbol).value_type =
++        self.links(self.unknown_symbol).value_type = self.types.error_type;
++        self.links(self.global_this_symbol).value_type =
+             self.factory.new_object_type(object_bit(ObjectFlag.Anonymous), self.global_this_symbol);
+         let array_type = self.get_global_type(b"Array", 1, true);
+         let object_type = self.get_global_type(b"Object", 0, true);
+@@ -1049,13 +1002,10 @@ function new_checker(
      }
      let host = CheckerHost {
          checker: null,
@@ -2509,11 +2590,66 @@ index f0c112e..c9c121a 100644
 -        symbol_identity_owner: root.ast.SymbolIdentityOwner {},
 +        symbol_identity_owner: root.ast.SymbolIdentityOwner { displaced: {} },
          next_symbol_id: 0,
-         symbol_entries: [],
+-        symbol_entries: [],
 -        symbol_identities: {},
          files: orders,
      };
      let strict_null_checks = root.options.strict_option_value(options, options.strict_null_checks);
+diff --git a/ns_checker/checker_accessor_value_types.baml b/ns_checker/checker_accessor_value_types.baml
+index c2eb095..e8e7371 100644
+--- a/ns_checker/checker_accessor_value_types.baml
++++ b/ns_checker/checker_accessor_value_types.baml
+@@ -1,7 +1,7 @@
+ // Microsoft TypeScript, Apache-2.0; see third_party/.
+ // checker.go getTypeOfAccessors/getWriteTypeOfAccessors, pinned fed0bf241.
+ function checker_get_type_of_accessors(checker: Checker, symbol: root.ast.Symbol) -> Type {
+-    let entry = checker.symbol_entry(symbol);
++    let entry = checker.links(symbol);
+     let cached = entry.value_type;
+     if (cached != null) {
+         return cached;
+@@ -77,7 +77,7 @@ function checker_accessor_implicit_any(
+ }
+ 
+ function checker_get_write_type_of_accessors(checker: Checker, symbol: root.ast.Symbol) -> Type {
+-    let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
++    let links = checker.links(symbol);
+     let cached = links.write_type;
+     if (cached != null) {
+         return cached;
+diff --git a/ns_checker/checker_alias_targets.baml b/ns_checker/checker_alias_targets.baml
+index 951785a..6e27dad 100644
+--- a/ns_checker/checker_alias_targets.baml
++++ b/ns_checker/checker_alias_targets.baml
+@@ -388,7 +388,7 @@ function checker_create_source_import_target(
+         checker.global_abstract_module_source_type =
+             checker.get_global_type(b"AbstractModuleSource", 0, true);
+     }
+-    checker.symbol_entry(symbol).value_type =
++    checker.links(symbol).value_type =
+         checker.global_abstract_module_source_type ?? checker.types.empty_object_type;
+     symbol
+ }
+diff --git a/ns_checker/checker_anonymous_types_members.baml b/ns_checker/checker_anonymous_types_members.baml
+index f1a3a79..c599756 100644
+--- a/ns_checker/checker_anonymous_types_members.baml
++++ b/ns_checker/checker_anonymous_types_members.baml
+@@ -244,13 +244,9 @@ function checker_anonymous_instantiated_symbol_table(
+         return null;
+     }
+     let result = root.ast.symbol_table();
+-    let host = checker_signature_instantiator(checker).host;
++    let symbols_of = checker_type_services(checker).signatures.symbols;
+     for (let symbol in symbols) {
+-        result.set(
+-            symbol.name,
+-            host.instantiate_symbol(symbol, mapper)
+-                ?? baml.sys.panic("Missing instantiated anonymous member"),
+-        );
++        result.set(symbol.name, symbols_of.instantiate(symbol, mapper));
+     }
+     result
+ }
 diff --git a/ns_checker/checker_assignable_boolean_relation.baml b/ns_checker/checker_assignable_boolean_relation.baml
 index ffbe19d..bbb17eb 100644
 --- a/ns_checker/checker_assignable_boolean_relation.baml
@@ -2527,6 +2663,112 @@ index ffbe19d..bbb17eb 100644
  }
  
  // Pure actual-payload eligibility. No expected union, key-property read/write,
+diff --git a/ns_checker/checker_binding_element_types.baml b/ns_checker/checker_binding_element_types.baml
+index e56ca85..4336508 100644
+--- a/ns_checker/checker_binding_element_types.baml
++++ b/ns_checker/checker_binding_element_types.baml
+@@ -23,7 +23,7 @@ function checker_get_type_for_binding_element_parent(
+     mode: int,
+ ) -> Type? {
+     if (mode == 0 && node.symbol != null) {
+-        let cached = checker.symbol_entry(checker_symbol_of_declaration(checker, node)).value_type;
++        let cached = checker.links(checker_symbol_of_declaration(checker, node)).value_type;
+         if (
+             cached != null
+                 && !(checker.strict_null_checks && checker_declaration_name_optional(node))
+diff --git a/ns_checker/checker_call_resolution_arguments.baml b/ns_checker/checker_call_resolution_arguments.baml
+index 2412888..933e399 100644
+--- a/ns_checker/checker_call_resolution_arguments.baml
++++ b/ns_checker/checker_call_resolution_arguments.baml
+@@ -447,7 +447,7 @@ function checker_call_signature_instantiation(
+         is_javascript ?? (declaration != null && root.ast.is_in_js_file(declaration)),
+     );
+     let instantiated =
+-        checker_signature_instantiator(checker).cached_instantiation(signature, arguments);
++        checker_type_services(checker).signatures.cached_instantiation(signature, arguments);
+     if ((inferred_parameters ?? []).length() != 0) {
+         let returned = checker_return_type_of_signature(checker, instantiated);
+         let single = checker_get_single_signature(checker, returned, SignatureKind.Call, false)
+diff --git a/ns_checker/checker_call_resolution_failure.baml b/ns_checker/checker_call_resolution_failure.baml
+index cd78fd4..cdad422 100644
+--- a/ns_checker/checker_call_resolution_failure.baml
++++ b/ns_checker/checker_call_resolution_failure.baml
+@@ -101,7 +101,7 @@ function checker_call_longest_failure_signature(
+         );
+     }
+     let instantiated =
+-        checker_signature_instantiator(checker).create_instantiation(candidate, types);
++        checker_type_services(checker).signatures.create_instantiation(candidate, types);
+     candidates[index] = instantiated;
+     instantiated
+ }
+@@ -120,12 +120,10 @@ function checker_call_combined_symbol(
+     symbol.declarations = source.declarations;
+     symbol.parent = source.parent;
+     symbol.value_declaration = source.value_declaration;
+-    let host = CheckerSignatureSymbolHost { checker };
+-    let links = host.links(symbol);
+-    links.resolved_type = type;
+-    checker.symbol_entry(symbol).value_type = type;
++    let links = checker.links(symbol);
++    links.value_type = type;
+     links.target = source;
+-    links.name_type = host.links(source).name_type;
++    links.name_type = checker.links(source).name_type;
+     symbol
+ }
+ 
+diff --git a/ns_checker/checker_class_checks_inheritance.baml b/ns_checker/checker_class_checks_inheritance.baml
+index 7bcfb59..4c7c1f6 100644
+--- a/ns_checker/checker_class_checks_inheritance.baml
++++ b/ns_checker/checker_class_checks_inheritance.baml
+@@ -117,7 +117,7 @@ function checker_class_target_symbol(checker: Checker, symbol: root.ast.Symbol)
+     throws never
+ {
+     if ((symbol.check_flags & root.ast.check_bit(root.ast.CheckFlag.Instantiated)) != 0) {
+-        return (CheckerSignatureSymbolHost { checker }).links(symbol).target
++        return checker.links(symbol).target
+             ?? baml.sys.panic("Instantiated symbol has no target");
+     }
+     symbol
+diff --git a/ns_checker/checker_completion_scopes.baml b/ns_checker/checker_completion_scopes.baml
+index d0411fe..a4768a5 100644
+--- a/ns_checker/checker_completion_scopes.baml
++++ b/ns_checker/checker_completion_scopes.baml
+@@ -1,7 +1,6 @@
+-// Whole services.go333–395/896–930 scopes. Save both existing cache views of a
+-// value symbol, because they represent one Native ValueSymbolLinks owner.
++// Whole services.go333–395/896–930 scopes.
+ class CheckerCompletionSavedSignature { key: string, signature: Signature? }
+-class CheckerCompletionSavedType { entry: CheckerSymbolIdentity, type: Type?, links: SignatureSymbolLinks, linked_type: Type? }
++class CheckerCompletionSavedType { links: CheckerSymbolLinks, type: Type? }
+ class CheckerCompletionCacheScope {
+     signatures: CheckerCompletionSavedSignature[], types: CheckerCompletionSavedType[],
+ }
+@@ -15,10 +14,9 @@ function checker_completion_cache_enter(checker: Checker, node: root.ast.Node) -
+             scope.signatures.push(CheckerCompletionSavedSignature { key, signature: checker.node_signatures.get(key) });
+             checker.node_signatures.delete(key);
+             if (ancestor.kind == root.ast.Kind.FunctionExpression || ancestor.kind == root.ast.Kind.ArrowFunction) {
+-                let symbol = checker_symbol_of_declaration(checker, ancestor); let entry = checker.symbol_entry(symbol);
+-                let links = CheckerSignatureSymbolHost { checker }.links(symbol);
+-                scope.types.push(CheckerCompletionSavedType { entry, type: entry.value_type, links, linked_type: links.resolved_type });
+-                entry.value_type = null; links.resolved_type = null;
++                let symbol = checker_symbol_of_declaration(checker, ancestor); let links = checker.links(symbol);
++                scope.types.push(CheckerCompletionSavedType { links, type: links.value_type });
++                links.value_type = null;
+             }
+         }
+         ancestor = ancestor.parent;
+@@ -30,8 +28,7 @@ function checker_completion_cache_exit(checker: Checker, scope: CheckerCompletio
+         if (signature == null) { checker.node_signatures.delete(item.key); } else { checker.node_signatures[item.key] = signature; }
+     }
+     for (let item in scope.types) {
+-        item.entry.value_type = item.type;
+-        item.links.resolved_type = item.linked_type;
++        item.links.value_type = item.type;
+     }
+ }
+ function checker_completion_block_inference(checker: Checker, node: root.ast.Node) -> void throws never {
 diff --git a/ns_checker/checker_conditional_source.baml b/ns_checker/checker_conditional_source.baml
 index f66b523..95d1823 100644
 --- a/ns_checker/checker_conditional_source.baml
@@ -2553,6 +2795,44 @@ index 7cfeb3c..55ed900 100644
      let cache = conditional_root.instantiations ?? baml.sys.panic("Conditional instantiation cache was not initialized");
      let cached = cache.get(key);
      if (cached != null) { return cached; }
+diff --git a/ns_checker/checker_contextual_call_inference.baml b/ns_checker/checker_contextual_call_inference.baml
+index a0ab21e..f776962 100644
+--- a/ns_checker/checker_contextual_call_inference.baml
++++ b/ns_checker/checker_contextual_call_inference.baml
+@@ -62,7 +62,7 @@ function checker_infer_contextual_call_return(
+         if (call != null && (call.type_parameters ?? []).length() != 0) {
+             // Instantiate with the signature's own parameters so inference keeps
+             // their identities instead of erasing them to any.
+-            let signature_type = checker_signature_instantiator(checker)
++            let signature_type = checker_type_services(checker).signatures
+                 .cached_instantiation(call, call.type_parameters);
+             source = checker_get_or_create_type_from_signature(checker, signature_type);
+         }
+diff --git a/ns_checker/checker_contextual_types_members.baml b/ns_checker/checker_contextual_types_members.baml
+index bee6494..03d4d3a 100644
+--- a/ns_checker/checker_contextual_types_members.baml
++++ b/ns_checker/checker_contextual_types_members.baml
+@@ -206,9 +206,9 @@ function checker_contextual_concrete_property(
+         return null;
+     }
+     if ((symbol.check_flags & root.ast.check_bit(root.ast.CheckFlag.Mapped)) != 0) {
+-        let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
++        let links = checker.links(symbol);
+         if (
+-            links.resolved_type == null
++            links.value_type == null
+                 && checker.resolutions.find_cycle_start(symbol, TypeResolutionProperty.Type) >= 0
+         ) {
+             return null;
+@@ -278,7 +278,7 @@ function checker_contextual_object_literal_element(
+     };
+     if (names.has_bindable_name(element)) {
+         let symbol = checker_symbol_of_declaration(checker, element);
+-        let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
++        let links = checker.links(symbol);
+         return checker_contextual_property_type(checker, type, symbol.name, links.name_type);
+     }
+     let name = root.ast.node_name(element);
 diff --git a/ns_checker/checker_control_statements_catch.baml b/ns_checker/checker_control_statements_catch.baml
 index 0237589..84d94ef 100644
 --- a/ns_checker/checker_control_statements_catch.baml
@@ -2569,6 +2849,54 @@ index 0237589..84d94ef 100644
          }
      }
  }
+diff --git a/ns_checker/checker_decorators_signatures.baml b/ns_checker/checker_decorators_signatures.baml
+index 97f4723..efa7116 100644
+--- a/ns_checker/checker_decorators_signatures.baml
++++ b/ns_checker/checker_decorators_signatures.baml
+@@ -386,7 +386,7 @@ function checker_decorator_new_parameter(
+         root.ast.symbol_bit(root.ast.SymbolFlag.FunctionScopedVariable),
+         name,
+     );
+-    checker.symbol_entry(symbol).value_type = type;
++    checker.links(symbol).value_type = type;
+     symbol
+ }
+ 
+@@ -397,7 +397,7 @@ function checker_decorator_new_property(
+ ) -> root.ast.Symbol throws never {
+     let symbol =
+         checker.symbols.new_symbol(root.ast.symbol_bit(root.ast.SymbolFlag.Property), name);
+-    checker.symbol_entry(symbol).value_type = type;
++    checker.links(symbol).value_type = type;
+     symbol
+ }
+ 
+diff --git a/ns_checker/checker_enum_types.baml b/ns_checker/checker_enum_types.baml
+index 0f229f9..8786d19 100644
+--- a/ns_checker/checker_enum_types.baml
++++ b/ns_checker/checker_enum_types.baml
+@@ -78,7 +78,7 @@ function checker_get_declared_type_of_enum_member(
+ }
+ 
+ function checker_get_type_of_enum_member(checker: Checker, symbol: root.ast.Symbol) -> Type {
+-    let entry = checker.symbol_entry(symbol);
++    let entry = checker.links(symbol);
+     let cached = entry.value_type;
+     if (cached != null) {
+         return cached;
+diff --git a/ns_checker/checker_expression_meta_private.baml b/ns_checker/checker_expression_meta_private.baml
+index 259ba77..4469992 100644
+--- a/ns_checker/checker_expression_meta_private.baml
++++ b/ns_checker/checker_expression_meta_private.baml
+@@ -114,7 +114,7 @@ function checker_get_global_import_meta_expression_type(checker: Checker) -> Typ
+     let symbol = checker.symbols.new_symbol(0, b"ImportMetaExpression");
+     let import_meta = checker_get_global_import_meta_type(checker);
+     let property = checker.symbols.new_symbol(root.ast.symbol_bit(root.ast.SymbolFlag.Property), b"meta", check_flags = root.ast.check_bit(root.ast.CheckFlag.Readonly));
+-    property.parent = symbol; checker.symbol_entry(property).value_type = import_meta;
++    property.parent = symbol; checker.links(property).value_type = import_meta;
+     let members = root.ast.symbol_table(); members.set(b"meta", property); symbol.members = members;
+     let type = checker_new_anonymous_type(checker, symbol, members, null, null, null);
+     checker.lazy_global_types[key] = type;
 diff --git a/ns_checker/checker_flow_cache_keys.baml b/ns_checker/checker_flow_cache_keys.baml
 index 806a7ae..379b657 100644
 --- a/ns_checker/checker_flow_cache_keys.baml
@@ -2609,8 +2937,26 @@ index 806a7ae..379b657 100644
      }
      checker_non_dotted_flow_reference_key()
  }
+diff --git a/ns_checker/checker_flow_effects_eligibility.baml b/ns_checker/checker_flow_effects_eligibility.baml
+index 92e1fe8..c5d21d5 100644
+--- a/ns_checker/checker_flow_effects_eligibility.baml
++++ b/ns_checker/checker_flow_effects_eligibility.baml
+@@ -100,10 +100,10 @@ function checker_flow_explicit_type_worker(
+         return null;
+     }
+     if ((symbol.check_flags & root.ast.check_bit(root.ast.CheckFlag.Mapped)) != 0) {
+-        let origin = (CheckerSignatureSymbolHost { checker }).links(symbol).synthetic_origin;
++        let origins = checker.links(symbol).origins;
+         if (
+-            origin != null
+-                && checker_get_explicit_type_of_symbol(checker, origin, diagnostic = diagnostic)
++            origins != null
++                && checker_get_explicit_type_of_symbol(checker, origins[0], diagnostic = diagnostic)
+                     != null
+         ) {
+             return get_type_of_symbol(checker, symbol);
 diff --git a/ns_checker/checker_function_declaration_checks_returns.baml b/ns_checker/checker_function_declaration_checks_returns.baml
-index 1c81bd2..1e2d1c9 100644
+index 1c81bd2..2b3a4c5 100644
 --- a/ns_checker/checker_function_declaration_checks_returns.baml
 +++ b/ns_checker/checker_function_declaration_checks_returns.baml
 @@ -7,9 +7,7 @@ function checker_function_erased_signature(checker: Checker, signature: Signatur
@@ -2624,11 +2970,115 @@ index 1c81bd2..1e2d1c9 100644
      let cached = checker.instantiated_signatures.get(key);
      if (cached != null) {
          return cached;
+@@ -20,7 +18,7 @@ function checker_function_erased_signature(checker: Checker, signature: Signatur
+             target: checker.types.any_type,
+         },
+     };
+-    let erased = checker_signature_instantiator(checker).instantiate_ex(signature, mapper, true);
++    let erased = checker_type_services(checker).signatures.instantiate_ex(signature, mapper, true);
+     checker.instantiated_signatures[key] = erased;
+     erased
+ }
+diff --git a/ns_checker/checker_function_expression_instantiation.baml b/ns_checker/checker_function_expression_instantiation.baml
+index 3b3111b..f277c75 100644
+--- a/ns_checker/checker_function_expression_instantiation.baml
++++ b/ns_checker/checker_function_expression_instantiation.baml
+@@ -98,7 +98,7 @@ function checker_infer_generic_expression(
+         signature.type_parameters ?? [],
+     );
+     let instantiated =
+-        checker_signature_instantiator(checker).cached_instantiation(signature, parameters);
++        checker_type_services(checker).signatures.cached_instantiation(signature, parameters);
+     let inferences: InferenceInfo[] = [];
+     for (let inference in context.inferences) {
+         inferences.push(inference_info(inference.type_parameter));
+diff --git a/ns_checker/checker_function_expression_parameters.baml b/ns_checker/checker_function_expression_parameters.baml
+index aed89e4..6578837 100644
+--- a/ns_checker/checker_function_expression_parameters.baml
++++ b/ns_checker/checker_function_expression_parameters.baml
+@@ -160,7 +160,7 @@ function checker_assign_parameter_type(
+     parameter: root.ast.Symbol,
+     contextual: Type?,
+ ) -> void {
+-    let entry = checker.symbol_entry(parameter);
++    let entry = checker.links(parameter);
+     if (entry.value_type != null) {
+         return;
+     }
+@@ -210,7 +210,7 @@ function checker_assign_binding_element_types(
+         let type = checker_binding_element_type_from_parent(checker, element, parent_type, false);
+         if (name.kind == root.ast.Kind.Identifier) {
+             let symbol = checker_symbol_of_declaration(checker, element);
+-            checker.symbol_entry(symbol).value_type = type;
++            checker.links(symbol).value_type = type;
+         } else {
+             checker_assign_binding_element_types(checker, name, type);
+         }
+@@ -231,12 +231,11 @@ function checker_function_expression_symbol_with_type(
+     symbol.declarations = source.declarations;
+     symbol.parent = source.parent;
+     symbol.value_declaration = source.value_declaration;
+-    let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
++    let links = checker.links(symbol);
+     links.target = source;
+-    links.name_type = (CheckerSignatureSymbolHost { checker }).links(source).name_type;
++    links.name_type = checker.links(source).name_type;
+     if (type != null) {
+-        checker.symbol_entry(symbol).value_type = type;
+-        links.resolved_type = type;
++        links.value_type = type;
+     }
+     symbol
+ }
+diff --git a/ns_checker/checker_function_expressions.baml b/ns_checker/checker_function_expressions.baml
+index b08b812..73ed75f 100644
+--- a/ns_checker/checker_function_expressions.baml
++++ b/ns_checker/checker_function_expressions.baml
+@@ -158,7 +158,7 @@ function checker_function_expression_parameter_context(
+         if (rest != null && (rest.flags & type_bit(TypeFlag.TypeParameter)) != 0) {
+             let frame =
+                 inference ?? baml.sys.panic("Inferential expression has no inference context");
+-            return checker_signature_instantiator(checker).instantiate(
++            return checker_type_services(checker).signatures.instantiate(
+                 context,
+                 frame.non_fixing_mapper ?? baml.sys.panic("Inference has no nonfixing mapper"),
+             );
+@@ -167,7 +167,7 @@ function checker_function_expression_parameter_context(
+     if (inference == null) {
+         return context;
+     }
+-    checker_signature_instantiator(checker).instantiate(
++    checker_type_services(checker).signatures.instantiate(
+         context,
+         inference.mapper ?? baml.sys.panic("Inference has no fixing mapper"),
+     )
 diff --git a/ns_checker/checker_host_types.baml b/ns_checker/checker_host_types.baml
-index 83e58a1..bbc664b 100644
+index 83e58a1..2231e3a 100644
 --- a/ns_checker/checker_host_types.baml
 +++ b/ns_checker/checker_host_types.baml
-@@ -290,23 +290,14 @@ implement TypeInstantiationHost for CheckerHost {
+@@ -17,6 +17,7 @@ class CheckerTypeServices {
+     reduction: TypeReduction,
+     apparent: ApparentTypes,
+     normalization: CheckerTypeNormalization,
++    signatures: SignatureInstantiator,
+ }
+ 
+ function checker_literal_types(checker: Checker) -> LiteralTypes throws never {
+@@ -259,6 +260,13 @@ function new_checker_type_services(checker: Checker) -> CheckerTypeServices thro
+             reading: {},
+             writing: {},
+         },
++        signatures: SignatureInstantiator {
++            factory: checker.factory,
++            engine: instantiation,
++            symbols: SymbolInstantiator { checker, engine: instantiation },
++            permissive_mapper: variants.permissive_mapper,
++            cached_signatures: checker.instantiated_signatures,
++        },
+     }
+ }
+ 
+@@ -290,23 +298,14 @@ implement TypeInstantiationHost for CheckerHost {
      function indexed_access(self, object: Type, index: Type, flags: int, alias: TypeAlias?) -> Type {
          checker_type_services(self.checker ?? baml.sys.panic("CheckerHost has no checker")).indexed.get(object, index, flags = flags, alias = alias)
      }
@@ -2654,6 +3104,80 @@ index 83e58a1..bbc664b 100644
      }
      function conditional_instantiation(self, type: Type, mapper: TypeMapper, alias: TypeAlias?) -> Type {
          checker_get_conditional_type_instantiation(self.checker ?? baml.sys.panic("CheckerHost has no checker"), type, mapper, false, alias)
+@@ -419,7 +418,7 @@ implement IntersectionTypeRelations for CheckerHost {
+ implement SymbolTypeWriter for CheckerHost {
+     function set_resolved_type(self, symbol: root.ast.Symbol, type: Type) -> void throws never {
+         let checker = self.checker ?? baml.sys.panic("CheckerHost has no checker");
+-        checker.symbol_entry(symbol).value_type = type;
++        checker.links(symbol).value_type = type;
+     }
+ }
+ 
+diff --git a/ns_checker/checker_hover_symbols.baml b/ns_checker/checker_hover_symbols.baml
+index fca4352..3ab3bc8 100644
+--- a/ns_checker/checker_hover_symbols.baml
++++ b/ns_checker/checker_hover_symbols.baml
+@@ -102,22 +102,14 @@ function checker_hover_immediate_root_symbols(
+     checker: Checker,
+     symbol: root.ast.Symbol,
+ ) -> root.ast.Symbol[] {
+-    let entry = checker.existing_symbol_entry(symbol);
+-    let links = entry?.signature_links;
++    let links = checker.existing_links(symbol);
+     if ((symbol.check_flags & root.ast.check_bit(root.ast.CheckFlag.Synthetic)) == 0) {
+         if ((symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Transient)) == 0) {
+             return [];
+         }
+-        if (links?.left_spread != null) {
+-            return [
+-                links?.left_spread ?? baml.sys.panic("Left spread disappeared"),
+-                links?.right_spread ?? baml.sys.panic("Spread has no right symbol"),
+-            ];
+-        }
+-        if (links?.synthetic_origin != null) {
+-            return [
+-                links?.synthetic_origin ?? baml.sys.panic("Synthetic origin disappeared"),
+-            ];
++        let origins = links?.origins;
++        if (origins != null) {
++            return origins;
+         }
+         let target = checker_hover_symbol_target(checker, symbol);
+         if (target == null) {
+@@ -146,17 +138,11 @@ function checker_hover_symbol_target(checker: Checker, symbol: root.ast.Symbol)
+     let result: root.ast.Symbol? = null;
+     let next: root.ast.Symbol? = symbol;
+     while (next != null) {
+-        let entry = checker.existing_symbol_entry(next);
+-        let value = entry?.signature_links;
+-        let exported = if (entry == null) {
++        let links = checker.existing_links(next);
++        next = if (links == null) {
+             null
+         } else {
+-            checker.export_type_links.get(entry.key.to_string())
+-        };
+-        next = if (value != null) {
+-            value.target
+-        } else {
+-            exported?.target
++            links.target ?? checker.export_type_links.get(links.key.to_string())?.target
+         };
+         if (next != null) {
+             result = next;
+diff --git a/ns_checker/checker_implied_binding_types.baml b/ns_checker/checker_implied_binding_types.baml
+index e962e72..68f87b1 100644
+--- a/ns_checker/checker_implied_binding_types.baml
++++ b/ns_checker/checker_implied_binding_types.baml
+@@ -59,7 +59,7 @@ function checker_get_type_from_object_binding_pattern(
+             property_flags |= root.ast.symbol_bit(root.ast.SymbolFlag.Optional);
+         }
+         let symbol = checker.symbols.new_symbol(property_flags, property_name_from_type(name_type));
+-        checker.symbol_entry(symbol).value_type = checker_get_type_from_binding_element(
++        checker.links(symbol).value_type = checker_get_type_from_binding_element(
+             checker,
+             element,
+             include_pattern_in_type,
 diff --git a/ns_checker/checker_indexed_property_access.baml b/ns_checker/checker_indexed_property_access.baml
 index 9b170ca..0bb7627 100644
 --- a/ns_checker/checker_indexed_property_access.baml
@@ -2778,8 +3302,21 @@ index 9b170ca..0bb7627 100644
      if (
          expression != null
              && reference_assignment_kind(expression) != ReferenceAssignmentKind.Definite
+diff --git a/ns_checker/checker_inference_structured_properties.baml b/ns_checker/checker_inference_structured_properties.baml
+index 8f277be..314431d 100644
+--- a/ns_checker/checker_inference_structured_properties.baml
++++ b/ns_checker/checker_inference_structured_properties.baml
+@@ -16,7 +16,7 @@ function checker_get_literal_type_from_property(
+         return checker.types.never_type;
+     }
+     let late = checker_get_late_bound_symbol(checker, property);
+-    let type = (CheckerSignatureSymbolHost { checker }).links(late).name_type;
++    let type = checker.links(late).name_type;
+     if (
+         type == null
+             && property.name == root.ast.internal_symbol_name(root.ast.InternalSymbolName.Default)
 diff --git a/ns_checker/checker_inference_structured_signatures.baml b/ns_checker/checker_inference_structured_signatures.baml
-index 7598eda..6f18f20 100644
+index 7598eda..d217ec0 100644
 --- a/ns_checker/checker_inference_structured_signatures.baml
 +++ b/ns_checker/checker_inference_structured_signatures.baml
 @@ -3,7 +3,7 @@
@@ -2791,6 +3328,57 @@ index 7598eda..6f18f20 100644
      let cached = checker.instantiated_signatures.get(key);
      if (cached != null) { return cached; }
      let constraints: Type[] = [];
+@@ -19,7 +19,7 @@ function checker_inference_base_signature(checker: Checker, signature: Signature
+     let eraser = TypeMapper { data: ArrayToSingleTypeMapper { sources: parameters, target: checker.types.any_type } };
+     let erased: Type[] = [];
+     for (let type in bases) { erased.push(checker.host.instantiate_type(type, eraser)); }
+-    let result = checker_signature_instantiator(checker).instantiate_ex(signature, new_type_mapper(parameters, erased), true);
++    let result = checker_type_services(checker).signatures.instantiate_ex(signature, new_type_mapper(parameters, erased), true);
+     checker.instantiated_signatures[key] = result;
+     result
+ }
+diff --git a/ns_checker/checker_inference_structured_state.baml b/ns_checker/checker_inference_structured_state.baml
+index f59112c..e885cbe 100644
+--- a/ns_checker/checker_inference_structured_state.baml
++++ b/ns_checker/checker_inference_structured_state.baml
+@@ -382,10 +382,7 @@ function checker_inference_empty_object_from_string(checker: Checker, type: Type
+         let name = literal_string_value(member);
+         let symbol =
+             checker.symbols.new_symbol(root.ast.symbol_bit(root.ast.SymbolFlag.Property), name);
+-        (CheckerSignatureSymbolHost { checker }).links(symbol).resolved_type =
+-            checker.types.any_type;
+-        // The adapter view is refreshed from this authoritative valueSymbolLinks cache.
+-        checker.symbol_entry(symbol).value_type = checker.types.any_type;
++        checker.links(symbol).value_type = checker.types.any_type;
+         let original = member.symbol;
+         if (original != null) {
+             symbol.declarations = original.declarations;
+diff --git a/ns_checker/checker_initializer_padding.baml b/ns_checker/checker_initializer_padding.baml
+index c688c5e..ee59778 100644
+--- a/ns_checker/checker_initializer_padding.baml
++++ b/ns_checker/checker_initializer_padding.baml
+@@ -45,7 +45,7 @@ function checker_pad_object_literal_type(
+                 | root.ast.symbol_bit(root.ast.SymbolFlag.Optional),
+             checker_property_name_from_binding_element(checker, element),
+         );
+-        checker.symbol_entry(symbol).value_type =
++        checker.links(symbol).value_type =
+             checker_get_type_from_binding_element(checker, element, false, true);
+         members.set(symbol.name, symbol);
+     }
+diff --git a/ns_checker/checker_instantiated_write_types.baml b/ns_checker/checker_instantiated_write_types.baml
+index da004bf..635e263 100644
+--- a/ns_checker/checker_instantiated_write_types.baml
++++ b/ns_checker/checker_instantiated_write_types.baml
+@@ -1,7 +1,7 @@
+ // Microsoft TypeScript, Apache-2.0; see third_party/.
+ // checker.go:getWriteTypeOfInstantiatedSymbol, fed0bf24149fb1ed36039212648bafdafc1ea10e.
+ function checker_write_type_of_instantiated_symbol(checker: Checker, symbol: root.ast.Symbol) -> Type throws baml.errors.InvalidArgument | baml.errors.ParseError {
+-    let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
++    let links = checker.links(symbol);
+     let cached = links.write_type;
+     if (cached != null) { return cached; }
+     let target = links.target ?? baml.sys.panic("Instantiated symbol has no target");
 diff --git a/ns_checker/checker_interface_checks.baml b/ns_checker/checker_interface_checks.baml
 index 0013311..d1ed252 100644
 --- a/ns_checker/checker_interface_checks.baml
@@ -2826,6 +3414,76 @@ index 0013311..d1ed252 100644
      let existing = seen.get(key);
      if (existing == null) {
          seen[key] = CheckerInterfaceInheritanceInfo {
+diff --git a/ns_checker/checker_jsx_attributes.baml b/ns_checker/checker_jsx_attributes.baml
+index 7fa25d0..da1bdce 100644
+--- a/ns_checker/checker_jsx_attributes.baml
++++ b/ns_checker/checker_jsx_attributes.baml
+@@ -57,10 +57,9 @@ class CheckerJsxAttributeBuilder {
+         if (bound.value_declaration != null) {
+             symbol.value_declaration = bound.value_declaration;
+         }
+-        let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
+-        links.resolved_type = type;
++        let links = checker.links(symbol);
++        links.value_type = type;
+         links.target = bound;
+-        checker.symbol_entry(symbol).value_type = type;
+         self.pending.table.set(symbol.name, symbol);
+         let all = self.all_attributes;
+         if (all != null) {
+@@ -181,10 +180,9 @@ class CheckerJsxAttributeBuilder {
+         let contextual = checker_jsx_contextual_children_type(checker, opening, name);
+         let symbol =
+             checker.symbols.new_symbol(root.ast.symbol_bit(root.ast.SymbolFlag.Property), name);
+-        let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
++        let links = checker.links(symbol);
+         let type = checker_jsx_children_value_type(checker, contextual, children);
+-        links.resolved_type = type;
+-        checker.symbol_entry(symbol).value_type = type;
++        links.value_type = type;
+ 
+         let identifier =
+             checker.jsx.nodes.node(root.ast.Kind.Identifier, root.ast.Identifier { text: name });
+diff --git a/ns_checker/checker_jsx_props.baml b/ns_checker/checker_jsx_props.baml
+index df29f15..52742b6 100644
+--- a/ns_checker/checker_jsx_props.baml
++++ b/ns_checker/checker_jsx_props.baml
+@@ -35,8 +35,7 @@ function checker_jsx_create_intrinsic_signature(checker: Checker, node: root.ast
+         if (symbol != null) { element = checker_get_declared_type_of_symbol(checker, symbol); }
+     }
+     let parameter = checker.symbols.new_symbol(root.ast.symbol_bit(root.ast.SymbolFlag.FunctionScopedVariable), b"props");
+-    (CheckerSignatureSymbolHost { checker }).links(parameter).resolved_type = result;
+-    checker.symbol_entry(parameter).value_type = result;
++    checker.links(parameter).value_type = result;
+     checker.factory.new_signature(0, null, null, null, [parameter], element, null, 1)
+ }
+ function checker_jsx_effective_first_argument(checker: Checker, signature: Signature, node: root.ast.Node) -> Type {
+diff --git a/ns_checker/checker_late_bound_members.baml b/ns_checker/checker_late_bound_members.baml
+index 3204c1d..af65902 100644
+--- a/ns_checker/checker_late_bound_members.baml
++++ b/ns_checker/checker_late_bound_members.baml
+@@ -180,7 +180,7 @@ function checker_late_bind_member(
+             check_flags = root.ast.check_bit(root.ast.CheckFlag.Late),
+         );
+     }
+-    (CheckerSignatureSymbolHost { checker }).links(symbol).name_type = type;
++    checker.links(symbol).name_type = type;
+     checker_add_declaration_to_late_bound_symbol(checker, symbol, declaration, flags);
+     if (symbol.parent == null) {
+         symbol.parent = parent;
+diff --git a/ns_checker/checker_location_queries_indexes.baml b/ns_checker/checker_location_queries_indexes.baml
+index bc2c5fd..e67cf80 100644
+--- a/ns_checker/checker_location_queries_indexes.baml
++++ b/ns_checker/checker_location_queries_indexes.baml
+@@ -81,7 +81,7 @@ function checker_location_applicable_index_symbol(
+     symbol.declarations = declarations;
+     symbol.value_declaration = declarations[0];
+     symbol.parent = type.symbol;
+-    checker.symbol_entry(symbol).value_type =
++    checker.links(symbol).value_type =
+         info.value_type ?? baml.sys.panic("Index signature has no value type");
+     info.index_symbol = symbol;
+     symbol
 diff --git a/ns_checker/checker_mapped_instantiation.baml b/ns_checker/checker_mapped_instantiation.baml
 index b1d207f..cdfb389 100644
 --- a/ns_checker/checker_mapped_instantiation.baml
@@ -3568,6 +4226,60 @@ index ab5f649..0000000
 -    let mapper = prepend_type_mapping(state.variable, element, state.mapper);
 -    type_instantiation_frame(state.type, mapper, null)
 -}
+diff --git a/ns_checker/checker_mapped_members.baml b/ns_checker/checker_mapped_members.baml
+index b65c295..f68944d 100644
+--- a/ns_checker/checker_mapped_members.baml
++++ b/ns_checker/checker_mapped_members.baml
+@@ -122,7 +122,7 @@ function checker_mapped_member_add(
+         checker_mapped_member_add_property(state, key, name_type, name);
+         return;
+     }
+-    let values = (CheckerSignatureSymbolHost { checker }).links(existing);
++    let values = checker.links(existing);
+     let mapped = checker_mapped_member_links(checker, existing);
+     values.name_type = checker.unions.get_union_type([
+         values.name_type ?? baml.sys.panic("Mapped member name type missing"),
+@@ -175,12 +175,12 @@ function checker_mapped_member_add_property(
+         checks |= root.ast.check_bit(root.ast.CheckFlag.StripOptional);
+     }
+     let property = checker.symbols.new_symbol(flags, name, check_flags = checks);
+-    let links = (CheckerSignatureSymbolHost { checker }).links(property);
++    let links = checker.links(property);
+     links.containing_type = state.type;
+     links.name_type = name_type;
+     checker_mapped_member_links(checker, property).key_type = key;
+     if (original != null) {
+-        links.synthetic_origin = original;
++        links.origins = [original];
+         if (state.link_declarations) {
+             property.declarations = original.declarations;
+         }
+diff --git a/ns_checker/checker_mapped_members_types.baml b/ns_checker/checker_mapped_members_types.baml
+index 1114b02..9ee44eb 100644
+--- a/ns_checker/checker_mapped_members_types.baml
++++ b/ns_checker/checker_mapped_members_types.baml
+@@ -1,8 +1,7 @@
+ // Native getTypeOfMappedSymbol, checker.go21388–21420.
+ function checker_get_type_of_mapped_symbol(checker: Checker, symbol: root.ast.Symbol) -> Type {
+-    let entry = checker.symbol_entry(symbol);
+-    let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
+-    let cached = links.resolved_type;
++    let links = checker.links(symbol);
++    let cached = links.value_type;
+     if (cached != null) { return cached; }
+     let mapped = links.containing_type ?? baml.sys.panic("Mapped property has no containing mapped type");
+     if (!checker.resolutions.push(symbol, TypeResolutionProperty.Type)) {
+@@ -16,8 +15,8 @@ function checker_get_type_of_mapped_symbol(checker: Checker, symbol: root.ast.Sy
+     if (checker.strict_null_checks && (symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Optional)) != 0
+         && !maybe_type_of_kind(property_type, type_bit(TypeFlag.Undefined) | type_bit(TypeFlag.Void))) { property_type = checker.optionality().get_optional_type(property_type, true); }
+     else if ((symbol.check_flags & root.ast.check_bit(root.ast.CheckFlag.StripOptional)) != 0) { property_type = checker_object_spreads_remove_missing_undefined(checker, property_type); }
+-    let completed = checker.resolutions.pop(); let resolved = entry.value_type;
+-    if (resolved == null) { let chosen = property_type; if (!completed) { chosen = checker.types.error_type; } entry.value_type = chosen; links.resolved_type = chosen; resolved = chosen; }
++    let completed = checker.resolutions.pop(); let resolved = links.value_type;
++    if (resolved == null) { let chosen = property_type; if (!completed) { chosen = checker.types.error_type; } links.value_type = chosen; resolved = chosen; }
+     if (!completed) {
+         let symbol_text = checker_symbol_to_string(checker, symbol); let type_text = checker_nodebuilder_type_to_string(checker, mapped, null);
+         checker.error(checker.current_node, 2615, arguments = [symbol_text, type_text]);
 diff --git a/ns_checker/checker_module_export_stars.baml b/ns_checker/checker_module_export_stars.baml
 index 04fef98..209e37a 100644
 --- a/ns_checker/checker_module_export_stars.baml
@@ -3696,6 +4408,50 @@ index 1f7a20f..80a13d1 100644
          },
      );
      resolved
+diff --git a/ns_checker/checker_module_value_types_attributes.baml b/ns_checker/checker_module_value_types_attributes.baml
+index fed4662..45b5c4c 100644
+--- a/ns_checker/checker_module_value_types_attributes.baml
++++ b/ns_checker/checker_module_value_types_attributes.baml
+@@ -20,7 +20,7 @@ function checker_module_value_check_import_attributes_expression(checker: Checke
+         match (entry) { root.ast.ImportAttribute => {
+             let name = entry.name ?? baml.sys.panic("Import attribute has no name");
+             let member = checker.symbols.new_symbol(root.ast.symbol_bit(root.ast.SymbolFlag.Property), name.text());
+-            let member_entry = checker.symbol_entry(member);
++            let member_entry = checker.links(member);
+             let value = (UnionTypeMapping { unions: checker.unions }).regular_type_of_literal_type(check_expression_cached(checker, entry.value));
+             member_entry.value_type = value;
+             members.set(member.name, member);
+diff --git a/ns_checker/checker_module_value_types_wrappers.baml b/ns_checker/checker_module_value_types_wrappers.baml
+index 656d79f..874d290 100644
+--- a/ns_checker/checker_module_value_types_wrappers.baml
++++ b/ns_checker/checker_module_value_types_wrappers.baml
+@@ -39,7 +39,7 @@ function checker_module_value_synthetic_default_import_type(checker: Checker, ty
+         let anonymous = checker.symbols.new_symbol(root.ast.symbol_bit(root.ast.SymbolFlag.TypeLiteral), root.ast.internal_symbol_name(root.ast.InternalSymbolName.Type));
+         anonymous.declarations = original.declarations;
+         let wrapper = checker_module_value_default_property_wrapper(checker, symbol, original, anonymous);
+-        let anonymous_entry = checker.symbol_entry(anonymous);
++        let anonymous_entry = checker.links(anonymous);
+         anonymous_entry.value_type = wrapper;
+         synthetic = if (checker_module_value_valid_spread_type(checker, type)) {
+             checker_module_value_spread(checker, type, wrapper, anonymous, 0, false)
+@@ -54,7 +54,7 @@ function checker_module_value_default_property_wrapper(checker: Checker, symbol:
+     let members = root.ast.symbol_table();
+     let alias = checker.symbols.new_symbol(root.ast.symbol_bit(root.ast.SymbolFlag.Alias), b"default");
+     alias.parent = original;
+-    let links = CheckerSignatureSymbolHost { checker }.links(alias);
++    let links = checker.links(alias);
+     links.name_type = checker.factory.string_literal_type(b"default");
+     checker_alias_links(checker, alias).alias_target = checker.resolve_symbol(symbol);
+     members.set(b"default", alias);
+@@ -80,7 +80,7 @@ function checker_module_value_clone_type_as_module(checker: Checker, symbol: roo
+     links.target = symbol;
+     links.originating_import = reference_parent;
+     let resolved = checker_resolve_structured_type_members(checker, module_type);
+-    let result_entry = checker.symbol_entry(result);
++    let result_entry = checker.links(result);
+     let type = checker_new_anonymous_type(checker, result, resolved.members, null, null, resolved.index_infos);
+     result_entry.value_type = type;
+     result
 diff --git a/ns_checker/checker_node_identity.baml b/ns_checker/checker_node_identity.baml
 index 1c2b5ac..17c4fca 100644
 --- a/ns_checker/checker_node_identity.baml
@@ -3748,6 +4504,37 @@ index 1c2b5ac..17c4fca 100644
 +    node.identity_key = host.next_node_id;
 +    host.next_node_id
  }
+diff --git a/ns_checker/checker_nodebuilder_properties.baml b/ns_checker/checker_nodebuilder_properties.baml
+index c872e38..ed4364e 100644
+--- a/ns_checker/checker_nodebuilder_properties.baml
++++ b/ns_checker/checker_nodebuilder_properties.baml
+@@ -621,7 +621,7 @@ function checker_nodebuilder_declared_accessors(
+     elements: root.ast.Node[],
+ ) -> void {
+     let checker = builder.checker;
+-    let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
++    let links = checker.links(symbol);
+     let mapper = links.mapper;
+     for (let kind in [root.ast.Kind.GetAccessor, root.ast.Kind.SetAccessor]) {
+         let declaration = checker_nodebuilder_find_property_declaration(declarations, kind);
+@@ -630,7 +630,7 @@ function checker_nodebuilder_declared_accessors(
+         }
+         let signature = checker_signature_from_declaration(checker, declaration);
+         if (mapper != null) {
+-            signature = checker_signature_instantiator(checker).instantiate(signature, mapper);
++            signature = checker_type_services(checker).signatures.instantiate(signature, mapper);
+         }
+         let node = checker_nodebuilder_signature_declaration(
+             builder,
+@@ -673,7 +673,7 @@ function checker_nodebuilder_auto_accessors(
+         root.ast.symbol_bit(root.ast.SymbolFlag.FunctionScopedVariable),
+         b"arg",
+     );
+-    checker.symbol_entry(parameter).value_type = write;
++    checker.links(parameter).value_type = write;
+     let setter = checker.factory.new_signature(
+         0,
+         null,
 diff --git a/ns_checker/checker_nodebuilder_scopes.baml b/ns_checker/checker_nodebuilder_scopes.baml
 index ebe32f9..899fc45 100644
 --- a/ns_checker/checker_nodebuilder_scopes.baml
@@ -3770,10 +4557,42 @@ index ebe32f9..899fc45 100644
          if (existing != null) {
              saved.locals.push(CheckerNodeBuilderScopeLocal {
                  table,
+diff --git a/ns_checker/checker_nodebuilder_signatures.baml b/ns_checker/checker_nodebuilder_signatures.baml
+index ce6b972..ee27463 100644
+--- a/ns_checker/checker_nodebuilder_signatures.baml
++++ b/ns_checker/checker_nodebuilder_signatures.baml
+@@ -125,8 +125,7 @@ function checker_nodebuilder_expanded_parameters(
+         if ((flags & element_bit(ElementFlag.Rest)) != 0) {
+             type = checker_type_services(checker).base.tuples.create_array_type(type);
+         }
+-        (CheckerSignatureSymbolHost { checker }).links(symbol).resolved_type = type;
+-        checker.symbol_entry(symbol).value_type = type;
++        checker.links(symbol).value_type = type;
+         result.push(symbol);
+     }
+     result
+@@ -370,7 +369,7 @@ function checker_nodebuilder_inferred_signature_return(
+     context.suppress_report_inference_fallback = true;
+     let predicate = checker_type_predicate_of_signature(checker, signature);
+     let result = if (predicate != null) {
+-        let instantiated = checker_signature_instantiator(checker)
++        let instantiated = checker_type_services(checker).signatures
+             .instantiate_predicate(predicate, context.mapper);
+         checker_nodebuilder_predicate_node(builder, instantiated)
+     } else {
 diff --git a/ns_checker/checker_nodebuilder_symbol_names.baml b/ns_checker/checker_nodebuilder_symbol_names.baml
-index 60ae010..6c8d80b 100644
+index 60ae010..a4b7274 100644
 --- a/ns_checker/checker_nodebuilder_symbol_names.baml
 +++ b/ns_checker/checker_nodebuilder_symbol_names.baml
+@@ -3,7 +3,7 @@ function checker_nodebuilder_name_type(
+     builder: CheckerNodeBuilder,
+     symbol: root.ast.Symbol,
+ ) -> Type? throws never {
+-    builder.checker.existing_symbol_entry(symbol)?.signature_links?.name_type
++    builder.checker.existing_links(symbol)?.name_type
+ }
+ 
+ function checker_nodebuilder_name_from_name_type(
 @@ -259,30 +259,3 @@ function checker_nodebuilder_unquote(text: uint8array) -> uint8array throws neve
      }
      root.bytes.pack(output)
@@ -3805,6 +4624,19 @@ index 60ae010..6c8d80b 100644
 -    }
 -    baml.sys.panic("Invalid SymbolTable hex digit")
 -}
+diff --git a/ns_checker/checker_nodebuilder_symbol_type_arguments.baml b/ns_checker/checker_nodebuilder_symbol_type_arguments.baml
+index 0a8f103..1ea0dad 100644
+--- a/ns_checker/checker_nodebuilder_symbol_type_arguments.baml
++++ b/ns_checker/checker_nodebuilder_symbol_type_arguments.baml
+@@ -14,7 +14,7 @@ function checker_nodebuilder_instantiated_type_arguments(builder: CheckerNodeBui
+     if ((symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Alias)) != 0 && !checker_nodebuilder_can_get_type_parameters(symbol)) { target = checker.resolve_alias(symbol); }
+     if (!checker_nodebuilder_can_get_type_parameters(target)) { return null; }
+     let parameters = (checker_outer_type_parameters_of_class_or_interface(checker, target) ?? []).concat(checker_local_type_parameters(checker, target) ?? []);
+-    let mapper = (CheckerSignatureSymbolHost { checker }).links(next).mapper;
++    let mapper = checker.links(next).mapper;
+     let arguments: Type[] = [];
+     for (let parameter in parameters) { arguments.push(if (mapper == null) { parameter } else { mapper.map_type(parameter) }); }
+     checker_nodebuilder_map_to_type_nodes(builder, arguments, false)
 diff --git a/ns_checker/checker_nodebuilder_symbol_type_names.baml b/ns_checker/checker_nodebuilder_symbol_type_names.baml
 index e8c2bfa..c965747 100644
 --- a/ns_checker/checker_nodebuilder_symbol_type_names.baml
@@ -3833,11 +4665,224 @@ index b6d5cc1..ec97d61 100644
      }
      let cache = context.max_expansion_depth < 0;
      let enclosing = context.enclosing_declaration;
+diff --git a/ns_checker/checker_object_literals.baml b/ns_checker/checker_object_literals.baml
+index 2f89e36..21d511f 100644
+--- a/ns_checker/checker_object_literals.baml
++++ b/ns_checker/checker_object_literals.baml
+@@ -266,7 +266,7 @@ class CheckerObjectLiteralMembers {
+                 check_flags = self.check_flags | root.ast.check_bit(root.ast.CheckFlag.Late),
+             )
+         };
+-        let links = (CheckerSignatureSymbolHost { checker }).links(property);
++        let links = checker.links(property);
+         if (name_type != null) {
+             links.name_type = name_type;
+         }
+@@ -274,9 +274,8 @@ class CheckerObjectLiteralMembers {
+         property.declarations = source.declarations;
+         property.parent = source.parent;
+         property.value_declaration = source.value_declaration;
+-        links.resolved_type = type;
++        links.value_type = type;
+         links.target = source;
+-        checker.symbol_entry(property).value_type = type;
+         let all_properties = self.all_properties;
+         if (all_properties != null) {
+             all_properties.set(property.name, property);
+diff --git a/ns_checker/checker_object_literals_regular.baml b/ns_checker/checker_object_literals_regular.baml
+index 60b58b5..ad5c23f 100644
+--- a/ns_checker/checker_object_literals_regular.baml
++++ b/ns_checker/checker_object_literals_regular.baml
+@@ -4,10 +4,9 @@ function checker_object_literal_symbol_with_type(checker: Checker, source: root.
+     let symbol = checker.symbols.new_symbol(source.flags, source.name,
+         check_flags = source.check_flags & root.ast.check_bit(root.ast.CheckFlag.Readonly));
+     symbol.declarations = source.declarations; symbol.parent = source.parent; symbol.value_declaration = source.value_declaration;
+-    let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
+-    links.resolved_type = type; links.target = source;
+-    links.name_type = (CheckerSignatureSymbolHost { checker }).links(source).name_type;
+-    checker.symbol_entry(symbol).value_type = type;
++    let links = checker.links(symbol);
++    links.value_type = type; links.target = source;
++    links.name_type = checker.links(source).name_type;
+     symbol
+ }
+ function checker_object_literal_regular_type(checker: Checker, type: Type) -> Type {
+diff --git a/ns_checker/checker_object_spreads.baml b/ns_checker/checker_object_spreads.baml
+index 39467dc..370e68b 100644
+--- a/ns_checker/checker_object_spreads.baml
++++ b/ns_checker/checker_object_spreads.baml
+@@ -247,13 +247,11 @@ function checker_object_spreads_merge_property(
+             reduction = UnionReduction.Subtype,
+         );
+     }
+-    let links = (CheckerSignatureSymbolHost { checker }).links(result);
+-    links.resolved_type = value;
+-    checker.symbol_entry(result).value_type = value;
+-    links.left_spread = property;
+-    links.right_spread = right_property;
++    let links = checker.links(result);
++    links.value_type = value;
++    links.origins = [property, right_property];
+     result.declarations = declarations;
+-    links.name_type = (CheckerSignatureSymbolHost { checker }).links(property).name_type;
++    links.name_type = checker.links(property).name_type;
+     members.set(property.name, result);
+ }
+ 
+diff --git a/ns_checker/checker_object_spreads_properties.baml b/ns_checker/checker_object_spreads_properties.baml
+index a2053d8..62086b9 100644
+--- a/ns_checker/checker_object_spreads_properties.baml
++++ b/ns_checker/checker_object_spreads_properties.baml
+@@ -69,12 +69,11 @@ function checker_object_spreads_symbol(
+     } else {
+         get_type_of_symbol(checker, property)
+     };
+-    let links = (CheckerSignatureSymbolHost { checker }).links(result);
+-    links.resolved_type = type;
+-    checker.symbol_entry(result).value_type = type;
++    let links = checker.links(result);
++    links.value_type = type;
+     result.declarations = property.declarations;
+-    links.name_type = (CheckerSignatureSymbolHost { checker }).links(property).name_type;
+-    links.synthetic_origin = property;
++    links.name_type = checker.links(property).name_type;
++    links.origins = [property];
+     result
+ }
+ 
+diff --git a/ns_checker/checker_property_access_flow.baml b/ns_checker/checker_property_access_flow.baml
+index 6601136..2e2f95c 100644
+--- a/ns_checker/checker_property_access_flow.baml
++++ b/ns_checker/checker_property_access_flow.baml
+@@ -160,9 +160,9 @@ function checker_property_access_write_type(checker: Checker, symbol: root.ast.S
+         if ((symbol.check_flags & root.ast.check_bit(root.ast.CheckFlag.DeferredType)) != 0) {
+             return checker_union_property_deferred_write_type(checker, symbol);
+         }
+-        let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
++        let links = checker.links(symbol);
+         return links.write_type
+-            ?? links.resolved_type
++            ?? links.value_type
+             ?? baml.sys.panic("Synthetic property has no write or resolved type");
+     }
+     if ((symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Property)) != 0) {
+diff --git a/ns_checker/checker_property_access_symbols.baml b/ns_checker/checker_property_access_symbols.baml
+index a5390cf..cd43715 100644
+--- a/ns_checker/checker_property_access_symbols.baml
++++ b/ns_checker/checker_property_access_symbols.baml
+@@ -103,7 +103,7 @@ function checker_property_access_mark_referenced(
+     }
+     let target = property;
+     if ((property.check_flags & root.ast.check_bit(root.ast.CheckFlag.Instantiated)) != 0) {
+-        target = (CheckerSignatureSymbolHost { checker }).links(property).target
++        target = checker.links(property).target
+             ?? baml.sys.panic("Instantiated property has no target");
+     }
+     let key = checker.key(target);
+diff --git a/ns_checker/checker_reverse_mapped_members.baml b/ns_checker/checker_reverse_mapped_members.baml
+index 6e02b30..41822e5 100644
+--- a/ns_checker/checker_reverse_mapped_members.baml
++++ b/ns_checker/checker_reverse_mapped_members.baml
+@@ -45,7 +45,6 @@ function checker_resolve_reverse_mapped_type_members(checker: Checker, type: Typ
+     }
+     let members = root.ast.symbol_table();
+     let limited = checker_get_reverse_mapped_limited_constraint(checker, type);
+-    let values = CheckerSignatureSymbolHost { checker };
+     let name_flags = type_bit(TypeFlag.StringOrNumberLiteralOrUnique);
+     for (let property in checker_get_properties_of_type(checker, source) ?? []) {
+         if (
+@@ -68,7 +67,7 @@ function checker_resolve_reverse_mapped_type_members(checker: Checker, type: Typ
+             check_flags = checks,
+         );
+         inferred.declarations = property.declarations;
+-        values.links(inferred).name_type = values.links(property).name_type;
++        checker.links(inferred).name_type = checker.links(property).name_type;
+         let links = checker_reverse_mapped_symbol_links(checker, inferred);
+         links.property_type = get_type_of_symbol(checker, property);
+         checker_set_reverse_mapped_constraint(checker, links, mapped, constraint);
+@@ -103,8 +102,8 @@ function checker_get_type_of_reverse_mapped_symbol(
+     checker: Checker,
+     symbol: root.ast.Symbol,
+ ) -> Type {
+-    let values = (CheckerSignatureSymbolHost { checker }).links(symbol);
+-    let cached = values.resolved_type;
++    let values = checker.links(symbol);
++    let cached = values.value_type;
+     if (cached != null) {
+         return cached;
+     }
+@@ -115,8 +114,7 @@ function checker_get_type_of_reverse_mapped_symbol(
+         links.mapped_type ?? baml.sys.panic("Reverse mapped property target absent"),
+         links.constraint_type ?? baml.sys.panic("Reverse mapped property constraint absent"),
+     ) ?? checker.types.unknown_type;
+-    values.resolved_type = result;
+-    checker.symbol_entry(symbol).value_type = result;
++    values.value_type = result;
+     result
+ }
+ 
 diff --git a/ns_checker/checker_signature_instantiation.baml b/ns_checker/checker_signature_instantiation.baml
-index 0a772a1..8b9941a 100644
+index 0a772a1..62b0a8a 100644
 --- a/ns_checker/checker_signature_instantiation.baml
 +++ b/ns_checker/checker_signature_instantiation.baml
-@@ -58,62 +58,18 @@ function checker_type_of_instantiated_signature_symbol(
+@@ -1,119 +1,17 @@
+-// Owning valueSymbolLinks and cachedSignatures for scalar explicit function calls.
+-// Native links.go:Get performs GetSymbolId here, not in AST metadata admission.
+-class CheckerSignatureSymbolHost {
+-    checker: Checker,
+-}
+-
+-implement SignatureSymbolHost for CheckerSignatureSymbolHost {
+-    function links(self, symbol: root.ast.Symbol) -> SignatureSymbolLinks throws never {
+-        let entry = self.checker.symbol_entry(symbol);
+-        let links = entry.signature_links;
+-        if (links == null) {
+-            links = SignatureSymbolLinks {
+-                resolved_type: null,
+-                write_type: null,
+-                target: null,
+-                mapper: null,
+-                name_type: null,
+-                synthetic_origin: null,
+-                left_spread: null,
+-                right_spread: null,
+-                containing_type: null,
+-                deferred_type: null,
+-            };
+-            entry.signature_links = links;
+-        }
+-        // This field is the adapter view used by the shared instantiator.
+-        // The value type can warm independently between visits.
+-        links.resolved_type = entry.value_type;
+-        links
+-    }
+-    function is_thisless(self, symbol: root.ast.Symbol) -> bool throws never {
+-        checker_structured_symbol_is_thisless(symbol)
+-    }
+-    function symbol_type(self, symbol: root.ast.Symbol) -> Type {
+-        get_type_of_symbol(self.checker, symbol)
+-    }
+-}
+-
+-function checker_signature_instantiator(checker: Checker) -> SignatureInstantiator throws never {
+-    let engine = checker_type_services(checker).instantiation;
+-    SignatureInstantiator {
+-        factory: checker.factory,
+-        engine,
+-        host: SignatureSymbolInstantiator {
+-            factory: checker.symbols,
+-            engine,
+-            variables: TypeVariableQueries {
+-                arguments: checker.host,
+-            },
+-            host: CheckerSignatureSymbolHost { checker },
+-        },
+-        permissive_mapper: checker_type_services(checker).variants.permissive_mapper,
+-        cached_signatures: checker.instantiated_signatures,
+-    }
+-}
+-
+ function checker_type_of_instantiated_signature_symbol(
      checker: Checker,
      symbol: root.ast.Symbol,
  ) -> Type {
@@ -3877,8 +4922,10 @@ index 0a772a1..8b9941a 100644
 -    checker: Checker,
 -    symbol: root.ast.Symbol,
 -) -> Type | SignatureSymbolReadFrame throws never {
-     let entry = checker.symbol_entry(symbol);
-     let cached = entry.value_type;
+-    let entry = checker.symbol_entry(symbol);
+-    let cached = entry.value_type;
++    let links = checker.links(symbol);
++    let cached = links.value_type;
      if (cached != null) {
          return cached;
      }
@@ -3897,18 +4944,29 @@ index 0a772a1..8b9941a 100644
 -) -> void throws never {
 -    frame.links.resolved_type = type;
 -    frame.checker.symbol_entry(frame.symbol).value_type = type;
-+    let links = entry.signature_links ?? baml.sys.panic("Instantiated symbol has no links");
 +    let target = links.target ?? baml.sys.panic("Instantiated symbol has no target");
 +    let type = checker_type_services(checker).instantiation
 +        .instantiate_with_alias(get_type_of_symbol(checker, target), links.mapper, null);
-+    links.resolved_type = type;
-+    entry.value_type = type;
++    links.value_type = type;
 +    type
  }
  
  // Native isThislessType does not unwrap parentheses or recurse into UnionType.
+diff --git a/ns_checker/checker_signature_relations_frames.baml b/ns_checker/checker_signature_relations_frames.baml
+index e29fb5a..e0cfffb 100644
+--- a/ns_checker/checker_signature_relations_frames.baml
++++ b/ns_checker/checker_signature_relations_frames.baml
+@@ -663,7 +663,7 @@ function checker_signature_identical_type_parameter_constraint(
+     work: CheckerSignatureIdenticalWork,
+ ) -> CheckerSignatureTypeComparison? {
+     if (work.index >= work.type_parameter_count) {
+-        work.instantiated = checker_signature_instantiator(checker).instantiate_ex(
++        work.instantiated = checker_type_services(checker).signatures.instantiate_ex(
+             work.source,
+             work.mapper ?? baml.sys.panic("Missing signature identity mapper"),
+             true,
 diff --git a/ns_checker/checker_signature_relations_helpers.baml b/ns_checker/checker_signature_relations_helpers.baml
-index 8568468..fb5e615 100644
+index 8568468..50e16f9 100644
 --- a/ns_checker/checker_signature_relations_helpers.baml
 +++ b/ns_checker/checker_signature_relations_helpers.baml
 @@ -43,9 +43,7 @@ function checker_signature_relation_canonical(checker: Checker, signature: Signa
@@ -3922,6 +4980,24 @@ index 8568468..fb5e615 100644
      let cached = checker.instantiated_signatures.get(key);
      if (cached != null) {
          return cached;
+@@ -61,7 +59,7 @@ function checker_signature_relation_canonical(checker: Checker, signature: Signa
+             },
+         );
+     }
+-    let result = checker_signature_instantiator(checker).cached_instantiation(signature, arguments);
++    let result = checker_type_services(checker).signatures.cached_instantiation(signature, arguments);
+     checker.instantiated_signatures[key] = result;
+     result
+ }
+@@ -108,7 +106,7 @@ function checker_instantiate_signature_in_context_of(
+     inference_context: InferenceContext? = null,
+     compare_types: TypeRelationComparer? = null,
+ ) -> Signature {
+-    let instantiator = checker_signature_instantiator(checker);
++    let instantiator = checker_type_services(checker).signatures;
+     let context = checker_new_inference_context(
+         checker,
+         instantiator.type_parameters_for_mapper(signature) ?? [],
 diff --git a/ns_checker/checker_structured_relations_keys.baml b/ns_checker/checker_structured_relations_keys.baml
 index 8fd20f1..9faae3b 100644
 --- a/ns_checker/checker_structured_relations_keys.baml
@@ -3935,8 +5011,21 @@ index 8fd20f1..9faae3b 100644
          constrained,
      }
  }
+diff --git a/ns_checker/checker_structured_types_bases.baml b/ns_checker/checker_structured_types_bases.baml
+index 7982430..4e39b9d 100644
+--- a/ns_checker/checker_structured_types_bases.baml
++++ b/ns_checker/checker_structured_types_bases.baml
+@@ -287,7 +287,7 @@ function checker_structured_instantiated_constructors(
+             instantiations.push(signature);
+             continue;
+         }
+-        let instantiator = checker_signature_instantiator(checker);
++        let instantiator = checker_type_services(checker).signatures;
+         let effective = checker_fill_missing_type_arguments(
+             checker,
+             arguments,
 diff --git a/ns_checker/checker_structured_types_members.baml b/ns_checker/checker_structured_types_members.baml
-index 4d9ceb2..c577503 100644
+index 4d9ceb2..cc530de 100644
 --- a/ns_checker/checker_structured_types_members.baml
 +++ b/ns_checker/checker_structured_types_members.baml
 @@ -64,9 +64,9 @@ function checker_structured_symbol_is_value(checker: Checker, symbol: root.ast.S
@@ -3952,6 +5041,29 @@ index 4d9ceb2..c577503 100644
          && checker_structured_symbol_is_value(checker, symbol, false)
  }
  
+@@ -171,11 +171,11 @@ function checker_structured_signatures_of_symbol(checker: Checker, symbol: root.
+ function checker_structured_instantiate_symbol_table(checker: Checker, members: root.ast.SymbolTable?, mapper: TypeMapper) -> root.ast.SymbolTable? {
+     if (members == null || members.entries.length() == 0) { return null; }
+     let result = root.ast.symbol_table();
+-    let instantiator = checker_signature_instantiator(checker).host;
++    let instantiator = checker_type_services(checker).signatures.symbols;
+     for (let key in members.entries.keys().collect()) {
+         let symbol = members.entries[key];
+         if (checker_structured_is_named_member(checker, symbol, key)) {
+-            result.entries[key] = instantiator.instantiate_symbol(symbol, mapper) ?? baml.sys.panic("Missing instantiated member");
++            result.entries[key] = instantiator.instantiate(symbol, mapper);
+         }
+     }
+     result
+@@ -184,7 +184,7 @@ function checker_structured_instantiate_symbol_table(checker: Checker, members:
+ function checker_structured_instantiate_signatures(checker: Checker, signatures: Signature[]?, mapper: TypeMapper) -> Signature[]? {
+     if (signatures == null) { return null; }
+     let result: Signature[] = []; let changed = false;
+-    let service = checker_signature_instantiator(checker);
++    let service = checker_type_services(checker).signatures;
+     for (let signature in signatures) {
+         let mapped = service.instantiate(signature, mapper);
+         if (!root.identity.same(signature, mapped)) { changed = true; }
 diff --git a/ns_checker/checker_structured_types_queries.baml b/ns_checker/checker_structured_types_queries.baml
 index a2e7515..b46d3e8 100644
 --- a/ns_checker/checker_structured_types_queries.baml
@@ -3979,32 +5091,50 @@ index e430f14..b3ff1c3 100644
      if (cached != null) {
          return cached;
 diff --git a/ns_checker/checker_symbol_merging.baml b/ns_checker/checker_symbol_merging.baml
-index c9058c6..9957845 100644
+index c9058c6..0405d14 100644
 --- a/ns_checker/checker_symbol_merging.baml
 +++ b/ns_checker/checker_symbol_merging.baml
-@@ -9,30 +9,23 @@ class CheckerSymbolIdentity {
-     signature_links: SignatureSymbolLinks?,
+@@ -2,37 +2,62 @@
+ // checker.go at fed0bf24149fb1ed36039212648bafdafc1ea10e:
+ // combineSymbolTables through recordMergedSymbol, and mergeGlobalSymbol.
+ 
+-class CheckerSymbolIdentity {
+-    symbol: root.ast.Symbol,
++// What one Checker knows about a symbol: its key and its valueSymbolLinks.
++class CheckerSymbolLinks {
++    owner: root.ast.SymbolIdentityOwner,
+     key: int,
+     value_type: Type?,
+-    signature_links: SignatureSymbolLinks?,
++    write_type: Type?,
++    target: root.ast.Symbol?,
++    mapper: TypeMapper?,
++    name_type: Type?,
++    containing_type: Type?,
++    deferred_type: CheckerDeferredSymbolType?,
++    // The property a mapped or partial spread property comes from, or both sides
++    // of a merged spread property.
++    origins: root.ast.Symbol[]?,
  }
  
 -// Buckets remain authoritative when a shared AST moves between Checkers.
- function existing_symbol_key(host: CheckerHost, symbol: root.ast.Symbol) -> int? throws never {
+-function existing_symbol_key(host: CheckerHost, symbol: root.ast.Symbol) -> int? throws never {
 -    let memo = symbol.identity_memo;
 -    if (memo == null) {
-+    let owner = symbol.identity_owner;
-+    if (owner == null) {
-         return null;
-     }
+-        return null;
+-    }
 -    if (root.identity.same(host.symbol_identity_owner, memo.owner)) {
 -        return memo.key;
-+    if (root.identity.same(host.symbol_identity_owner, owner)) {
-+        return symbol.identity_key;
-     }
+-    }
 -    let bucket = host.symbol_identities.get(memo.bucket);
 -    if (bucket == null) {
-+    let place = root.identity.key_of(symbol);
-+    let known = host.symbol_identity_owner.displaced.get(place);
-+    if (known == null) {
-         return null;
+-        return null;
++function existing_symbol_links(host: CheckerHost, symbol: root.ast.Symbol) -> CheckerSymbolLinks?
++    throws never
++{
++    let links = symbol.links;
++    if (links == null || root.identity.same(host.symbol_identity_owner, links.owner)) {
++        return links;
      }
 -    for (let entry in bucket) {
 -        if (root.ast.same_symbol(entry.symbol, symbol)) {
@@ -4015,15 +5145,65 @@ index c9058c6..9957845 100644
 -            };
 -            return entry.key;
 -        }
--    }
++    let place = root.identity.key_of(symbol);
++    let known = host.symbol_identity_owner.displaced.get(place);
++    if (known != null) {
++        links.owner.displaced[place] = links;
++        symbol.links = known;
+     }
 -    null
-+    owner.displaced[place] = symbol.identity_key;
-+    symbol.identity_owner = host.symbol_identity_owner;
-+    symbol.identity_key = known;
 +    known
++}
++
++function symbol_links(host: CheckerHost, symbol: root.ast.Symbol) -> CheckerSymbolLinks throws never {
++    let existing = existing_symbol_links(host, symbol);
++    if (existing != null) {
++        return existing;
++    }
++    let other = symbol.links;
++    if (other != null) {
++        other.owner.displaced[root.identity.key_of(symbol)] = other;
++    }
++    host.next_symbol_id += 1;
++    let links = CheckerSymbolLinks {
++        owner: host.symbol_identity_owner,
++        key: host.next_symbol_id,
++        value_type: null,
++        write_type: null,
++        target: null,
++        mapper: null,
++        name_type: null,
++        containing_type: null,
++        deferred_type: null,
++        origins: null,
++    };
++    symbol.links = links;
++    links
  }
  
  function checker_combine_symbol_tables(
+diff --git a/ns_checker/checker_symbol_reference_set.baml b/ns_checker/checker_symbol_reference_set.baml
+index 22c4d1a..5c02b24 100644
+--- a/ns_checker/checker_symbol_reference_set.baml
++++ b/ns_checker/checker_symbol_reference_set.baml
+@@ -9,7 +9,7 @@ class CheckerSymbolReferenceSet {
+     unkeyed: root.ast.Symbol[],
+ 
+     function add(self, symbol: root.ast.Symbol) -> bool throws never {
+-        let existing = existing_symbol_key(self.host, symbol);
++        let existing = existing_symbol_links(self.host, symbol);
+         if (existing == null) {
+             if (self.unkeyed.length() != 0 && root.identity.contains(self.unkeyed, symbol)) {
+                 return false;
+@@ -18,7 +18,7 @@ class CheckerSymbolReferenceSet {
+             self.values.push(symbol);
+             return true;
+         }
+-        let key = existing.to_string();
++        let key = existing.key.to_string();
+         let bucket = self.keyed.get(key) ?? [];
+         if (bucket.length() != 0 && root.identity.contains(bucket, symbol)) {
+             return false;
 diff --git a/ns_checker/checker_type_references_instantiation.baml b/ns_checker/checker_type_references_instantiation.baml
 index 6c95197..9cc3c8b 100644
 --- a/ns_checker/checker_type_references_instantiation.baml
@@ -4227,6 +5407,198 @@ index 305269d..3b42fc8 100644
 -        .to_hex();
 +    frame.key = type_alias_instantiation_key(checker.host, frame.types, frame.alias);
      let cached = links.instantiations.get(frame.key);
+     if (cached != null) {
+         return cached;
+diff --git a/ns_checker/checker_union_members_combine.baml b/ns_checker/checker_union_members_combine.baml
+index 9af43df..069e028 100644
+--- a/ns_checker/checker_union_members_combine.baml
++++ b/ns_checker/checker_union_members_combine.baml
+@@ -195,25 +195,21 @@ function checker_combine_union_or_intersection_parameters(
+         let name =
+             checker_combined_parameter_name(checker, left, right, left_count, right_count, i);
+         let symbol = checker_combined_parameter_symbol(checker, name, rest, optional);
+-        let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
+         let type = if (rest) {
+             checker_type_services(checker).base.tuples.create_array_type(combined)
+         } else {
+             combined
+         };
+-        links.resolved_type = type;
+-        checker.symbol_entry(symbol).value_type = type;
++        checker.links(symbol).value_type = type;
+         params.push(symbol);
+     }
+     if (extra_rest) {
+         let symbol = checker_combined_parameter_symbol(checker, b"args", true, false);
+-        let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
+         let type = checker_type_services(checker).base.tuples.create_array_type(
+             arity.type_at_position(shorter, longest_count),
+         );
+         type = checker_map_combined_parameter_type(checker, type, shorter, right, mapper);
+-        links.resolved_type = type;
+-        checker.symbol_entry(symbol).value_type = type;
++        checker.links(symbol).value_type = type;
+         params.push(symbol);
+     }
+     params
+diff --git a/ns_checker/checker_union_properties.baml b/ns_checker/checker_union_properties.baml
+index b116a90..f174875 100644
+--- a/ns_checker/checker_union_properties.baml
++++ b/ns_checker/checker_union_properties.baml
+@@ -334,8 +334,8 @@ function checker_union_property_merged_clone(
+     let type: Type? = null;
+     let mapper: TypeMapper? = null;
+     if ((single.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Transient)) != 0) {
+-        let links = (CheckerSignatureSymbolHost { checker }).links(single);
+-        type = links.resolved_type;
++        let links = checker.links(single);
++        type = links.value_type;
+         mapper = links.mapper;
+     }
+     let clone = checker_union_property_clone(checker, single, type);
+@@ -344,7 +344,7 @@ function checker_union_property_merged_clone(
+         clone.parent =
+             (declaration.symbol ?? baml.sys.panic("Property declaration has no symbol")).parent;
+     }
+-    let links = (CheckerSignatureSymbolHost { checker }).links(clone);
++    let links = checker.links(clone);
+     links.containing_type = containing;
+     links.mapper = mapper;
+     links.write_type = checker_property_access_write_type(checker, single);
+@@ -422,7 +422,7 @@ function checker_union_property_synthesize(
+         let type = get_type_of_symbol(checker, property);
+         if (first_type == null) {
+             first_type = type;
+-            name_type = (CheckerSignatureSymbolHost { checker }).links(property).name_type;
++            name_type = checker.links(property).name_type;
+         }
+         let write = checker_property_access_write_type(checker, property);
+         if (write_types != null || !same_type(write, type)) {
+@@ -444,7 +444,7 @@ function checker_union_property_synthesize(
+         check_flags = flags,
+     );
+     declarations.apply_to(result);
+-    let links = (CheckerSignatureSymbolHost { checker }).links(result);
++    let links = checker.links(result);
+     links.containing_type = containing;
+     links.name_type = name_type;
+     if (property_types.length() > 2) {
+@@ -457,8 +457,7 @@ function checker_union_property_synthesize(
+         return result;
+     }
+     let type = checker_union_property_combine(checker, containing, property_types);
+-    links.resolved_type = type;
+-    checker.symbol_entry(result).value_type = type;
++    links.value_type = type;
+     if (write_types != null) {
+         links.write_type = checker_union_property_combine(checker, containing, write_types);
+     }
+diff --git a/ns_checker/checker_union_properties_deferred.baml b/ns_checker/checker_union_properties_deferred.baml
+index 0999c54..f11bafb 100644
+--- a/ns_checker/checker_union_properties_deferred.baml
++++ b/ns_checker/checker_union_properties_deferred.baml
+@@ -10,17 +10,16 @@ function checker_union_property_combine(checker: Checker, parent: Type, types: T
+     checker_type_services(checker).intersections.get_intersection_type(types)
+ }
+ function checker_union_property_deferred_type(checker: Checker, symbol: root.ast.Symbol) -> Type {
+-    let entry = checker.symbol_entry(symbol);
+-    let cached = entry.value_type;
++    let links = checker.links(symbol);
++    let cached = links.value_type;
+     if (cached != null) { return cached; }
+-    let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
+     let deferred = links.deferred_type ?? baml.sys.panic("Deferred property has no deferred symbol links");
+     let type = checker_union_property_combine(checker, deferred.parent, deferred.constituents);
+-    links.resolved_type = type; entry.value_type = type;
++    links.value_type = type;
+     type
+ }
+ function checker_union_property_deferred_write_type(checker: Checker, symbol: root.ast.Symbol) -> Type {
+-    let links = (CheckerSignatureSymbolHost { checker }).links(symbol);
++    let links = checker.links(symbol);
+     let cached = links.write_type;
+     if (cached != null) { return cached; }
+     let deferred = links.deferred_type ?? baml.sys.panic("Deferred property has no deferred symbol links");
+diff --git a/ns_checker/checker_union_properties_helpers.baml b/ns_checker/checker_union_properties_helpers.baml
+index 7fc74eb..8063cc2 100644
+--- a/ns_checker/checker_union_properties_helpers.baml
++++ b/ns_checker/checker_union_properties_helpers.baml
+@@ -124,13 +124,10 @@ function checker_union_property_clone(
+     result.declarations = source.declarations;
+     result.parent = source.parent;
+     result.value_declaration = source.value_declaration;
+-    let links = (CheckerSignatureSymbolHost { checker }).links(result);
+-    links.resolved_type = type;
++    let links = checker.links(result);
++    links.value_type = type;
+     links.target = source;
+-    links.name_type = (CheckerSignatureSymbolHost { checker }).links(source).name_type;
+-    if (type != null) {
+-        checker.symbol_entry(result).value_type = type;
+-    }
++    links.name_type = checker.links(source).name_type;
+     result
+ }
+ 
+@@ -149,7 +146,7 @@ function checker_union_for_each_property(
+     if ((property.check_flags & root.ast.check_bit(root.ast.CheckFlag.Synthetic)) == 0) {
+         return predicate.test_property(property);
+     }
+-    let containing = (CheckerSignatureSymbolHost { checker }).links(property).containing_type
++    let containing = checker.links(property).containing_type
+         ?? baml.sys.panic("Synthetic property has no containing type");
+     for (let type in containing.types() ?? []) {
+         let source = checker_get_property_of_type(checker, type, property.name);
+diff --git a/ns_checker/checker_value_types.baml b/ns_checker/checker_value_types.baml
+index f7b5c3b..8bc6ae6 100644
+--- a/ns_checker/checker_value_types.baml
++++ b/ns_checker/checker_value_types.baml
+@@ -1,7 +1,7 @@
+ // Microsoft TypeScript, Apache-2.0; see third_party/.
+ // getTypeOfFuncClassEnumModule and immediate helpers, checker.go 17291+ at fed0bf241.
+ function checker_get_type_of_func_class_enum_module(checker: Checker, symbol: root.ast.Symbol) -> Type {
+-    let entry = checker.symbol_entry(symbol);
++    let entry = checker.links(symbol);
+     let cached = entry.value_type;
+     if (cached != null) { return cached; }
+     let result = checker_value_type_worker(checker, symbol);
+diff --git a/ns_checker/checker_value_types_aliases.baml b/ns_checker/checker_value_types_aliases.baml
+index cf633cd..a01d413 100644
+--- a/ns_checker/checker_value_types_aliases.baml
++++ b/ns_checker/checker_value_types_aliases.baml
+@@ -2,7 +2,7 @@
+ // Value-side getTypeOfAlias, checker.go 19005. Alias lifecycle/name lookup stay
+ // with the existing resolver; this uses the same value links as other symbols.
+ function checker_get_type_of_alias(checker: Checker, symbol: root.ast.Symbol) -> Type {
+-    let entry = checker.symbol_entry(symbol);
++    let entry = checker.links(symbol);
+     let cached = entry.value_type;
+     if (cached != null) { return cached; }
+     if (!checker.resolutions.push(symbol, TypeResolutionProperty.Type)) { return checker.types.error_type; }
+diff --git a/ns_checker/checker_value_types_signatures.baml b/ns_checker/checker_value_types_signatures.baml
+index 570612e..dc4e36f 100644
+--- a/ns_checker/checker_value_types_signatures.baml
++++ b/ns_checker/checker_value_types_signatures.baml
+@@ -46,7 +46,7 @@ function checker_get_default_construct_signatures(
+         let created = if (formals.length() == 0) {
+             clone_signature(checker.factory, signature)
+         } else {
+-            let instantiator = checker_signature_instantiator(checker);
++            let instantiator = checker_type_services(checker).signatures;
+             let filled = checker_fill_missing_type_arguments(
+                 checker,
+                 arguments,
+diff --git a/ns_checker/checker_variable_value_types.baml b/ns_checker/checker_variable_value_types.baml
+index e301a17..b36be03 100644
+--- a/ns_checker/checker_variable_value_types.baml
++++ b/ns_checker/checker_variable_value_types.baml
+@@ -4,7 +4,7 @@ function checker_get_type_of_variable_or_parameter_or_property(
+     checker: Checker,
+     symbol: root.ast.Symbol,
+ ) -> Type {
+-    let entry = checker.symbol_entry(symbol);
++    let entry = checker.links(symbol);
+     let cached = entry.value_type;
      if (cached != null) {
          return cached;
 diff --git a/ns_checker/flow_loop_state.baml b/ns_checker/flow_loop_state.baml
@@ -4690,10 +6062,54 @@ index 4987223..4702d98 100644
          }
      }
 diff --git a/ns_checker/signature_instantiation.baml b/ns_checker/signature_instantiation.baml
-index f9b3ef0..ecb9592 100644
+index f9b3ef0..c497e98 100644
 --- a/ns_checker/signature_instantiation.baml
 +++ b/ns_checker/signature_instantiation.baml
-@@ -117,7 +117,7 @@ class SignatureInstantiator {
+@@ -1,15 +1,5 @@
+ // Microsoft TypeScript, Apache-2.0; see third_party/.
+ // Source revision: fed0bf24149fb1ed36039212648bafdafc1ea10e
+-interface SignatureInstantiationHost {
+-    // Must use the owning checker's symbol links and declaration analysis.
+-    // This callback must not eagerly resolve a parameter's type.
+-    function instantiate_symbol(
+-        self,
+-        symbol: root.ast.Symbol?,
+-        mapper: TypeMapper,
+-    ) -> root.ast.Symbol? throws baml.errors.InvalidArgument | baml.errors.ParseError;
+-}
+-
+ function instantiate_signature_type(
+     instantiator: TypeInstantiator,
+     type: Type,
+@@ -39,7 +29,7 @@ function clone_signature_type_parameter(
+ class SignatureInstantiator {
+     factory: TypeFactory,
+     engine: TypeInstantiator,
+-    host: SignatureInstantiationHost,
++    symbols: SymbolInstantiator,
+     permissive_mapper: TypeMapper,
+     cached_signatures: map<string, Signature>,
+ 
+@@ -72,13 +62,15 @@ class SignatureInstantiator {
+             }
+             fresh = created;
+         }
+-        let this_parameter = self.host.instantiate_symbol(signature.this_parameter, mapper);
++        let this_parameter = signature.this_parameter;
++        if (this_parameter != null) {
++            this_parameter = self.symbols.instantiate(this_parameter, mapper);
++        }
+         let instantiated = signature.parameters;
+         let created: root.ast.Symbol[] = [];
+         let changed = false;
+         for (let parameter in signature.parameters ?? []) {
+-            let mapped = self.host.instantiate_symbol(parameter, mapper)
+-                ?? baml.sys.panic("Missing instantiated parameter");
++            let mapped = self.symbols.instantiate(parameter, mapper);
+             if (!root.ast.same_symbol(mapped, parameter)) {
+                 changed = true;
+             }
+@@ -117,7 +109,7 @@ class SignatureInstantiator {
  
      // Arguments are already filled by the caller. Do not invent missing arguments.
      function cached_instantiation(self, signature: Signature, arguments: Type[]?) -> Signature {
@@ -4702,6 +6118,114 @@ index f9b3ef0..ecb9592 100644
          let cached = self.cached_signatures.get(key);
          if (cached != null) {
              return cached;
+diff --git a/ns_checker/signature_instantiation_symbols.baml b/ns_checker/signature_instantiation_symbols.baml
+index b99b826..d21376d 100644
+--- a/ns_checker/signature_instantiation_symbols.baml
++++ b/ns_checker/signature_instantiation_symbols.baml
+@@ -1,49 +1,23 @@
+ // Microsoft TypeScript, Apache-2.0; see third_party/.
+ // Source revision: fed0bf24149fb1ed36039212648bafdafc1ea10e
+-// The owning checker stores these links beside its ordinary value-symbol links.
+-class SignatureSymbolLinks {
+-    resolved_type: Type?,
+-    write_type: Type?,
+-    target: root.ast.Symbol?,
+-    mapper: TypeMapper?,
+-    name_type: Type?,
+-    synthetic_origin: root.ast.Symbol?,
+-    left_spread: root.ast.Symbol?,
+-    right_spread: root.ast.Symbol?,
+-    containing_type: Type?,
+-    deferred_type: CheckerDeferredSymbolType?,
+-}
+-
+-interface SignatureSymbolHost {
+-    function links(self, symbol: root.ast.Symbol) -> SignatureSymbolLinks throws never;
+-    function is_thisless(self, symbol: root.ast.Symbol) -> bool throws never;
+-    function symbol_type(
+-        self,
+-        symbol: root.ast.Symbol,
+-    ) -> Type throws baml.errors.InvalidArgument | baml.errors.ParseError;
+-}
++// checker.go:instantiateSymbol. It never resolves the type of a symbol.
++class SymbolInstantiator {
++    checker: Checker,
++    engine: TypeInstantiationEngine,
+ 
+-class SignatureSymbolInstantiator {
+-    factory: SymbolFactory,
+-    engine: TypeInstantiator,
+-    variables: TypeVariableQueries,
+-    host: SignatureSymbolHost,
+-
+-    function instantiate(self, symbol: root.ast.Symbol?, mapper: TypeMapper) -> root.ast.Symbol? {
+-        if (symbol == null) {
+-            return null;
+-        }
+-        let links = self.host.links(symbol);
+-        if (mapper.maps_this_only() && self.host.is_thisless(symbol)) {
++    function instantiate(self, symbol: root.ast.Symbol, mapper: TypeMapper) -> root.ast.Symbol {
++        let links = self.checker.links(symbol);
++        if (mapper.maps_this_only() && checker_structured_symbol_is_thisless(symbol)) {
+             return symbol;
+         }
+-        let resolved = links.resolved_type;
+-        if (resolved != null && !self.variables.could_contain_type_variables(resolved)) {
++        let variables = self.engine.variables;
++        let resolved = links.value_type;
++        if (resolved != null && !variables.could_contain_type_variables(resolved)) {
+             if ((symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.SetAccessor)) == 0) {
+                 return symbol;
+             }
+             let write = links.write_type;
+-            if (write != null && !self.variables.could_contain_type_variables(write)) {
++            if (write != null && !variables.could_contain_type_variables(write)) {
+                 return symbol;
+             }
+         }
+@@ -55,7 +29,7 @@ class SignatureSymbolInstantiator {
+             | root.ast.check_bit(root.ast.CheckFlag.Late)
+             | root.ast.check_bit(root.ast.CheckFlag.OptionalParameter)
+             | root.ast.check_bit(root.ast.CheckFlag.RestParameter);
+-        let result = self.factory.new_symbol(
++        let result = self.checker.symbols.new_symbol(
+             symbol.flags,
+             symbol.name,
+             check_flags = root.ast.check_bit(root.ast.CheckFlag.Instantiated) | (symbol.check_flags & propagated),
+@@ -63,32 +37,10 @@ class SignatureSymbolInstantiator {
+         result.declarations = symbol.declarations;
+         result.parent = symbol.parent;
+         result.value_declaration = symbol.value_declaration;
+-        let result_links = self.host.links(result);
++        let result_links = self.checker.links(result);
+         result_links.target = symbol;
+         result_links.mapper = mapper;
+         result_links.name_type = links.name_type;
+         result
+     }
+ }
+-
+-implement SignatureInstantiationHost for SignatureSymbolInstantiator {
+-    function instantiate_symbol(self, symbol: root.ast.Symbol?, mapper: TypeMapper) -> root.ast.Symbol? {
+-        self.instantiate(symbol, mapper)
+-    }
+-}
+-
+-function instantiated_signature_symbol_type(
+-    engine: TypeInstantiator,
+-    host: SignatureSymbolHost,
+-    symbol: root.ast.Symbol,
+-) -> Type {
+-    let links = host.links(symbol);
+-    let resolved = links.resolved_type;
+-    if (resolved != null) {
+-        return resolved;
+-    }
+-    let target = links.target ?? baml.sys.panic("Instantiated symbol has no target");
+-    let result = instantiate_signature_type(engine, host.symbol_type(target), links.mapper);
+-    links.resolved_type = result;
+-    result
+-}
 diff --git a/ns_checker/template_construction.baml b/ns_checker/template_construction.baml
 index d017da0..64327b1 100644
 --- a/ns_checker/template_construction.baml
@@ -6889,6 +8413,45 @@ index 099c650..3bb56d1 100644
      );
      let system = root.watch_host.new_system(platform);
      let library_root = root.compiler.library_root(library.to_utf8(), bundled_libraries);
+diff --git a/ns_effect_ls/document_symbols.baml b/ns_effect_ls/document_symbols.baml
+index 772a512..87183b3 100644
+--- a/ns_effect_ls/document_symbols.baml
++++ b/ns_effect_ls/document_symbols.baml
+@@ -108,7 +108,7 @@ function layer_symbol_detail(tp: root.effect_typeparser.TypeParser, node: root.a
+ function unique_effect_document_symbol(tp: root.effect_typeparser.TypeParser, file: root.ast.SourceFile,
+     node: root.ast.Node, navigation: root.ast_navigation.Context, encoding: int, kind: int, seen: root.ast.Node[]) -> root.options.OptionObject? {
+     let display = if (kind == 0) { resolve_layer_display_node(node) } else { resolve_service_display_node(node) };
+-    if (seen.includes(display)) { return null; }
++    if (root.identity.contains(seen, display)) { return null; }
+     seen.push(display);
+     let name = layer_symbol_name(file, display, navigation);
+     let detail = if (kind == 0) { layer_symbol_detail(tp, node) } else { null };
+diff --git a/ns_effect_rules/api_stability_leak.baml b/ns_effect_rules/api_stability_leak.baml
+index 9918f19..fab9a01 100644
+--- a/ns_effect_rules/api_stability_leak.baml
++++ b/ns_effect_rules/api_stability_leak.baml
+@@ -249,7 +249,7 @@ function api_stability_declaring_modules(ctx: RuleContext, target: root.ast.Symb
+             }
+             node = node.parent;
+         }
+-        if (module != null && !modules.includes(module)) { modules.push(module); }
++        if (module != null && !root.identity.contains(modules, module)) { modules.push(module); }
+     }
+     modules
+ }
+diff --git a/ns_effect_typeparser/api_stability_models.baml b/ns_effect_typeparser/api_stability_models.baml
+index 0c8844b..1a566b9 100644
+--- a/ns_effect_typeparser/api_stability_models.baml
++++ b/ns_effect_typeparser/api_stability_models.baml
+@@ -114,7 +114,7 @@ function api_stability_copy_surface(surface: ApiStabilitySurface) -> ApiStabilit
+ }
+ function api_stability_symbol_identity(tp: TypeParser, symbol: Symbol?) -> string throws never {
+     if (symbol == null) { return "0"; }
+-    root.checker.symbol_key(tp.checker.host, symbol).to_string()
++    tp.checker.key(symbol)
+ }
+ function api_stability_signature_identity(signature: Signature?) -> string throws never {
+     if (signature == null) { return "0"; } signature.id.to_string()
 diff --git a/ns_effect_typeparser/api_stability_objects.baml b/ns_effect_typeparser/api_stability_objects.baml
 index 8384ab9..dc3dffb 100644
 --- a/ns_effect_typeparser/api_stability_objects.baml
@@ -6913,6 +8476,43 @@ index 8384ab9..dc3dffb 100644
          if ((static_side && name == b"prototype") || (!static_side && (member.flags & root.ast.symbol_bit(root.ast.SymbolFlag.TypeParameter)) != 0)
              || api_stability_symbol_is_non_public(a.tp, member) || !api_stability_member_table_name_is_visible(name, member)
              || api_stability_optional_tagged_inherited_member(a, member, owner)) { continue; }
+diff --git a/ns_effect_typeparser/checker_integration.baml b/ns_effect_typeparser/checker_integration.baml
+index 0ebc4c4..fc287f3 100644
+--- a/ns_effect_typeparser/checker_integration.baml
++++ b/ns_effect_typeparser/checker_integration.baml
+@@ -167,17 +167,7 @@ function get_resolved_type_of_symbol_if_materialized(
+     if (symbol == null) {
+         return null;
+     }
+-    let entry = checker.symbol_entry(symbol);
+-    let direct = entry.value_type;
+-    if (direct != null) {
+-        return direct;
+-    }
+-    let links = entry.signature_links;
+-    if (links == null) {
+-        null
+-    } else {
+-        links.resolved_type
+-    }
++    checker.links(symbol).value_type
+ }
+ 
+ function get_resolved_declared_type_of_symbol_if_materialized(
+@@ -428,12 +418,7 @@ function get_instantiated_symbol_mapper(
+     ) {
+         return null;
+     }
+-    let links = checker.symbol_entry(symbol).signature_links;
+-    if (links == null) {
+-        null
+-    } else {
+-        links.mapper
+-    }
++    checker.links(symbol).mapper
+ }
+ 
+ function is_source_file_type_checked(
 diff --git a/ns_identity/reference.baml b/ns_identity/reference.baml
 index e826174..a554ffb 100644
 --- a/ns_identity/reference.baml
@@ -6927,6 +8527,32 @@ index e826174..a554ffb 100644
  function index_of<T>(values: T[], target: T) -> int? throws never {
      let wanted = marker(target);
      for (let i = 0; i < values.length(); i += 1) {
+diff --git a/ns_lsp_services/selection_children.baml b/ns_lsp_services/selection_children.baml
+index 7557fcf..453d5f2 100644
+--- a/ns_lsp_services/selection_children.baml
++++ b/ns_lsp_services/selection_children.baml
+@@ -30,7 +30,7 @@ function selection_group(factory: root.ast.Factory, children: root.ast.Node[], m
+     let result: root.ast.Node[] = []; let group: root.ast.Node[] = [];
+     for (let child in children) {
+         let match_group = if (brackets) { root.ast.kind_in(child.kind, [root.ast.Kind.OpenBracketToken, root.ast.Kind.TypeParameter, root.ast.Kind.CloseBracketToken]) }
+-            else { [mapped.readonly, mapped.question].includes(child) || child.kind == root.ast.Kind.ReadonlyKeyword || child.kind == root.ast.Kind.QuestionToken };
++            else { root.ast.same_node(mapped.readonly, child) || root.ast.same_node(mapped.question, child) || child.kind == root.ast.Kind.ReadonlyKeyword || child.kind == root.ast.Kind.QuestionToken };
+         if (match_group) { group.push(child); }
+         else { if (group.length() > 0) { result.push(selection_syntax_list(factory, group)); group = []; } result.push(child); }
+     }
+diff --git a/ns_lsp_services/signature_help_parameters.baml b/ns_lsp_services/signature_help_parameters.baml
+index 2b0e66c..6706ab9 100644
+--- a/ns_lsp_services/signature_help_parameters.baml
++++ b/ns_lsp_services/signature_help_parameters.baml
+@@ -31,7 +31,7 @@ function signature_help_expand_tuple(checker: root.checker.Checker, parameters:
+             else if ((flags & root.checker.element_bit(root.checker.ElementFlag.Optional)) != 0) { root.ast.check_bit(root.ast.CheckFlag.OptionalParameter) } else { 0 };
+         let symbol = checker.symbols.new_symbol(root.ast.symbol_bit(root.ast.SymbolFlag.FunctionScopedVariable), names[i], check_flags = checks);
+         let type = elements[i]; if ((flags & root.checker.element_bit(root.checker.ElementFlag.Rest)) != 0) { type = root.checker.checker_type_services(checker).base.tuples.create_array_type(type); }
+-        (root.checker.CheckerSignatureSymbolHost { checker }).links(symbol).resolved_type = type; checker.symbol_entry(symbol).value_type = type; result.push(symbol);
++        checker.links(symbol).value_type = type; result.push(symbol);
+     } result
+ }
+ function signature_help_expanded_parameters(checker: root.checker.Checker, signature: root.checker.Signature) -> root.ast.Symbol[][] {
 diff --git a/ns_lsp_services/string_completion_paths.baml b/ns_lsp_services/string_completion_paths.baml
 index 98bfcf6..b040b9d 100644
 --- a/ns_lsp_services/string_completion_paths.baml

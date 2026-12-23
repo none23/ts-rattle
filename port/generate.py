@@ -189,7 +189,7 @@ def equality(p):
     out = ["use crate::*;"]
 
     def visit(ty):
-        t = bare(ty)
+        t = p.only.get(bare(ty), bare(ty))
         if t in seen or t in ("null", "bigint", "uint8array"):
             return
         seen.add(t)
