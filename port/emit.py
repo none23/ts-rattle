@@ -171,9 +171,7 @@ NATIVE = {
     "checker.push_key_text": "push_key_text",
     "checker.cache_key_text": "cache_key_text",
     "checker.hash_types": "hash_types",
-    "ast.flow_key": "handle_number",
     "bytes.join": "join_bytes",
-    "ast.node_key": "handle_number",
     "checker.same_type_lists": "same_type_lists",
     "scanner.plain_comment_end": "plain_comment_end",
 }
@@ -474,6 +472,35 @@ def unchanged(body):
     return found
 
 
+def pushed(node):
+    """The names of the lists that a method call adds to."""
+    if isinstance(node, (tuple, list)):
+        if isinstance(node, tuple) and node[:1] == ("call",) and node[1][0] == "field":
+            if node[1][2] == "push" and node[1][1][0] == "id":
+                yield node[1][1][1]
+        for child in node:
+            yield from pushed(child)
+
+
+def always_pushed(body):
+    """The names of the lists that every run of a loop's body adds an item to."""
+    if body[0] != "block":
+        return
+    for item in [*body[1], ("eval", body[2])]:
+        if item[0] in ("return", "break", "continue") or item[0] == "eval" and may_leave(item[1]):
+            return
+        if item[0] == "eval" and item[1]:
+            yield from (name for name in [next(pushed(item[1][:2]), None)] if name)
+
+
+def may_leave(node):
+    if isinstance(node, (tuple, list)):
+        if isinstance(node, tuple) and node[:1] in (("return",), ("break",), ("continue",)):
+            return True
+        return any(may_leave(child) for child in node)
+    return False
+
+
 IDENTITY_READS = [("id", "root.identity.contains"), ("id", "root.identity.index_of")]
 
 
@@ -491,6 +518,7 @@ class Lower:
         self.declared = self.env.copy()
         self.flow = {}
         self.unchanged = set()
+        self.pushed = set()
         self.step = False
         self.control = []
         self.temp = 0
@@ -1448,6 +1476,8 @@ class Lower:
             key = rust(name)
             ty = self.ty(annotation) if annotation else None
             val = self.fresh_bytes(self.make(x, ty), name)
+            if x == ("list", []) and name in self.pushed:
+                val = Expr(val.ty, val.code.replace("new_list::", "list_to_push::"))
             init = ""
             if other:
                 branch = self.value(other, "void")
@@ -1487,6 +1517,7 @@ class Lower:
             # Even the condition can observe a value written by the last iteration.
             self.forget_assignments(s)
             state = self.save()
+            room = ""
             if mode == "for":
                 name, items, body = args
                 arr = self.present(self.make(items))
@@ -1506,7 +1537,11 @@ class Lower:
                 self.env[name] = self.declared[name] = Expr(ty, rust(name))
                 self.flow.pop(repr(("id", name)), None)
                 self.step = ""
-                result = f"for {self.binding(name)} in {iterator} " + braced(self.value(body, "void"))
+                if re.fullmatch(r"\(?\w+(\.get\(\)\.\w+)*(\)\.unwrap\(\))?", arr.code) and arr.ty.endswith("[]"):
+                    room = self.make_room(body, arr.code)
+                result = room + f"for {self.binding(name)} in {iterator} " + braced(
+                    self.value(body, "void")
+                )
             else:
                 init, test, step, body = args
                 start = self.statement(init) if init else ""
@@ -1520,6 +1555,14 @@ class Lower:
             self.restore(state)
             return result
         raise ValueError("unknown statement " + mode)
+
+    def make_room(self, body, items):
+        """Room for one more item for each of `items` in the lists that the loop's body fills."""
+        return "".join(
+            f"{self.env[name].code}.expect({items}.length());\n"
+            for name in dict.fromkeys(always_pushed(body))
+            if name in self.env and self.env[name].ty.endswith("[]")
+        )
 
     def catch(self, x, name, arms, context, op, hint):
         state = self.save()
@@ -1861,6 +1904,7 @@ class Lower:
             args = ", ".join(rust(key) for key, _, _ in sig.args)
             return f"{decl} {{ crate::{native}({args}) }}\n"
         self.unchanged = unchanged(sig.fn.body)
+        self.pushed = set(pushed(sig.fn.body))
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
         before = ""
         if sig.key == "api.CallbackTransport.register":
