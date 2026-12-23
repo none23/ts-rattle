@@ -184,6 +184,15 @@ NATIVE = {
 }
 
 
+# Tables that nothing changes. A process needs each of them once.
+ONCE = [
+    "text.case_tables",
+    "scanner.character_tables",
+    "diagnostics.message_catalog",
+    "options.option_catalog",
+]
+
+
 def parts(ty):
     return list(split(ty[ty.index("<") + 1 : -1], ","))
 
@@ -1053,6 +1062,8 @@ class Lower:
             slot = "bits()" if self.port.dynamic(value.ty) else "slot()"
             return Expr("int", f"({value.code}.{slot} as i64)")
         a, b = [self.make(v) for _, v in args]
+        if name == "make_room":
+            return Expr("void", f"{a.code}.expect({b.code})")
         if name == "same":
             if a.ty == "null" or b.ty == "null":
                 return self.equality(a, b, True)
@@ -1485,6 +1496,9 @@ class Lower:
             val = self.fresh_bytes(self.make(x, ty), name)
             if x == ("list", []) and name in self.pushed:
                 val = Expr(val.ty, val.code.replace("new_list::", "list_to_push::"))
+            if name in self.pushed and val.ty.endswith("[]") and val.code.count(".slice(") == 1:
+                if x[0] == "call" and x[1][0] == "field" and x[1][2] == "slice":
+                    val = Expr(val.ty, val.code.replace(".slice(", ".slice_to_push("))
             init = ""
             if other:
                 branch = self.value(other, "void")
@@ -1555,13 +1569,21 @@ class Lower:
                 condition = self.value(test, "bool") if test else "true"
                 self.narrow(test, True)
                 self.step = self.statement(step) if step else ""
+                if test and test[:2] == ("binary", "<") and self.counts(test[3]):
+                    room = self.make_room(body, self.make(test[3][1][1]).code)
                 block = self.value(body, "void")
-                result = f"while {condition} {{\n{block};\n{self.step}\n}}"
+                result = room + f"while {condition} {{\n{block};\n{self.step}\n}}"
                 if start:
                     result = "{\n" + start + "\n" + result + "\n}"
             self.restore(state)
             return result
         raise ValueError("unknown statement " + mode)
+
+    def counts(self, x):
+        """Whether an expression is the length of a list in a local variable."""
+        if x[0] != "call" or x[1][0] != "field" or x[1][2] != "length" or x[1][1][0] != "id":
+            return False
+        return self.env.get(x[1][1][1], UNIT).ty.endswith("[]")
 
     def make_room(self, body, items):
         """Room for one more item for each of `items` in the lists that the loop's body fills."""
@@ -1948,6 +1970,10 @@ class Lower:
                     {stem}_worker({args})
                 }}
             """
+            decl = decl.replace("pub fn " + stem, "fn " + stem + "_worker")
+        if sig.key in ONCE:
+            args = ", ".join(rust(key) for key, _, _ in sig.args)
+            before = f"{decl} {{ once({ONCE.index(sig.key)}, || {stem}_worker({args})) }}\n"
             decl = decl.replace("pub fn " + stem, "fn " + stem + "_worker")
         if sig.key == "checker.CheckerHost.matches_pattern":
             # A union can test millions of pairs. Run the exact necessary

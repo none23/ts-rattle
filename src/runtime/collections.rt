@@ -314,6 +314,17 @@ impl<T: Copy> Id<Array<T>> {
         let (a, b) = bounds(start, end, items.len());
         list_of(items.get(a..b).unwrap())
     }
+    // Has room for a few items more.
+    pub fn slice_to_push(self, start: i64, end: i64) -> Self {
+        let out = new_list();
+        let items = self.items();
+        let (a, b) = bounds(start, end, items.len());
+        out.expect((b - a) as i64 + 2);
+        for item in items.get(a..b).unwrap() {
+            out.push(*item);
+        }
+        out
+    }
     pub fn suffix(self, start: i64) -> Self {
         self.slice(start, self.length())
     }
@@ -453,12 +464,27 @@ pub fn new_map<K: Key, V: Copy>() -> Map<K, V> {
 
 const SMALL: u32 = 8;
 
+// A small map has no index. In its place is one bit for the hash of every key, which rules
+// out most keys that aren't there.
+#[inline(always)]
+fn filter(hash: u32) -> u32 {
+    1 << (hash >> 25)
+}
+
 impl<K: Key, V: Copy> Id<Table<K, V>> {
     #[inline(always)]
     pub fn length(self) -> i64 {
         self.get().live as i64
     }
+    #[inline(always)]
     fn find(self, key: K, hash: u32) -> Option<*mut Entry<K, V>> {
+        let table = self.get();
+        if table.mask == 0 && table.index & filter(hash) == 0 {
+            return None;
+        }
+        self.search(key, hash)
+    }
+    fn search(self, key: K, hash: u32) -> Option<*mut Entry<K, V>> {
         let table = *self.get();
         let entries = row::<Entry<K, V>>(table.entries);
         if table.mask == 0 {
@@ -511,7 +537,11 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
             mask: 0,
             marker: std::marker::PhantomData,
         };
-        if cap > SMALL {
+        if cap <= SMALL {
+            for i in 0..used {
+                table.index |= filter(unsafe { (*entries.add(i as usize)).hash });
+            }
+        } else {
             let slots = cap * 2;
             let index = storage::<u32>(slots as usize);
             unsafe { std::ptr::write_bytes(index as *mut u32, 0, slots as usize) };
@@ -544,6 +574,8 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
             (*table).live += 1;
             if (*table).mask != 0 {
                 (*table).place(hash, used);
+            } else {
+                (*table).index |= filter(hash);
             }
         }
         change.done();
@@ -588,6 +620,7 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
                 (*table).cap = 0;
                 (*table).mask = 0;
             }
+            (*table).index = 0;
             (*table).used = 0;
             (*table).live = 0;
         }
