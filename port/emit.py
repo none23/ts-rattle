@@ -324,6 +324,21 @@ RARE = {
         "write_type", "name_type", "containing_type", "deferred_type", "key_type", "alias", "origins",
     },
 }
+# A payload of a type begins with the payload it extends, as in Go. The address of the one is
+# the address of the other.
+FIRST = {
+    "checker." + owner: key
+    for key, owners in {
+        "constrained": "StructuredType TypeParameter IndexType IndexedAccessType TemplateLiteralType "
+        "StringMappingType SubstitutionType ConditionalType",
+        "structured": "ObjectType UnionOrIntersectionType",
+        "object": "TypeReference InstantiationExpressionType MappedType ReverseMappedType EvolvingArrayType",
+        "reference": "InterfaceType",
+        "interface_type": "TupleType",
+        "union_or_intersection": "UnionType IntersectionType",
+    }.items()
+    for owner in owners.split()
+}
 
 
 class Port:
@@ -878,6 +893,8 @@ class Lower:
             self.port.class_fields[(r.ty, key)] += 1
             value = r.code if r.ty in self.port.values else r.code + ".get()"
             code = f"{value}.{rust(key)}"
+            if FIRST.get(r.ty) == key:
+                code = f"crate::first::<{path(fields[key])}, _>({r.code})"
             if key in RARE.get(r.ty, ()):
                 code = f"{value}.rare.and_then(|rare| rare.get().{rust(key)})"
             if self.port.stored(r.ty, key):
@@ -917,6 +934,8 @@ class Lower:
             else:
                 used.add(key)
                 val = self.port.storing(ty, key, self.value(item, schema[key], key))
+                if FIRST.get(ty) == key:
+                    val = re.fullmatch(r"(checker::\w+)_data(\(.*\))", val).expand(r"\1_record\2")
                 if key in RARE.get(ty, ()):
                     rare[key] = val
                     continue
@@ -2126,6 +2145,11 @@ class Lower:
                 }
             """)
         body = "\n".join(lines)
+        if sig.result in ("checker.ConstrainedType", *FIRST) and val.code.startswith("alloc("):
+            args = ", ".join(rust(key) for key, _, _ in sig.args)
+            record = decl.replace(stem, stem.replace("_data", "_record")).replace(self.rt(self.result), path(self.result))
+            before = f"#[inline(always)]\n{record} {{\n{val.code.removeprefix('alloc(')[:-1]}\n}}\n"
+            return f"{before}{decl} {{ alloc({stem.replace('_data', '_record')}({args})) }}\n"
         return f"{before}{decl} {{\n{body}\n{val.code}\n}}\n"
 
 

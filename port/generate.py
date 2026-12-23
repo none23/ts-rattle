@@ -11,6 +11,7 @@ import subprocess
 
 from local import keep
 from emit import (
+    FIRST,
     Expr,
     LITERALS,
     Lower,
@@ -93,8 +94,10 @@ def schema(p, sym):
 
     def struct(title, names, derived="Clone, Copy"):
         out = [f"#[derive({derived})]", f"pub struct {title} {{"]
+        if sym in FIRST:
+            out.insert(0, "#[repr(C)]")
         for name in names:
-            ty = p.rt(fields[name])
+            ty = path(fields[name]) if FIRST.get(sym) == name else p.rt(fields[name])
             small = p.stored(sym, name)
             out.append(f"pub {rust(name)}: {ty.replace('i64', small) if small else ty},")
         return out

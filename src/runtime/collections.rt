@@ -1,5 +1,6 @@
 use crate::*;
 use std::cmp::Ordering;
+use std::simd::prelude::*;
 
 // The header keeps its address for the life of the list. Its items move when
 // it grows. In a shared session a reader on another thread may finish with the old ones.
@@ -772,16 +773,16 @@ impl<K, V> Table<K, V> {
     }
 }
 
-// Results by a number that says everything about them, which nothing lists or deletes. A line of
-// memory holds five numbers and their results, so most lookups read one line and no more.
-#[repr(C, align(64))]
-struct Line {
-    keys: [u64; 5],
-    values: [u32; 5],
-}
+// Results by a number that says everything about them, which nothing lists or deletes. Most
+// lookups are for a number that isn't there. One byte of each number's hash answers those from
+// memory that stays in the processor's cache. The numbers and their results are elsewhere.
 #[repr(C)]
 pub struct Cache<V> {
-    lines: u32,
+    // One byte for each place, and zero for one without a key.
+    tags: u32,
+    // A number takes two words, and its result one.
+    places: u32,
+    // Groups of places, less one.
     mask: u32,
     used: u32,
     marker: std::marker::PhantomData<fn() -> V>,
@@ -794,101 +795,116 @@ impl<V> Clone for Cache<V> {
 }
 pub type Lines<V> = Id<Cache<V>>;
 
+type Group = Simd<u8, 16>;
+
 // New pages are zero, which stands for a place without a key.
-fn new_cache<V>(count: usize, used: u32) -> Cache<V> {
-    let at = (reserve(64 * count + 56) + 63) & !63;
-    Cache { lines: (at >> 3) as u32, mask: count as u32 - 1, used, marker: std::marker::PhantomData }
-}
-
-pub fn new_lines<V: Copy>() -> Lines<V> {
-    alloc(new_cache(16, 0))
-}
-
-impl<V> Cache<V> {
-    // The value's place, or where it belongs and that it isn't there. Which of the five places
-    // has a key is as good as random, so this compares all of them instead of guessing.
-    #[inline(always)]
-    fn place(&self, key: u64) -> (*mut Line, usize, bool) {
-        let mut at = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
-        loop {
-            let line = unsafe { row::<Line>(self.lines).add(at as usize & self.mask as usize) };
-            let keys = unsafe { &(*line).keys };
-            let found = (keys[0] == key) as u32
-                | ((keys[1] == key) as u32) << 1
-                | ((keys[2] == key) as u32) << 2
-                | ((keys[3] == key) as u32) << 3
-                | ((keys[4] == key) as u32) << 4;
-            if found != 0 {
-                return (line, found.trailing_zeros() as usize, true);
-            }
-            if keys[4] == 0 {
-                return (line, used_places(keys), false);
-            }
-            at += 1;
-        }
+fn new_cache<V>(groups: usize, used: u32) -> Cache<V> {
+    let at = (reserve(16 * groups + 56 + rounded(12 * 16 * groups)) + 63) & !63;
+    Cache {
+        tags: (at >> 3) as u32,
+        places: ((at + 16 * groups) >> 3) as u32,
+        mask: groups as u32 - 1,
+        used,
+        marker: std::marker::PhantomData,
     }
 }
 
-// Keys fill a line from its start. This is for a line that has room.
-#[inline(always)]
-fn used_places(keys: &[u64; 5]) -> usize {
-    (keys[0] != 0) as usize + (keys[1] != 0) as usize + (keys[2] != 0) as usize + (keys[3] != 0) as usize
+pub fn new_lines<V: Copy>() -> Lines<V> {
+    alloc(new_cache(2, 0))
+}
+
+impl<V> Cache<V> {
+    #[inline(always)]
+    fn at(&self, place: usize) -> *mut u32 {
+        unsafe { row::<u32>(self.places).add(3 * place) }
+    }
+    #[inline(always)]
+    fn key(&self, place: usize) -> u64 {
+        unsafe { (self.at(place) as *const u64).read_unaligned() }
+    }
+    #[inline(always)]
+    fn home(&self, key: u64) -> (u8, usize) {
+        let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let tag = (hash >> 32) as u8;
+        (tag | (tag == 0) as u8, (hash >> 40) as usize & self.mask as usize)
+    }
+    // A number that isn't there goes here.
+    fn free(&self, key: u64) -> (usize, u8) {
+        let (tag, mut group) = self.home(key);
+        loop {
+            let tags = unsafe { *row::<Group>(self.tags).add(group) };
+            if let Some(first) = tags.simd_eq(Group::splat(0)).first_set() {
+                return (group * 16 + first, tag);
+            }
+            group = (group + 1) & self.mask as usize;
+        }
+    }
+    // The number's place, or the one where it belongs and that it isn't there.
+    #[inline(always)]
+    fn place(&self, key: u64) -> (usize, u8, bool) {
+        let (tag, mut group) = self.home(key);
+        loop {
+            let tags = unsafe { *row::<Group>(self.tags).add(group) };
+            let mut same = tags.simd_eq(Group::splat(tag)).to_bitmask() as u32;
+            while same != 0 {
+                let place = group * 16 + same.trailing_zeros() as usize;
+                if self.key(place) == key {
+                    return (place, tag, true);
+                }
+                same &= same - 1;
+            }
+            let free = tags.simd_eq(Group::splat(0)).to_bitmask() as u32;
+            if free != 0 {
+                return (group * 16 + free.trailing_zeros() as usize, tag, false);
+            }
+            group = (group + 1) & self.mask as usize;
+        }
+    }
+    #[inline(always)]
+    fn put(&self, place: usize, tag: u8, key: u64, value: u32) {
+        unsafe {
+            *row::<u8>(self.tags).add(place) = tag;
+            (self.at(place) as *mut u64).write_unaligned(key);
+            *self.at(place).add(2) = value;
+        }
+    }
 }
 
 impl<V: Copy> Id<Cache<V>> {
     pub fn lookup(self, key: i64) -> Option<V> {
         assert!(size_of::<V>() == 4);
         let change = change();
-        let (line, i, found) = self.get().place(key.cast_unsigned() ^ 1 << 63);
-        let value = found.then(|| unsafe { std::mem::transmute_copy(&(*line).values[i]) });
+        let table = self.get();
+        let (place, _, found) = table.place(key.cast_unsigned());
+        let value = found.then(|| unsafe { std::mem::transmute_copy(&*table.at(place).add(2)) });
         change.done();
         value
     }
     pub fn insert(self, key: i64, value: V) {
         let change = change();
-        let key = key.cast_unsigned() ^ 1 << 63;
-        let (mut line, mut i, found) = self.get().place(key);
+        let key = key.cast_unsigned();
+        let (mut place, tag, found) = self.get().place(key);
         if !found {
             let table = *self.get();
-            if 2 * table.used as usize >= 7 * (table.mask as usize + 1) {
-                (line, i) = self.grow(key);
+            let groups = table.mask as usize + 1;
+            if table.used as usize >= 14 * groups {
+                self.resize(if groups < 1024 { 4 * groups } else { 2 * groups });
+                (place, _) = self.get().free(key);
             }
             unsafe { (*self.ptr()).used += 1 };
         }
-        unsafe {
-            (*line).keys[i] = key;
-            (*line).values[i] = std::mem::transmute_copy(&value);
-        }
+        self.get().put(place, tag, key, unsafe { std::mem::transmute_copy(&value) });
         change.done();
     }
     #[inline(never)]
-    fn grow(self, key: u64) -> (*mut Line, usize) {
-        let count = self.get().mask as usize + 1;
-        self.resize(if count < 4096 { 4 * count } else { 2 * count });
-        let (line, i, _) = self.get().place(key);
-        (line, i)
-    }
-    // Room for that many keys, so that a map which is sure to get them doesn't grow step by step.
-    pub fn expect(self, keys: i64) {
-        let count = (2 * keys as usize / 7 + 1).next_power_of_two();
-        if count > self.get().mask as usize + 1 {
-            let change = change();
-            self.resize(count);
-            change.done();
-        }
-    }
-    fn resize(self, count: usize) {
+    fn resize(self, groups: usize) {
         let old = *self.get();
-        let table = new_cache::<V>(count, old.used);
-        for from in 0..old.mask as usize + 1 {
-            let line = unsafe { &*row::<Line>(old.lines).add(from) };
-            let used = used_places(&line.keys) + (line.keys[4] != 0) as usize;
-            for i in 0..used {
-                let (to, place, _) = table.place(line.keys[i]);
-                unsafe {
-                    (*to).keys[place] = line.keys[i];
-                    (*to).values[place] = line.values[i];
-                }
+        let table = new_cache::<V>(groups, old.used);
+        for from in 0..(old.mask as usize + 1) * 16 {
+            if unsafe { *row::<u8>(old.tags).add(from) } != 0 {
+                let key = old.key(from);
+                let (place, tag) = table.free(key);
+                table.put(place, tag, key, unsafe { *old.at(from).add(2) });
             }
         }
         unsafe { *self.ptr() = table };
