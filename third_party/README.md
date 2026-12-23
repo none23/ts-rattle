@@ -201,3 +201,12 @@ from the production BAML closure.
 The published BAML executable is downloaded into ignored `.tools/`. It is not
 vendored as project source. Its source is available under Apache License 2.0
 at the release commit recorded in [toolchain.json](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/toolchain.json).
+
+## Build tool
+
+[layout](layout) puts the machine code of a release build into the order in which it runs. It is
+`tools/layout` and `crates/support/checked` of
+[Theo's port at 7816fdbc](https://github.com/pingdotgg/ts-rattle/tree/7816fdbcce30d89ebb68157f62fccedd50874434)
+without changes, under [its MIT license](layout/LICENSE). [scripts/build](../scripts/build) runs it on our object
+file. None of its code goes into the compiler. [scripts/profile](../scripts/profile) also uses `tools/profile` from
+that checkout.
