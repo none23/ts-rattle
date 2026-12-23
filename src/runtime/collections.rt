@@ -4,10 +4,12 @@ use std::simd::prelude::*;
 
 // The header keeps its address for the life of the list. Its items move when
 // it grows. In a shared session a reader on another thread may finish with the old ones.
+// Many lists have one item. If it is as small as a handle, its place is in the header.
 #[repr(C)]
 pub struct Array<T> {
     data: u32,
     len: u32,
+    item: u32,
     cap: u32,
     marker: std::marker::PhantomData<fn() -> T>,
 }
@@ -26,25 +28,23 @@ pub fn row<T>(data: u32) -> *mut T {
 
 #[inline(always)]
 fn header<T>(data: u32, len: u32, cap: u32) -> List<T> {
-    alloc(Array {
-        data,
-        len,
-        cap,
-        marker: std::marker::PhantomData,
-    })
+    alloc(array(data, len, cap))
+}
+#[inline(always)]
+fn array<T>(data: u32, len: u32, cap: u32) -> Array<T> {
+    Array { data, len, item: 0, cap, marker: std::marker::PhantomData }
+}
+
+// The item of a header, as a place for the items of its list.
+#[inline(always)]
+fn own_item(header: u32) -> u32 {
+    header + 1
 }
 
 // The header of a list whose items follow it.
 #[inline(always)]
 pub fn list_at<T>(at: usize, len: usize, cap: usize) -> List<T> {
-    unsafe {
-        *(at as *mut Array<T>) = Array {
-            data: ((at + 16) >> 3) as u32,
-            len: len as u32,
-            cap: cap as u32,
-            marker: std::marker::PhantomData,
-        };
-    }
+    unsafe { *(at as *mut Array<T>) = array(((at + 16) >> 3) as u32, len as u32, cap as u32) };
     Id::from_address(at)
 }
 
@@ -60,48 +60,23 @@ pub fn list_to_push<T>() -> List<T> {
     if align_of::<T>() > 8 {
         return new_list();
     }
-    let head = reserve(16 + ((size_of::<T>() * cap + 7) & !7));
-    unsafe {
-        *(head as *mut Array<T>) = Array {
-            data: ((head + 16) >> 3) as u32,
-            len: 0,
-            cap: cap as u32,
-            marker: std::marker::PhantomData,
-        };
-    }
-    Id::from_address(head)
+    list_at(reserve(16 + rounded(size_of::<T>() * cap)), 0, cap)
 }
 
 // The first items of a list, with room for as many as it has.
 pub fn list_prefix<T: Copy>(items: List<T>, count: i64) -> List<T> {
     let (from, count) = (items.get(), count as usize);
     let head = reserve(16 + rounded(size_of::<T>() * from.len as usize));
-    unsafe {
-        std::ptr::copy_nonoverlapping(row::<T>(from.data), (head + 16) as *mut T, count);
-        *(head as *mut Array<T>) = Array {
-            data: ((head + 16) >> 3) as u32,
-            len: count as u32,
-            cap: from.len,
-            marker: std::marker::PhantomData,
-        };
-    }
-    Id::from_address(head)
+    unsafe { std::ptr::copy_nonoverlapping(row::<T>(from.data), (head + 16) as *mut T, count) };
+    list_at(head, count, from.len as usize)
 }
 
 // New pages and recycled storage differ, so this clears the items itself. A null handle is zero.
 pub fn list_of_none<T: Copy>(length: i64) -> List<Option<Id<T>>> {
     let count = length as usize;
     let head = reserve(16 + ((count * 4 + 7) & !7));
-    unsafe {
-        std::ptr::write_bytes((head + 16) as *mut u32, 0, count);
-        *(head as *mut Array<Option<Id<T>>>) = Array {
-            data: ((head + 16) >> 3) as u32,
-            len: count as u32,
-            cap: count as u32,
-            marker: std::marker::PhantomData,
-        };
-    }
-    Id::from_address(head)
+    unsafe { std::ptr::write_bytes((head + 16) as *mut u32, 0, count) };
+    list_at(head, count, count)
 }
 
 // For readers only: every list that isn't there is this one.
@@ -116,18 +91,16 @@ pub fn list<T: Copy, const N: usize>(items: [T; N]) -> List<T> {
     // The items follow the header where their alignment allows it.
     let (head, at) = if align_of::<T>() > 8 {
         (reserve(16), room::<T>(N))
+    } else if N == 1 && size_of::<T>() == 4 {
+        let head = reserve(16);
+        (head, (own_item((head >> 3) as u32) as usize) << 3)
     } else {
         let head = reserve(16 + ((size + 7) & !7));
         (head, head + 16)
     };
     unsafe {
+        *(head as *mut Array<T>) = array((at >> 3) as u32, N as u32, N as u32);
         *(at as *mut [T; N]) = items;
-        *(head as *mut Array<T>) = Array {
-            data: (at >> 3) as u32,
-            len: N as u32,
-            cap: N as u32,
-            marker: std::marker::PhantomData,
-        };
     }
     Id::from_address(head)
 }
@@ -136,9 +109,26 @@ pub fn list_of<T: Copy>(items: &[T]) -> List<T> {
     if items.is_empty() {
         return new_list();
     }
-    let at = room::<T>(items.len());
-    unsafe { std::ptr::copy_nonoverlapping(items.as_ptr(), at as *mut T, items.len()) };
-    header((at >> 3) as u32, items.len() as u32, items.len() as u32)
+    if items.len() == 1 {
+        return list([items[0]]);
+    }
+    if align_of::<T>() > 8 {
+        let at = room::<T>(items.len());
+        unsafe { std::ptr::copy_nonoverlapping(items.as_ptr(), at as *mut T, items.len()) };
+        return header((at >> 3) as u32, items.len() as u32, items.len() as u32);
+    }
+    let head = reserve(16 + rounded(size_of::<T>() * items.len()));
+    unsafe { std::ptr::copy_nonoverlapping(items.as_ptr(), (head + 16) as *mut T, items.len()) };
+    list_at(head, items.len(), items.len())
+}
+
+// The items of a list that nothing uses after this.
+pub fn taken<T: Copy>(items: List<T>) -> List<T> {
+    let head = items.get();
+    if head.data >= (LOCALS >> 3) as u32 || head.len <= 1 {
+        return list_of(items.items());
+    }
+    header(head.data, head.len, head.cap)
 }
 
 pub fn bounds(start: i64, end: i64, size: usize) -> (usize, usize) {
@@ -226,9 +216,15 @@ impl<T: Copy> Id<Array<T>> {
         let head = self.ptr();
         unsafe {
             let old = *head;
+            if old.cap == 0 && needed == 1 && size_of::<T>() == 4 {
+                (*head).data = own_item(self.slot());
+                (*head).cap = 1;
+                return;
+            }
+            let inside = old.data == own_item(self.slot());
             let first = if size_of::<T>() > 32 { 2 } else { 4 };
             let cap = needed.max(old.cap.checked_mul(2).unwrap()).max(first);
-            if extend::<T>(old.data, old.cap as usize, cap as usize) {
+            if !inside && extend::<T>(old.data, old.cap as usize, cap as usize) {
                 (*head).cap = cap;
                 return;
             }
@@ -236,7 +232,9 @@ impl<T: Copy> Id<Array<T>> {
             if old.len != 0 {
                 std::ptr::copy_nonoverlapping(row::<T>(old.data), at as *mut T, old.len as usize);
             }
-            release::<T>(old.data, old.cap as usize);
+            if !inside {
+                release::<T>(old.data, old.cap as usize);
+            }
             (*head).data = (at >> 3) as u32;
             (*head).cap = cap;
         }
@@ -338,16 +336,8 @@ impl<T: Copy> Id<Array<T>> {
         let (a, b) = bounds(start, end, from.len as usize);
         let (count, cap) = (b - a, b - a + 2);
         let head = reserve(16 + rounded(size_of::<T>() * cap));
-        unsafe {
-            std::ptr::copy_nonoverlapping(row::<T>(from.data).add(a), (head + 16) as *mut T, count);
-            *(head as *mut Array<T>) = Array {
-                data: ((head + 16) >> 3) as u32,
-                len: count as u32,
-                cap: cap as u32,
-                marker: std::marker::PhantomData,
-            };
-        }
-        Id::from_address(head)
+        unsafe { std::ptr::copy_nonoverlapping(row::<T>(from.data).add(a), (head + 16) as *mut T, count) };
+        list_at(head, count, cap)
     }
     pub fn suffix(self, start: i64) -> Self {
         self.slice(start, self.length())
@@ -1004,6 +994,7 @@ impl<V: Copy> Id<Cache<V>> {
             }
         }
         unsafe { *self.ptr() = table };
+        outgrow((old.tags as usize) << 3, 13 * 16 * (old.mask as usize + 1));
     }
 }
 

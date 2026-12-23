@@ -170,6 +170,7 @@ NATIVE = {
     "checker.empty_member_list": "list_of_none",
     "checker.empty_type_list": "list_of_none",
     "checker.type_list_prefix": "list_prefix",
+    "ast.taken": "taken",
     "compiler.prebuilt_files": "prebuilt_files",
     "checker.push_key_word": "push_key_word",
     "checker.push_key_text": "push_key_text",
@@ -990,6 +991,8 @@ class Lower:
                     *(*tables).unwrap().get()
                 }}
             }}"""
+        if ty == "ast.Identifier":
+            return Expr(ty, f"crate::identifier({record})")
         return Expr(ty, f"alloc{"_line" if ty in LINE else ""}({record})")
 
     def method(self, ty, name):

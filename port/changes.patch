@@ -630,7 +630,7 @@ index 6f45180..93a4910 100644
      let flags = modifier_flags(declaration);
      let current: Node? = if (declaration.kind == Kind.VariableDeclaration) {
 diff --git a/ns_ast/nodes.baml b/ns_ast/nodes.baml
-index 3aa639f..639764f 100644
+index 3aa639f..8306523 100644
 --- a/ns_ast/nodes.baml
 +++ b/ns_ast/nodes.baml
 @@ -160,12 +160,8 @@ class Literal {
@@ -667,7 +667,17 @@ index 3aa639f..639764f 100644
          match (data) {
              Identifier => data.text,
              Literal => data.text,
-@@ -635,7 +634,7 @@ class Factory {
+@@ -536,6 +535,9 @@ class Node {
+     }
+ }
+ 
++// Written in Rattle. The nodes of a list that nothing uses after this, without room for more.
++function taken(nodes: Node[]) -> Node[] throws never { nodes }
++
+ class NodeList {
+     start: int,
+     end: int,
+@@ -635,7 +637,7 @@ class Factory {
              return_flow_node: null,
              fallthrough_flow_node: null,
              cached_subtree_facts: null,
@@ -31314,9 +31324,18 @@ index 0000000..1153db1
 +    list
 +}
 diff --git a/ns_parser/lists.baml b/ns_parser/lists.baml
-index fe72cc0..f662a2e 100644
+index fe72cc0..373c54c 100644
 --- a/ns_parser/lists.baml
 +++ b/ns_parser/lists.baml
+@@ -318,7 +318,7 @@ function try_delimited_list(
+     root.ast.NodeList {
+         start,
+         end: p.node_pos(),
+-        nodes,
++        nodes: root.ast.taken(nodes),
+         missing: false,
+     }
+ }
 @@ -451,9 +451,34 @@ function collection(p: Parser, object: bool) -> Node {
  }
  
@@ -31368,6 +31387,42 @@ index fe72cc0..f662a2e 100644
  function parse_list_element(
      p: Parser,
      context: ListContext,
+@@ -665,13 +684,7 @@ function node_list(
+     p.reparse_list = [];
+     let nodes: Node[] = [];
+     // JSDoc type aliases and imports belong in the nearest source or block list.
+-    let declarations = if (
+-        context == ListContext.SourceElements || context == ListContext.BlockStatements
+-    ) {
+-        nodes
+-    } else {
+-        outer_reparse_list
+-    };
++    let hoists = context == ListContext.SourceElements || context == ListContext.BlockStatements;
+     while (next_list_element(p, context, false)) {
+         let node = if (context == ListContext.SourceElements) {
+             top_level_statement(p, nodes.length())
+@@ -680,8 +693,9 @@ function node_list(
+         };
+         for (let reparse in p.reparse_list) {
+             match (reparse.kind) {
+-                root.ast.Kind.JSTypeAliasDeclaration | root.ast.Kind.JSImportDeclaration =>
+-                    declarations.push(reparse),
++                root.ast.Kind.JSTypeAliasDeclaration
++                | root.ast.Kind.JSImportDeclaration if !hoists =>
++                    outer_reparse_list.push(reparse),
+                 _ => nodes.push(reparse),
+             };
+         }
+@@ -693,7 +707,7 @@ function node_list(
+     root.ast.NodeList {
+         start,
+         end: p.node_pos(),
+-        nodes,
++        nodes: root.ast.taken(nodes),
+         missing: false,
+     }
+ }
 diff --git a/ns_parser/members.baml b/ns_parser/members.baml
 index 5d13d4a..03ff900 100644
 --- a/ns_parser/members.baml
@@ -31762,7 +31817,7 @@ index f2e1aa2..6388586 100644
 +    result
  }
 diff --git a/ns_parser/modifiers.baml b/ns_parser/modifiers.baml
-index e964e45..ef918e8 100644
+index e964e45..9fcabc9 100644
 --- a/ns_parser/modifiers.baml
 +++ b/ns_parser/modifiers.baml
 @@ -81,8 +81,11 @@ function next_follows_modifier(p: Parser) -> bool {
@@ -31810,6 +31865,15 @@ index e964e45..ef918e8 100644
      let pos = p.node_pos();
      let nodes: Node[] = [];
      // Decorators can precede the first modifier and interrupt the modifiers once.
+@@ -187,7 +199,7 @@ function modifiers(
+         root.ast.NodeList {
+             start: pos,
+             end: p.node_pos(),
+-            nodes,
++            nodes: root.ast.taken(nodes),
+             missing: false,
+         }
+     }
 diff --git a/ns_parser/parser.baml b/ns_parser/parser.baml
 index 09d1f20..5b7c7f1 100644
 --- a/ns_parser/parser.baml
@@ -31890,19 +31954,37 @@ index 09d1f20..5b7c7f1 100644
          reparse_list: [],
          has_deprecated_tag: false,
 diff --git a/ns_parser/references.baml b/ns_parser/references.baml
-index 6c725e6..be6dd54 100644
+index 6c725e6..a611abc 100644
 --- a/ns_parser/references.baml
 +++ b/ns_parser/references.baml
-@@ -175,7 +175,7 @@ function reference_children(file: Node, source_file: root.ast.NodeData, current:
+@@ -171,21 +171,13 @@ function record_node_core_module_style(file: root.ast.SourceFile, name: uint8arr
+ function reference_children(file: Node, source_file: root.ast.NodeData, current: Node) -> Node[]
+     throws never
+ {
+-    let children: Node[] = [];
++    let children = current.children();
      match (source_file) {
-         root.ast.SourceFile => {
-             if ((file.flags & root.ast.node_bit(root.ast.NodeFlag.JavaScriptFile)) != 0) {
+-        root.ast.SourceFile => {
+-            if ((file.flags & root.ast.node_bit(root.ast.NodeFlag.JavaScriptFile)) != 0) {
 -                for (let doc in root.ast.eager_jsdoc(source_file, current)) {
-+                for (let doc in eager_jsdoc(source_file, current)) {
-                     children.push(doc);
-                 }
-             }
-@@ -281,6 +281,10 @@ function dynamic_module_reference(node: Node, javascript: bool) -> Node? throws
+-                    children.push(doc);
+-                }
+-            }
+-        },
+-        _ => {},
+-    };
+-    for (let child in current.children()) {
+-        children.push(child);
++        root.ast.SourceFile
++            if (file.flags & root.ast.node_bit(root.ast.NodeFlag.JavaScriptFile)) != 0 =>
++            eager_jsdoc(source_file, current).concat(children),
++        _ => children,
+     }
+-    children
+ }
+ 
+ function reference_node_at_position(file: Node, position: int) -> Node throws never {
+@@ -281,6 +273,10 @@ function dynamic_module_reference(node: Node, javascript: bool) -> Node? throws
      null
  }
  
@@ -31913,7 +31995,7 @@ index 6c725e6..be6dd54 100644
  function collect_external_module_references(node: Node, file: root.ast.SourceFile) -> void
      throws never
  {
-@@ -299,7 +303,11 @@ function collect_external_module_references(node: Node, file: root.ast.SourceFil
+@@ -299,7 +295,11 @@ function collect_external_module_references(node: Node, file: root.ast.SourceFil
      // deliberately preserves duplicates from strings and skips escaped spellings.
      let text = file.text;
      let position = 0;

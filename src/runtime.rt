@@ -60,6 +60,8 @@ pub struct Root {
     pub missed: Missed,
     // Storage that collections have outgrown, in chains by size in words.
     spare: [u32; SPARE],
+    // What is left of the last larger one.
+    pub outgrown: Outgrown,
 }
 
 // A value that is made at most once per process, or comes with the program. Threads that
@@ -99,6 +101,13 @@ pub fn storage<T>(count: usize) -> usize {
             }
         }
     }
+    let left = unsafe { &mut (*root()).outgrown };
+    if left.size >= words << 3 {
+        let at = left.at;
+        left.at += words << 3;
+        left.size -= words << 3;
+        return at;
+    }
     let at = reserve(words << 3);
     if !shared() && at + (words << 3) > unsafe { (*root()).filled } {
         fill(at + (words << 3));
@@ -124,12 +133,31 @@ fn fill(end: usize) {
 #[inline(always)]
 pub fn release<T>(slot: u32, count: usize) {
     let words = rounded(size_of::<T>() * count) >> 3;
-    if words != 0 && words < SPARE && align_of::<T>() <= 8 && !shared() && slot < (LOCALS >> 3) as u32 {
+    if words >= SPARE {
+        return outgrow((slot as usize) << 3, words << 3);
+    }
+    if words != 0 && align_of::<T>() <= 8 && !shared() && slot < (LOCALS >> 3) as u32 {
         unsafe {
             let chain = &raw mut (*root()).spare[words];
             *(((slot as usize) << 3) as *mut u32) = *chain;
             *chain = slot;
         }
+    }
+}
+
+// Room in large storage that a collection has outgrown. `storage` takes some from its start.
+#[derive(Clone, Copy)]
+pub struct Outgrown {
+    at: usize,
+    size: usize,
+}
+
+#[cold]
+#[inline(never)]
+pub fn outgrow(at: usize, size: usize) {
+    let left = unsafe { &mut (*root()).outgrown };
+    if !shared() && at < LOCALS && size & !7 > left.size {
+        *left = Outgrown { at, size: size & !7 };
     }
 }
 
@@ -198,6 +226,9 @@ pub fn heap_image() -> Vec<u8> {
         let top = ((*root()).top.load(Ordering::Relaxed) + 4095) & !4095;
         (*root()).top.store(top, Ordering::Relaxed);
         std::ptr::write_bytes(&raw mut (*root()).context, 0, 1);
+        // A write to a page of the image costs a copy of it.
+        (*root()).spare = [0; SPARE];
+        (*root()).outgrown = Outgrown { at: 0, size: 0 };
         let mut image = std::slice::from_raw_parts(BASE as *const u8, top - BASE).to_vec();
         let names = strings::name_pages();
         image.extend_from_slice(names);
@@ -368,7 +399,7 @@ const LINE: usize = 64;
 // port/local.py finds them. The block's `Locals` gives their room back, and `protect` does
 // for blocks that an error leaves. Threads that share the heap have no such stack each, so
 // there these are objects like all others.
-const LOCALS: usize = BASE + (25 << 30);
+pub const LOCALS: usize = BASE + (25 << 30);
 
 pub struct Locals {
     start: usize,

@@ -23,7 +23,7 @@ METHODS = {
 }  # fmt: skip
 READS = {"concat"}
 # Functions of the runtime that only read a list.
-RUNTIME = {"crate::hash_types", "crate::hash_types_and_last", "crate::hash_declarations"}
+RUNTIME = {"crate::taken", "crate::hash_types", "crate::hash_types_and_last", "crate::hash_declarations"}
 METHOD = re.compile(r"\.(\w+)\(")
 OPENS, CLOSES = "([{", ")]}"
 

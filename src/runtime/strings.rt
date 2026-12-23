@@ -1306,7 +1306,7 @@ pub fn scan_plain_name(state: Id<scanner::State>, source: Bytes, start: i64, end
     unsafe {
         (*state.ptr()).pos = (start + len as i64) as i32;
         (*state.ptr()).value = name;
-        (*state.ptr()).kind = *((((name.0.slot() as usize) << 3) + 16) as *const ast::Kind);
+        (*state.ptr()).kind = name_kind(name);
     }
     true
 }
@@ -1331,8 +1331,19 @@ pub fn after_spaces(source: Bytes, pos: i64, end: i64) -> i64 {
 // All names are here and nothing else is, so the place of an object tells whether it is one.
 // Two that differ in their place differ.
 pub const NAMES: usize = BASE + (26 << 30);
-// The text of a name is this far from its object, and its kind is between.
+// The text of a name is this far from its object. Between are the data of all identifiers with
+// that name, which is the handle of the name itself, and its kind.
 const NAME: usize = 24;
+const DATA: usize = 16;
+const KIND: usize = 20;
+
+#[inline(always)]
+pub fn identifier(value: ast::Identifier) -> Id<ast::Identifier> {
+    if value.text.is_name() {
+        return Id::from_slot(value.text.0.slot() + (DATA >> 3) as u32);
+    }
+    alloc(value)
+}
 
 // The table of all names has the hash of each and its handle. A search needs no lock: a place
 // gets its handle once, after the hash, and a larger table replaces the old one when it is ready.
@@ -1401,7 +1412,10 @@ fn add_name(from: usize, len: usize) -> Bytes {
         names.top = at + (NAME + len + 7 & !7);
         copy_to(from, at + NAME, len);
         let name = Bytes::header(at, at + NAME, len, SHARED);
-        unsafe { *((at + 16) as *mut ast::Kind) = scanner::identifier_kind_bytes(name) };
+        unsafe {
+            *((at + DATA) as *mut ast::Identifier) = ast::Identifier { text: name };
+            *((at + KIND) as *mut ast::Kind) = scanner::identifier_kind_bytes(name);
+        }
         let table = names.table.load(Ordering::Relaxed);
         fill_name_slot(table, slot, hash, name.0.slot());
         names.used += 1;
@@ -1451,7 +1465,7 @@ pub fn name_pages() -> &'static [u8] {
 #[inline(always)]
 pub fn name_kind(name: Bytes) -> ast::Kind {
     if name.is_name() {
-        return unsafe { *((((name.0.slot() as usize) << 3) + 16) as *const ast::Kind) };
+        return unsafe { *((((name.0.slot() as usize) << 3) + KIND) as *const ast::Kind) };
     }
     scanner::identifier_kind_bytes(name)
 }
