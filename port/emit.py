@@ -217,7 +217,10 @@ LINES = {
     "contextual_elements unrelated",
     "checker.Checker": "instantiated_signatures discriminated_contextual_types source_file_checks "
     "module_symbol_links declared_type_parameters declared_class_interface_types declared_type_aliases "
-    "declared_alias_types",
+    "declared_alias_types members_and_exports_links",
+    "checker.GenericIndexTypes": "types",
+    "checker.CheckerIterationProtocolState": "cache",
+    "checker.CheckerFlowReachability": "shared effects",
     "checker.ApparentTypes": "intersection_types",
     "checker.CheckerTypeNormalization": "equivalent_base_types",
     "checker.TypeSimplification": "reading writing",
