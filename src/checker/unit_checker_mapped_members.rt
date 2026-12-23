@@ -15,6 +15,7 @@ pub struct CheckerMappedMemberCollector {
     pub link_declarations: bool,
     pub members: Id<ast::SymbolTable>,
     pub indices: Option<List<Id<checker::IndexInfo>>>,
+    pub visited: Option<Id<ast::Symbol>>,
 }
 pub fn checker_CheckerMappedMemberCollector_checker_TypeVisitor_visit_type(
     self_: Id<checker::CheckerMappedMemberCollector>,
@@ -82,12 +83,25 @@ pub fn checker_resolve_mapped_type_members(checker: Id<checker::Checker>, type_:
         link_declarations,
         members,
         indices: None,
+        visited: None,
     });
     if checker::checker_MappedTypeDeclarations_is_keyof_constraint_declaration(declarations, type_) {
-        checker::visit_mapped_property_keys(
+        for property in match checker::checker_get_properties_of_type(checker, modifiers) {
+            Some(_value2) => _value2,
+            None => no_items::<Id<ast::Symbol>>(),
+        }
+        .walk()
+        {
+            put!(collector, visited, Some(property));
+            checker::checker_CheckerMappedMemberCollector_checker_TypeVisitor_visit_type(
+                collector,
+                checker::checker_get_literal_type_from_property(checker, property, 19456i64, false),
+            );
+        }
+        put!(collector, visited, None);
+        checker::visit_mapped_index_keys(
             checker.get().host,
             modifiers,
-            19456i64,
             false,
             checker.get().types.get().string_type,
             pack(collector),
@@ -178,11 +192,15 @@ pub fn checker_mapped_member_add_property(
     let modifiers = state.get().template_modifiers;
     let mut original: Option<Id<ast::Symbol>> = None;
     if checker::is_type_usable_as_property_name(key) {
-        original = checker::checker_get_property_of_type(
-            checker,
-            state.get().modifiers,
-            checker::property_name_from_type(key),
-        );
+        let key_name = if checker::same_type(Some(key), Some(name_type)) {
+            name
+        } else {
+            checker::property_name_from_type(key)
+        };
+        original = state.get().visited;
+        if ((original).is_none() || !same_bytes((original).unwrap().get().name, key_name)) {
+            original = checker::checker_get_property_of_type(checker, state.get().modifiers, key_name);
+        }
     };
     let optional = (((modifiers & 4i64) != 0i64)
         || ((((modifiers & 8i64) == 0i64) && (original).is_some())
@@ -207,28 +225,49 @@ pub fn checker_mapped_member_add_property(
     if strip_optional {
         checks = (checks | 4194304i64);
     };
-    let property = checker::checker_SymbolFactory_new_symbol(checker.get().symbols, flags, name, checks);
-    let links = checker::checker_Checker_links(checker, property);
-    put_rare!(
-        links,
-        containing_type,
-        Some(state.get().type_),
-        checker::CheckerSymbolLinksRare
+    let host = checker.get().host;
+    put!(
+        host,
+        next_symbol_id,
+        (host.get().next_symbol_id).checked_add(1i64).unwrap()
     );
-    put_rare!(links, name_type, Some(name_type), checker::CheckerSymbolLinksRare);
-    put_rare!(links, key_type, Some(key), checker::CheckerSymbolLinksRare);
-    if (original).is_some() {
-        put_rare!(
-            links,
-            origins,
-            Some(crate::list([(original).unwrap()])),
-            checker::CheckerSymbolLinksRare
-        );
-        if state.get().link_declarations {
-            put!(property, declarations, (original).unwrap().get().declarations);
-        }
+    let links = alloc(checker::CheckerSymbolLinks {
+        owner: host.get().symbol_identity_owner,
+        key: to_i32(host.get().next_symbol_id),
+        value_type: None,
+        target: None,
+        mapper: None,
+        origin: original,
+        second_origin: None,
+        rare: Some(alloc(checker::CheckerSymbolLinksRare {
+            write_type: None,
+            name_type: Some(name_type),
+            containing_type: Some(state.get().type_),
+            deferred_type: None,
+            key_type: Some(key),
+            alias: None,
+        })),
+    });
+    let declarations = if state.get().link_declarations {
+        (original).and_then(|it| it.get().declarations)
+    } else {
+        let _: Option<()> = { None };
+        None
     };
-    ast::ast_SymbolTable_set(state.get().members, name, property);
+    ast::ast_SymbolTable_set(
+        state.get().members,
+        name,
+        checker::checker_SymbolFactory_linked_symbol(
+            checker.get().symbols,
+            flags,
+            name,
+            checks,
+            declarations,
+            None,
+            None,
+            links,
+        ),
+    );
     ()
 }
 

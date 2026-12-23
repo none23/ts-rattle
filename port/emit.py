@@ -252,7 +252,7 @@ NARROW = {
     "checker.CheckerNodeLinks", "checker.ReferenceFlowTraversal",
     "checker.InferenceInfo",
     "checker.TypeMapper", "checker.CheckerInferenceState", "checker.CheckerConditionalEvaluation",
-    "checker.IntersectionConstructionFrame", "checker.InterfaceType",
+    "checker.IntersectionConstruction", "checker.InterfaceType",
 }
 UNSIGNED = {"flags", "check_flags", "object_flags", "id", "recursion_key", "cached_subtree_facts"}
 # Optional fields that most objects of a class never set live in a second object, which the

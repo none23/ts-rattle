@@ -3401,6 +3401,60 @@ index ffbe19d..64b96f1 100644
  }
  
  // Pure actual-payload eligibility. No expected union, key-property read/write,
+diff --git a/ns_checker/checker_awaited_types_worker.baml b/ns_checker/checker_awaited_types_worker.baml
+index 87cc5bd..35a213e 100644
+--- a/ns_checker/checker_awaited_types_worker.baml
++++ b/ns_checker/checker_awaited_types_worker.baml
+@@ -6,6 +6,49 @@ enum CheckerAwaitedStage {
+     Promise,
+ }
+ 
++class UnionMappingFrame {
++    type: Type,
++    members: Type[],
++    index: int,
++    mapped: Type[],
++    changed: bool,
++
++    function accept(self, member: Type, mapped: Type?) -> void throws never {
++        if (!same_type(member, mapped)) {
++            self.changed = true;
++        }
++        if (mapped != null) {
++            self.mapped.push(mapped);
++        }
++        self.index += 1;
++    }
++
++    function finish(self, unions: UnionTypeConstructor, no_reductions: bool) -> Type? {
++        if (!self.changed) {
++            return self.type;
++        }
++        if (self.mapped.length() == 0) {
++            return null;
++        }
++        let reduction = if (no_reductions) {
++            UnionReduction.None
++        } else {
++            UnionReduction.Literal
++        };
++        unions.get_union_type(self.mapped, reduction = reduction)
++    }
++}
++
++function union_mapping_frame(type: Type) -> UnionMappingFrame throws never {
++    UnionMappingFrame {
++        type,
++        members: union_mapping_members(type),
++        index: 0,
++        mapped: [],
++        changed: false,
++    }
++}
++
+ class CheckerAwaitedFrame {
+     type: Type,
+     stage: CheckerAwaitedStage,
 diff --git a/ns_checker/checker_binary_assignment.baml b/ns_checker/checker_binary_assignment.baml
 index f12ea0f..cdae6e2 100644
 --- a/ns_checker/checker_binary_assignment.baml
@@ -4311,23 +4365,18 @@ index 806a7ae..379b657 100644
      checker_non_dotted_flow_reference_key()
  }
 diff --git a/ns_checker/checker_flow_effects_eligibility.baml b/ns_checker/checker_flow_effects_eligibility.baml
-index 92e1fe8..c5d21d5 100644
+index 92e1fe8..7a83e4a 100644
 --- a/ns_checker/checker_flow_effects_eligibility.baml
 +++ b/ns_checker/checker_flow_effects_eligibility.baml
-@@ -100,10 +100,10 @@ function checker_flow_explicit_type_worker(
+@@ -100,7 +100,7 @@ function checker_flow_explicit_type_worker(
          return null;
      }
      if ((symbol.check_flags & root.ast.check_bit(root.ast.CheckFlag.Mapped)) != 0) {
 -        let origin = (CheckerSignatureSymbolHost { checker }).links(symbol).synthetic_origin;
-+        let origins = checker.links(symbol).origins;
++        let origin = checker.links(symbol).origin;
          if (
--            origin != null
--                && checker_get_explicit_type_of_symbol(checker, origin, diagnostic = diagnostic)
-+            origins != null
-+                && checker_get_explicit_type_of_symbol(checker, origins[0], diagnostic = diagnostic)
-                     != null
-         ) {
-             return get_type_of_symbol(checker, symbol);
+             origin != null
+                 && checker_get_explicit_type_of_symbol(checker, origin, diagnostic = diagnostic)
 diff --git a/ns_checker/checker_flow_reachability.baml b/ns_checker/checker_flow_reachability.baml
 index 538bc40..3ec2276 100644
 --- a/ns_checker/checker_flow_reachability.baml
@@ -4955,7 +5004,7 @@ index 83e58a1..9d43f35 100644
  }
  
 diff --git a/ns_checker/checker_hover_symbols.baml b/ns_checker/checker_hover_symbols.baml
-index fca4352..7940e16 100644
+index fca4352..fe4c5c0 100644
 --- a/ns_checker/checker_hover_symbols.baml
 +++ b/ns_checker/checker_hover_symbols.baml
 @@ -76,7 +76,7 @@ function checker_hover_reference_type(
@@ -4967,7 +5016,7 @@ index fca4352..7940e16 100644
      if (!root.ast.same_symbol(checker_export_symbol_of_value(checker, resolved), symbol)) {
          return null;
      }
-@@ -102,22 +102,14 @@ function checker_hover_immediate_root_symbols(
+@@ -102,22 +102,15 @@ function checker_hover_immediate_root_symbols(
      checker: Checker,
      symbol: root.ast.Symbol,
  ) -> root.ast.Symbol[] {
@@ -4988,13 +5037,14 @@ index fca4352..7940e16 100644
 -            return [
 -                links?.synthetic_origin ?? baml.sys.panic("Synthetic origin disappeared"),
 -            ];
-+        let origins = links?.origins;
-+        if (origins != null) {
-+            return origins;
++        let origin = links?.origin;
++        if (origin != null) {
++            let second = links?.second_origin;
++            return if (second == null) { [origin] } else { [origin, second] };
          }
          let target = checker_hover_symbol_target(checker, symbol);
          if (target == null) {
-@@ -146,17 +138,11 @@ function checker_hover_symbol_target(checker: Checker, symbol: root.ast.Symbol)
+@@ -146,17 +139,11 @@ function checker_hover_symbol_target(checker: Checker, symbol: root.ast.Symbol)
      let result: root.ast.Symbol? = null;
      let next: root.ast.Symbol? = symbol;
      while (next != null) {
@@ -6618,7 +6668,7 @@ index ab5f649..0000000
 -    type_instantiation_frame(state.type, mapper, null)
 -}
 diff --git a/ns_checker/checker_mapped_members.baml b/ns_checker/checker_mapped_members.baml
-index b65c295..557c60f 100644
+index b65c295..ab9b6b6 100644
 --- a/ns_checker/checker_mapped_members.baml
 +++ b/ns_checker/checker_mapped_members.baml
 @@ -1,22 +1,5 @@
@@ -6644,7 +6694,47 @@ index b65c295..557c60f 100644
  class CheckerMappedMemberCollector {
      checker: Checker,
      type: Type,
-@@ -122,14 +105,13 @@ function checker_mapped_member_add(
+@@ -28,6 +11,8 @@ class CheckerMappedMemberCollector {
+     link_declarations: bool,
+     members: root.ast.SymbolTable,
+     indices: IndexInfo[]?,
++    // The property of the modifiers type whose key is visited, if there is one.
++    visited: root.ast.Symbol?,
+ }
+ 
+ implement TypeVisitor for CheckerMappedMemberCollector {
+@@ -82,16 +67,22 @@ function checker_resolve_mapped_type_members(checker: Checker, type: Type) -> vo
+         link_declarations,
+         members,
+         indices: null,
++        visited: null,
+     };
+     if (declarations.is_keyof_constraint_declaration(type)) {
+-        visit_mapped_property_keys(
+-            checker.host,
+-            modifiers,
+-            type_bit(TypeFlag.StringOrNumberLiteralOrUnique),
+-            false,
+-            checker.types.string_type,
+-            collector,
+-        );
++        for (let property in checker_get_properties_of_type(checker, modifiers) ?? []) {
++            collector.visited = property;
++            collector.visit_type(
++                checker_get_literal_type_from_property(
++                    checker,
++                    property,
++                    type_bit(TypeFlag.StringOrNumberLiteralOrUnique),
++                    false,
++                ),
++            );
++        }
++        collector.visited = null;
++        visit_mapped_index_keys(checker.host, modifiers, false, checker.types.string_type, collector);
+     } else {
+         for_each_type(
+             checker_mapped_lower_bound_of_key_type(checker, constraint),
+@@ -122,14 +113,13 @@ function checker_mapped_member_add(
          checker_mapped_member_add_property(state, key, name_type, name);
          return;
      }
@@ -6662,22 +6752,61 @@ index b65c295..557c60f 100644
          key,
      ]);
  }
-@@ -175,12 +157,12 @@ function checker_mapped_member_add_property(
+@@ -144,8 +134,11 @@ function checker_mapped_member_add_property(
+     let modifiers = state.template_modifiers;
+     let original: root.ast.Symbol? = null;
+     if (is_type_usable_as_property_name(key)) {
+-        original =
+-            checker_get_property_of_type(checker, state.modifiers, property_name_from_type(key));
++        let key_name = if (same_type(key, name_type)) { name } else { property_name_from_type(key) };
++        original = state.visited;
++        if (original == null || original.name != key_name) {
++            original = checker_get_property_of_type(checker, state.modifiers, key_name);
++        }
+     }
+     let optional = (modifiers & mapped_modifier_bit(MappedTypeModifier.IncludeOptional)) != 0
+         || (modifiers & mapped_modifier_bit(MappedTypeModifier.ExcludeOptional)) == 0
+@@ -174,18 +167,28 @@ function checker_mapped_member_add_property(
+     if (strip_optional) {
          checks |= root.ast.check_bit(root.ast.CheckFlag.StripOptional);
      }
-     let property = checker.symbols.new_symbol(flags, name, check_flags = checks);
+-    let property = checker.symbols.new_symbol(flags, name, check_flags = checks);
 -    let links = (CheckerSignatureSymbolHost { checker }).links(property);
-+    let links = checker.links(property);
-     links.containing_type = state.type;
-     links.name_type = name_type;
+-    links.containing_type = state.type;
+-    links.name_type = name_type;
 -    checker_mapped_member_links(checker, property).key_type = key;
-+    links.key_type = key;
-     if (original != null) {
+-    if (original != null) {
 -        links.synthetic_origin = original;
-+        links.origins = [original];
-         if (state.link_declarations) {
-             property.declarations = original.declarations;
-         }
+-        if (state.link_declarations) {
+-            property.declarations = original.declarations;
+-        }
+-    }
+-    state.members.set(name, property);
++    let host = checker.host;
++    host.next_symbol_id += 1;
++    let links = CheckerSymbolLinks {
++        owner: host.symbol_identity_owner,
++        key: host.next_symbol_id,
++        value_type: null,
++        write_type: null,
++        target: null,
++        mapper: null,
++        name_type,
++        containing_type: state.type,
++        deferred_type: null,
++        key_type: key,
++        alias: null,
++        origin: original,
++        second_origin: null,
++    };
++    let declarations = if (state.link_declarations) { original?.declarations } else { null };
++    state.members.set(
++        name,
++        checker.symbols.linked_symbol(flags, name, checks, declarations, null, null, links),
++    );
+ }
+ 
+ function checker_mapped_member_add_index(
 diff --git a/ns_checker/checker_mapped_members_types.baml b/ns_checker/checker_mapped_members_types.baml
 index 1114b02..b392a76 100644
 --- a/ns_checker/checker_mapped_members_types.baml
@@ -7349,7 +7478,7 @@ index 60b58b5..2d3bd7d 100644
          let updated = checker_object_literal_regular_type(checker, original);
          let result = if (same_type(original, updated)) { property } else { checker_object_literal_symbol_with_type(checker, property, updated) };
 diff --git a/ns_checker/checker_object_spreads.baml b/ns_checker/checker_object_spreads.baml
-index 39467dc..3dc8030 100644
+index 39467dc..fc3c16c 100644
 --- a/ns_checker/checker_object_spreads.baml
 +++ b/ns_checker/checker_object_spreads.baml
 @@ -171,7 +171,7 @@ function checker_object_spreads_anonymous(
@@ -7379,7 +7508,7 @@ index 39467dc..3dc8030 100644
                  || !checker_object_spreads_is_spreadable(property)
          ) {
              continue;
-@@ -247,13 +247,11 @@ function checker_object_spreads_merge_property(
+@@ -247,13 +247,12 @@ function checker_object_spreads_merge_property(
              reduction = UnionReduction.Subtype,
          );
      }
@@ -7390,7 +7519,8 @@ index 39467dc..3dc8030 100644
 -    links.right_spread = right_property;
 +    let links = checker.links(result);
 +    links.value_type = value;
-+    links.origins = [property, right_property];
++    links.origin = property;
++    links.second_origin = right_property;
      result.declarations = declarations;
 -    links.name_type = (CheckerSignatureSymbolHost { checker }).links(property).name_type;
 +    links.name_type = checker.links(property).name_type;
@@ -7398,7 +7528,7 @@ index 39467dc..3dc8030 100644
  }
  
 diff --git a/ns_checker/checker_object_spreads_properties.baml b/ns_checker/checker_object_spreads_properties.baml
-index a2053d8..62086b9 100644
+index a2053d8..7383d77 100644
 --- a/ns_checker/checker_object_spreads_properties.baml
 +++ b/ns_checker/checker_object_spreads_properties.baml
 @@ -69,12 +69,11 @@ function checker_object_spreads_symbol(
@@ -7414,7 +7544,7 @@ index a2053d8..62086b9 100644
 -    links.name_type = (CheckerSignatureSymbolHost { checker }).links(property).name_type;
 -    links.synthetic_origin = property;
 +    links.name_type = checker.links(property).name_type;
-+    links.origins = [property];
++    links.origin = property;
      result
  }
  
@@ -14544,10 +14674,10 @@ index f0762f1..70d2772 100644
  
  function checker_accessibility_declaration_container(
 diff --git a/ns_checker/checker_symbol_merging.baml b/ns_checker/checker_symbol_merging.baml
-index c9058c6..2246b68 100644
+index c9058c6..f0f5aa5 100644
 --- a/ns_checker/checker_symbol_merging.baml
 +++ b/ns_checker/checker_symbol_merging.baml
-@@ -2,37 +2,85 @@
+@@ -2,37 +2,87 @@
  // checker.go at fed0bf24149fb1ed36039212648bafdafc1ea10e:
  // combineSymbolTables through recordMergedSymbol, and mergeGlobalSymbol.
  
@@ -14568,9 +14698,10 @@ index c9058c6..2246b68 100644
 +    // The key of a mapped type's property.
 +    key_type: Type?,
 +    alias: CheckerAliasSymbolLinks?,
-+    // The property a mapped or partial spread property comes from, or both sides
-+    // of a merged spread property.
-+    origins: root.ast.Symbol[]?,
++    // The property a mapped or partial spread property comes from. A merged spread
++    // property comes from two.
++    origin: root.ast.Symbol?,
++    second_origin: root.ast.Symbol?,
  }
  
 -// Buckets remain authoritative when a shared AST moves between Checkers.
@@ -14651,7 +14782,8 @@ index c9058c6..2246b68 100644
 +        deferred_type: null,
 +        key_type: null,
 +        alias: null,
-+        origins: null,
++        origin: null,
++        second_origin: null,
 +    };
 +    symbol.links = links;
 +    links
@@ -18557,12 +18689,47 @@ index e299f54..62ee7fd 100644
      let parent = node.parent ?? baml.sys.panic("Identifier has no parent");
      if (name == b"await" && parent.kind == root.ast.Kind.CallExpression) {
 diff --git a/ns_checker/index_types.baml b/ns_checker/index_types.baml
-index 33cf9df..5bfb202 100644
+index 33cf9df..6f999ef 100644
 --- a/ns_checker/index_types.baml
 +++ b/ns_checker/index_types.baml
-@@ -59,15 +59,14 @@ function push_index_members(pending: Type[], type: Type) -> void throws never {
+@@ -25,17 +25,14 @@ class TypeReductionQueries {
+     }
+ 
+     function generic_reducible_type(self, type: Type) -> bool {
+-        let pending = [type];
+-        while (pending.length() != 0) {
+-            let current = pending[pending.length() - 1];
+-            pending.pop();
+-            if (
+-                current.is_union()
+-                    && (current.object_flags & object_bit(ObjectFlag.ContainsIntersections)) != 0
+-            ) {
+-                push_index_members(pending, current);
+-            } else if (current.is_intersection() && self.reducible_intersection(current)) {
+-                return true;
++        if (type.is_intersection()) {
++            return self.reducible_intersection(type);
++        }
++        if ((type.object_flags & object_bit(ObjectFlag.ContainsIntersections)) != 0 && type.is_union()) {
++            for (let member in type.types() ?? []) {
++                if (self.generic_reducible_type(member)) {
++                    return true;
++                }
+             }
+         }
+         false
+@@ -50,24 +47,15 @@ function unique_literal_for_type_parameter(type: Type, unique_literal: Type) ->
+     }
  }
  
+-// Keep left-to-right traversal when popping members from the stack.
+-function push_index_members(pending: Type[], type: Type) -> void throws never {
+-    let members = type.types() ?? [];
+-    for (let i = members.length() - 1; i >= 0; i -= 1) {
+-        pending.push(members[i]);
+-    }
+-}
+-
  function key_type_included(type: Type, include: int) -> bool throws never {
 -    let pending = [type];
 -    while (pending.length() != 0) {
@@ -18584,7 +18751,7 @@ index 33cf9df..5bfb202 100644
          }
      }
      false
-@@ -93,7 +92,7 @@ class PropertyKeyTypes {
+@@ -93,7 +81,7 @@ class PropertyKeyTypes {
      string_type: Type,
      string_or_number_type: Type,
      enum_number_index_info: IndexInfo?,
@@ -18593,7 +18760,7 @@ index 33cf9df..5bfb202 100644
  
      function index_key(self, info: IndexInfo, include: int) -> Type? throws never {
          if (root.identity.same(self.enum_number_index_info, info)) {
-@@ -110,11 +109,8 @@ class PropertyKeyTypes {
+@@ -110,11 +98,8 @@ class PropertyKeyTypes {
      }
  
      function get(self, type: Type, include: int, include_origin: bool) -> Type {
@@ -18607,8 +18774,130 @@ index 33cf9df..5bfb202 100644
          let cached = self.types.get(key);
          if (cached != null) {
              return cached;
+@@ -175,40 +160,6 @@ interface MappedIndexTypeResolver {
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+ }
+ 
+-enum IndexTypeStage {
+-    Start,
+-    Members,
+-    NoInfer,
+-}
+-
+-class IndexTypeFrame {
+-    type: Type,
+-    stage: IndexTypeStage,
+-    members: Type[],
+-    index: int,
+-    mapped: Type[],
+-    child: Type?,
+-
+-    function accept(self, result: Type) -> void throws never {
+-        if (self.stage == IndexTypeStage.Members) {
+-            self.mapped.push(result);
+-        } else {
+-            self.child = result;
+-        }
+-    }
+-}
+-
+-function index_type_frame(type: Type) -> IndexTypeFrame throws never {
+-    IndexTypeFrame {
+-        type,
+-        stage: IndexTypeStage.Start,
+-        members: [],
+-        index: 0,
+-        mapped: [],
+-        child: null,
+-    }
+-}
+-
+ class IndexTypeConstructor {
+     generic_indices: GenericIndexTypes,
+     generics: GenericTypeQueries,
+@@ -251,31 +202,29 @@ class IndexTypeConstructor {
+         false
+     }
+ 
+-    function start_index_type(
+-        self,
+-        frame: IndexTypeFrame,
+-        flags: int,
+-        frames: IndexTypeFrame[],
+-    ) -> Type? {
+-        let current = self.reductions.resolver.reduced_type(frame.type);
+-        frame.type = current;
++    function index_type(self, type: Type, flags: int = 0) -> Type {
++        let current = self.reductions.resolver.reduced_type(type);
+         if (is_no_infer_type(current)) {
+             let data = current.data;
+             let base = match (data) {
+                 SubstitutionType => data.base_type ?? baml.sys.panic("NoInfer has no base type"),
+                 _ => baml.sys.panic("NoInfer has no substitution payload"),
+             };
+-            frame.stage = IndexTypeStage.NoInfer;
+-            frames.push(index_type_frame(base));
+-            return null;
++            return self.substitutions.no_infer_type(self.index_type(base, flags = flags));
+         }
+         if (self.should_defer(current, flags)) {
+             return self.generic_indices.get(current, flags);
+         }
+         if (current.is_union() || current.is_intersection()) {
+-            frame.members = current.types() ?? [];
+-            frame.stage = IndexTypeStage.Members;
+-            return null;
++            let keys: Type[] = [];
++            for (let member in current.types() ?? []) {
++                keys.push(self.index_type(member, flags = flags));
++            }
++            return if (current.is_union()) {
++                self.intersections.get_intersection_type(keys)
++            } else {
++                self.unions.get_union_type(keys)
++            };
+         }
+         if ((current.object_flags & object_bit(ObjectFlag.Mapped)) != 0) {
+             return self.mapped.mapped_index_type(current, flags);
+@@ -299,36 +248,4 @@ class IndexTypeConstructor {
+         }
+         self.properties.get(current, include, flags == 0)
+     }
+-
+-    function index_type(self, type: Type, flags: int = 0) -> Type {
+-        let frames = [index_type_frame(type)];
+-        while (frames.length() != 0) {
+-            let frame = frames[frames.length() - 1];
+-            let result: Type? = null;
+-            if (frame.stage == IndexTypeStage.Start) {
+-                result = self.start_index_type(frame, flags, frames);
+-            } else if (frame.stage == IndexTypeStage.NoInfer) {
+-                result = self.substitutions.no_infer_type(
+-                    frame.child ?? baml.sys.panic("NoInfer index produced no type"),
+-                );
+-            } else if (frame.index < frame.members.length()) {
+-                let child = frame.members[frame.index];
+-                frame.index += 1;
+-                frames.push(index_type_frame(child));
+-            } else if (frame.type.is_union()) {
+-                result = self.intersections.get_intersection_type(frame.mapped);
+-            } else {
+-                result = self.unions.get_union_type(frame.mapped);
+-            }
+-            if (result == null) {
+-                continue;
+-            }
+-            frames.pop();
+-            if (frames.length() == 0) {
+-                return result;
+-            }
+-            frames[frames.length() - 1].accept(result);
+-        }
+-        baml.sys.panic("Index construction ended without a result")
+-    }
+ }
 diff --git a/ns_checker/indexed_access.baml b/ns_checker/indexed_access.baml
-index 4a10537..a6d9ffe 100644
+index 4a10537..a8ca1ff 100644
 --- a/ns_checker/indexed_access.baml
 +++ b/ns_checker/indexed_access.baml
 @@ -38,98 +38,6 @@ interface IndexedAccessResolver {
@@ -18914,16 +19203,28 @@ index 4a10537..a6d9ffe 100644
          }
          true
      }
-@@ -374,8 +229,8 @@ class StringIndexSignatureQueries {
+@@ -374,16 +229,13 @@ class StringIndexSignatureQueries {
          if (
              (type.flags & type_bit(TypeFlag.Object)) == 0
                  || self.generics.is_generic_mapped_type(type)
 -                || (self.properties.properties(type) ?? []).length() != 0
-                 || (self.properties.index_infos(type) ?? []).length() != 1
-+                || (self.properties.properties(type) ?? []).length() != 0
+-                || (self.properties.index_infos(type) ?? []).length() != 1
          ) {
              return false;
          }
+-        for (let info in self.properties.index_infos(type) ?? []) {
+-            if (same_type(info.key_type, self.string_type)) {
+-                return true;
+-            }
+-        }
+-        false
++        // Asking for the properties creates them, so they come last.
++        let infos = self.properties.index_infos(type) ?? [];
++        infos.length() == 1
++            && same_type(infos[0].key_type, self.string_type)
++            && (self.properties.properties(type) ?? []).length() == 0
+     }
+ }
 diff --git a/ns_checker/inference.baml b/ns_checker/inference.baml
 index 2932fd0..0b7544f 100644
 --- a/ns_checker/inference.baml
@@ -19475,31 +19776,106 @@ index 0000000..e19de6d
 +    }
 +}
 diff --git a/ns_checker/intersection_construction.baml b/ns_checker/intersection_construction.baml
-index a1b526a..e7da1ba 100644
+index a1b526a..89a9421 100644
 --- a/ns_checker/intersection_construction.baml
 +++ b/ns_checker/intersection_construction.baml
-@@ -23,7 +23,9 @@ class IntersectionConstructionFrame {
+@@ -6,83 +6,26 @@ interface IntersectionTypeRelations {
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+ }
+ 
+-enum IntersectionConstructionPhase {
+-    Start,
+-    Forward,
+-    Nullable,
+-    DivideLeft,
+-    DivideRight,
+-    CrossProduct,
+-}
+-
+-class IntersectionConstructionFrame {
++class IntersectionConstruction {
+     input: Type[],
+     flags: int,
+-    alias: TypeAlias?,
+-    phase: IntersectionConstructionPhase,
      members: Type[],
      includes: int,
      object_flags: int,
 -    key: string?,
-+    // Where the result belongs in the cache, once that is known. The members change later.
-+    hash: int?,
-+    cached_members: Type[],
-     child: Type?,
-     left: Type?,
-     nullable: Type?,
-@@ -74,7 +76,8 @@ function intersection_construction_frame(
-         members: [],
-         includes: 0,
-         object_flags: 0,
+-    child: Type?,
+-    left: Type?,
+-    nullable: Type?,
+-    constituents: Type[],
+-    index: int,
+-    count: int,
+-    waiting: bool,
+-
+-    // Resume this phase after the child intersection has been computed.
+-    function push_child(
+-        self,
+-        stack: IntersectionConstructionFrame[],
+-        phase: IntersectionConstructionPhase,
+-        members: Type[],
+-        alias: TypeAlias? = null,
+-    ) -> void {
+-        self.phase = phase;
+-        self.child = null;
+-        stack.push(intersection_construction_frame(members, self.flags, alias));
+-    }
+-
+-    // The rightmost union varies fastest in the cross product.
+-    function cross_product_members(self) -> Type[] {
+-        let members = self.members.slice(0, self.members.length());
+-        let position = self.index;
+-        for (let i = members.length() - 1; i >= 0; i -= 1) {
+-            let member = members[i];
+-            if (member.is_union()) {
+-                let options = member.types() ?? [];
+-                members[i] = options[position % options.length()];
+-                position /= options.length();
+-            }
+-        }
+-        members
+-    }
+ }
+ 
+-function intersection_construction_frame(
+-    types: Type[],
+-    flags: int,
+-    alias: TypeAlias?,
+-) -> IntersectionConstructionFrame throws never {
+-    IntersectionConstructionFrame {
+-        input: types,
+-        flags,
+-        alias,
+-        phase: IntersectionConstructionPhase.Start,
+-        members: [],
+-        includes: 0,
+-        object_flags: 0,
 -        key: null,
-+        hash: null,
-+        cached_members: [],
-         child: null,
-         left: null,
-         nullable: null,
-@@ -103,7 +106,7 @@ class IntersectionTypeConstructor {
+-        child: null,
+-        left: null,
+-        nullable: null,
+-        constituents: [],
+-        index: 0,
+-        count: 0,
+-        waiting: false,
++// The rightmost union varies fastest in the cross product.
++function cross_product_members(types: Type[], position: int) -> Type[] throws never {
++    let members = types.slice(0, types.length());
++    for (let i = members.length() - 1; i >= 0; i -= 1) {
++        let member = members[i];
++        if (member.is_union()) {
++            let options = member.types() ?? [];
++            members[i] = options[position % options.length()];
++            position /= options.length();
++        }
+     }
++    members
+ }
+ 
+ class ExcludeIntersectionNullable {
+@@ -103,7 +46,7 @@ class IntersectionTypeConstructor {
      relations: IntersectionTypeRelations,
      reporter: TypeConstructionReporter,
      silent_never_type: Type,
@@ -19508,32 +19884,152 @@ index a1b526a..e7da1ba 100644
  
      function primitive_or_object_or_empty(self, type: Type) -> bool {
          (type.flags & (type_bit(TypeFlag.Primitive) | type_bit(TypeFlag.NonPrimitive))) != 0
-@@ -395,9 +398,11 @@ class IntersectionTypeConstructor {
-             return false;
+@@ -232,7 +175,7 @@ class IntersectionTypeConstructor {
+         null
+     }
+ 
+-    function reduce_constraint(self, frame: IntersectionConstructionFrame) -> Type? {
++    function reduce_constraint(self, frame: IntersectionConstruction) -> Type? {
+         let members = frame.members;
+         let variable_index = if ((members[0].flags & type_bit(TypeFlag.TypeVariable)) != 0) {
+             0
+@@ -308,7 +251,7 @@ class IntersectionTypeConstructor {
+                 && (includes & type_bit(TypeFlag.DefinitelyNonNullable)) != 0
+     }
+ 
+-    function prepare(self, frame: IntersectionConstructionFrame) -> Type? {
++    function prepare(self, frame: IntersectionConstruction) -> Type? {
+         let unions = self.operations.mapping.unions;
+         let set = IntersectionTypeSet {
+             types: [],
+@@ -373,216 +316,131 @@ class IntersectionTypeConstructor {
+         true
+     }
+ 
+-    function distribute_nullable(
+-        self,
+-        frame: IntersectionConstructionFrame,
+-        stack: IntersectionConstructionFrame[],
+-    ) -> bool {
+-        let unions = self.operations.mapping.unions;
+-        let all_undefined = true;
+-        for (let member in frame.members) {
++    // The null or undefined type that every member includes.
++    function shared_nullable(self, members: Type[]) -> Type? throws never {
++        for (let member in members) {
+             if (!is_union_with_undefined(member)) {
+-                all_undefined = false;
+-                break;
++                return if (self.all_include_null(members)) {
++                    self.operations.mapping.unions.null_type
++                } else {
++                    null
++                };
+             }
          }
-         let predicate = ExcludeIntersectionNullable { flags };
+-        let nullable = unions.null_type;
+-        let flags = type_bit(TypeFlag.Null);
+-        if (all_undefined) {
+-            flags = type_bit(TypeFlag.Undefined);
+-            nullable = self.undefined_or_missing(frame.members);
+-        } else if (!self.all_include_null(frame.members)) {
+-            return false;
+-        }
+-        let predicate = ExcludeIntersectionNullable { flags };
 -        for (let i = 0; i < frame.members.length(); i += 1) {
 -            frame.members[i] = unions.cache.filter_type(frame.members[i], predicate);
-+        let members: Type[] = [];
-+        for (let member in frame.members) {
-+            members.push(unions.cache.filter_type(member, predicate));
+-        }
+-        frame.nullable = nullable;
+-        frame.push_child(stack, IntersectionConstructionPhase.Nullable, frame.members);
+-        true
++        self.undefined_or_missing(members)
+     }
+ 
++    // An intersection with unions among its members. Null if it is too large.
+     function distribute_unions(
+         self,
+-        frame: IntersectionConstructionFrame,
+-        stack: IntersectionConstructionFrame[],
++        construction: IntersectionConstruction,
++        alias: TypeAlias?,
+     ) -> Type? {
+-        let reduced = self.operations.intersect_unions_of_primitive_types(frame.members);
+-        frame.members = reduced.types;
++        let unions = self.operations.mapping.unions;
++        let flags = construction.flags;
++        let reduced = self.operations.intersect_unions_of_primitive_types(construction.members);
++        let members = reduced.types;
+         if (reduced.reduced) {
+-            frame.push_child(
+-                stack,
+-                IntersectionConstructionPhase.Forward,
+-                frame.members,
+-                alias = frame.alias,
+-            );
+-            return null;
++            return self.get_intersection_type(members, flags = flags, alias = alias);
          }
-+        frame.members = members;
-         frame.nullable = nullable;
-         frame.push_child(stack, IntersectionConstructionPhase.Nullable, frame.members);
-         true
-@@ -434,7 +439,7 @@ class IntersectionTypeConstructor {
+-        if (self.distribute_nullable(frame, stack)) {
+-            return null;
++        let nullable = self.shared_nullable(members);
++        if (nullable != null) {
++            let predicate = ExcludeIntersectionNullable {
++                flags: nullable.flags & type_bit(TypeFlag.Nullable),
++            };
++            let others: Type[] = [];
++            for (let member in members) {
++                others.push(unions.cache.filter_type(member, predicate));
++            }
++            return unions.get_union_type(
++                [self.get_intersection_type(others, flags = flags), nullable],
++                alias = alias,
++            );
+         }
+-        if (frame.members.length() >= 3 && frame.input.length() > 2) {
+-            let left = frame.members.slice(0, frame.members.length() / 2);
+-            frame.push_child(stack, IntersectionConstructionPhase.DivideLeft, left);
+-            return null;
++        if (members.length() >= 3 && construction.input.length() > 2) {
++            let half = members.length() / 2;
++            let left = self.get_intersection_type(members.slice(0, half), flags = flags);
++            let right = self.get_intersection_type(
++                members.slice(half, members.length()),
++                flags = flags,
++            );
++            return self.get_intersection_type([left, right], flags = flags, alias = alias);
+         }
+-        let size = cross_product_union_size(frame.members);
++        let size = cross_product_union_size(members);
+         if (size >= 100000n) {
+             let recorder = self.silent_never_type.factory.observer;
+             if (recorder != null) {
                  recorder.cross_product_limit(size);
              }
              self.reporter.report_type_construction_error(TypeConstructionError.UnionTooComplex);
 -            frame.key = null;
-+            frame.hash = null;
-             return self.operations.mapping.unions.error_type;
+-            return self.operations.mapping.unions.error_type;
++            return null;
          }
-         frame.count = size.to_int();
-@@ -451,24 +456,17 @@ class IntersectionTypeConstructor {
-         if (prepared != null) {
-             return prepared;
+-        frame.count = size.to_int();
+-        frame.phase = IntersectionConstructionPhase.CrossProduct;
+-        null
+-    }
+-
+-    function start_intersection(
+-        self,
+-        frame: IntersectionConstructionFrame,
+-        stack: IntersectionConstructionFrame[],
+-    ) -> Type? {
+-        let prepared = self.prepare(frame);
+-        if (prepared != null) {
+-            return prepared;
++        let constituents: Type[] = [];
++        for (let i = 0; i < size.to_int(); i += 1) {
++            let constituent =
++                self.get_intersection_type(cross_product_members(members, i), flags = flags);
++            if ((constituent.flags & type_bit(TypeFlag.Never)) == 0) {
++                constituents.push(constituent);
++            }
          }
 -        let cache = self.operations.mapping.unions.cache;
 -        let key = intersection_key(
@@ -19541,39 +20037,396 @@ index a1b526a..e7da1ba 100644
 -            frame.members,
 -            frame.flags,
 -            frame.alias,
--        )
++        unions.get_union_type(
++            constituents,
++            alias = alias,
++            origin = self.cross_product_origin(constituents, members),
+         )
 -        .bytes()
 -        .to_hex();
 -        let cached = self.types.get(key);
-+        let hash = self.types.hash(frame.members, frame.alias, frame.flags);
-+        let cached = self.types.get(hash, frame.members, frame.alias, frame.flags);
-         if (cached != null) {
-             return cached;
-         }
+-        if (cached != null) {
+-            return cached;
+-        }
 -        frame.key = key;
-+        frame.hash = hash;
-+        frame.cached_members = frame.members;
-         if ((frame.includes & type_bit(TypeFlag.Union)) != 0) {
-             return self.distribute_unions(frame, stack);
-         }
+-        if ((frame.includes & type_bit(TypeFlag.Union)) != 0) {
+-            return self.distribute_unions(frame, stack);
+-        }
 -        let result = cache.factory.new_intersection_type(
-+        let result = self.operations.mapping.unions.cache.factory.new_intersection_type(
-             frame.object_flags
-                 | propagating_flags_of_types(frame.input, type_bit(TypeFlag.Nullable)),
-             frame.members,
-@@ -573,9 +571,9 @@ class IntersectionTypeConstructor {
-             if (result == null) {
+-            frame.object_flags
+-                | propagating_flags_of_types(frame.input, type_bit(TypeFlag.Nullable)),
+-            frame.members,
+-        );
+-        result.alias = frame.alias;
+-        result
+     }
+ 
+-    function cross_product_origin(self, frame: IntersectionConstructionFrame) -> Type? {
+-        for (let constituent in frame.constituents) {
++    function cross_product_origin(self, constituents: Type[], members: Type[]) -> Type? {
++        for (let constituent in constituents) {
+             if (!constituent.is_intersection()) {
                  continue;
              }
+-            if (
+-                constituent_count_of_types(frame.constituents)
+-                    > constituent_count_of_types(frame.members)
+-            ) {
++            if (constituent_count_of_types(constituents) > constituent_count_of_types(members)) {
+                 return self.operations.mapping.unions.cache.factory
+-                    .new_intersection_type(0, frame.members);
++                    .new_intersection_type(0, members);
+             }
+             break;
+         }
+         null
+     }
+ 
+-    function advance_cross_product(
+-        self,
+-        frame: IntersectionConstructionFrame,
+-        stack: IntersectionConstructionFrame[],
+-    ) -> Type? {
+-        if (frame.waiting) {
+-            let child = frame.child
+-                ?? baml.sys.panic("Cross-product intersection child did not return a type");
+-            if ((child.flags & type_bit(TypeFlag.Never)) == 0) {
+-                frame.constituents.push(child);
+-            }
+-            frame.child = null;
+-            frame.waiting = false;
+-            frame.index += 1;
+-        }
+-        if (frame.index < frame.count) {
+-            frame.waiting = true;
+-            stack.push(
+-                intersection_construction_frame(frame.cross_product_members(), frame.flags, null),
+-            );
+-            return null;
+-        }
+-        self.operations.mapping.unions.get_union_type(
+-            frame.constituents,
+-            alias = frame.alias,
+-            origin = self.cross_product_origin(frame),
+-        )
+-    }
+-
+     function get_intersection_type(
+         self,
+         types: Type[],
+         flags: int = 0,
+         alias: TypeAlias? = null,
+     ) -> Type {
+-        let unions = self.operations.mapping.unions;
+-        let stack = [intersection_construction_frame(types, flags, alias)];
+-        while (stack.length() > 0) {
+-            let frame = stack[stack.length() - 1];
+-            let result: Type? = match (frame.phase) {
+-                IntersectionConstructionPhase.Start => self.start_intersection(frame, stack),
+-                IntersectionConstructionPhase.Forward =>
+-                    frame.child ?? baml.sys.panic("Intersection child did not return a type"),
+-                IntersectionConstructionPhase.Nullable => unions.get_union_type(
+-                    [
+-                        frame.child
+-                            ?? baml.sys.panic("Nullable intersection child did not return a type"),
+-                        frame.nullable
+-                            ?? baml.sys.panic("Nullable intersection has no nullable type"),
+-                    ],
+-                    alias = frame.alias,
+-                ),
+-                IntersectionConstructionPhase.DivideLeft => {
+-                    frame.left = frame.child
+-                        ?? baml.sys.panic("Left intersection child did not return a type");
+-                    let right =
+-                        frame.members.slice(frame.members.length() / 2, frame.members.length());
+-                    frame.push_child(stack, IntersectionConstructionPhase.DivideRight, right);
+-                    null
+-                },
+-                IntersectionConstructionPhase.DivideRight => {
+-                    let left =
+-                        frame.left ?? baml.sys.panic("Left intersection type was not retained");
+-                    let right = frame.child
+-                        ?? baml.sys.panic("Right intersection child did not return a type");
+-                    frame.push_child(
+-                        stack,
+-                        IntersectionConstructionPhase.Forward,
+-                        [left, right],
+-                        alias = frame.alias,
+-                    );
+-                    null
+-                },
+-                IntersectionConstructionPhase.CrossProduct =>
+-                    self.advance_cross_product(frame, stack),
+-            };
+-            if (result == null) {
+-                continue;
+-            }
 -            let key = frame.key;
 -            if (key != null) {
 -                self.types[key] = result;
-+            let hash = frame.hash;
-+            if (hash != null) {
-+                self.types.set(hash, frame.cached_members, frame.alias, frame.flags, result);
+-            }
+-            stack.pop();
+-            if (stack.length() == 0) {
+-                return result;
+-            }
+-            stack[stack.length() - 1].child = result;
++        let construction = IntersectionConstruction {
++            input: types,
++            flags,
++            members: [],
++            includes: 0,
++            object_flags: 0,
++        };
++        let prepared = self.prepare(construction);
++        if (prepared != null) {
++            return prepared;
+         }
+-        baml.sys.panic("Intersection construction ended without a result")
++        let members = construction.members;
++        let hash = self.types.hash(members, alias, flags);
++        let cached = self.types.get(hash, members, alias, flags);
++        if (cached != null) {
++            return cached;
++        }
++        let result = if ((construction.includes & type_bit(TypeFlag.Union)) != 0) {
++            self.distribute_unions(construction, alias) ?? {
++                return self.operations.mapping.unions.error_type;
++            }
++        } else {
++            let created = self.operations.mapping.unions.cache.factory.new_intersection_type(
++                construction.object_flags
++                    | propagating_flags_of_types(types, type_bit(TypeFlag.Nullable)),
++                members,
++            );
++            created.alias = alias;
++            created
++        };
++        self.types.set(hash, members, alias, flags, result);
++        result
+     }
+ }
+diff --git a/ns_checker/key_lower_bounds.baml b/ns_checker/key_lower_bounds.baml
+index 31c955f..17e0062 100644
+--- a/ns_checker/key_lower_bounds.baml
++++ b/ns_checker/key_lower_bounds.baml
+@@ -9,66 +9,6 @@ interface KeyLowerBoundResolver {
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+ }
+ 
+-enum KeyLowerBoundStage {
+-    Start,
+-    Union,
+-    Intersection,
+-    Conditional,
+-}
+-
+-class KeyLowerBoundFrame {
+-    type: Type,
+-    stage: KeyLowerBoundStage,
+-    members: Type[],
+-    index: int,
+-    mapped: Type[],
+-    changed: bool,
+-    child: Type?,
+-
+-    function accept_child(self, result: Type) -> void throws never {
+-        if (self.stage == KeyLowerBoundStage.Conditional) {
+-            self.child = result;
+-            return;
+-        }
+-        if (!same_type(result, self.members[self.index])) {
+-            self.changed = true;
+-        }
+-        self.mapped.push(result);
+-        self.index += 1;
+-    }
+-
+-    function start_conditional(self, frames: KeyLowerBoundFrame[]) -> Type? throws never {
+-        let data = self.conditional_data();
+-        let conditional_root = data.root ?? baml.sys.panic("Conditional has no root");
+-        if (!conditional_root.is_distributive) {
+-            return self.type;
+-        }
+-        self.stage = KeyLowerBoundStage.Conditional;
+-        let check = data.check_type ?? baml.sys.panic("Conditional has no check type");
+-        frames.push(key_lower_bound_frame(check));
+-        null
+-    }
+-
+-    function conditional_data(self) -> ConditionalType throws never {
+-        let data: ConditionalType = self.type.data else {
+-            return baml.sys.panic("Conditional has no conditional payload");
+-        };
+-        data
+-    }
+-}
+-
+-function key_lower_bound_frame(type: Type) -> KeyLowerBoundFrame throws never {
+-    KeyLowerBoundFrame {
+-        type,
+-        stage: KeyLowerBoundStage.Start,
+-        members: [],
+-        index: 0,
+-        mapped: [],
+-        changed: false,
+-        child: null,
+-    }
+-}
+-
+ const KEY_LOWER_BOUND_INDEX = type_bit(TypeFlag.Index);
+ const KEY_LOWER_BOUND_CONDITIONAL = type_bit(TypeFlag.Conditional);
+ const KEY_LOWER_BOUND_PRIMITIVES =
+@@ -81,59 +21,50 @@ class KeyLowerBounds {
+     empty_type_literal: Type,
+ 
+     function get(self, type: Type) -> Type {
+-        let frames = [key_lower_bound_frame(type)];
+-        while (frames.length() != 0) {
+-            let frame = frames[frames.length() - 1];
+-            let result = match (frame.stage) {
+-                KeyLowerBoundStage.Start => self.start(frame, frames),
+-                KeyLowerBoundStage.Conditional => self.finish_conditional(frame),
+-                _ => self.advance_members(frame, frames),
+-            };
+-            if (result == null) {
+-                continue;
+-            }
+-            frames.pop();
+-            if (frames.length() == 0) {
+-                return result;
+-            }
+-            frames[frames.length() - 1].accept_child(result);
++        if ((type.flags & KEY_LOWER_BOUND_INDEX) != 0) {
++            return self.index_bound(type);
+         }
+-        baml.sys.panic("Key lower-bound traversal ended without a type")
+-    }
+-
+-    // A null result leaves this frame on the stack waiting for its child.
+-    function start(self, frame: KeyLowerBoundFrame, frames: KeyLowerBoundFrame[]) -> Type? {
+-        let current = frame.type;
+-        if ((current.flags & KEY_LOWER_BOUND_INDEX) != 0) {
+-            return self.index_bound(current);
++        if ((type.flags & KEY_LOWER_BOUND_CONDITIONAL) != 0) {
++            return self.conditional_bound(type);
++        }
++        if (type.is_union()) {
++            return self.union_bound(type);
+         }
+-        if ((current.flags & KEY_LOWER_BOUND_CONDITIONAL) != 0) {
+-            return frame.start_conditional(frames);
++        if (!type.is_intersection()) {
++            return type;
+         }
+-        if (current.is_union()) {
+-            frame.stage = KeyLowerBoundStage.Union;
+-            let origin = type_union_origin(current);
+-            let source = if (origin != null && origin.is_union()) {
+-                origin
+-            } else {
+-                current
+-            };
+-            frame.members = source.types() ?? [];
+-        } else if (current.is_intersection()) {
+-            let members = current.types() ?? [];
+-            if (
+-                members.length() == 2
+-                    && (members[0].flags & KEY_LOWER_BOUND_PRIMITIVES) != 0
+-                    && same_type(members[1], self.empty_type_literal)
+-            ) {
+-                return current;
++        let members = type.types() ?? [];
++        if (
++            members.length() == 2
++                && (members[0].flags & KEY_LOWER_BOUND_PRIMITIVES) != 0
++                && same_type(members[1], self.empty_type_literal)
++        ) {
++            return type;
++        }
++        let bounds: Type[] = [];
++        for (let member in members) {
++            bounds.push(self.get(member));
++        }
++        self.intersections.get_intersection_type(bounds)
++    }
++
++    function union_bound(self, type: Type) -> Type {
++        let members = union_mapping_members(type);
++        // Null for as long as every member is its own bound.
++        let bounds: Type[]? = null;
++        for (let i = 0; i < members.length(); i += 1) {
++            let bound = self.get(members[i]);
++            if (bounds == null && !same_type(bound, members[i])) {
++                bounds = members.slice(0, i);
++            }
++            if (bounds != null) {
++                bounds.push(bound);
              }
-             stack.pop();
-             if (stack.length() == 0) {
+-            frame.stage = KeyLowerBoundStage.Intersection;
+-            frame.members = members;
+-        } else {
+-            return current;
+         }
+-        self.advance_members(frame, frames)
++        if (bounds == null) {
++            return type;
++        }
++        self.unions.get_union_type(bounds, reduction = UnionReduction.None)
+     }
+ 
+     function index_bound(self, current: Type) -> Type {
+@@ -145,37 +76,25 @@ class KeyLowerBounds {
+         return self.resolver.index_type(apparent);
+     }
+ 
+-    function finish_conditional(self, frame: KeyLowerBoundFrame) -> Type {
+-        let child = frame.child ?? baml.sys.panic("Conditional lower bound produced no type");
+-        let data = frame.conditional_data();
+-        if (same_type(child, data.check_type)) {
+-            return frame.type;
+-        }
++    function conditional_bound(self, type: Type) -> Type {
++        let data: ConditionalType = type.data else {
++            return baml.sys.panic("Conditional has no conditional payload");
++        };
+         let conditional_root = data.root ?? baml.sys.panic("Conditional has no root");
++        if (!conditional_root.is_distributive) {
++            return type;
++        }
++        let check = data.check_type ?? baml.sys.panic("Conditional has no check type");
++        let bound = self.get(check);
++        if (same_type(bound, check)) {
++            return type;
++        }
+         let mapper = prepend_type_mapping(
+             conditional_root.check_type ?? baml.sys.panic("Conditional root has no check type"),
+-            child,
++            bound,
+             data.mapper,
+         );
+-        self.resolver.conditional_instantiation(frame.type, mapper)
+-    }
+-
+-    function advance_members(
+-        self,
+-        frame: KeyLowerBoundFrame,
+-        frames: KeyLowerBoundFrame[],
+-    ) -> Type? {
+-        if (frame.index < frame.members.length()) {
+-            frames.push(key_lower_bound_frame(frame.members[frame.index]));
+-            return null;
+-        }
+-        if (frame.stage == KeyLowerBoundStage.Intersection) {
+-            return self.intersections.get_intersection_type(frame.mapped);
+-        }
+-        if (frame.changed) {
+-            return self.unions.get_union_type(frame.mapped, reduction = UnionReduction.None);
+-        }
+-        frame.type
++        self.resolver.conditional_instantiation(type, mapper)
+     }
+ }
+ 
 diff --git a/ns_checker/literal_types.baml b/ns_checker/literal_types.baml
 index 1f6f3c6..96bad55 100644
 --- a/ns_checker/literal_types.baml
@@ -19623,10 +20476,27 @@ index 1f6f3c6..96bad55 100644
  
      function matches_primitive_constraint(self, candidate: Type, constraint: Type) -> bool
 diff --git a/ns_checker/mapped_index_types.baml b/ns_checker/mapped_index_types.baml
-index 75ce74d..a190b9a 100644
+index 75ce74d..a70e439 100644
 --- a/ns_checker/mapped_index_types.baml
 +++ b/ns_checker/mapped_index_types.baml
-@@ -127,8 +127,7 @@ class MappedIndexTypes {
+@@ -30,6 +30,16 @@ function visit_mapped_property_keys(
+     for (let property in resolver.properties(type) ?? []) {
+         visitor.visit_type(resolver.literal_type_from_property(property, include, false));
+     }
++    visit_mapped_index_keys(resolver, type, strings_only, string_type, visitor);
++}
++
++function visit_mapped_index_keys(
++    resolver: PropertyKeyTypeResolver,
++    type: Type,
++    strings_only: bool,
++    string_type: Type,
++    visitor: TypeVisitor,
++) -> void {
+     if ((type.flags & type_bit(TypeFlag.Any)) != 0) {
+         visitor.visit_type(string_type);
+     } else {
+@@ -127,8 +137,7 @@ class MappedIndexTypes {
          if (
              result.is_union()
                  && constraint.is_union()
@@ -19942,7 +20812,7 @@ index 8531664..b30f03b 100644
              pending.push(current);
              let target = current.target;
 diff --git a/ns_checker/signature_instantiation_symbols.baml b/ns_checker/signature_instantiation_symbols.baml
-index b99b826..58732c0 100644
+index b99b826..894b610 100644
 --- a/ns_checker/signature_instantiation_symbols.baml
 +++ b/ns_checker/signature_instantiation_symbols.baml
 @@ -1,49 +1,23 @@
@@ -20006,7 +20876,7 @@ index b99b826..58732c0 100644
                  return symbol;
              }
          }
-@@ -54,8 +28,9 @@ class SignatureSymbolInstantiator {
+@@ -54,41 +28,37 @@ class SignatureSymbolInstantiator {
          let propagated = root.ast.check_bit(root.ast.CheckFlag.Readonly)
              | root.ast.check_bit(root.ast.CheckFlag.Late)
              | root.ast.check_bit(root.ast.CheckFlag.OptionalParameter)
@@ -20014,22 +20884,42 @@ index b99b826..58732c0 100644
 -        let result = self.factory.new_symbol(
 +            | root.ast.check_bit(root.ast.CheckFlag.RestParameter)
 +            | root.ast.PLAIN_SYMBOL;
-+        let result = self.checker.symbols.new_symbol(
++        let host = self.checker.host;
++        host.next_symbol_id += 1;
++        let result_links = CheckerSymbolLinks {
++            owner: host.symbol_identity_owner,
++            key: host.next_symbol_id,
++            value_type: null,
++            write_type: null,
++            target: symbol,
++            mapper,
++            name_type: null,
++            containing_type: null,
++            deferred_type: null,
++            key_type: null,
++            alias: null,
++            origin: null,
++            second_origin: null,
++        };
++        let name_type = links.name_type;
++        if (name_type != null) {
++            result_links.name_type = name_type;
++        }
++        self.checker.symbols.linked_symbol(
              symbol.flags,
              symbol.name,
-             check_flags = root.ast.check_bit(root.ast.CheckFlag.Instantiated) | (symbol.check_flags & propagated),
-@@ -63,32 +38,10 @@ class SignatureSymbolInstantiator {
-         result.declarations = symbol.declarations;
-         result.parent = symbol.parent;
-         result.value_declaration = symbol.value_declaration;
+-            check_flags = root.ast.check_bit(root.ast.CheckFlag.Instantiated) | (symbol.check_flags & propagated),
+-        );
+-        result.declarations = symbol.declarations;
+-        result.parent = symbol.parent;
+-        result.value_declaration = symbol.value_declaration;
 -        let result_links = self.host.links(result);
-+        let result_links = self.checker.links(result);
-         result_links.target = symbol;
-         result_links.mapper = mapper;
-         result_links.name_type = links.name_type;
-         result
-     }
- }
+-        result_links.target = symbol;
+-        result_links.mapper = mapper;
+-        result_links.name_type = links.name_type;
+-        result
+-    }
+-}
 -
 -implement SignatureInstantiationHost for SignatureSymbolInstantiator {
 -    function instantiate_symbol(self, symbol: root.ast.Symbol?, mapper: TypeMapper) -> root.ast.Symbol? {
@@ -20046,12 +20936,18 @@ index b99b826..58732c0 100644
 -    let resolved = links.resolved_type;
 -    if (resolved != null) {
 -        return resolved;
--    }
++            root.ast.check_bit(root.ast.CheckFlag.Instantiated) | (symbol.check_flags & propagated),
++            symbol.declarations,
++            symbol.value_declaration,
++            symbol.parent,
++            result_links,
++        )
+     }
 -    let target = links.target ?? baml.sys.panic("Instantiated symbol has no target");
 -    let result = instantiate_signature_type(engine, host.symbol_type(target), links.mapper);
 -    links.resolved_type = result;
 -    result
--}
+ }
 diff --git a/ns_checker/statements.baml b/ns_checker/statements.baml
 index 7559e60..33d363e 100644
 --- a/ns_checker/statements.baml
@@ -20087,6 +20983,46 @@ index 7559e60..33d363e 100644
      type
  }
  
+diff --git a/ns_checker/symbol_factory.baml b/ns_checker/symbol_factory.baml
+index 2dc16c9..27e6fd5 100644
+--- a/ns_checker/symbol_factory.baml
++++ b/ns_checker/symbol_factory.baml
+@@ -12,6 +12,35 @@ class SymbolFactory {
+         symbol.check_flags = check_flags;
+         symbol
+     }
++
++    // A new symbol for which the Checker already knows something.
++    function linked_symbol(
++        self,
++        flags: int,
++        name: uint8array,
++        check_flags: int,
++        declarations: root.ast.Node[]?,
++        value_declaration: root.ast.Node?,
++        parent: root.ast.Symbol?,
++        links: CheckerSymbolLinks,
++    ) -> root.ast.Symbol throws never {
++        self.symbol_count = (self.symbol_count + 1) & 0xFFFFFFFF;
++        root.ast.Symbol {
++            flags: flags | root.ast.symbol_bit(root.ast.SymbolFlag.Transient),
++            check_flags,
++            name,
++            declarations,
++            value_declaration,
++            members: null,
++            exports: null,
++            parent,
++            export_symbol: null,
++            id: 0,
++            links,
++            has_merge_entry: false,
++            api_id: null,
++        }
++    }
+ }
+ 
+ interface SymbolTypeWriter {
 diff --git a/ns_checker/template_construction.baml b/ns_checker/template_construction.baml
 index d017da0..64327b1 100644
 --- a/ns_checker/template_construction.baml
@@ -20100,6 +21036,217 @@ index d017da0..64327b1 100644
          let cached = self.types.get(key);
          if (cached != null) {
              return cached;
+diff --git a/ns_checker/tuple_construction.baml b/ns_checker/tuple_construction.baml
+index e08473d..b6ae8d9 100644
+--- a/ns_checker/tuple_construction.baml
++++ b/ns_checker/tuple_construction.baml
+@@ -18,50 +18,6 @@ class NormalizedTupleElements {
+     last_optional_or_rest: int,
+ }
+ 
+-class TupleConstructionFrame {
+-    target: Type,
+-    types: Type[]?,
+-    object_flags: int,
+-    union_index: int,
+-    mapping: UnionMappingFrame?,
+-    waiting: bool,
+-    child: Type?,
+-}
+-
+-function tuple_construction_frame(
+-    target: Type,
+-    types: Type[]?,
+-    object_flags: int,
+-) -> TupleConstructionFrame throws never {
+-    TupleConstructionFrame {
+-        target,
+-        types,
+-        object_flags,
+-        union_index: -1,
+-        mapping: null,
+-        waiting: false,
+-        child: null,
+-    }
+-}
+-
+-function tuple_union_frame(
+-    target: Type,
+-    types: Type[]?,
+-    object_flags: int,
+-    union_index: int,
+-    union: Type,
+-) -> TupleConstructionFrame throws never {
+-    TupleConstructionFrame {
+-        target,
+-        types,
+-        object_flags,
+-        union_index,
+-        mapping: union_mapping_frame(union),
+-        waiting: false,
+-        child: null,
+-    }
+-}
+-
+ class TupleTypeConstructor {
+     targets: TupleTypeTargets,
+     references: TypeReferenceConstructor,
+@@ -277,48 +233,30 @@ class TupleTypeConstructor {
+         result
+     }
+ 
+-    function step_union_mapping(
++    // The union of the tuples with each member of a union in that place.
++    function distribute_tuple_union(
+         self,
+-        frame: TupleConstructionFrame,
+-        mapping: UnionMappingFrame,
+-        stack: TupleConstructionFrame[],
+-    ) -> Type? {
+-        if (frame.waiting) {
+-            let child = frame.child ?? baml.sys.panic("Tuple union child returned no type");
+-            if (!same_type(child, mapping.members[mapping.index])) {
+-                mapping.changed = true;
+-            }
+-            mapping.mapped.push(child);
+-            mapping.index += 1;
+-            frame.waiting = false;
+-            frame.child = null;
+-        }
+-        if (mapping.index >= mapping.members.length()) {
+-            if (mapping.changed) {
+-                return self.targets.unions.get_union_type(mapping.mapped);
+-            }
+-            return mapping.type;
+-        }
+-
+-        let member = mapping.members[mapping.index];
+-        frame.waiting = true;
+-        if (member.is_union()) {
+-            stack.push(tuple_union_frame(
+-                frame.target,
+-                frame.types,
+-                frame.object_flags,
+-                frame.union_index,
+-                member,
+-            ));
+-        } else {
+-            let types = frame.types ?? [];
+-            let replaced = types.slice(0, types.length());
+-            replaced[frame.union_index] = member;
+-            stack.push(
+-                tuple_construction_frame(frame.target, replaced, frame.object_flags),
+-            );
++        target: Type,
++        types: Type[],
++        object_flags: int,
++        index: int,
++        union: Type,
++    ) -> Type {
++        let members = union_mapping_members(union);
++        let changed = false;
++        let tuples: Type[] = [];
++        for (let member in members) {
++            let tuple = if (member.is_union()) {
++                self.distribute_tuple_union(target, types, object_flags, index, member)
++            } else {
++                let replaced = types.slice(0, types.length());
++                replaced[index] = member;
++                self.create_normalized_tuple(target, replaced, object_flags = object_flags)
++            };
++            changed = changed || !same_type(tuple, member);
++            tuples.push(tuple);
+         }
+-        null
++        if (changed) { self.targets.unions.get_union_type(tuples) } else { union }
+     }
+ 
+     function check_variadic_cross_product(self, types: Type[], infos: TupleElementInfo[]) -> bool {
+@@ -391,27 +329,25 @@ class TupleTypeConstructor {
+         self.references.create_type_reference(target, normalized.types, object_flags = object_flags)
+     }
+ 
+-    function step_tuple_frame(
++    function create_normalized_tuple(
+         self,
+-        frame: TupleConstructionFrame,
+-        stack: TupleConstructionFrame[],
+-    ) -> Type? {
+-        if (frame.waiting) {
+-            return frame.child ?? baml.sys.panic("Tuple union expansion returned no type");
+-        }
+-        let data = frame.target.data;
++        target: Type,
++        arguments: Type[]?,
++        object_flags: int = 0,
++    ) -> Type {
++        let data = target.data;
+         let tuple = match (data) {
+             TupleType => data,
+             _ => baml.sys.panic("Tuple normalization target is not a tuple"),
+         };
+         if ((tuple.combined_flags & element_bit(ElementFlag.NonRequired)) == 0) {
+             return self.references.create_type_reference(
+-                frame.target,
+-                frame.types,
+-                object_flags = frame.object_flags,
++                target,
++                arguments,
++                object_flags = object_flags,
+             );
+         }
+-        let types = frame.types ?? [];
++        let types = arguments ?? [];
+         let infos = tuple.element_infos ?? [];
+         let i = if ((tuple.combined_flags & element_bit(ElementFlag.Variadic)) != 0) {
+             self.expandable_variadic_index(types, infos)
+@@ -419,44 +355,12 @@ class TupleTypeConstructor {
+             -1
+         };
+         if (i < 0) {
+-            return self.normalized_tuple_reference(types, infos, tuple, frame.object_flags);
++            return self.normalized_tuple_reference(types, infos, tuple, object_flags);
+         }
+         let element = types[i];
+         if ((element.flags & type_bit(TypeFlag.Never)) != 0) {
+             return element;
+         }
+-        frame.waiting = true;
+-        stack.push(
+-            tuple_union_frame(frame.target, frame.types, frame.object_flags, i, element),
+-        );
+-        null
+-    }
+-
+-    function create_normalized_tuple(
+-        self,
+-        target: Type,
+-        types: Type[]?,
+-        object_flags: int = 0,
+-    ) -> Type {
+-        let stack: TupleConstructionFrame[] =
+-            [tuple_construction_frame(target, types, object_flags)];
+-        while (stack.length() > 0) {
+-            let frame = stack[stack.length() - 1];
+-            let mapping = frame.mapping;
+-            let result = if (mapping == null) {
+-                self.step_tuple_frame(frame, stack)
+-            } else {
+-                self.step_union_mapping(frame, mapping, stack)
+-            };
+-            if (result == null) {
+-                continue;
+-            }
+-            stack.pop();
+-            if (stack.length() == 0) {
+-                return result;
+-            }
+-            stack[stack.length() - 1].child = result;
+-        }
+-        baml.sys.panic("Tuple construction ended without a result")
++        self.distribute_tuple_union(target, types, object_flags, i, element)
+     }
+ }
 diff --git a/ns_checker/tuple_targets.baml b/ns_checker/tuple_targets.baml
 index faa3e54..77dbbfe 100644
 --- a/ns_checker/tuple_targets.baml
@@ -22497,10 +23644,45 @@ index 4cd6504..948f4f1 100644
  }
  
 diff --git a/ns_checker/type_reduction.baml b/ns_checker/type_reduction.baml
-index 93f4586..e2b3646 100644
+index 93f4586..5718b71 100644
 --- a/ns_checker/type_reduction.baml
 +++ b/ns_checker/type_reduction.baml
-@@ -103,28 +103,27 @@ class TypeReduction {
+@@ -24,34 +24,6 @@ function conflicting_private_property(symbol: root.ast.Symbol) -> bool throws ne
+         && (symbol.check_flags & root.ast.check_bit(root.ast.CheckFlag.ContainsPrivate)) != 0
+ }
+ 
+-class TypeReductionFrame {
+-    type: Type,
+-    started: bool,
+-    members: Type[],
+-    index: int,
+-    reduced: Type[],
+-    changed: bool,
+-
+-    function accept_child(self, result: Type) -> void throws never {
+-        if (!same_type(result, self.members[self.index])) {
+-            self.changed = true;
+-        }
+-        self.reduced.push(result);
+-        self.index += 1;
+-    }
+-}
+-
+-function type_reduction_frame(type: Type) -> TypeReductionFrame throws never {
+-    TypeReductionFrame {
+-        type,
+-        started: false,
+-        members: [],
+-        index: 0,
+-        reduced: [],
+-        changed: false,
+-    }
+-}
+-
+ const UNION_TYPE_FLAG = type_bit(TypeFlag.Union);
+ const INTERSECTION_TYPE_FLAG = type_bit(TypeFlag.Intersection);
+ const CONTAINS_INTERSECTIONS = object_bit(ObjectFlag.ContainsIntersections);
+@@ -103,28 +75,27 @@ class TypeReduction {
          self,
          member: Type,
          names: uint8array[],
@@ -22535,6 +23717,95 @@ index 93f4586..e2b3646 100644
                  continue;
              }
              let property = self.properties.intersection_property(type, name);
+@@ -146,7 +117,7 @@ class TypeReduction {
+         }
+     }
+ 
+-    // Only an uncached union containing intersections needs a traversal frame.
++    // Null for a union with intersections that nobody has reduced yet.
+     function reduce_leaf(self, type: Type) -> Type? {
+         if (
+             (type.flags & UNION_TYPE_FLAG) != 0 && (type.object_flags & CONTAINS_INTERSECTIONS) != 0
+@@ -169,20 +140,22 @@ class TypeReduction {
+         }
+     }
+ 
+-    function advance_member(self, frame: TypeReductionFrame, frames: TypeReductionFrame[]) -> void {
+-        let member = frame.members[frame.index];
+-        let reduced = self.reduce_leaf(member);
+-        if (reduced == null) {
+-            frames.push(type_reduction_frame(member));
+-        } else {
+-            frame.accept_child(reduced);
++    function reduce_union(self, type: Type) -> Type {
++        let members = type.types() ?? [];
++        // Null for as long as every member stays as it is.
++        let reduced: Type[]? = null;
++        for (let i = 0; i < members.length(); i += 1) {
++            let result = self.reduce(members[i]);
++            if (reduced == null && !same_type(result, members[i])) {
++                reduced = members.slice(0, i);
++            }
++            if (reduced != null) {
++                reduced.push(result);
++            }
+         }
+-    }
+-
+-    function finish_union(self, frame: TypeReductionFrame) -> Type {
+-        let result = frame.type;
+-        if (frame.changed) {
+-            result = self.unions.get_union_type(frame.reduced);
++        let result = type;
++        if (reduced != null) {
++            result = self.unions.get_union_type(reduced);
+             let data = result.data;
+             match (data) {
+                 UnionType => {
+@@ -191,40 +164,18 @@ class TypeReduction {
+                 _ => {},
+             };
+         }
+-        let data: UnionType = frame.type.data else {
++        let data: UnionType = type.data else {
+             return baml.sys.panic("Reduced union has no union payload");
+         };
+         data.resolved_reduced_type = result;
+-        data.resolved_reduced_type ?? baml.sys.panic("Reduction produced no type")
++        result
+     }
+ 
+     function reduce(self, type: Type) -> Type {
+         if ((type.flags & (UNION_TYPE_FLAG | INTERSECTION_TYPE_FLAG)) == 0) {
+             return type;
+         }
+-        let leaf = self.reduce_leaf(type);
+-        if (leaf != null) {
+-            return leaf;
+-        }
+-        let frames = [type_reduction_frame(type)];
+-        while (frames.length() != 0) {
+-            let frame = frames[frames.length() - 1];
+-            if (!frame.started) {
+-                frame.started = true;
+-                frame.members = frame.type.types() ?? [];
+-            }
+-            if (frame.index < frame.members.length()) {
+-                self.advance_member(frame, frames);
+-                continue;
+-            }
+-            let reduced = self.finish_union(frame);
+-            frames.pop();
+-            if (frames.length() == 0) {
+-                return reduced;
+-            }
+-            frames[frames.length() - 1].accept_child(reduced);
+-        }
+-        baml.sys.panic("Reduction stack ended without a type")
++        self.reduce_leaf(type) ?? self.reduce_union(type)
+     }
+ 
+     function reduced_apparent_type(self, type: Type, apparent: ApparentTypeResolver) -> Type {
 diff --git a/ns_checker/type_references.baml b/ns_checker/type_references.baml
 index 93a85a0..6d7779d 100644
 --- a/ns_checker/type_references.baml
@@ -23510,6 +24781,120 @@ index 6e2adce..fdf2ff2 100644
      function get_union_type_worker(
          self,
          types: Type[],
+diff --git a/ns_checker/union_mapping.baml b/ns_checker/union_mapping.baml
+index dfacca0..29b7617 100644
+--- a/ns_checker/union_mapping.baml
++++ b/ns_checker/union_mapping.baml
+@@ -3,53 +3,11 @@ interface UnionTypeTransform {
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+ }
+ 
+-class UnionMappingFrame {
+-    type: Type,
+-    members: Type[],
+-    index: int,
+-    mapped: Type[],
+-    changed: bool,
+-
+-    function accept(self, member: Type, mapped: Type?) -> void throws never {
+-        if (!same_type(member, mapped)) {
+-            self.changed = true;
+-        }
+-        if (mapped != null) {
+-            self.mapped.push(mapped);
+-        }
+-        self.index += 1;
+-    }
+-
+-    function finish(self, unions: UnionTypeConstructor, no_reductions: bool) -> Type? {
+-        if (!self.changed) {
+-            return self.type;
+-        }
+-        if (self.mapped.length() == 0) {
+-            return null;
+-        }
+-        let reduction = if (no_reductions) {
+-            UnionReduction.None
+-        } else {
+-            UnionReduction.Literal
+-        };
+-        unions.get_union_type(self.mapped, reduction = reduction)
+-    }
+-}
+-
+-function union_mapping_frame(type: Type) -> UnionMappingFrame throws never {
++// The members to map. A union that was made from other unions maps those.
++function union_mapping_members(type: Type) -> Type[] throws never {
+     let origin = type_union_origin(type);
+-    let members = if (origin != null && origin.is_union()) {
+-        origin.types() ?? []
+-    } else {
+-        type.types() ?? []
+-    };
+-    UnionMappingFrame {
+-        type,
+-        members,
+-        index: 0,
+-        mapped: [],
+-        changed: false,
+-    }
++    let source = if (origin != null && origin.is_union()) { origin } else { type };
++    source.types() ?? []
+ }
+ 
+ class UnionTypeMapping {
+@@ -67,31 +25,31 @@ class UnionTypeMapping {
+         if (!type.is_union()) {
+             return transform.transform_type(type);
+         }
+-        let stack = [union_mapping_frame(type)];
+-        while (stack.length() > 0) {
+-            let frame = stack[stack.length() - 1];
+-            let member = if (frame.index < frame.members.length()) {
+-                frame.members[frame.index]
++        let members = union_mapping_members(type);
++        // Null for as long as every member maps to itself.
++        let mapped: Type[]? = null;
++        for (let i = 0; i < members.length(); i += 1) {
++            let member = members[i];
++            let result = if (member.is_union()) {
++                self.map_type(member, transform, no_reductions)
+             } else {
+-                null
++                transform.transform_type(member)
+             };
+-            if (member != null && member.is_union()) {
+-                stack.push(union_mapping_frame(member));
+-                continue;
+-            }
+-            if (member != null) {
+-                frame.accept(member, transform.transform_type(member));
+-                continue;
++            if (mapped == null && !same_type(member, result)) {
++                mapped = members.slice(0, i);
+             }
+-            let result = frame.finish(self.unions, no_reductions);
+-            stack.pop();
+-            if (stack.length() == 0) {
+-                return result;
++            if (mapped != null && result != null) {
++                mapped.push(result);
+             }
+-            let parent = stack[stack.length() - 1];
+-            parent.accept(parent.members[parent.index], result);
+         }
+-        baml.sys.panic("Union mapping stack ended without a result")
++        if (mapped == null) {
++            return type;
++        }
++        if (mapped.length() == 0) {
++            return null;
++        }
++        let reduction = if (no_reductions) { UnionReduction.None } else { UnionReduction.Literal };
++        self.unions.get_union_type(mapped, reduction = reduction)
+     }
+ 
+     function map_type_with_alias(
 diff --git a/ns_checker/union_types.baml b/ns_checker/union_types.baml
 index 3b6ae39..c257b43 100644
 --- a/ns_checker/union_types.baml

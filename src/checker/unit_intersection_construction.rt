@@ -1,57 +1,17 @@
 // Ported from ns_checker/intersection_construction.baml
 use crate::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum IntersectionConstructionPhase {
-    Start,
-    Forward,
-    Nullable,
-    DivideLeft,
-    DivideRight,
-    CrossProduct,
-}
 #[derive(Clone, Copy)]
-pub struct IntersectionConstructionFrame {
+pub struct IntersectionConstruction {
     pub input: List<Id<checker::Type>>,
     pub flags: u32,
-    pub alias: Option<Id<checker::TypeAlias>>,
-    pub phase: checker::IntersectionConstructionPhase,
     pub members: List<Id<checker::Type>>,
     pub includes: i32,
     pub object_flags: u32,
-    pub hash: Option<i32>,
-    pub cached_members: List<Id<checker::Type>>,
-    pub child: Option<Id<checker::Type>>,
-    pub left: Option<Id<checker::Type>>,
-    pub nullable: Option<Id<checker::Type>>,
-    pub constituents: List<Id<checker::Type>>,
-    pub index: i32,
-    pub count: i32,
-    pub waiting: bool,
 }
-
-pub fn checker_IntersectionConstructionFrame_push_child(
-    self_: Id<checker::IntersectionConstructionFrame>,
-    stack: List<Id<checker::IntersectionConstructionFrame>>,
-    phase: checker::IntersectionConstructionPhase,
-    members: List<Id<checker::Type>>,
-    alias: Option<Id<checker::TypeAlias>>,
-) -> () {
-    put!(self_, phase, phase);
-    put!(self_, child, None);
-    stack.push(checker::intersection_construction_frame(
-        members,
-        (self_.get().flags as i64),
-        alias,
-    ));
-    ()
-}
-
-pub fn checker_IntersectionConstructionFrame_cross_product_members(
-    self_: Id<checker::IntersectionConstructionFrame>,
-) -> List<Id<checker::Type>> {
-    let members = self_.get().members.slice(0i64, self_.get().members.length());
-    let mut position = (self_.get().index as i64);
+// The rightmost union varies fastest in the cross product.
+pub fn cross_product_members(types: List<Id<checker::Type>>, mut position: i64) -> List<Id<checker::Type>> {
+    let members = types.slice(0i64, types.length());
     {
         let mut i = (members.length()).checked_sub(1i64).unwrap();
         while (i >= 0i64) {
@@ -70,31 +30,6 @@ pub fn checker_IntersectionConstructionFrame_cross_product_members(
         }
     }
     members
-}
-
-pub fn intersection_construction_frame(
-    types: List<Id<checker::Type>>,
-    flags: i64,
-    alias: Option<Id<checker::TypeAlias>>,
-) -> Id<checker::IntersectionConstructionFrame> {
-    alloc(checker::IntersectionConstructionFrame {
-        input: types,
-        flags: to_u32(flags),
-        alias,
-        phase: checker::IntersectionConstructionPhase::Start,
-        members: new_list::<Id<checker::Type>>(),
-        includes: 0,
-        object_flags: 0,
-        hash: None,
-        cached_members: new_list::<Id<checker::Type>>(),
-        child: None,
-        left: None,
-        nullable: None,
-        constituents: new_list::<Id<checker::Type>>(),
-        index: 0,
-        count: 0,
-        waiting: false,
-    })
 }
 
 #[derive(Clone, Copy)]
@@ -278,7 +213,7 @@ pub fn checker_IntersectionTypeConstructor_reduce_special_types(
 
 pub fn checker_IntersectionTypeConstructor_reduce_constraint(
     self_: Id<checker::IntersectionTypeConstructor>,
-    frame: Id<checker::IntersectionConstructionFrame>,
+    frame: Id<checker::IntersectionConstruction>,
 ) -> Option<Id<checker::Type>> {
     let members = frame.get().members;
     let variable_index = if (((members.item(0i64).get().flags as i64) & 34078720i64) != 0i64) {
@@ -363,7 +298,7 @@ pub fn checker_IntersectionTypeConstructor_has_redundant_supertypes(
 
 pub fn checker_IntersectionTypeConstructor_prepare(
     self_: Id<checker::IntersectionTypeConstructor>,
-    frame: Id<checker::IntersectionConstructionFrame>,
+    frame: Id<checker::IntersectionConstruction>,
 ) -> Option<Id<checker::Type>> {
     let unions = self_.get().operations.get().mapping.unions;
     let set = alloc(checker::IntersectionTypeSet {
@@ -443,87 +378,88 @@ pub fn checker_IntersectionTypeConstructor_all_include_null(
     true
 }
 
-pub fn checker_IntersectionTypeConstructor_distribute_nullable(
+pub fn checker_IntersectionTypeConstructor_shared_nullable(
     self_: Id<checker::IntersectionTypeConstructor>,
-    frame: Id<checker::IntersectionConstructionFrame>,
-    stack: List<Id<checker::IntersectionConstructionFrame>>,
-) -> bool {
-    let unions = self_.get().operations.get().mapping.unions;
-    let mut all_undefined = true;
-    for member in frame.get().members.walk() {
+    members: List<Id<checker::Type>>,
+) -> Option<Id<checker::Type>> {
+    for member in members.walk() {
         if (!checker::is_union_with_undefined(member)) {
-            all_undefined = false;
-            break;
+            return if checker::checker_IntersectionTypeConstructor_all_include_null(self_, members) {
+                Some(self_.get().operations.get().mapping.unions.get().null_type)
+            } else {
+                None
+            };
         }
     }
-    let mut nullable = unions.get().null_type;
-    let mut flags = 8i64;
-    if all_undefined {
-        flags = 4i64;
-        nullable = checker::checker_IntersectionTypeConstructor_undefined_or_missing(self_, frame.get().members);
-    } else if (!checker::checker_IntersectionTypeConstructor_all_include_null(self_, frame.get().members)) {
-        return false;
-    };
-    let predicate = alloc(checker::ExcludeIntersectionNullable { flags });
-    let members: List<Id<checker::Type>> = list_to_push::<Id<checker::Type>>();
-    members.expect(frame.get().members.length());
-    for member in frame.get().members.walk() {
-        members.push(checker::checker_UnionTypeCache_filter_type(
-            unions.get().cache,
-            member,
-            pack(predicate),
-        ));
-    }
-    put!(frame, members, members);
-    put!(frame, nullable, Some(nullable));
-    checker::checker_IntersectionConstructionFrame_push_child(
-        frame,
-        stack,
-        checker::IntersectionConstructionPhase::Nullable,
-        frame.get().members,
-        None,
-    );
-    true
+    Some(checker::checker_IntersectionTypeConstructor_undefined_or_missing(
+        self_, members,
+    ))
 }
 
 pub fn checker_IntersectionTypeConstructor_distribute_unions(
     self_: Id<checker::IntersectionTypeConstructor>,
-    frame: Id<checker::IntersectionConstructionFrame>,
-    stack: List<Id<checker::IntersectionConstructionFrame>>,
+    construction: Id<checker::IntersectionConstruction>,
+    alias: Option<Id<checker::TypeAlias>>,
 ) -> Option<Id<checker::Type>> {
+    let unions = self_.get().operations.get().mapping.unions;
+    let flags = (construction.get().flags as i64);
     let reduced = checker::checker_IntersectionTypeOperations_intersect_unions_of_primitive_types(
         self_.get().operations,
-        frame.get().members,
+        construction.get().members,
     );
-    put!(frame, members, reduced.get().types);
+    let members = reduced.get().types;
     if reduced.get().reduced {
-        checker::checker_IntersectionConstructionFrame_push_child(
-            frame,
-            stack,
-            checker::IntersectionConstructionPhase::Forward,
-            frame.get().members,
-            frame.get().alias,
-        );
-        return None;
+        return Some(checker::checker_IntersectionTypeConstructor_get_intersection_type(
+            self_, members, flags, alias,
+        ));
     };
-    if checker::checker_IntersectionTypeConstructor_distribute_nullable(self_, frame, stack) {
-        return None;
+    let nullable = checker::checker_IntersectionTypeConstructor_shared_nullable(self_, members);
+    if (nullable).is_some() {
+        let predicate = alloc(checker::ExcludeIntersectionNullable {
+            flags: (((nullable).unwrap().get().flags as i64) & 12i64),
+        });
+        let others: List<Id<checker::Type>> = list_to_push::<Id<checker::Type>>();
+        others.expect(members.length());
+        for member in members.walk() {
+            others.push(checker::checker_UnionTypeCache_filter_type(
+                unions.get().cache,
+                member,
+                pack(predicate),
+            ));
+        }
+        return Some(checker::checker_UnionTypeConstructor_get_union_type(
+            unions,
+            Some(crate::list([
+                checker::checker_IntersectionTypeConstructor_get_intersection_type(self_, others, flags, None),
+                (nullable).unwrap(),
+            ])),
+            checker::UnionReduction::Literal,
+            alias,
+            None,
+        ));
     };
-    if ((frame.get().members.length() >= 3i64) && (frame.get().input.length() > 2i64)) {
-        let left = frame
-            .get()
-            .members
-            .slice(0i64, (frame.get().members.length()).checked_div(2i64).unwrap());
-        checker::checker_IntersectionConstructionFrame_push_child(
-            frame,
-            stack,
-            checker::IntersectionConstructionPhase::DivideLeft,
-            left,
+    if ((members.length() >= 3i64) && (construction.get().input.length() > 2i64)) {
+        let half = (members.length()).checked_div(2i64).unwrap();
+        let left = checker::checker_IntersectionTypeConstructor_get_intersection_type(
+            self_,
+            members.slice(0i64, half),
+            flags,
             None,
         );
-        return None;
+        let right = checker::checker_IntersectionTypeConstructor_get_intersection_type(
+            self_,
+            members.slice(half, members.length()),
+            flags,
+            None,
+        );
+        return Some(checker::checker_IntersectionTypeConstructor_get_intersection_type(
+            self_,
+            crate::list([left, right]),
+            flags,
+            alias,
+        ));
     };
-    let size = checker::cross_product_union_size(Some(frame.get().members));
+    let size = checker::cross_product_union_size(Some(members));
     if (size.compare(Big(100000i128)) >= 0) {
         let recorder = self_.get().silent_never_type.get().factory.get().observer;
         if (recorder).is_some() {
@@ -536,115 +472,56 @@ pub fn checker_IntersectionTypeConstructor_distribute_unions(
             self_.get().reporter,
             checker::TypeConstructionError::UnionTooComplex,
         );
-        put!(frame, hash, None);
-        return Some(self_.get().operations.get().mapping.unions.get().error_type);
+        return None;
     };
-    put!(frame, count, to_i32(ok(to_int(size))));
-    put!(frame, phase, checker::IntersectionConstructionPhase::CrossProduct);
-    None
-}
-
-pub fn checker_IntersectionTypeConstructor_start_intersection(
-    self_: Id<checker::IntersectionTypeConstructor>,
-    frame: Id<checker::IntersectionConstructionFrame>,
-    stack: List<Id<checker::IntersectionConstructionFrame>>,
-) -> Option<Id<checker::Type>> {
-    let prepared = checker::checker_IntersectionTypeConstructor_prepare(self_, frame);
-    if (prepared).is_some() {
-        return Some((prepared).unwrap());
-    };
-    let hash = checker::checker_TypeListCache_hash(
-        self_.get().types,
-        Some(frame.get().members),
-        frame.get().alias,
-        (frame.get().flags as i64),
-    );
-    let cached = checker::checker_TypeListCache_get(
-        self_.get().types,
-        hash,
-        Some(frame.get().members),
-        frame.get().alias,
-        (frame.get().flags as i64),
-    );
-    if (cached).is_some() {
-        return Some((cached).unwrap());
-    };
-    put!(frame, hash, (Some(hash)).map(to_i32));
-    put!(frame, cached_members, frame.get().members);
-    if (((frame.get().includes as i64) & 134217728i64) != 0i64) {
-        return checker::checker_IntersectionTypeConstructor_distribute_unions(self_, frame, stack);
-    };
-    let result = checker::checker_TypeFactory_new_intersection_type(
-        self_.get().operations.get().mapping.unions.get().cache.get().factory,
-        ((frame.get().object_flags as i64) | checker::propagating_flags_of_types(Some(frame.get().input), 12i64)),
-        Some(frame.get().members),
-    );
-    put!(result, alias, frame.get().alias);
-    Some(result)
+    let constituents: List<Id<checker::Type>> = list_to_push::<Id<checker::Type>>();
+    {
+        let mut i = 0i64;
+        while (i < ok(to_int(size))) {
+            {
+                let constituent = checker::checker_IntersectionTypeConstructor_get_intersection_type(
+                    self_,
+                    checker::cross_product_members(members, i),
+                    flags,
+                    None,
+                );
+                if (((constituent.get().flags as i64) & 262144i64) == 0i64) {
+                    constituents.push(constituent);
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    Some(checker::checker_UnionTypeConstructor_get_union_type(
+        unions,
+        Some(constituents),
+        checker::UnionReduction::Literal,
+        alias,
+        checker::checker_IntersectionTypeConstructor_cross_product_origin(self_, constituents, members),
+    ))
 }
 
 pub fn checker_IntersectionTypeConstructor_cross_product_origin(
     self_: Id<checker::IntersectionTypeConstructor>,
-    frame: Id<checker::IntersectionConstructionFrame>,
+    constituents: List<Id<checker::Type>>,
+    members: List<Id<checker::Type>>,
 ) -> Option<Id<checker::Type>> {
-    for constituent in frame.get().constituents.walk() {
+    for constituent in constituents.walk() {
         if (!checker::checker_Type_is_intersection(constituent)) {
             continue;
         };
-        if (checker::constituent_count_of_types(Some(frame.get().constituents))
-            > checker::constituent_count_of_types(Some(frame.get().members)))
+        if (checker::constituent_count_of_types(Some(constituents))
+            > checker::constituent_count_of_types(Some(members)))
         {
             return Some(checker::checker_TypeFactory_new_intersection_type(
                 self_.get().operations.get().mapping.unions.get().cache.get().factory,
                 0i64,
-                Some(frame.get().members),
+                Some(members),
             ));
         };
         break;
     }
     None
-}
-
-pub fn checker_IntersectionTypeConstructor_advance_cross_product(
-    self_: Id<checker::IntersectionTypeConstructor>,
-    frame: Id<checker::IntersectionConstructionFrame>,
-    stack: List<Id<checker::IntersectionConstructionFrame>>,
-) -> Option<Id<checker::Type>> {
-    if frame.get().waiting {
-        let child = match frame.get().child {
-            Some(_value1) => _value1,
-            None => panic_at(
-                text!(536908799, "checker.IntersectionTypeConstructor.advance_cross_product"),
-                text!(536908809, "Cross-product intersection child did not return a type"),
-            ),
-        };
-        if (((child.get().flags as i64) & 262144i64) == 0i64) {
-            frame.get().constituents.push(child);
-        };
-        put!(frame, child, None);
-        put!(frame, waiting, false);
-        put!(
-            frame,
-            index,
-            to_i32((frame.get().index as i64).checked_add(1i64).unwrap())
-        );
-    };
-    if ((frame.get().index as i64) < (frame.get().count as i64)) {
-        put!(frame, waiting, true);
-        stack.push(checker::intersection_construction_frame(
-            checker::checker_IntersectionConstructionFrame_cross_product_members(frame),
-            (frame.get().flags as i64),
-            None,
-        ));
-        return None;
-    };
-    Some(checker::checker_UnionTypeConstructor_get_union_type(
-        self_.get().operations.get().mapping.unions,
-        Some(frame.get().constituents),
-        checker::UnionReduction::Literal,
-        frame.get().alias,
-        checker::checker_IntersectionTypeConstructor_cross_product_origin(self_, frame),
-    ))
 }
 
 pub fn checker_IntersectionTypeConstructor_get_intersection_type(
@@ -653,127 +530,39 @@ pub fn checker_IntersectionTypeConstructor_get_intersection_type(
     flags: i64,
     alias: Option<Id<checker::TypeAlias>>,
 ) -> Id<checker::Type> {
-    let unions = self_.get().operations.get().mapping.unions;
-    let stack = crate::list([checker::intersection_construction_frame(types, flags, alias)]);
-    while (stack.length() > 0i64) {
-        {
-            let frame = stack.item((stack.length()).checked_sub(1i64).unwrap());
-            let result: Option<Id<checker::Type>> = match frame.get().phase {
-                _case1 if (_case1 == checker::IntersectionConstructionPhase::Start) => {
-                    checker::checker_IntersectionTypeConstructor_start_intersection(self_, frame, stack)
-                }
-                _case1 if (_case1 == checker::IntersectionConstructionPhase::Forward) => match frame.get().child {
-                    Some(_value2) => Some(_value2),
-                    None => panic_at(
-                        text!(536908818, "checker.IntersectionTypeConstructor.get_intersection_type"),
-                        text!(536908828, "Intersection child did not return a type"),
-                    ),
-                },
-                _case1 if (_case1 == checker::IntersectionConstructionPhase::Nullable) => {
-                    Some(checker::checker_UnionTypeConstructor_get_union_type(
-                        unions,
-                        Some(crate::list([
-                            match frame.get().child {
-                                Some(_value3) => _value3,
-                                None => panic_at(
-                                    text!(536908818, "checker.IntersectionTypeConstructor.get_intersection_type"),
-                                    text!(536908835, "Nullable intersection child did not return a type"),
-                                ),
-                            },
-                            match frame.get().nullable {
-                                Some(_value4) => _value4,
-                                None => panic_at(
-                                    text!(536908818, "checker.IntersectionTypeConstructor.get_intersection_type"),
-                                    text!(536908844, "Nullable intersection has no nullable type"),
-                                ),
-                            },
-                        ])),
-                        checker::UnionReduction::Literal,
-                        frame.get().alias,
-                        None,
-                    ))
-                }
-                _case1 if (_case1 == checker::IntersectionConstructionPhase::DivideLeft) => {
-                    put!(
-                        frame,
-                        left,
-                        match frame.get().child {
-                            Some(_value5) => Some(_value5),
-                            None => panic_at(
-                                text!(536908818, "checker.IntersectionTypeConstructor.get_intersection_type"),
-                                text!(536908852, "Left intersection child did not return a type")
-                            ),
-                        }
-                    );
-                    let right = frame.get().members.slice(
-                        (frame.get().members.length()).checked_div(2i64).unwrap(),
-                        frame.get().members.length(),
-                    );
-                    checker::checker_IntersectionConstructionFrame_push_child(
-                        frame,
-                        stack,
-                        checker::IntersectionConstructionPhase::DivideRight,
-                        right,
-                        None,
-                    );
-                    None
-                }
-                _case1 if (_case1 == checker::IntersectionConstructionPhase::DivideRight) => {
-                    let left = match frame.get().left {
-                        Some(_value6) => _value6,
-                        None => panic_at(
-                            text!(536908818, "checker.IntersectionTypeConstructor.get_intersection_type"),
-                            text!(536908860, "Left intersection type was not retained"),
-                        ),
-                    };
-                    let right = match frame.get().child {
-                        Some(_value7) => _value7,
-                        None => panic_at(
-                            text!(536908818, "checker.IntersectionTypeConstructor.get_intersection_type"),
-                            text!(536908867, "Right intersection child did not return a type"),
-                        ),
-                    };
-                    checker::checker_IntersectionConstructionFrame_push_child(
-                        frame,
-                        stack,
-                        checker::IntersectionConstructionPhase::Forward,
-                        crate::list([left, right]),
-                        frame.get().alias,
-                    );
-                    None
-                }
-                _case1 if (_case1 == checker::IntersectionConstructionPhase::CrossProduct) => {
-                    checker::checker_IntersectionTypeConstructor_advance_cross_product(self_, frame, stack)
-                }
-                _ => unreachable!("non-exhaustive match"),
-            };
-            if (result).is_none() {
-                continue;
-            };
-            let hash = frame.get().hash.map(|it| it as i64);
-            if (hash).is_some() {
-                checker::checker_TypeListCache_set(
-                    self_.get().types,
-                    (hash).unwrap(),
-                    Some(frame.get().cached_members),
-                    frame.get().alias,
-                    (frame.get().flags as i64),
-                    (result).unwrap(),
-                );
-            };
-            stack.pop();
-            if (stack.length() == 0i64) {
-                return (result).unwrap();
-            };
-            put!(
-                stack.item((stack.length()).checked_sub(1i64).unwrap()),
-                child,
-                Some((result).unwrap())
-            );
-        };
-    }
-    panic_at(
-        text!(536908818, "checker.IntersectionTypeConstructor.get_intersection_type"),
-        text!(536908875, "Intersection construction ended without a result"),
-    )
+    let construction = alloc(checker::IntersectionConstruction {
+        input: types,
+        flags: to_u32(flags),
+        members: new_list::<Id<checker::Type>>(),
+        includes: 0,
+        object_flags: 0,
+    });
+    let prepared = checker::checker_IntersectionTypeConstructor_prepare(self_, construction);
+    if (prepared).is_some() {
+        return (prepared).unwrap();
+    };
+    let members = construction.get().members;
+    let hash = checker::checker_TypeListCache_hash(self_.get().types, Some(members), alias, flags);
+    let cached = checker::checker_TypeListCache_get(self_.get().types, hash, Some(members), alias, flags);
+    if (cached).is_some() {
+        return (cached).unwrap();
+    };
+    let result = if (((construction.get().includes as i64) & 134217728i64) != 0i64) {
+        match checker::checker_IntersectionTypeConstructor_distribute_unions(self_, construction, alias) {
+            Some(_value1) => _value1,
+            None => {
+                return self_.get().operations.get().mapping.unions.get().error_type;
+            }
+        }
+    } else {
+        let created = checker::checker_TypeFactory_new_intersection_type(
+            self_.get().operations.get().mapping.unions.get().cache.get().factory,
+            ((construction.get().object_flags as i64) | checker::propagating_flags_of_types(Some(types), 12i64)),
+            Some(members),
+        );
+        put!(created, alias, alias);
+        created
+    };
+    checker::checker_TypeListCache_set(self_.get().types, hash, Some(members), alias, flags, result);
+    result
 }
