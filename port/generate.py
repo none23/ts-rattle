@@ -238,6 +238,7 @@ def equality(p):
     seen = set()
     dynamic = set()
     out = ["use crate::*;"]
+    reader = Lower(p, next(iter(p.c.index)))
 
     def visit(ty):
         t = p.only.get(bare(ty), bare(ty))
@@ -259,16 +260,14 @@ def equality(p):
                 "fn equivalent(self, other: Self, seen: &mut Compared) -> bool {",
             ]
             if t in p.c.classes:
-                lines += [
-                    "if self == other || !seen.insert((<Self as Pack>::KIND, self.slot(), other.slot())) { return true; }",
-                    "let a = self.get();",
-                    "let b = other.get();",
-                ]
+                if t not in p.values:
+                    lines.append(
+                        "if self == other || !seen.insert((<Self as Pack>::KIND, self.slot(), other.slot())) { return true; }"
+                    )
                 for key, field in p.c.classes[t].items():
                     visit(field)
-                    lines.append(
-                        f"if !a.{rust(key)}.equivalent(b.{rust(key)}, seen) {{ return false; }}"
-                    )
+                    left, right = (reader.field(Expr(t, code), key).code for code in ("self", "other"))
+                    lines.append(f"if !({left}).equivalent({right}, seen) {{ return false; }}")
                 lines.append("true")
             else:
                 lines.append("self == other")

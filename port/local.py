@@ -296,7 +296,7 @@ def keep(texts, macros):
                         items.append((value, close))
                     if not kind:
                         # What makes the fields may use the second stack too, so its place comes first.
-                        edits.append((value, value + len("alloc("), f"{frame}.place();\ninit({local}, "))
+                        edits.append((value, value + len("alloc("), f"{frame}.place();\ncrate::init({local}, "))
                         continue
                 open_ = text.index("(", value)
                 types = re.match(r"(?:crate::)?\w+(::<.*>)?$", text[value:open_])[1] or ""

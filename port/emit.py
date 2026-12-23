@@ -1124,7 +1124,7 @@ class Lower:
                 eq = self.equality(lhs, rhs, True)
                 return Expr(
                     "void",
-                    f'if !({eq.code}) {{ raise(error(Reason::AssertionFailed, "{self.sig.key}")) }}',
+                    f'if !({eq.code}) {{ raise(crate::error(Reason::AssertionFailed, "{self.sig.key}")) }}',
                 )
             if (
                 obj[0] == "id"
