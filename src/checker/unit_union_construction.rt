@@ -28,6 +28,8 @@ pub struct UnionTypeConstructor {
     pub null_type: Id<checker::Type>,
     pub null_widening_type: Id<checker::Type>,
     pub union_of_union_types: Id<checker::TypeListCache>,
+    pub known_unions: Id<checker::TypeListCache>,
+    pub repeatable: bool,
 }
 
 pub fn checker_UnionTypeConstructor_get_union_type(
@@ -67,7 +69,22 @@ pub fn checker_UnionTypeConstructor_get_union_type(
         checker::checker_TypeListCache_set(cache, hash, Some(pair), alias, kind, result);
         return result;
     };
-    checker::checker_UnionTypeConstructor_get_union_type_worker(self_, members, reduction, alias, origin)
+    if ((origin).is_some() || (reduction == checker::UnionReduction::Subtype)) {
+        return checker::checker_UnionTypeConstructor_get_union_type_worker(self_, members, reduction, alias, origin);
+    };
+    let kind = checker::union_reduction_value(reduction);
+    let hash = checker::checker_TypeListCache_hash(self_.get().known_unions, Some(members), alias, kind);
+    let known = checker::checker_TypeListCache_get(self_.get().known_unions, hash, Some(members), alias, kind);
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let result = checker::checker_UnionTypeConstructor_get_union_type_worker(self_, members, reduction, alias, None);
+    if self_.get().repeatable {
+        // The caller may still change its list.
+        let kept = members.slice(0i64, members.length());
+        checker::checker_TypeListCache_set(self_.get().known_unions, hash, Some(kept), alias, kind, result);
+    };
+    result
 }
 
 pub fn checker_UnionTypeConstructor_get_union_type_worker(
@@ -86,11 +103,15 @@ pub fn checker_UnionTypeConstructor_get_union_type_worker(
     );
     let mut members = set.get().types;
     let includes = set.get().includes;
+    // The constraint of a type variable can still be in the making.
+    let repeatable = ((includes & 536870912i64) == 0i64);
+    put!(self_, repeatable, repeatable);
     if (reduction != checker::UnionReduction::None) {
         if ((includes & 3i64) != 0i64) {
             return checker::checker_UnionTypeConstructor_any_or_unknown_union(self_, includes);
         };
         let reduced = checker::checker_UnionTypeConstructor_reduce_union_members(self_, members, includes, reduction);
+        put!(self_, repeatable, repeatable);
         if (reduced).is_none() {
             return self_.get().error_type;
         };
@@ -232,6 +253,7 @@ pub fn checker_UnionTypeConstructor_union_with_named_origin(
             0i64,
             Some(reduced),
         ));
+        put!(self_, repeatable, false);
     };
     checker::checker_UnionTypeCache_from_sorted_list(
         self_.get().cache,
@@ -273,11 +295,7 @@ pub fn checker_UnionTypeConstructor_named_unions_contain(
     type_: Id<checker::Type>,
 ) -> bool {
     for union_ in named.walk() {
-        if checker::contains_type(
-            self_.get().cache.get().ordering,
-            checker::checker_Type_types(union_),
-            type_,
-        ) {
+        if checker::contains_type(checker::checker_Type_types(union_), type_) {
             return true;
         }
     }
@@ -377,16 +395,12 @@ pub fn checker_UnionTypeConstructor_base_constraint_covered(
         checker::checker_CheckerHost_checker_UnionTypeResolver_base_constraint(self_.get().resolver, variable);
     if (constraint).is_none() {
         panic_at(
-            text!(536910351, "checker.UnionTypeConstructor.base_constraint_covered"),
-            text!(536910360, "Constrained type variable has no base constraint"),
+            text!(536910347, "checker.UnionTypeConstructor.base_constraint_covered"),
+            text!(536910356, "Constrained type variable has no base constraint"),
         );
     };
     if (!checker::checker_Type_is_union((constraint).unwrap())) {
-        return checker::contains_type(
-            self_.get().cache.get().ordering,
-            Some(primitives),
-            (constraint).unwrap(),
-        );
+        return checker::contains_type(Some(primitives), (constraint).unwrap());
     };
     for member in match checker::checker_Type_types((constraint).unwrap()) {
         Some(_value1) => _value1,
@@ -394,7 +408,7 @@ pub fn checker_UnionTypeConstructor_base_constraint_covered(
     }
     .walk()
     {
-        if (!checker::contains_type(self_.get().cache.get().ordering, Some(primitives), member)) {
+        if (!checker::contains_type(Some(primitives), member)) {
             return false;
         }
     }
@@ -412,9 +426,7 @@ pub fn checker_UnionTypeConstructor_replace_covered_intersections(
         while (i >= 0i64) {
             {
                 let primitive = checker::constrained_primitive_for(types.item(i), variable);
-                if ((primitive).is_some()
-                    && checker::contains_type(self_.get().cache.get().ordering, Some(primitives), (primitive).unwrap()))
-                {
+                if ((primitive).is_some() && checker::contains_type(Some(primitives), (primitive).unwrap())) {
                     types = checker::delete_union_member(types, i);
                 }
             };
