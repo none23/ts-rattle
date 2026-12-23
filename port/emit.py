@@ -1656,6 +1656,10 @@ class Lower:
             names.append(f"{self.binding(key)}: {self.rt(self.special(ty))}")
         stem = fn_name(sig) if not self.spec else self.port.generics[sig.key, self.spec][1]
         decl = "pub fn " + stem + "(" + ", ".join(names) + ") -> " + self.rt(self.result)
+        if sig.key.startswith("watch_host.native_") and sig.key != "watch_host.native_facts":
+            # The source only declares these. src/native.rt has them.
+            args = ", ".join(rust(key) for key, _, _ in sig.args)
+            return f"{decl} {{ crate::native::{sig.name.removeprefix('native_')}({args}) }}\n"
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
         before = ""
         if sig.key == "api.CallbackTransport.register":

@@ -18,34 +18,60 @@ fn arguments(args: &[String]) -> Res<Json> {
     Ok(Json::Object(fields))
 }
 
-fn can_watch(input: &Json) -> bool {
+fn watches(args: &[String]) -> bool {
     // Response files can contain a watch option. Only the command parser
     // should open them, so reserve the ability to start workers up front.
+    args.iter().any(|arg| {
+        let name = arg.trim_start_matches('-');
+        arg.starts_with('@')
+            || arg.starts_with('-') && (name.eq_ignore_ascii_case("watch") || name.eq_ignore_ascii_case("w"))
+    })
+}
+
+fn can_watch(input: &Json) -> bool {
+    let mut words = Vec::new();
     if let Json::Array(args) = input.field("args") {
         for arg in args {
             if let Json::String(s) = arg {
-                if s.starts_with('@') {
-                    return true;
-                }
-                if s.starts_with('-') {
-                    let name = s.trim_start_matches('-');
-                    if name.eq_ignore_ascii_case("watch") || name.eq_ignore_ascii_case("w") {
-                        return true;
-                    }
-                }
+                words.push(s.clone());
             }
         }
     }
-    false
+    watches(&words)
+}
+
+const DEEP: usize = 256 << 20;
+
+// The command itself: `ts-rattle -p tsconfig.json`.
+fn command(args: &[String]) -> ! {
+    let first = args.first().map_or("", |arg| arg.as_str());
+    if first == "--api" || first == "--lsp" || watches(args) {
+        native::serve(args);
+    }
+    start_heap();
+    // Checking recurses deeper than the main thread's stack allows.
+    let args = args.to_vec();
+    let run = std::thread::Builder::new()
+        .stack_size(DEEP)
+        .spawn(move || std::process::exit(native::command(&args) as i32));
+    let _ = run.unwrap().join();
+    std::process::exit(1);
+}
+
+// The Python host and the tests name an entry and pass its arguments as JSON.
+// Everything else is a command line.
+fn names_entry(args: &[String]) -> bool {
+    let option = args.get(1).map_or("", |arg| arg.as_str());
+    args.first().map_or(false, |name| entry::NAMES.contains(&name.as_str()))
+        && (option == "--json-args" || option == "--output-format")
 }
 
 pub fn run() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Use ts-rattle for the command line or pass a compiler entry and --json-args");
-        std::process::exit(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !names_entry(&args) {
+        command(&args);
     }
-    let name = args.get(1).unwrap().as_str();
+    let name = args.first().unwrap().as_str();
     let server = matches!(
         name,
         "run_control" | "native_api_serve" | "native_api_command_serve" | "language_server_serve" | "watch_serve"
@@ -54,7 +80,7 @@ pub fn run() {
     if server {
         share_heap();
     }
-    let result = match arguments(args.get(2..).unwrap()) {
+    let result = match arguments(args.get(1..).unwrap()) {
         Ok(input) => {
             if name == "command_serve" && can_watch(&input) {
                 share_heap();

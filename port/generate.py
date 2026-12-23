@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
 import re
@@ -157,6 +158,7 @@ mod tags;
 mod entry;
 mod equality;
 mod driver;
+mod native;
 
 #[unconfined]
 fn main() { driver::run(); }
@@ -314,8 +316,14 @@ def records(p, types, read):
 
 
 def entry(p, extra):
-    dispatch = ["pub fn run(entry: &str, input: &Json) -> Res<Json> {", "match entry {"]
-    for entry in [*("cli." + key for key in ENTRIES), *extra]:
+    entries = [*("cli." + key for key in ENTRIES), *extra]
+    names = ", ".join(f'"{p.c.functions[entry].name}"' for entry in entries)
+    dispatch = [
+        f"pub const NAMES: &[&str] = &[{names}];",
+        "pub fn run(entry: &str, input: &Json) -> Res<Json> {",
+        "match entry {",
+    ]
+    for entry in entries:
         sig = p.c.functions[entry]
         key = sig.name
         call = []
@@ -358,17 +366,10 @@ def main():
     equality(p)
     stores(p)
     if not args.no_format:
-        for start in range(0, len(GENERATED), 100):
-            subprocess.run(
-                [
-                    "rustfmt",
-                    "--edition=2024",
-                    "--config",
-                    "max_width=120,skip_children=true",
-                    *GENERATED[start : start + 100],
-                ],
-                check=True,
-            )
+        command = ["rustfmt", "--edition=2024", "--config", "max_width=120,skip_children=true"]
+        parts = [GENERATED[start : start + 100] for start in range(0, len(GENERATED), 100)]
+        with ThreadPoolExecutor() as pool:
+            list(pool.map(lambda part: subprocess.run([*command, *part], check=True), parts))
     print(len(modules), "namespaces,", len(p.used_ifaces), "interface methods")
     print("input", sorted(p.json_in), "output", sorted(p.json_out))
 

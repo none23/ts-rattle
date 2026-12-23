@@ -140,6 +140,33 @@ pub fn text_of(s: &str) -> Text {
     Text::header(at, data, s.len())
 }
 
+// Read a file of this size straight into the heap. It can be longer than its
+// size says, and then the rest follows in parts.
+pub fn unread<F: Fn(*mut u8, usize) -> isize + Drop>(size: usize, read: F) -> Option<Bytes> {
+    let mut room = size + 1;
+    let (mut at, mut data) = contents(room);
+    let mut len = 0usize;
+    loop {
+        let count = read((data + len) as *mut u8, room - len);
+        if count < 0 {
+            return None;
+        }
+        len += count as usize;
+        if count == 0 || len == size {
+            // An empty read confirms the end only where the size was wrong.
+            if count == 0 || size != 0 {
+                return Some(Bytes::header(at, data, len, len as u32));
+            }
+        }
+        if len == room {
+            room *= 2;
+            let (next, moved) = contents(room);
+            copy_to(data, moved, len);
+            (at, data) = (next, moved);
+        }
+    }
+}
+
 pub fn buffer(v: &[u8]) -> Bytes {
     let (at, data) = contents(v.len());
     copy_to(v.as_ptr() as usize, data, v.len());
@@ -220,7 +247,7 @@ impl Show for Bytes {
     fn show(self) -> Text {
         let s = self.as_slice();
         if std::str::from_utf8(s).is_ok() {
-            return self.as_text();
+            return self.to_text();
         }
         text_of(&String::from_utf8_lossy(s))
     }
@@ -459,7 +486,7 @@ impl Bytes {
         }
     }
     // The caller has checked that these bytes are UTF-8.
-    fn as_text(self) -> Text {
+    pub fn to_text(self) -> Text {
         self.share();
         let s = self.0.get();
         Text::header(reserve(16), s.data, s.len as usize)
@@ -629,7 +656,7 @@ pub fn from_array(values: List<i64>) -> Res<Bytes> {
 
 pub fn from_utf8(data: Bytes) -> Res<Text> {
     match std::str::from_utf8(data.as_slice()) {
-        Ok(_) => Ok(data.as_text()),
+        Ok(_) => Ok(data.to_text()),
         Err(_) => Err(error(Reason::InvalidArgument, "invalid UTF-8")),
     }
 }
