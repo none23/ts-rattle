@@ -174,10 +174,17 @@ NATIVE = {
     "compiler.prebuilt_files": "prebuilt_files",
     "compiler.processor_count": "processor_count",
     "compiler.start_workers": "start_workers",
-    "compiler.share_worker_memory": "share_worker_memory",
+    "compiler.use_own_room": "use_own_room",
     "compiler.finish_worker": "finish_worker",
     "compiler.finished_worker": "finished_worker",
     "compiler.copied_bytes": "copied_bytes",
+    **{
+        f"compiler.{name}": name
+        for name in (
+            "post_file posted_file start_file_workers take_file take_any_file next_file finish_file"
+            " end_worker finished_file wait_for_files parsed_file end_file_workers has_threads"
+        ).split()
+    },
     "checker.push_key_word": "push_key_word",
     "checker.push_key_text": "push_key_text",
     "checker.cache_key_text": "cache_key_text",

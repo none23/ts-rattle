@@ -29399,26 +29399,29 @@ index 3b6ae39..ea5e9c5 100644
          }
      }
 diff --git a/ns_cli/command_line_compile.baml b/ns_cli/command_line_compile.baml
-index aa675c6..40484f0 100644
+index aa675c6..c87dca3 100644
 --- a/ns_cli/command_line_compile.baml
 +++ b/ns_cli/command_line_compile.baml
-@@ -102,9 +102,15 @@ function command_load_program(
+@@ -102,9 +102,17 @@ function command_load_program(
          measured, 0,
          args = root.runtime_profiling.trace_single_argument(b"configFilePath", config.parsed_config.compiler_options.config_file_path),
      );
 +    let options = config.parsed_config.compiler_options;
 +    let binding = root.binder.binding_context();
 +    // These may end without a checker. A trace shows binding on its own.
-+    let may_skip_binding = options.no_check == 2 || options.list_files_only == 2 || root.options.incremental(options)
++    let may_skip_binding = options.list_files_only == 2 || root.options.incremental(options)
 +        || measured.tracing != null;
++    let program_config = root.compiler.command_program_config(config);
      let loaded = root.compiler.process_all_program_files(
-         root.compiler.command_program_config(config),
+-        root.compiler.command_program_config(config),
++        program_config,
          host, null, context.characters, root.diagnostics.message_catalog(), tracing = measured.tracing,
 +        binding = if (may_skip_binding) { null } else { binding },
++        ahead = if (measured.tracing != null) { null } else { root.compiler.parse_ahead(program_config) },
      );
      let resolution_error = loaded.resolution_error;
      if (resolution_error != null) { baml.sys.panic("Compiler resolution: " + resolution_error); }
-@@ -114,6 +120,7 @@ function command_load_program(
+@@ -114,6 +122,7 @@ function command_load_program(
      let state = root.compiler.program_file_state(
          includes, loading_host = host, resolution_data = loaded.resolution_data,
          resolution_error = resolution_error, effect_mode = root.compiler.compiler_effect_mode(command_line = true),
@@ -29718,7 +29721,7 @@ index 6df1ea3..3cf5376 100644
          options: state.options(), cases: state.includes.cases,
 diff --git a/ns_compiler/checker_workers.baml b/ns_compiler/checker_workers.baml
 new file mode 100644
-index 0000000..b0db554
+index 0000000..e9a45a7
 --- /dev/null
 +++ b/ns_compiler/checker_workers.baml
 @@ -0,0 +1,190 @@
@@ -29747,7 +29750,7 @@ index 0000000..b0db554
 +// one. Null if it could start none.
 +function start_workers(count: int) -> int? throws never { null }
 +// Everything that a worker makes from now on is for the first process.
-+function share_worker_memory() -> void throws never {}
++function use_own_room() -> void throws never {}
 +function finish_worker(part: CheckedPart) -> void throws never {}
 +// Waits for a worker. Null if it failed.
 +function finished_worker(number: int) -> CheckedPart? throws never { null }
@@ -29766,7 +29769,7 @@ index 0000000..b0db554
 +    if (number == null) { return null; }
 +    let own = checked_part(state, characters, owners, number);
 +    if (number != 0) {
-+        share_worker_memory();
++        use_own_room();
 +        finish_worker(copied_part(own));
 +    }
 +    let parts = [own];
@@ -29966,7 +29969,7 @@ index 57d394e..bb72e00 100644
      let printer_options = root.printer.default_printer_options();
      printer_options.target = options.target;
 diff --git a/ns_compiler/file_loader.baml b/ns_compiler/file_loader.baml
-index 029b023..6b1eb89 100644
+index 029b023..809c259 100644
 --- a/ns_compiler/file_loader.baml
 +++ b/ns_compiler/file_loader.baml
 @@ -1,5 +1,5 @@
@@ -29976,16 +29979,17 @@ index 029b023..6b1eb89 100644
      options: ProgramConfig,
      host: CompilerHost,
      resolver: root.module.Resolver,
-@@ -18,6 +18,8 @@ class FileLoader {
+@@ -18,6 +18,9 @@ class FileLoader {
      resolution_error: string?,
      total_file_count: int,
      lib_file_count: int,
 +    // Set if every file will be bound: the loader then does it itself.
 +    binding: root.binder.BindingContext?,
++    ahead: ParseAhead?,
  
      function explain(
          self,
-@@ -110,7 +112,7 @@ class FileLoader {
+@@ -110,7 +113,7 @@ class FileLoader {
  
      function resolve_automatic_types(self, task: ParseTask) -> void {
          let trace = root.runtime_profiling.trace_push(self.tracing, b"program", b"processTypeReferences");
@@ -29994,7 +29998,7 @@ index 029b023..6b1eb89 100644
          let names = root.module.automatic_type_names(
              self.options.config.parsed_config.compiler_options,
              self.options.config.base_directory,
-@@ -132,7 +134,7 @@ class FileLoader {
+@@ -132,7 +135,7 @@ class FileLoader {
              }
              let directive_trace = root.runtime_profiling.trace_push(null, b"program", b"processTypeReferenceDirective");
              if (self.tracing != null) { directive_trace = root.runtime_profiling.trace_push(self.tracing, b"program", b"processTypeReferenceDirective", args = root.runtime_profiling.trace_values([b"directive", b"hasResolved", b"refKind"], [name, resolved.is_resolved(), 6n])); }
@@ -30003,7 +30007,7 @@ index 029b023..6b1eb89 100644
              resolutions[mode_aware_key(name, 0)] = resolved;
              traces = append_resolution_traces(traces, result.traces);
              let reason = file_include_reason(6, 0);
-@@ -157,7 +159,7 @@ class FileLoader {
+@@ -157,7 +160,7 @@ class FileLoader {
  
      function parse_source_file(self, task: ParseTask) -> root.ast.SourceFile? {
          let trace = root.runtime_profiling.trace_argument_push(self.tracing, b"parse", b"createSourceFile", b"path", task.file_name, separate = true);
@@ -30012,13 +30016,17 @@ index 029b023..6b1eb89 100644
          let options = self.references.compiler_options_for_file(task);
          let parse_options = root.ast.SourceFileParseOptions {
              file_name: task.file_name,
-@@ -170,12 +172,50 @@ class FileLoader {
-         self.host.get_source_file(parse_options)
-     }
- 
+@@ -167,7 +170,44 @@ class FileLoader {
+         if (root.path.file_extension_is_one_of(task.file_name, self.mapper_extensions)) {
+             return parse_content_mapped_file(self, parse_options);
+         }
+-        self.host.get_source_file(parse_options)
++        take_parsed_file(self, parse_options) ?? self.host.get_source_file(parse_options)
++    }
++
 +    // The processor's cache still holds the nodes of a file that was just parsed. It holds none
-+    // of them once all files are.
-+    function bind_early(self, file: root.ast.SourceFile) -> void {
++    // of them once all files are. A worker binds with a context of its own.
++    function bind_early(self, file: root.ast.SourceFile, context: root.binder.BindingContext?) -> void {
 +        let binding = self.binding;
 +        if (binding == null || file.is_bound || file.is_prebound || file.content_mapper_info != null) {
 +            return;
@@ -30026,20 +30034,19 @@ index 029b023..6b1eb89 100644
 +        if (self.can_bind_later(file)) {
 +            file.deferred_binding = binding;
 +        } else {
-+            root.binder.bind_source_file(file.node ?? baml.sys.panic("SourceFile node is missing"), binding, self.characters);
++            root.binder.bind_source_file(file.node ?? baml.sys.panic("SourceFile node is missing"), context ?? binding, self.characters);
 +            file.is_bound = false;
 +        }
 +        file.is_prebound = true;
 +    }
 +
 +    // An unchecked declaration file needs no symbols before something imports from it, unless
-+    // it adds to the globals or to another module. Checkers on several threads would race to
-+    // bind it.
++    // it adds to the globals or to another module. Threads would race to bind it.
 +    function can_bind_later(self, file: root.ast.SourceFile) -> bool throws never {
 +        if (
 +            !file.is_declaration_file
 +                || self.options.config.parsed_config.compiler_options.skip_lib_check != 2
-+                || !program_files_single_threaded(self.options)
++                || self.ahead != null || has_threads()
 +                || file.external_module_indicator == null
 +                || file.commonjs_module_indicator != null
 +                || file.module_augmentations.length() != 0
@@ -30052,10 +30059,10 @@ index 029b023..6b1eb89 100644
 +            }
 +        }
 +        true
-+    }
-+
+     }
+ 
      function resolve_type_references(self, task: ParseTask, file: root.ast.SourceFile) -> void {
-         if (file.type_references.length() == 0) {
+@@ -175,7 +215,7 @@ class FileLoader {
              return;
          }
          let resolution_trace = root.runtime_profiling.trace_argument_push(self.tracing, b"program", b"resolveTypeReferenceDirectiveNamesWorker", b"containingFileName", file.file_name);
@@ -30082,7 +30089,24 @@ index 029b023..6b1eb89 100644
          let names: root.ast.Node[] = [];
          let is_js = file.script_kind == 1 || file.script_kind == 2;
          let redirect = self.references.redirect_for_resolution(file);
-@@ -515,7 +555,7 @@ implement FileTaskLoader for FileLoader {
+@@ -404,11 +444,15 @@ class FileLoader {
+             self.lib_file_count += 1;
+             task.metadata = root.ast.SourceFileMetaData { package_json_type: b"", package_json_directory: b"", implied_node_format: 1 };
+         } else {
+-            task.metadata = load_source_file_metadata(task.file_name, options, self.options.skip_module_resolution, self.resolver.get_resolution_data(), self.references.host);
++            task.metadata = self.source_file_metadata(task, options);
+         }
+         true
+     }
+ 
++    function source_file_metadata(self, task: ParseTask, options: root.options.CompilerOptions) -> root.ast.SourceFileMetaData throws never {
++        load_source_file_metadata(task.file_name, options, self.options.skip_module_resolution, self.resolver.get_resolution_data(), self.references.host)
++    }
++
+     function resolve_file_references(self, task: ParseTask, file: root.ast.SourceFile) -> void throws never {
+         for (let i = 0; i < file.referenced_files.length(); i += 1) {
+             let reference = file.referenced_files[i];
+@@ -515,7 +559,7 @@ implement FileTaskLoader for FileLoader {
          if (task.automatic_type_directive) { self.resolve_automatic_types(task); return; }
          if (task.failed_lookup) { return; }
          let trace = root.runtime_profiling.trace_argument_push(self.tracing, b"program", b"findSourceFile", b"fileName", task.file_name);
@@ -30091,43 +30115,52 @@ index 029b023..6b1eb89 100644
          let redirect = self.references.parse_file_redirect(task);
          if (redirect.file.length() > 0) { redirect_parse_task(task, redirect.file, redirect.path); return; }
          let options = self.options.config.parsed_config.compiler_options;
-@@ -524,6 +564,7 @@ implement FileTaskLoader for FileLoader {
+@@ -524,7 +568,9 @@ implement FileTaskLoader for FileLoader {
          if (file == null) { file = self.parse_source_file(task); }
          if (file == null) { return; }
          task.file = file;
-+        self.bind_early(file);
++        self.bind_early(file, null);
          self.load_dependencies(task, file, options);
++        post_tasks(self, task.sub_tasks);
      }
  }
-@@ -574,6 +615,7 @@ function file_loader(
+ 
+@@ -574,6 +620,7 @@ function file_loader(
      resolver_factory: root.module.ResolverFactory?,
      characters: root.scanner.CharacterTables,
      catalog: root.diagnostics.MessageCatalog, tracing: root.runtime_profiling.Tracing? = null,
-+    binding: root.binder.BindingContext? = null,
++    binding: root.binder.BindingContext? = null, ahead: ParseAhead? = null,
  ) -> FileLoader {
      let config = options.config;
      let compiler_options = config.parsed_config.compiler_options;
-@@ -634,6 +676,7 @@ function file_loader(
+@@ -634,6 +681,8 @@ function file_loader(
          resolution_error: null,
          total_file_count: 0,
          lib_file_count: 0,
 +        binding,
++        ahead,
      };
      let roots = config.parsed_config.file_names;
      loader.root_trace = root.runtime_profiling.trace_argument_push(tracing, b"program", b"processRootFiles", b"count", 0n + roots.length());
-@@ -663,9 +706,10 @@ function process_all_program_files(
+@@ -663,10 +712,15 @@ function process_all_program_files(
      resolver_factory: root.module.ResolverFactory?,
      characters: root.scanner.CharacterTables,
      catalog: root.diagnostics.MessageCatalog, tracing: root.runtime_profiling.Tracing? = null,
-+    binding: root.binder.BindingContext? = null,
++    binding: root.binder.BindingContext? = null, ahead: ParseAhead? = null,
  ) -> ProgramFilesResult {
 -    let loader = file_loader(options, host, resolver_factory, characters, catalog, tracing = tracing);
 -    defer { loader.root_trace.end(); }
-+    let loader = file_loader(options, host, resolver_factory, characters, catalog, tracing = tracing, binding = binding);
+-    files_parser_run(loader.parser, loader, loader.roots, program_files_single_threaded(options));
++    let loader = file_loader(options, host, resolver_factory, characters, catalog, tracing = tracing, binding = binding, ahead = ahead);
 +    defer { root.runtime_profiling.trace_end(loader.root_trace); }
-     files_parser_run(loader.parser, loader, loader.roots, program_files_single_threaded(options));
++    if (ahead != null) {
++        load_with_workers(loader, ahead, loader.roots);
++    } else {
++        files_parser_run(loader.parser, loader, loader.roots, program_files_single_threaded(options));
++    }
      let files = collect_processed_files(
          loader.parser,
+         loader.roots,
 diff --git a/ns_compiler/files_parser.baml b/ns_compiler/files_parser.baml
 index fe033ae..c37ba72 100644
 --- a/ns_compiler/files_parser.baml
@@ -30233,6 +30266,198 @@ index c10eb17..c0634c6 100644
                  return i + 1;
              }
          }
+diff --git a/ns_compiler/parse_ahead.baml b/ns_compiler/parse_ahead.baml
+new file mode 100644
+index 0000000..4e5100e
+--- /dev/null
++++ b/ns_compiler/parse_ahead.baml
+@@ -0,0 +1,186 @@
++// Loading with several processes. This one still resolves all imports, and posts each file as
++// soon as something needs it. Workers parse and bind them. A worker starts as a copy of this
++// process, and what it makes is there in this one too. As in Go's parallel loader, files come
++// in any order, and the program gets its own order at the end.
++class ParseAhead {
++    // How many processes parse, with this one.
++    count: int,
++    started: bool,
++    // By path key.
++    files: map<uint8array, AheadFile>,
++    // How many tasks wait for a file.
++    waiting: int,
++}
++
++class AheadFile {
++    number: int,
++    options: root.ast.SourceFileParseOptions,
++    finished: bool,
++    file: root.ast.SourceFile?,
++    waiting: QueuedParseTask[],
++}
++
++// Written in Rattle.
++// The number of the file from now on. Null if there is no room for more.
++function post_file(options: root.ast.SourceFileParseOptions) -> int? throws never { null }
++function posted_file(number: int) -> root.ast.SourceFileParseOptions throws never { baml.sys.panic("No posted files") }
++// Whether this process is one of the new ones.
++function start_file_workers(count: int) -> bool throws never { false }
++// The first one to take a file has to parse it.
++function take_file(number: int) -> bool throws never { true }
++function take_any_file() -> int? throws never { null }
++// For a worker, which waits for it. Null once the loader is done.
++function next_file() -> int? throws never { null }
++// Null leaves the file to the loader. The worker ends if it has no memory for another one.
++function finish_file(number: int, file: root.ast.SourceFile?) -> void throws never {}
++function end_worker() -> void throws never {}
++// The next one from a worker.
++function finished_file() -> int? throws never { null }
++// Until there may be one. False if a worker has ended before that.
++function wait_for_files() -> bool throws never { false }
++function parsed_file(number: int) -> root.ast.SourceFile? throws never { null }
++function end_file_workers() -> void throws never {}
++// Whether other threads may use the same objects.
++function has_threads() -> bool throws never { false }
++
++function parse_ahead(options: ProgramConfig) -> ParseAhead? throws never {
++    let count = if (processor_count() < 4) { processor_count() } else { 4 };
++    if (
++        count < 2 || has_threads()
++            || options.config.parsed_config.compiler_options.single_threaded == 2
++            || options.config.parsed_config.compiler_options.trace_resolution == 2
++            // A file may turn into another one.
++            || (options.config.parsed_config.project_references ?? []).length() != 0
++    ) {
++        return null;
++    }
++    ParseAhead { count, started: false, files: {}, waiting: 0 }
++}
++
++// The files of these tasks are next, or soon.
++function post_tasks(loader: FileLoader, tasks: ParseTask[]) -> void {
++    let ahead = loader.ahead;
++    if (ahead == null) { return; }
++    for (let task in tasks) {
++        if (
++            task.failed_lookup || task.automatic_type_directive || task.lib_file != null || task.file != null
++                || task.elide_on_depth
++                || loader.parser.task_data.get(task.path) != null || ahead.files.get(task.path) != null
++                // The program has it already.
++                || prebuilt_files().get(root.path.base_file_name(task.file_name)) != null
++                || !root.path.has_extension(task.file_name) || !loader.lookup.supported(task.path)
++                || root.path.file_extension_is_one_of(task.file_name, loader.mapper_extensions)
++        ) {
++            continue;
++        }
++        let compiler_options = loader.options.config.parsed_config.compiler_options;
++        let metadata = if (root.path.is_declaration_file_name(task.file_name)) { task.metadata } else {
++            loader.source_file_metadata(task, compiler_options)
++        };
++        let options = root.ast.SourceFileParseOptions {
++            file_name: task.file_name,
++            path_key: task.path,
++            module_options: root.ast.external_module_indicator_options(task.file_name, compiler_options, metadata),
++        };
++        let number = post_file(options);
++        if (number == null) { return; }
++        ahead.files[task.path] = AheadFile { number, options, finished: false, file: null, waiting: [] };
++    }
++    // Starting a process takes about as long as parsing a few files.
++    if (!ahead.started && ahead.files.length() >= 16) {
++        ahead.started = true;
++        if (start_file_workers(ahead.count)) { parse_posted_files(loader); }
++    }
++}
++
++// What a worker does.
++function parse_posted_files(loader: FileLoader) -> void {
++    while (true) {
++        let number = next_file();
++        if (number == null) { break; }
++        let context = root.binder.binding_context();
++        let file = parse_posted_file(loader, number, context);
++        // Its symbols have numbers that count through the program. Leave binding to the loader.
++        if (context.private_symbols.length() != 0 || context.pattern_nodes.length() != 0) {
++            file = parse_posted_file(loader, number, null);
++        }
++        finish_file(number, file);
++    }
++    end_worker();
++}
++
++function parse_posted_file(loader: FileLoader, number: int, context: root.binder.BindingContext?) -> root.ast.SourceFile? throws never {
++    {
++        let file = loader.host.get_source_file(posted_file(number));
++        if (file != null && context != null) { loader.bind_early(file, context); }
++        file
++    } catch (error) {
++        // The loader finds it again when it gets to the file.
++        baml.errors.InvalidArgument => null,
++        baml.errors.ParseError => null,
++    }
++}
++
++// Null if the loader has to parse the file itself.
++function take_parsed_file(loader: FileLoader, options: root.ast.SourceFileParseOptions) -> root.ast.SourceFile? throws never {
++    let known = loader.ahead?.files.get(options.path_key);
++    if (
++        known == null || known.options.file_name != options.file_name
++            || known.options.module_options.jsx != options.module_options.jsx
++            || known.options.module_options.force != options.module_options.force
++    ) {
++        return null;
++    }
++    let file = known.file;
++    known.file = null;
++    file
++}
++
++function load_with_workers(loader: FileLoader, ahead: ParseAhead, tasks: ParseTask[]) -> void {
++    let parser = loader.parser;
++    post_tasks(loader, tasks);
++    parser.start(tasks, 0n);
++    while (true) {
++        let work = parser.queue.pop();
++        if (work != null) {
++            let file = loader.ahead?.files.get(work.task.path);
++            if (file == null || file.finished) {
++                parser.parse_work(loader, work, null);
++            } else {
++                file.waiting.push(work);
++                ahead.waiting += 1;
++            }
++            continue;
++        }
++        if (ahead.waiting == 0) { break; }
++        let number = finished_file();
++        if (number != null) {
++            let file = parsed_file(number);
++            if (file != null) { file.jsdoc_admission = root.ast.jsdoc_admission(); }
++            finish_posted_file(loader, ahead, number, file);
++            continue;
++        }
++        number = take_any_file();
++        if (number != null) {
++            finish_posted_file(loader, ahead, number, parse_posted_file(loader, number, loader.binding));
++        } else if (!wait_for_files()) {
++            // Go on without workers.
++            loader.ahead = null;
++            for (let file in ahead.files.values().collect()) { requeue(loader, ahead, file); }
++        }
++    }
++    if (ahead.started) { end_file_workers(); }
++}
++
++function finish_posted_file(loader: FileLoader, ahead: ParseAhead, number: int, file: root.ast.SourceFile?) -> void throws never {
++    let known = ahead.files.get(posted_file(number).path_key) ?? baml.sys.panic("Nobody posted this file");
++    known.finished = true;
++    known.file = file;
++    requeue(loader, ahead, known);
++}
++
++function requeue(loader: FileLoader, ahead: ParseAhead, file: AheadFile) -> void throws never {
++    for (let work in file.waiting) { loader.parser.queue.push(work); }
++    ahead.waiting -= file.waiting.length();
++    file.waiting = [];
++}
 diff --git a/ns_compiler/prebuilt.baml b/ns_compiler/prebuilt.baml
 new file mode 100644
 index 0000000..15b7a6e

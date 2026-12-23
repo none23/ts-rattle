@@ -31,9 +31,19 @@ pub use self::workers::*;
 
 pub const BASE: usize = 0x1_0000_0000;
 // A 32-bit handle reaches 32 GiB. The mapping reserves addresses, not memory.
-const SIZE: usize = 28 << 30;
+pub const SIZE: usize = 28 << 30;
 // Literals follow the root at addresses that the generator computes.
 pub const LITERALS: usize = BASE + 4096;
+
+// The other process that asks for pages (src/host.c). Zero is what a new heap has.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum Helper {
+    None = 0,
+    Running = 1,
+    // This process asks for them itself.
+    Never = 2,
+}
 
 #[repr(C)]
 pub struct Root {
@@ -59,9 +69,11 @@ pub struct Root {
     line_end: usize,
     // Who gets past this has to ask for more pages.
     filled: usize,
+    helper: Helper,
     // Where the heap that comes with the program ends.
     image_end: usize,
-    pub names: strings::Names,
+    // How much of the program is in the room of workers.
+    elsewhere: usize,
     // The last key that a map with an index did not have.
     pub missed: Missed,
     // Storage that collections have outgrown, in chains by size in words.
@@ -136,9 +148,13 @@ const SMALL: usize = 4 << 20;
 fn fill(end: usize) {
     unsafe {
         let root = &mut *root();
-        if loaded() > SMALL && processor_count() > 1 && ts_start_helper(&raw mut root.top) != 0 {
-            root.filled = usize::MAX;
-            return;
+        if root.helper == Helper::None && loaded() > SMALL && processor_count() > 1 {
+            if ts_start_helper(&raw mut root.top) != 0 {
+                root.helper = Helper::Running;
+                root.filled = usize::MAX;
+                return;
+            }
+            root.helper = Helper::Never;
         }
         let from = (root.filled).max((root.top.load(Ordering::Relaxed) - 4096 * 16) & !4095);
         let to = (end + 2 * FILL - 1) & !(FILL - 1);
@@ -220,6 +236,7 @@ pub fn start_heap() {
         if ts_image(BASE, strings::NAMES) != 0 {
             (*root()).filled = (*root()).top.load(Ordering::Relaxed);
             (*root()).image_end = (*root()).filled;
+            (*root()).helper = Helper::None;
             return;
         }
         let end = LITERALS + ts_literals(LITERALS);
@@ -242,7 +259,7 @@ pub fn prebuilt_files() -> Map<Bytes, Id<crate::compiler::PrebuiltFile>> {
 
 // How many bytes the program takes that this run has loaded.
 pub fn loaded() -> usize {
-    heap_end() - unsafe { (*root()).image_end }
+    unsafe { heap_end() - (*root()).image_end + (*root()).elsewhere }
 }
 
 // The heap as it is now, for later runs of this program to start with. It holds no address
@@ -299,8 +316,10 @@ pub fn move_heap(to: usize) {
     unsafe {
         let root = &mut *root();
         root.top.store(to, Ordering::Relaxed);
-        root.filled = to;
-        root.ready.store(to, Ordering::Relaxed);
+        if root.helper != Helper::Running {
+            root.filled = to;
+            root.ready.store(to, Ordering::Relaxed);
+        }
         root.spare = [0; SPARE];
         root.outgrown = Outgrown { at: 0, size: 0 };
         (root.line, root.line_end) = (0, 0);
@@ -317,9 +336,9 @@ pub fn skip_ready() {
     }
 }
 
-// This process has no helper yet.
-pub fn without_helper() {
-    unsafe { (*root()).filled = heap_end() };
+// This process is a copy of one that may have a helper. It has none.
+pub fn without_helper(helper: Helper) {
+    unsafe { ((*root()).helper, (*root()).filled) = (helper, heap_end()) };
 }
 
 pub fn heap_end() -> usize {

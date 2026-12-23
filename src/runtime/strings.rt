@@ -1376,12 +1376,18 @@ pub fn identifier(value: ast::Identifier) -> Id<ast::Identifier> {
 
 // The table of all names has the hash of each and its handle. A search needs no lock: a place
 // gets its handle once, after the hash, and a larger table replaces the old one when it is ready.
-pub struct Names {
+// This and the table are among the names, so that processes can share it all.
+struct Names {
     // The address of the table, and the logarithm of its size in the highest byte.
     table: AtomicU64,
     used: u32,
     adding: AtomicBool,
-    pub top: usize,
+    top: usize,
+}
+
+#[inline(always)]
+fn names() -> *mut Names {
+    NAMES as *mut Names
 }
 
 #[inline(always)]
@@ -1406,7 +1412,7 @@ fn find_name(from: usize, len: usize, hash: u32) -> Result<Bytes, u32> {
 }
 #[inline(always)]
 fn find(hash: u32, same: impl Fn(Bytes) -> bool + Drop) -> Result<Bytes, u32> {
-    let table = unsafe { (*root()).names.table.load(Ordering::Acquire) };
+    let table = unsafe { (*names()).table.load(Ordering::Acquire) };
     let mask = name_mask(table);
     let mut slot = hash >> 1 & mask;
     loop {
@@ -1428,13 +1434,16 @@ fn find(hash: u32, same: impl Fn(Bytes) -> bool + Drop) -> Result<Bytes, u32> {
 #[inline(never)]
 fn add_name(from: usize, len: usize) -> Bytes {
     let hash = hash_name(from, len);
-    let names = unsafe { &mut (*root()).names };
-    if shared() {
-        while names.adding.swap(true, Ordering::Acquire) {
-            std::hint::spin_loop();
+    let names = unsafe { &mut *names() };
+    let mut tries = 0;
+    while names.adding.swap(true, Ordering::Acquire) {
+        tries += 1;
+        if tries % 64 == 0 {
+            std::thread::yield_now();
         }
+        std::hint::spin_loop();
     }
-    // Another thread may have added it.
+    // Another thread or process may have added it.
     let name = find_name(from, len, hash).unwrap_or_else(|slot| {
         // Its text follows it, so that a comparison finds both in one place.
         let at = names.top;
@@ -1453,9 +1462,7 @@ fn add_name(from: usize, len: usize) -> Bytes {
         }
         name
     });
-    if shared() {
-        names.adding.store(false, Ordering::Release);
-    }
+    names.adding.store(false, Ordering::Release);
     name
 }
 
@@ -1463,14 +1470,15 @@ fn add_name(from: usize, len: usize) -> Bytes {
 #[cold]
 #[inline(never)]
 pub fn more_names() {
-    let names = unsafe { &mut (*root()).names };
+    let names = unsafe { &mut *names() };
     let old = names.table.load(Ordering::Relaxed);
     let bits = if old == 0 { 12 } else { (old >> 56) + 1 };
     let slots = 1u32 << bits;
     if old == 0 {
-        names.top = NAMES;
+        names.top = NAMES + (size_of::<Names>() + 7 & !7);
     }
-    let table = reserve(8 * slots as usize) as u64 | bits << 56;
+    let table = names.top as u64 | bits << 56;
+    names.top += 8 * slots as usize;
     for i in 0..if old == 0 { 0 } else { slots / 2 } {
         let place = name_slot(old, i);
         let (hash, name) = (place[0].load(Ordering::Relaxed), place[1].load(Ordering::Relaxed));
@@ -1485,9 +1493,25 @@ pub fn more_names() {
     names.table.store(table, Ordering::Release);
 }
 
+// Let later copies of this process see the names of each other.
+pub fn share_names() -> bool {
+    unsafe extern "C" {
+        fn ts_share(at: usize, used: usize, size: usize) -> i32;
+    }
+    unsafe { ts_share(NAMES, name_pages().len(), BASE + SIZE - NAMES) != 0 }
+}
+
+// The handle of a name is good in all processes that share them.
+pub fn name_handle(text: Bytes) -> u32 {
+    text.make_name().0.slot()
+}
+pub fn name_at(handle: u32) -> Bytes {
+    Bytes(Id::from_slot(handle))
+}
+
 // The pages with all names so far.
 pub fn name_pages() -> &'static [u8] {
-    let size = unsafe { (*root()).names.top } - NAMES + 4095 & !4095;
+    let size = unsafe { (*names()).top } - NAMES + 4095 & !4095;
     unsafe { std::slice::from_raw_parts(NAMES as *const u8, size) }
 }
 
