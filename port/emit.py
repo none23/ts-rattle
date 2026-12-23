@@ -248,9 +248,17 @@ class Port:
         self.used_ifaces = set()
         self.packed_enums = set()
         self.compared = set()
+        # An interface with one implementer needs no tag and no dispatch.
+        self.only = {
+            face: owners[0]
+            for face, owners in catalog.impls.items()
+            if len(owners) == 1 and face in catalog.faces and owners[0] in catalog.classes
+        }
 
     @cache
     def dynamic(self, ty):
+        if ty in self.only:
+            return False
         return ty in self.c.faces or ty == "unknown" or ("|" in ty and len(list(split(ty))) > 1)
 
     def packed(self, ty):
@@ -261,7 +269,7 @@ class Port:
             self.stores.add(self.rt(ty))
 
     def structural(self, ty):
-        t = bare(ty)
+        t = self.only.get(bare(ty), bare(ty))
         if t in self.c.classes or t.endswith("[]") or t.startswith("map<") or self.dynamic(t):
             self.compared.add(t)
             return True
@@ -275,6 +283,7 @@ class Port:
             return "Option<" + self.rt(bare(ty)) + ">"
         if self.dynamic(ty):
             return "Variant"
+        ty = self.only.get(ty, ty)
         if ty in self.values:
             return path(ty)
         if ty in self.c.classes:
@@ -711,6 +720,11 @@ class Lower:
         return self.c.faces.get(ty, {}).get(name)
 
     def ref(self, sig, spec=""):
+        only = self.port.only.get(sig.owner)
+        if only:
+            for own in self.c.methods[only].get(sig.name, []):
+                if own.interface == sig.owner:
+                    sig = own
         if sig.owner in self.c.faces:
             self.port.used_ifaces.add((sig.owner, sig.name))
         stem = fn_name(sig)
@@ -839,7 +853,12 @@ class Lower:
             else:
                 raise ValueError("missing " + sig.key + "(" + key + ")")
         code = self.ref(sig, spec) + "(" + ", ".join(items) + ")"
-        return Expr(concretize(sig.result), code)
+        result = concretize(sig.result)
+        if sig.owner in self.port.only:
+            for own in self.c.methods[self.port.only[sig.owner]].get(sig.name, []):
+                if own.interface == sig.owner and own.result != sig.result:
+                    return self.cast(Expr(own.result, code), result)
+        return Expr(result, code)
 
     def fold(self, sig, args):
         """The number that a table function gives for a known enum member."""
@@ -1021,6 +1040,8 @@ class Lower:
             if kind == "Panic":
                 return f"{val.code}.is_panic()"
             return f"{val.code}.reason == Reason::{kind}"
+        if val.ty in self.port.only:
+            return "true" if ty in (val.ty, self.port.only[val.ty]) else "false"
         if self.port.dynamic(val.ty):
             if self.port.dynamic(ty):
                 tests = self.c.impls.get(ty, []) if ty in self.c.faces else list(split(ty))
@@ -1581,6 +1602,8 @@ class Lower:
                 return native("bool", name, key)
             if name == "set":
                 return native("void", "insert", key, val)
+            if name == "clear":
+                return native("void", "clear")
         if t == "uint8array":
             if name == "push":
                 return native("void", "push_byte", "int", fail=True)

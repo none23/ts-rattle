@@ -74,7 +74,11 @@ def sources():
                 path.write_bytes(files[name])
         subprocess.run(["git", "apply", "--allow-empty", CHANGES], cwd=folder, check=True)
         for name in changed:
-            files[name] = (Path(folder) / name).read_bytes()
+            path = Path(folder) / name
+            if path.exists():
+                files[name] = path.read_bytes()
+            else:
+                del files[name]
     for name, data in files.items():
         yield name, data.decode()
 
@@ -100,7 +104,7 @@ def edit():
 def save():
     subprocess.run(["git", "add", "-A"], cwd=WORK, check=True)
     CHANGES.write_bytes(
-        subprocess.run(["git", "diff", "--cached"], cwd=WORK, check=True, capture_output=True).stdout
+        subprocess.run(["git", "diff", "--cached", "--no-renames"], cwd=WORK, check=True, capture_output=True).stdout
     )
 
 

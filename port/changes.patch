@@ -648,6 +648,160 @@ index 1c81bd2..1e2d1c9 100644
      let cached = checker.instantiated_signatures.get(key);
      if (cached != null) {
          return cached;
+diff --git a/ns_checker/checker_host_types.baml b/ns_checker/checker_host_types.baml
+index 83e58a1..bbc664b 100644
+--- a/ns_checker/checker_host_types.baml
++++ b/ns_checker/checker_host_types.baml
+@@ -290,23 +290,14 @@ implement TypeInstantiationHost for CheckerHost {
+     function indexed_access(self, object: Type, index: Type, flags: int, alias: TypeAlias?) -> Type {
+         checker_type_services(self.checker ?? baml.sys.panic("CheckerHost has no checker")).indexed.get(object, index, flags = flags, alias = alias)
+     }
+-    function start_indexed_access(self, object: Type, index: Type, flags: int, alias: TypeAlias?) -> Type | IndexedAccessFrame {
+-        checker_type_services(self.checker ?? baml.sys.panic("CheckerHost has no checker")).indexed.start_get(object, index, flags, null, alias)
+-    }
+-    function indexed_property_type(self, frame: IndexedAccessFrame) -> Type | IndexedPropertyReadFrame | null {
+-        checker_start_property_type_for_index_type(
+-            self.checker ?? baml.sys.panic("CheckerHost has no checker"),
+-            frame.object, frame.apparent, frame.member(), frame.index, frame.access_node, frame.property_flags(),
+-        )
+-    }
+     function template_type(self, texts: uint8array[]?, types: Type[]?) -> Type {
+         (self.checker ?? baml.sys.panic("CheckerHost has no checker")).templates.get_template_literal_type(texts ?? [], types ?? [])
+     }
+     function string_mapping(self, symbol: root.ast.Symbol, type: Type) -> Type {
+         checker_type_services(self.checker ?? baml.sys.panic("CheckerHost has no checker")).strings.get_string_mapping_type(symbol, type)
+     }
+-    function object_instantiation(self, type: Type, mapper: TypeMapper, alias: TypeAlias?) -> Type | CheckerMappedInstantiationFrame {
+-        checker_start_object_type_instantiation(self.checker ?? baml.sys.panic("CheckerHost has no checker"), type, mapper, alias)
++    function object_instantiation(self, type: Type, mapper: TypeMapper, alias: TypeAlias?) -> Type {
++        checker_object_type_instantiation(self.checker ?? baml.sys.panic("CheckerHost has no checker"), type, mapper, alias)
+     }
+     function conditional_instantiation(self, type: Type, mapper: TypeMapper, alias: TypeAlias?) -> Type {
+         checker_get_conditional_type_instantiation(self.checker ?? baml.sys.panic("CheckerHost has no checker"), type, mapper, false, alias)
+diff --git a/ns_checker/checker_indexed_property_access.baml b/ns_checker/checker_indexed_property_access.baml
+index 9b170ca..0bb7627 100644
+--- a/ns_checker/checker_indexed_property_access.baml
++++ b/ns_checker/checker_indexed_property_access.baml
+@@ -9,41 +9,6 @@ function checker_get_property_type_for_index_type(
+     access_node: root.ast.Node?,
+     flags: int,
+ ) -> Type? {
+-    let started = checker_start_property_type_for_index_type(
+-        checker,
+-        original_object,
+-        object,
+-        index,
+-        full_index,
+-        access_node,
+-        flags,
+-    );
+-    match (started) {
+-        IndexedPropertyReadFrame => checker_finish_indexed_property_read(
+-            started,
+-            get_type_of_symbol(checker, started.property),
+-        ),
+-        _ => started,
+-    }
+-}
+-
+-class IndexedPropertyReadFrame {
+-    checker: Checker,
+-    property: root.ast.Symbol,
+-    access_node: root.ast.Node?,
+-    expression: root.ast.Node?,
+-    child: Type?,
+-}
+-
+-function checker_start_property_type_for_index_type(
+-    checker: Checker,
+-    original_object: Type,
+-    object: Type,
+-    index: Type,
+-    full_index: Type,
+-    access_node: root.ast.Node?,
+-    flags: int,
+-) -> Type | IndexedPropertyReadFrame | null {
+     let kind = access_node?.kind;
+     let expression = if (kind == root.ast.Kind.ElementAccessExpression) {
+         access_node
+@@ -121,7 +86,7 @@ function checker_lookup_indexed_property_name(
+     access_node: root.ast.Node?,
+     expression: root.ast.Node?,
+     flags: int,
+-) -> Type | IndexedPropertyReadFrame | null | IndexedPropertyLookup {
++) -> Type | null | IndexedPropertyLookup {
+     if (name == null) {
+         return IndexedPropertyLookup.Continue;
+     }
+@@ -134,7 +99,7 @@ function checker_lookup_indexed_property_name(
+         if ((flags & access_bit(AccessFlag.ReportDeprecated)) != 0 && access_node != null) {
+             checker_report_deprecated_indexed_property(checker, property, name, access_node);
+         }
+-        return checker_start_named_indexed_property(
++        return checker_named_indexed_property(
+             checker,
+             object,
+             property,
+@@ -174,14 +139,14 @@ function checker_report_deprecated_indexed_property(
+     checker_add_deprecated_suggestion(checker, target, property.declarations ?? [], name);
+ }
+ 
+-function checker_start_named_indexed_property(
++function checker_named_indexed_property(
+     checker: Checker,
+     object: Type,
+     property: root.ast.Symbol,
+     access_node: root.ast.Node?,
+     expression: root.ast.Node?,
+     flags: int,
+-) -> Type | IndexedPropertyReadFrame | null {
++) -> Type | null {
+     if (expression != null) {
+         checker_property_access_mark_referenced(
+             checker,
+@@ -215,20 +180,12 @@ function checker_start_named_indexed_property(
+             return checker.types.auto_type;
+         }
+     }
+-    let read = IndexedPropertyReadFrame {
+-        checker,
+-        property,
+-        access_node,
+-        expression,
+-        child: null,
++    let type = if ((flags & access_bit(AccessFlag.Writing)) != 0) {
++        checker_property_access_write_type(checker, property)
++    } else {
++        get_type_of_symbol(checker, property)
+     };
+-    if ((flags & access_bit(AccessFlag.Writing)) != 0) {
+-        return checker_finish_indexed_property_read(
+-            read,
+-            checker_property_access_write_type(checker, property),
+-        );
+-    }
+-    read
++    checker_finish_indexed_property_read(checker, access_node, expression, type)
+ }
+ 
+ function checker_missing_tuple_index(
+@@ -454,10 +411,12 @@ function checker_report_invalid_index(
+ }
+ 
+ // Run only after read-cache publication, in the same flow/optional context.
+-function checker_finish_indexed_property_read(frame: IndexedPropertyReadFrame, type: Type) -> Type {
+-    let checker = frame.checker;
+-    let access_node = frame.access_node;
+-    let expression = frame.expression;
++function checker_finish_indexed_property_read(
++    checker: Checker,
++    access_node: root.ast.Node?,
++    expression: root.ast.Node?,
++    type: Type,
++) -> Type {
+     if (
+         expression != null
+             && reference_assignment_kind(expression) != ReferenceAssignmentKind.Definite
 diff --git a/ns_checker/checker_inference_structured_signatures.baml b/ns_checker/checker_inference_structured_signatures.baml
 index 7598eda..6f18f20 100644
 --- a/ns_checker/checker_inference_structured_signatures.baml
@@ -696,6 +850,748 @@ index 0013311..d1ed252 100644
      let existing = seen.get(key);
      if (existing == null) {
          seen[key] = CheckerInterfaceInheritanceInfo {
+diff --git a/ns_checker/checker_mapped_instantiation.baml b/ns_checker/checker_mapped_instantiation.baml
+index b1d207f..cdfb389 100644
+--- a/ns_checker/checker_mapped_instantiation.baml
++++ b/ns_checker/checker_mapped_instantiation.baml
+@@ -1,7 +1,25 @@
+ // Microsoft TypeScript, Apache-2.0; see third_party/.
+ // checker.go23023-23160 at fed0bf241: homomorphic mapped instantiation.
+ function checker_instantiate_mapped_type(checker: Checker, type: Type, mapper: TypeMapper?, alias: TypeAlias?) -> Type {
+-    checker_type_services(checker).instantiation.evaluate_frames([checker_mapped_type_frame(checker, type, mapper, alias)])
++    let services = checker_type_services(checker);
++    let variable = services.apparent.homomorphic_type_variable(type);
++    // Without a mapper the variable maps to itself, so skip distribution.
++    if (variable != null && mapper != null) {
++        let mapped = services.instantiation.instantiate_type(variable, mapper);
++        if (!same_type(variable, mapped)) {
++            return (UnionTypeMapping { unions: checker.unions }).map_type_with_alias(
++                services.reduction.reduced_type(mapped),
++                CheckerMappedConstituents { checker, type, variable, mapper },
++                alias,
++            ) ?? baml.sys.panic("Mapped union child missing");
++        }
++    }
++    let constraint = services.instantiation.instantiate_with_alias(
++        services.declarations.get_constraint_type(type), mapper, null);
++    if (same_type(constraint, checker.types.wildcard_type)) {
++        return checker.types.wildcard_type;
++    }
++    checker_instantiate_anonymous_type(checker, type, mapper, alias)
+ }
+ function checker_mapped_instantiation_array_constraint(checker: Checker, variable: Type) -> bool {
+     let constraint = checker.host.type_parameter_constraint(variable);
+@@ -15,9 +33,131 @@ function checker_mapped_instantiation_array_intersection(checker: Checker, type:
+     for (let member in type.types() ?? []) { if (!checker_structured_is_array_or_tuple(checker, member)) { return false; } }
+     true
+ }
++class CheckerMappedConstituents {
++    checker: Checker,
++    type: Type,
++    variable: Type,
++    mapper: TypeMapper?,
++}
++implement UnionTypeTransform for CheckerMappedConstituents {
++    function transform_type(self, type: Type) -> Type? {
++        checker_mapped_instantiation_constituent(self.checker, type, self.type, self.variable, self.mapper)
++    }
++}
+ function checker_mapped_instantiation_constituent(checker: Checker, source: Type, type: Type, variable: Type, mapper: TypeMapper?) -> Type {
+-    checker_type_services(checker).instantiation.evaluate_frames([
+-        checker_mapped_constituent_frame(checker, source, type, variable, mapper)])
++    let structural = type_bit(TypeFlag.AnyOrUnknown)
++        | type_bit(TypeFlag.InstantiableNonPrimitive)
++        | type_bit(TypeFlag.Object)
++        | type_bit(TypeFlag.Intersection);
++    if (
++        (source.flags & structural) == 0
++            || same_type(source, checker.types.wildcard_type)
++            || is_error_type(source, checker.types.error_type)
++    ) {
++        return source;
++    }
++    if (mapped_type_declaration(type).name_type == null) {
++        if (
++            checker_is_array_type(checker, source)
++                || (source.flags & type_bit(TypeFlag.Any)) != 0
++                    && checker.resolutions.find_cycle_start(
++                        variable, TypeResolutionProperty.ResolvedBaseConstraint) < 0
++                    && checker_mapped_instantiation_array_constraint(checker, variable)
++        ) {
++            return checker_instantiate_mapped_array(
++                checker, source, type, prepend_type_mapping(variable, source, mapper));
++        }
++        if (source.is_tuple_type()) {
++            return checker_instantiate_mapped_tuple(checker, source, type, variable, mapper);
++        }
++        if (checker_mapped_instantiation_array_intersection(checker, source)) {
++            let mapped: Type[] = [];
++            for (let member in source.types() ?? []) {
++                mapped.push(checker_mapped_instantiation_constituent(checker, member, type, variable, mapper));
++            }
++            return checker_type_services(checker).intersections.get_intersection_type(mapped);
++        }
++    }
++    checker_instantiate_anonymous_type(checker, type, prepend_type_mapping(variable, source, mapper), null)
++}
++function checker_instantiate_mapped_array(checker: Checker, array: Type, type: Type, mapper: TypeMapper?) -> Type {
++    let element = checker_instantiate_mapped_template(checker, type, checker.types.number_type, true, mapper);
++    if (is_error_type(element, checker.types.error_type)) {
++        return checker.types.error_type;
++    }
++    checker_type_services(checker).base.tuples.create_array_type(
++        element,
++        readonly = modified_readonly_state(
++            checker_is_readonly_array_type(checker, array), mapped_type_modifiers(type)),
++    )
++}
++function checker_instantiate_mapped_template(checker: Checker, type: Type, key: Type, optional: bool, mapper: TypeMapper?) -> Type {
++    let services = checker_type_services(checker);
++    let template_mapper = append_type_mapping(mapper, services.declarations.get_type_parameter(type), key);
++    let property = services.instantiation.instantiate_type(
++        services.declarations.get_template_type(type.target() ?? type), template_mapper);
++    let modifiers = mapped_type_modifiers(type);
++    if (!checker.strict_null_checks) {
++        return property;
++    }
++    if (
++        (modifiers & mapped_modifier_bit(MappedTypeModifier.IncludeOptional)) != 0
++            && !maybe_type_of_kind(property, type_bit(TypeFlag.Undefined) | type_bit(TypeFlag.Void))
++    ) {
++        return checker.optionality().get_optional_type(property, true);
++    }
++    if ((modifiers & mapped_modifier_bit(MappedTypeModifier.ExcludeOptional)) != 0 && optional) {
++        return checker_object_spreads_remove_missing_undefined(checker, property);
++    }
++    property
++}
++function checker_mapped_element_flags(flags: int, modifiers: int) -> int throws never {
++    if ((modifiers & mapped_modifier_bit(MappedTypeModifier.IncludeOptional)) != 0) {
++        if ((flags & element_bit(ElementFlag.Required)) != 0) { return element_bit(ElementFlag.Optional); }
++    } else if ((modifiers & mapped_modifier_bit(MappedTypeModifier.ExcludeOptional)) != 0) {
++        if ((flags & element_bit(ElementFlag.Optional)) != 0) { return element_bit(ElementFlag.Required); }
++    }
++    flags
++}
++function checker_instantiate_mapped_tuple(checker: Checker, tuple: Type, type: Type, variable: Type, mapper: TypeMapper?) -> Type {
++    let services = checker_type_services(checker);
++    let target = target_tuple_type(tuple);
++    let modifiers = mapped_type_modifiers(type);
++    let fixed_mapper = if (target.fixed_length == 0) { mapper } else { prepend_type_mapping(variable, tuple, mapper) };
++    let arguments = checker.host.type_arguments(tuple) ?? [];
++    let infos = target.element_infos ?? [];
++    let mapped: Type[] = [];
++    let new_infos: TupleElementInfo[] = [];
++    for (let i = 0; i < infos.length(); i += 1) {
++        let info = infos[i];
++        let flags = info.flags;
++        let element = if (i < target.fixed_length) {
++            checker_instantiate_mapped_template(
++                checker, type, checker.factory.string_literal_type(i.to_string().to_utf8()),
++                (flags & element_bit(ElementFlag.Optional)) != 0, fixed_mapper)
++        } else if ((flags & element_bit(ElementFlag.Variadic)) != 0) {
++            services.instantiation.instantiate_type(type, prepend_type_mapping(variable, arguments[i], mapper))
++        } else {
++            let array = services.instantiation.instantiate_type(type, prepend_type_mapping(
++                variable, services.base.tuples.create_array_type(arguments[i]), mapper));
++            if (checker_is_array_type(checker, array)) {
++                (checker.host.type_arguments(array) ?? [])[0]
++            } else {
++                checker.types.unknown_type
++            }
++        };
++        mapped.push(element);
++        new_infos.push(TupleElementInfo {
++            flags: checker_mapped_element_flags(flags, modifiers),
++            labeled_declaration: info.labeled_declaration,
++        });
++    }
++    // Native checks errors after visiting every element, preserving later effects.
++    if (root.identity.contains(mapped, checker.types.error_type)) {
++        return checker.types.error_type;
++    }
++    services.base.tuples.create_tuple_type(
++        mapped, new_infos, modified_readonly_state(target.readonly, modifiers))
+ }
+ // Native combineTypeMappers with a known nonnil first operand. Keeping the real
+ // composite object also preserves its identity/kind when the second is nil.
+diff --git a/ns_checker/checker_mapped_instantiation_frames.baml b/ns_checker/checker_mapped_instantiation_frames.baml
+deleted file mode 100644
+index ab5f649..0000000
+--- a/ns_checker/checker_mapped_instantiation_frames.baml
++++ /dev/null
+@@ -1,571 +0,0 @@
+-// checker.go23023–23157: mapped services suspend on the existing instantiation
+-// stack. Only TypeInstantiationFrame entries count toward Native's limits.
+-class CheckerMappedTypeStep {
+-    type: Type,
+-    mapper: TypeMapper?,
+-    alias: TypeAlias?,
+-    variable: Type?,
+-    // 0 starts the variable lookup, 1 consumes its result, and 2 starts the constraint.
+-    // Phases 3 and 4 consume the distributed type and constraint respectively.
+-    phase: int,
+-}
+-
+-class CheckerMappedUnionStep {
+-    source: Type,
+-    type: Type,
+-    variable: Type,
+-    mapper: TypeMapper?,
+-    alias: TypeAlias?,
+-    stack: UnionMappingFrame[],
+-    mapped: Type[],
+-    next: int,
+-    waiting: bool,
+-}
+-
+-class CheckerMappedConstituentStep {
+-    source: Type,
+-    type: Type,
+-    variable: Type,
+-    mapper: TypeMapper?,
+-    // 0 selects the mapping, 1 waits for an array or tuple, and 2 maps intersection members.
+-    phase: int,
+-    mapped: Type[],
+-    next: int,
+-}
+-
+-class CheckerMappedArrayStep {
+-    array: Type,
+-    type: Type,
+-    mapper: TypeMapper?,
+-    started: bool,
+-}
+-
+-class CheckerMappedTemplateStep {
+-    type: Type,
+-    key: Type,
+-    optional: bool,
+-    mapper: TypeMapper?,
+-    started: bool,
+-}
+-
+-class CheckerMappedTupleStep {
+-    tuple: Type,
+-    type: Type,
+-    variable: Type,
+-    mapper: TypeMapper?,
+-    fixed_mapper: TypeMapper?,
+-    arguments: Type[],
+-    infos: TupleElementInfo[],
+-    mapped: Type[],
+-    new_infos: TupleElementInfo[],
+-    next: int,
+-    waiting: bool,
+-    array_result: bool,
+-}
+-
+-type CheckerMappedInstantiationState = CheckerMappedTypeStep
+-    | CheckerMappedUnionStep
+-    | CheckerMappedConstituentStep
+-    | CheckerMappedArrayStep
+-    | CheckerMappedTemplateStep
+-    | CheckerMappedTupleStep;
+-
+-class CheckerMappedInstantiationFrame {
+-    checker: Checker,
+-    state: CheckerMappedInstantiationState,
+-    child: Type?,
+-    publication: CheckerObjectInstantiationPublication?,
+-}
+-
+-function checker_mapped_frame(
+-    checker: Checker,
+-    state: CheckerMappedInstantiationState,
+-) -> CheckerMappedInstantiationFrame throws never {
+-    CheckerMappedInstantiationFrame {
+-        checker,
+-        state,
+-        child: null,
+-        publication: null,
+-    }
+-}
+-
+-function checker_mapped_type_frame(
+-    checker: Checker,
+-    type: Type,
+-    mapper: TypeMapper?,
+-    alias: TypeAlias?,
+-) -> CheckerMappedInstantiationFrame throws never {
+-    checker_mapped_frame(checker, CheckerMappedTypeStep {
+-        type,
+-        mapper,
+-        alias,
+-        variable: null,
+-        phase: 0,
+-    })
+-}
+-
+-function checker_mapped_constituent_frame(
+-    checker: Checker,
+-    source: Type,
+-    type: Type,
+-    variable: Type,
+-    mapper: TypeMapper?,
+-) -> CheckerMappedInstantiationFrame throws never {
+-    checker_mapped_frame(checker, CheckerMappedConstituentStep {
+-        source,
+-        type,
+-        variable,
+-        mapper,
+-        phase: 0,
+-        mapped: [],
+-        next: 0,
+-    })
+-}
+-
+-function checker_mapped_template_frame(
+-    checker: Checker,
+-    type: Type,
+-    key: Type,
+-    optional: bool,
+-    mapper: TypeMapper?,
+-) -> CheckerMappedInstantiationFrame throws never {
+-    checker_mapped_frame(checker, CheckerMappedTemplateStep {
+-        type,
+-        key,
+-        optional,
+-        mapper,
+-        started: false,
+-    })
+-}
+-
+-function checker_mapped_tuple_frame(
+-    checker: Checker,
+-    tuple: Type,
+-    type: Type,
+-    variable: Type,
+-    mapper: TypeMapper?,
+-) -> CheckerMappedInstantiationFrame {
+-    let target = target_tuple_type(tuple);
+-    checker_mapped_frame(checker, CheckerMappedTupleStep {
+-        tuple,
+-        type,
+-        variable,
+-        mapper,
+-        fixed_mapper: if (target.fixed_length == 0) {
+-            mapper
+-        } else {
+-            prepend_type_mapping(variable, tuple, mapper)
+-        },
+-        arguments: checker.host.type_arguments(tuple) ?? [],
+-        infos: target.element_infos ?? [],
+-        mapped: [],
+-        new_infos: [],
+-        next: 0,
+-        waiting: false,
+-        array_result: false,
+-    })
+-}
+-
+-function checker_resume_mapped_instantiation(
+-    frame: CheckerMappedInstantiationFrame,
+-) -> Type | TypeInstantiationFrame | CheckerMappedInstantiationFrame {
+-    let services = checker_type_services(frame.checker);
+-    let state = frame.state;
+-    match (state) {
+-        CheckerMappedTypeStep => checker_resume_mapped_type(frame, state, services),
+-        CheckerMappedUnionStep => checker_resume_mapped_union(frame, state),
+-        CheckerMappedConstituentStep => checker_resume_mapped_constituent(frame, state, services),
+-        CheckerMappedArrayStep => checker_resume_mapped_array(frame, state, services),
+-        CheckerMappedTemplateStep => checker_resume_mapped_template(frame, state, services),
+-        CheckerMappedTupleStep => checker_resume_mapped_tuple(frame, state, services),
+-    }
+-}
+-
+-function checker_resume_mapped_type(
+-    frame: CheckerMappedInstantiationFrame,
+-    state: CheckerMappedTypeStep,
+-    services: CheckerTypeServices,
+-) -> Type | TypeInstantiationFrame | CheckerMappedInstantiationFrame {
+-    let checker = frame.checker;
+-    if (state.phase == 0) {
+-        let variable = services.apparent.homomorphic_type_variable(state.type);
+-        state.variable = variable;
+-        // Without a mapper the variable maps to itself, so skip distribution.
+-        let mapper = state.mapper;
+-        if (variable != null && mapper != null) {
+-            state.phase = 1;
+-            return type_instantiation_frame(variable, mapper, null);
+-        }
+-        state.phase = 2;
+-    }
+-    if (state.phase == 1) {
+-        let mapped = frame.child ?? baml.sys.panic("Mapped variable result missing");
+-        frame.child = null;
+-        let variable = state.variable ?? baml.sys.panic("Homomorphic variable missing");
+-        if (!same_type(variable, mapped)) {
+-            state.phase = 3;
+-            return checker_mapped_frame(checker, CheckerMappedUnionStep {
+-                source: services.reduction.reduced_type(mapped),
+-                type: state.type,
+-                variable,
+-                mapper: state.mapper,
+-                alias: state.alias,
+-                stack: [],
+-                mapped: [],
+-                next: 0,
+-                waiting: false,
+-            });
+-        }
+-        state.phase = 2;
+-    }
+-    if (state.phase == 2) {
+-        state.phase = 4;
+-        let constraint = services.declarations.get_constraint_type(state.type);
+-        let mapper = state.mapper;
+-        if (mapper != null) {
+-            return type_instantiation_frame(constraint, mapper, null);
+-        }
+-        frame.child = constraint;
+-    }
+-    let child = frame.child ?? baml.sys.panic("Mapped type child missing");
+-    frame.child = null;
+-    if (state.phase == 3) {
+-        return child;
+-    }
+-    if (same_type(child, checker.types.wildcard_type)) {
+-        return checker.types.wildcard_type;
+-    }
+-    checker_instantiate_anonymous_type(checker, state.type, state.mapper, state.alias)
+-}
+-
+-function checker_resume_mapped_union(
+-    frame: CheckerMappedInstantiationFrame,
+-    state: CheckerMappedUnionStep,
+-) -> Type | CheckerMappedInstantiationFrame {
+-    let source = state.source;
+-    if ((source.flags & type_bit(TypeFlag.Never)) != 0) {
+-        return source;
+-    }
+-    if (!source.is_union()) {
+-        if (state.waiting) {
+-            return frame.child ?? baml.sys.panic("Mapped constituent result missing");
+-        }
+-        state.waiting = true;
+-        return checker_mapped_constituent_frame(
+-            frame.checker,
+-            source,
+-            state.type,
+-            state.variable,
+-            state.mapper,
+-        );
+-    }
+-    let alias = state.alias;
+-    if (alias == null) {
+-        return checker_resume_mapped_union_stack(frame, state);
+-    }
+-    if (state.waiting) {
+-        state.mapped.push(
+-            frame.child ?? baml.sys.panic("Aliased mapped constituent missing"),
+-        );
+-        frame.child = null;
+-        state.waiting = false;
+-        state.next += 1;
+-    }
+-    let members = source.types() ?? [];
+-    if (state.next == members.length()) {
+-        return frame.checker.unions.get_union_type(state.mapped, alias = alias);
+-    }
+-    state.waiting = true;
+-    checker_mapped_constituent_frame(
+-        frame.checker,
+-        members[state.next],
+-        state.type,
+-        state.variable,
+-        state.mapper,
+-    )
+-}
+-
+-function checker_resume_mapped_union_stack(
+-    frame: CheckerMappedInstantiationFrame,
+-    state: CheckerMappedUnionStep,
+-) -> Type | CheckerMappedInstantiationFrame {
+-    if (state.stack.length() == 0) {
+-        state.stack.push(union_mapping_frame(state.source));
+-    }
+-    if (state.waiting) {
+-        let current = state.stack[state.stack.length() - 1];
+-        let child = frame.child ?? baml.sys.panic("Mapped union child missing");
+-        frame.child = null;
+-        current.accept(current.members[current.index], child);
+-        state.waiting = false;
+-    }
+-    while (true) {
+-        let current = state.stack[state.stack.length() - 1];
+-        let member = if (current.index < current.members.length()) {
+-            current.members[current.index]
+-        } else {
+-            null
+-        };
+-        if (member != null && member.is_union()) {
+-            state.stack.push(union_mapping_frame(member));
+-            continue;
+-        }
+-        if (member != null) {
+-            state.waiting = true;
+-            return checker_mapped_constituent_frame(
+-                frame.checker,
+-                member,
+-                state.type,
+-                state.variable,
+-                state.mapper,
+-            );
+-        }
+-        // Every accepted member has a result, so a changed union cannot be empty.
+-        let result = current.finish(frame.checker.unions, false)
+-            ?? baml.sys.panic("Mapped union child missing");
+-        state.stack.pop();
+-        if (state.stack.length() == 0) {
+-            return result;
+-        }
+-        let parent = state.stack[state.stack.length() - 1];
+-        parent.accept(parent.members[parent.index], result);
+-    }
+-}
+-
+-function checker_resume_mapped_intersection(
+-    frame: CheckerMappedInstantiationFrame,
+-    state: CheckerMappedConstituentStep,
+-    services: CheckerTypeServices,
+-) -> Type | CheckerMappedInstantiationFrame {
+-    let child = frame.child;
+-    if (child != null) {
+-        state.mapped.push(child);
+-        frame.child = null;
+-        state.next += 1;
+-    }
+-    let members = state.source.types() ?? [];
+-    if (state.next == members.length()) {
+-        return services.intersections.get_intersection_type(state.mapped);
+-    }
+-    checker_mapped_constituent_frame(
+-        frame.checker,
+-        members[state.next],
+-        state.type,
+-        state.variable,
+-        state.mapper,
+-    )
+-}
+-
+-function checker_resume_mapped_constituent(
+-    frame: CheckerMappedInstantiationFrame,
+-    state: CheckerMappedConstituentStep,
+-    services: CheckerTypeServices,
+-) -> Type | CheckerMappedInstantiationFrame {
+-    if (state.phase == 1) {
+-        return frame.child ?? baml.sys.panic("Mapped array/tuple result missing");
+-    }
+-    if (state.phase == 2) {
+-        return checker_resume_mapped_intersection(frame, state, services);
+-    }
+-    let checker = frame.checker;
+-    let source = state.source;
+-    if (
+-        (
+-            source.flags
+-                & (
+-                    type_bit(TypeFlag.AnyOrUnknown)
+-                        | type_bit(TypeFlag.InstantiableNonPrimitive)
+-                        | type_bit(TypeFlag.Object)
+-                        | type_bit(TypeFlag.Intersection)
+-                )
+-        ) == 0
+-            || same_type(source, checker.types.wildcard_type)
+-            || is_error_type(source, checker.types.error_type)
+-    ) {
+-        return source;
+-    }
+-    if (mapped_type_declaration(state.type).name_type == null) {
+-        if (
+-            checker_is_array_type(checker, source)
+-                || (source.flags & type_bit(TypeFlag.Any)) != 0
+-                    && checker.resolutions.find_cycle_start(
+-                        state.variable,
+-                        TypeResolutionProperty.ResolvedBaseConstraint,
+-                    ) < 0
+-                    && checker_mapped_instantiation_array_constraint(checker, state.variable)
+-        ) {
+-            state.phase = 1;
+-            return checker_mapped_frame(checker, CheckerMappedArrayStep {
+-                array: source,
+-                type: state.type,
+-                mapper: prepend_type_mapping(state.variable, source, state.mapper),
+-                started: false,
+-            });
+-        }
+-        if (source.is_tuple_type()) {
+-            state.phase = 1;
+-            return checker_mapped_tuple_frame(
+-                checker,
+-                source,
+-                state.type,
+-                state.variable,
+-                state.mapper,
+-            );
+-        }
+-        if (checker_mapped_instantiation_array_intersection(checker, source)) {
+-            state.phase = 2;
+-            return checker_resume_mapped_intersection(frame, state, services);
+-        }
+-    }
+-    checker_instantiate_anonymous_type(
+-        checker,
+-        state.type,
+-        prepend_type_mapping(state.variable, source, state.mapper),
+-        null,
+-    )
+-}
+-
+-function checker_resume_mapped_array(
+-    frame: CheckerMappedInstantiationFrame,
+-    state: CheckerMappedArrayStep,
+-    services: CheckerTypeServices,
+-) -> Type | CheckerMappedInstantiationFrame {
+-    let checker = frame.checker;
+-    if (!state.started) {
+-        state.started = true;
+-        return checker_mapped_template_frame(
+-            checker,
+-            state.type,
+-            checker.types.number_type,
+-            true,
+-            state.mapper,
+-        );
+-    }
+-    let element = frame.child ?? baml.sys.panic("Mapped array element missing");
+-    if (is_error_type(element, checker.types.error_type)) {
+-        return checker.types.error_type;
+-    }
+-    services.base.tuples.create_array_type(
+-        element,
+-        readonly = modified_readonly_state(
+-            checker_is_readonly_array_type(checker, state.array),
+-            mapped_type_modifiers(state.type),
+-        ),
+-    )
+-}
+-
+-function checker_resume_mapped_template(
+-    frame: CheckerMappedInstantiationFrame,
+-    state: CheckerMappedTemplateStep,
+-    services: CheckerTypeServices,
+-) -> Type | TypeInstantiationFrame {
+-    if (!state.started) {
+-        state.started = true;
+-        let mapper = append_type_mapping(
+-            state.mapper,
+-            services.declarations.get_type_parameter(state.type),
+-            state.key,
+-        );
+-        let template = services.declarations.get_template_type(state.type.target() ?? state.type);
+-        return type_instantiation_frame(template, mapper, null);
+-    }
+-    let checker = frame.checker;
+-    let property = frame.child ?? baml.sys.panic("Mapped template result missing");
+-    let modifiers = mapped_type_modifiers(state.type);
+-    if (
+-        checker.strict_null_checks
+-            && (modifiers & mapped_modifier_bit(MappedTypeModifier.IncludeOptional)) != 0
+-            && !maybe_type_of_kind(
+-                property,
+-                type_bit(TypeFlag.Undefined) | type_bit(TypeFlag.Void),
+-            )
+-    ) {
+-        return checker.optionality().get_optional_type(property, true);
+-    }
+-    if (
+-        checker.strict_null_checks
+-            && (modifiers & mapped_modifier_bit(MappedTypeModifier.ExcludeOptional)) != 0
+-            && state.optional
+-    ) {
+-        return checker_object_spreads_remove_missing_undefined(checker, property);
+-    }
+-    property
+-}
+-
+-function checker_collect_mapped_tuple_element(
+-    frame: CheckerMappedInstantiationFrame,
+-    state: CheckerMappedTupleStep,
+-    modifiers: int,
+-) -> void {
+-    let mapped = frame.child ?? baml.sys.panic("Mapped tuple element missing");
+-    frame.child = null;
+-    if (state.array_result) {
+-        let element: Type? = null;
+-        if (checker_is_array_type(frame.checker, mapped)) {
+-            element = (frame.checker.host.type_arguments(mapped) ?? [])[0];
+-        }
+-        mapped = element ?? frame.checker.types.unknown_type;
+-    }
+-    let info = state.infos[state.next];
+-    let flags = info.flags;
+-    if ((modifiers & mapped_modifier_bit(MappedTypeModifier.IncludeOptional)) != 0) {
+-        if ((flags & element_bit(ElementFlag.Required)) != 0) {
+-            flags = element_bit(ElementFlag.Optional);
+-        }
+-    } else if ((modifiers & mapped_modifier_bit(MappedTypeModifier.ExcludeOptional)) != 0) {
+-        if ((flags & element_bit(ElementFlag.Optional)) != 0) {
+-            flags = element_bit(ElementFlag.Required);
+-        }
+-    }
+-    state.mapped.push(mapped);
+-    state.new_infos.push(TupleElementInfo {
+-        flags,
+-        labeled_declaration: info.labeled_declaration,
+-    });
+-    state.next += 1;
+-    state.waiting = false;
+-}
+-
+-function checker_resume_mapped_tuple(
+-    frame: CheckerMappedInstantiationFrame,
+-    state: CheckerMappedTupleStep,
+-    services: CheckerTypeServices,
+-) -> Type | TypeInstantiationFrame | CheckerMappedInstantiationFrame {
+-    let checker = frame.checker;
+-    let target = target_tuple_type(state.tuple);
+-    let modifiers = mapped_type_modifiers(state.type);
+-    if (state.waiting) {
+-        checker_collect_mapped_tuple_element(frame, state, modifiers);
+-    }
+-    if (state.next == state.infos.length()) {
+-        // Native checks errors after visiting every element, preserving later effects.
+-        if (root.identity.contains(state.mapped, checker.types.error_type)) {
+-            return checker.types.error_type;
+-        }
+-        return services.base.tuples.create_tuple_type(
+-            state.mapped,
+-            state.new_infos,
+-            modified_readonly_state(target.readonly, modifiers),
+-        );
+-    }
+-    state.waiting = true;
+-    state.array_result = false;
+-    let index = state.next;
+-    let info = state.infos[index];
+-    if (index < target.fixed_length) {
+-        return checker_mapped_template_frame(
+-            checker,
+-            state.type,
+-            checker.factory.string_literal_type(index.to_string().to_utf8()),
+-            (info.flags & element_bit(ElementFlag.Optional)) != 0,
+-            state.fixed_mapper,
+-        );
+-    }
+-    let element = state.arguments[index];
+-    if ((info.flags & element_bit(ElementFlag.Variadic)) == 0) {
+-        element = services.base.tuples.create_array_type(element);
+-        state.array_result = true;
+-    }
+-    let mapper = prepend_type_mapping(state.variable, element, state.mapper);
+-    type_instantiation_frame(state.type, mapper, null)
+-}
 diff --git a/ns_checker/checker_module_export_stars.baml b/ns_checker/checker_module_export_stars.baml
 index 04fef98..209e37a 100644
 --- a/ns_checker/checker_module_export_stars.baml
@@ -961,6 +1857,80 @@ index b6d5cc1..ec97d61 100644
      }
      let cache = context.max_expansion_depth < 0;
      let enclosing = context.enclosing_declaration;
+diff --git a/ns_checker/checker_signature_instantiation.baml b/ns_checker/checker_signature_instantiation.baml
+index 0a772a1..8b9941a 100644
+--- a/ns_checker/checker_signature_instantiation.baml
++++ b/ns_checker/checker_signature_instantiation.baml
+@@ -58,62 +58,18 @@ function checker_type_of_instantiated_signature_symbol(
+     checker: Checker,
+     symbol: root.ast.Symbol,
+ ) -> Type {
+-    let started = checker_instantiated_symbol_read(checker, symbol);
+-    match (started) {
+-        Type => started,
+-        SignatureSymbolReadFrame =>
+-            checker_type_services(checker).instantiation.evaluate_frames([started]),
+-    }
+-}
+-
+-// Keep Native's Deferred-before-Instantiated order while retaining heap frames.
+-// The owning read checks its cache before requiring a target; a nil mapper is identity.
+-function checker_symbol_read_task(
+-    checker: Checker,
+-    symbol: root.ast.Symbol,
+-) -> Type | SignatureSymbolReadFrame {
+-    let flags = symbol.check_flags;
+-    if (
+-        (flags & root.ast.check_bit(root.ast.CheckFlag.Instantiated)) != 0
+-            && (flags & root.ast.check_bit(root.ast.CheckFlag.DeferredType)) == 0
+-    ) {
+-        return checker_instantiated_symbol_read(checker, symbol);
+-    }
+-    get_type_of_symbol(checker, symbol)
+-}
+-
+-class SignatureSymbolReadFrame {
+-    checker: Checker,
+-    symbol: root.ast.Symbol,
+-    links: SignatureSymbolLinks,
+-    instantiating: bool,
+-    child: Type?,
+-}
+-
+-function checker_instantiated_symbol_read(
+-    checker: Checker,
+-    symbol: root.ast.Symbol,
+-) -> Type | SignatureSymbolReadFrame throws never {
+     let entry = checker.symbol_entry(symbol);
+     let cached = entry.value_type;
+     if (cached != null) {
+         return cached;
+     }
+-    SignatureSymbolReadFrame {
+-        checker,
+-        symbol,
+-        links: (CheckerSignatureSymbolHost { checker }).links(symbol),
+-        instantiating: false,
+-        child: null,
+-    }
+-}
+-
+-function checker_publish_instantiated_symbol_read(
+-    frame: SignatureSymbolReadFrame,
+-    type: Type,
+-) -> void throws never {
+-    frame.links.resolved_type = type;
+-    frame.checker.symbol_entry(frame.symbol).value_type = type;
++    let links = entry.signature_links ?? baml.sys.panic("Instantiated symbol has no links");
++    let target = links.target ?? baml.sys.panic("Instantiated symbol has no target");
++    let type = checker_type_services(checker).instantiation
++        .instantiate_with_alias(get_type_of_symbol(checker, target), links.mapper, null);
++    links.resolved_type = type;
++    entry.value_type = type;
++    type
+ }
+ 
+ // Native isThislessType does not unwrap parentheses or recurse into UnionType.
 diff --git a/ns_checker/checker_signature_relations_helpers.baml b/ns_checker/checker_signature_relations_helpers.baml
 index 8568468..fb5e615 100644
 --- a/ns_checker/checker_signature_relations_helpers.baml
@@ -1079,10 +2049,52 @@ index c9058c6..9957845 100644
  
  function checker_combine_symbol_tables(
 diff --git a/ns_checker/checker_type_references_instantiation.baml b/ns_checker/checker_type_references_instantiation.baml
-index 6c95197..bcee2d7 100644
+index 6c95197..9cc3c8b 100644
 --- a/ns_checker/checker_type_references_instantiation.baml
 +++ b/ns_checker/checker_type_references_instantiation.baml
-@@ -186,9 +186,7 @@ function checker_instantiate_object_with_parameters(
+@@ -94,32 +94,12 @@ function checker_reference_node_types(checker: Checker, nodes: root.ast.Node[])
+     types
+ }
+ 
+-// Mapped service frames publish to this existing per-target cache only on completion.
+-class CheckerObjectInstantiationPublication {
+-    cache: map<string, Type>,
+-    key: string,
+-    arguments: Type[],
+-}
+-
+ function checker_object_type_instantiation(
+     checker: Checker,
+     type: Type,
+     mapper: TypeMapper,
+     alias: TypeAlias?,
+ ) -> Type {
+-    let started = checker_start_object_type_instantiation(checker, type, mapper, alias);
+-    match (started) {
+-        Type => started,
+-        _ => checker_type_services(checker).instantiation.evaluate_frames([started]),
+-    }
+-}
+-
+-function checker_start_object_type_instantiation(
+-    checker: Checker,
+-    type: Type,
+-    mapper: TypeMapper,
+-    alias: TypeAlias?,
+-) -> Type | CheckerMappedInstantiationFrame {
+     if ((type.object_flags & object_bit(ObjectFlag.ReverseMapped)) != 0) {
+         return checker_instantiate_reverse_mapped_type(checker, type, mapper);
+     }
+@@ -170,7 +150,7 @@ function checker_instantiate_object_with_parameters(
+     parameters: Type[],
+     mapper: TypeMapper,
+     alias: TypeAlias?,
+-) -> Type | CheckerMappedInstantiationFrame {
++) -> Type {
+     let engine = checker_type_services(checker).instantiation;
+     let object = type.as_object_type() ?? baml.sys.panic("Object instantiation has no payload");
+     let arguments: Type[] = [];
+@@ -186,9 +166,7 @@ function checker_instantiate_object_with_parameters(
          arguments,
          new_alias,
          (type.object_flags & object_bit(ObjectFlag.SingleSignatureType)) != 0,
@@ -1093,7 +2105,49 @@ index 6c95197..bcee2d7 100644
      let cache = data.instantiations
          ?? checker_seed_object_instantiations(checker, target, data, parameters);
      let cached = cache.get(key);
-@@ -233,9 +231,7 @@ function checker_seed_object_instantiations(
+@@ -200,13 +178,8 @@ function checker_instantiate_object_with_parameters(
+     if ((target.object_flags & object_bit(ObjectFlag.SingleSignatureType)) != 0) {
+         new_mapper = combine_type_mappers(engine, new_mapper, mapper);
+     }
+-    let publication = CheckerObjectInstantiationPublication {
+-        cache,
+-        key,
+-        arguments,
+-    };
+-    if ((target.object_flags & object_bit(ObjectFlag.Reference)) != 0) {
+-        let result = create_deferred_type_reference(
++    let result = if ((target.object_flags & object_bit(ObjectFlag.Reference)) != 0) {
++        create_deferred_type_reference(
+             checker.factory,
+             type.target() ?? baml.sys.panic("Missing deferred target"),
+             (reference ?? baml.sys.panic("Missing reference payload")).node
+@@ -215,16 +188,15 @@ function checker_instantiate_object_with_parameters(
+             new_alias,
+             checker.host,
+             engine,
+-        );
+-        return checker_finish_object_type_instantiation(checker, publication, result);
+-    }
+-    if ((target.object_flags & object_bit(ObjectFlag.Mapped)) != 0) {
+-        let frame = checker_mapped_type_frame(checker, target, new_mapper, new_alias);
+-        frame.publication = publication;
+-        return frame;
+-    }
+-    let result = checker_instantiate_anonymous_type(checker, target, new_mapper, new_alias);
+-    checker_finish_object_type_instantiation(checker, publication, result)
++        )
++    } else if ((target.object_flags & object_bit(ObjectFlag.Mapped)) != 0) {
++        checker_instantiate_mapped_type(checker, target, new_mapper, new_alias)
++    } else {
++        checker_instantiate_anonymous_type(checker, target, new_mapper, new_alias)
++    };
++    cache[key] = result;
++    checker_note_type_variables(engine.variables, result, arguments);
++    result
+ }
+ 
+ function checker_seed_object_instantiations(
+@@ -233,9 +205,7 @@ function checker_seed_object_instantiations(
      data: ObjectType,
      parameters: Type[],
  ) -> map<string, Type> {
@@ -1104,6 +2158,68 @@ index 6c95197..bcee2d7 100644
      let seeded: map<string, Type> = {};
      seeded[prototype_key] = target;
      data.instantiations = seeded;
+@@ -298,48 +268,38 @@ function checker_object_uses_parameter(
+     false
+ }
+ 
+-function checker_finish_object_type_instantiation(
+-    checker: Checker,
+-    publication: CheckerObjectInstantiationPublication,
++// An instantiation can contain type variables only if one of its arguments does.
++function checker_note_type_variables(
++    variables: TypeVariableQueries,
+     result: Type,
+-) -> Type {
+-    publication.cache[publication.key] = result;
++    arguments: Type[],
++) -> void {
+     let computed = object_bit(ObjectFlag.CouldContainTypeVariablesComputed);
+     if (
+         (result.flags & type_bit(TypeFlag.ObjectFlagsType)) == 0
+             || (result.object_flags & computed) != 0
+     ) {
+-        return result;
++        return;
+     }
+     let contains = false;
+-    for (let argument in publication.arguments) {
+-        if (
+-            checker_type_services(checker).instantiation.variables
+-                .could_contain_type_variables(argument)
+-        ) {
++    for (let argument in arguments) {
++        if (variables.could_contain_type_variables(argument)) {
+             contains = true;
+             break;
+         }
+     }
+     // An argument can lead back to result and set its flags during the scan.
+     if ((result.object_flags & computed) != 0) {
+-        return result;
++        return;
+     }
++    let objects = object_bit(ObjectFlag.Mapped)
++        | object_bit(ObjectFlag.Anonymous)
++        | object_bit(ObjectFlag.Reference);
+     if (!contains) {
+         result.object_flags |= computed;
+-    } else if (
+-        (
+-            result.object_flags
+-                & (
+-                    object_bit(ObjectFlag.Mapped)
+-                        | object_bit(ObjectFlag.Anonymous)
+-                        | object_bit(ObjectFlag.Reference)
+-                )
+-        ) != 0
+-    ) {
++    } else if ((result.object_flags & objects) != 0) {
+         result.object_flags |= computed | object_bit(ObjectFlag.CouldContainTypeVariables);
+     }
+-    result
+ }
+ 
+ function checker_type_parameter_possibly_referenced(
 diff --git a/ns_checker/checker_type_references_worker.baml b/ns_checker/checker_type_references_worker.baml
 index 305269d..3b42fc8 100644
 --- a/ns_checker/checker_type_references_worker.baml
@@ -1183,10 +2299,145 @@ index c89db72..0e5b1a6 100644
                  self.checker,
                  self.reference,
 diff --git a/ns_checker/indexed_access.baml b/ns_checker/indexed_access.baml
-index 4a10537..9ee4515 100644
+index 4a10537..3b26d50 100644
 --- a/ns_checker/indexed_access.baml
 +++ b/ns_checker/indexed_access.baml
-@@ -254,9 +254,7 @@ class IndexedAccessTypes {
+@@ -38,98 +38,6 @@ interface IndexedAccessResolver {
+     ) -> Type? throws baml.errors.InvalidArgument | baml.errors.ParseError;
+ }
+ 
+-// getIndexedAccessTypeOrUndefined's property loop, owned by the current
+-// TypeInstantiationEngine invocation while an instantiated read is pending.
+-class IndexedAccessFrame {
+-    service: IndexedAccessTypes,
+-    object: Type,
+-    apparent: Type,
+-    index: Type,
+-    flags: int,
+-    access_node: root.ast.Node?,
+-    alias: TypeAlias?,
+-    union_index: bool,
+-    offset: int,
+-    properties: Type[],
+-    missing: bool,
+-    single: Type?,
+-    awaiting_property: bool,
+-    child: Type?,
+-
+-    function finished(self) -> bool throws never {
+-        if (!self.union_index) {
+-            return self.offset != 0;
+-        }
+-        (self.missing && self.access_node == null)
+-            || self.offset == (self.index.types() ?? []).length()
+-    }
+-
+-    function member(self) -> Type throws never {
+-        if (self.union_index) {
+-            (self.index.types() ?? [])[self.offset]
+-        } else {
+-            self.index
+-        }
+-    }
+-
+-    function property_flags(self) -> int throws never {
+-        self.flags | if (!self.union_index) {
+-            access_bit(AccessFlag.CacheSymbol) | access_bit(AccessFlag.ReportDeprecated)
+-        } else if (self.missing) {
+-            access_bit(AccessFlag.SuppressNoImplicitAnyError)
+-        } else {
+-            0
+-        }
+-    }
+-
+-    function accept_property(self, property: Type?) -> void throws never {
+-        if (!self.union_index) {
+-            self.single = property;
+-        } else if (property != null) {
+-            self.properties.push(property);
+-        } else {
+-            self.missing = true;
+-        }
+-        self.offset += 1;
+-    }
+-
+-    function result(self) -> Type? {
+-        if (!self.union_index) {
+-            return self.single;
+-        }
+-        if (self.missing) {
+-            return null;
+-        }
+-        if ((self.flags & access_bit(AccessFlag.Writing)) != 0) {
+-            return self.service.intersections
+-                .get_intersection_type(self.properties, alias = self.alias);
+-        }
+-        self.service.unions.get_union_type(self.properties, alias = self.alias)
+-    }
+-}
+-
+-enum ActualTypeVariableStage {
+-    Start,
+-    Object,
+-    Index,
+-}
+-
+-class ActualTypeVariableFrame {
+-    type: Type,
+-    stage: ActualTypeVariableStage,
+-    object: Type?,
+-    child: Type?,
+-}
+-
+-function actual_type_variable_frame(type: Type) -> ActualTypeVariableFrame throws never {
+-    ActualTypeVariableFrame {
+-        type,
+-        stage: ActualTypeVariableStage.Start,
+-        object: null,
+-        child: null,
+-    }
+-}
+-
+ class IndexedAccessTypes {
+     factory: TypeFactory,
+     identities: CacheKeyIdentities,
+@@ -193,35 +101,6 @@ class IndexedAccessTypes {
+         access_node: root.ast.Node? = null,
+         alias: TypeAlias? = null,
+     ) -> Type? {
+-        let started = self.start_get(object, index, flags, access_node, alias);
+-        match (started) {
+-            Type => started,
+-            IndexedAccessFrame => {
+-                while (!started.finished()) {
+-                    started.accept_property(self.resolver.property_type_for_index(
+-                        started.object,
+-                        started.apparent,
+-                        started.member(),
+-                        started.index,
+-                        started.access_node,
+-                        started.property_flags(),
+-                    ));
+-                }
+-                started.result()
+-            },
+-        }
+-    }
+-
+-    // Both the synchronous API and instantiation scheduler use this exact
+-    // preparation and property order. Only property read typing may suspend.
+-    function start_get(
+-        self,
+-        object: Type,
+-        index: Type,
+-        flags: int,
+-        access_node: root.ast.Node?,
+-        alias: TypeAlias?,
+-    ) -> Type | IndexedAccessFrame {
+         if (
+             same_type(object, self.unions.wildcard_type)
+                 || same_type(index, self.unions.wildcard_type)
+@@ -254,9 +133,7 @@ class IndexedAccessTypes {
                  index_type,
                  access_flags,
                  alias,
@@ -1197,6 +2448,137 @@ index 4a10537..9ee4515 100644
              let cached = self.types.get(key);
              if (cached != null) {
                  return cached;
+@@ -270,82 +147,61 @@ class IndexedAccessTypes {
+             self.types[key] = result;
+             return result;
+         }
+-        IndexedAccessFrame {
+-            service: self,
+-            object: object_type,
+-            index: index_type,
+-            apparent: self.resolver.reduced_apparent_type(object_type),
+-            flags: access_flags,
+-            access_node,
+-            alias,
+-            union_index: index_type.is_union()
+-                && (index_type.flags & type_bit(TypeFlag.Boolean)) == 0,
+-            offset: 0,
+-            properties: [],
+-            missing: false,
+-            single: null,
+-            awaiting_property: false,
+-            child: null,
+-        }
+-    }
+-
+-    function actual_type_variable(self, type: Type) -> Type {
+-        let frames = [actual_type_variable_frame(type)];
+-        while (frames.length() != 0) {
+-            let frame = frames[frames.length() - 1];
+-            let result = self.advance_type_variable(frame, frames);
+-            if (result == null) {
+-                continue;
++        let apparent = self.resolver.reduced_apparent_type(object_type);
++        if (!index_type.is_union() || (index_type.flags & type_bit(TypeFlag.Boolean)) != 0) {
++            return self.resolver.property_type_for_index(
++                object_type, apparent, index_type, index_type, access_node,
++                access_flags | access_bit(AccessFlag.CacheSymbol) | access_bit(AccessFlag.ReportDeprecated));
++        }
++        let properties: Type[] = [];
++        let missing = false;
++        for (let member in index_type.types() ?? []) {
++            let member_flags = access_flags;
++            if (missing) {
++                member_flags |= access_bit(AccessFlag.SuppressNoImplicitAnyError);
+             }
+-            frames.pop();
+-            if (frames.length() == 0) {
+-                return result;
++            let property = self.resolver.property_type_for_index(
++                object_type, apparent, member, index_type, access_node, member_flags);
++            if (property != null) {
++                properties.push(property);
++            } else if (access_node == null) {
++                return null;
++            } else {
++                missing = true;
+             }
+-            frames[frames.length() - 1].child = result;
+-        }
+-        baml.sys.panic("Actual type traversal ended without a type")
+-    }
+-
+-    function advance_type_variable(
+-        self,
+-        frame: ActualTypeVariableFrame,
+-        frames: ActualTypeVariableFrame[],
+-    ) -> Type? {
+-        let current = frame.type;
+-        let data = current.data;
+-        if ((current.flags & type_bit(TypeFlag.Substitution)) != 0) {
+-            frame.type = match (data) {
+-                SubstitutionType => data.base_type ?? baml.sys.panic("Substitution has no base"),
+-                _ => baml.sys.panic("Invalid substitution payload"),
+-            };
+-            return null;
+-        }
+-        if ((current.flags & type_bit(TypeFlag.IndexedAccess)) == 0) {
+-            return non_distributed_type_parameter(current);
+         }
+-        let access = match (data) {
+-            IndexedAccessType => data,
+-            _ => baml.sys.panic("Invalid indexed payload"),
+-        };
+-        let object = access.object_type ?? baml.sys.panic("Indexed access has no object");
+-        let index = access.index_type ?? baml.sys.panic("Indexed access has no index");
+-        if (frame.stage == ActualTypeVariableStage.Start) {
+-            frame.stage = ActualTypeVariableStage.Object;
+-            frames.push(actual_type_variable_frame(object));
++        if (missing) {
+             return null;
+         }
+-        if (frame.stage == ActualTypeVariableStage.Object) {
+-            frame.object = frame.child ?? baml.sys.panic("Missing actual object");
+-            frame.stage = ActualTypeVariableStage.Index;
+-            frames.push(actual_type_variable_frame(index));
+-            return null;
++        if ((access_flags & access_bit(AccessFlag.Writing)) != 0) {
++            return self.intersections.get_intersection_type(properties, alias = alias);
+         }
+-        let actual_object = frame.object ?? baml.sys.panic("Missing actual object");
+-        let actual_index = frame.child ?? baml.sys.panic("Missing actual index");
+-        if (!same_type(actual_object, object) || !same_type(actual_index, index)) {
+-            return self.get(actual_object, actual_index);
++        self.unions.get_union_type(properties, alias = alias)
++    }
++
++    function actual_type_variable(self, type: Type) -> Type {
++        let current = type;
++        while (true) {
++            let data = current.data;
++            match (data) {
++                SubstitutionType => {
++                    current = data.base_type ?? baml.sys.panic("Substitution has no base");
++                },
++                IndexedAccessType => {
++                    let object = data.object_type ?? baml.sys.panic("Indexed access has no object");
++                    let index = data.index_type ?? baml.sys.panic("Indexed access has no index");
++                    let actual_object = self.actual_type_variable(object);
++                    let actual_index = self.actual_type_variable(index);
++                    if (!same_type(actual_object, object) || !same_type(actual_index, index)) {
++                        return self.get(actual_object, actual_index);
++                    }
++                    return current;
++                },
++                _ => {
++                    return non_distributed_type_parameter(current);
++                },
++            };
+         }
+-        non_distributed_type_parameter(current)
+     }
+ }
+ 
 diff --git a/ns_checker/intersection_construction.baml b/ns_checker/intersection_construction.baml
 index a1b526a..0a7675e 100644
 --- a/ns_checker/intersection_construction.baml
@@ -1267,18 +2649,964 @@ index faa3e54..067cf03 100644
          if (existing != null) {
              return existing;
 diff --git a/ns_checker/type_instantiation.baml b/ns_checker/type_instantiation.baml
-index 077ee89..4ac4765 100644
+index 077ee89..4d6ca5f 100644
 --- a/ns_checker/type_instantiation.baml
 +++ b/ns_checker/type_instantiation.baml
-@@ -484,7 +484,7 @@ class TypeInstantiationEngine {
+@@ -11,18 +11,6 @@ interface TypeInstantiationHost {
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+     function indexed_access(self, object: Type, index: Type, flags: int, alias: TypeAlias?) -> Type
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+-    function start_indexed_access(
+-        self,
+-        object: Type,
+-        index: Type,
+-        flags: int,
+-        alias: TypeAlias?,
+-    ) -> Type | IndexedAccessFrame throws baml.errors.InvalidArgument | baml.errors.ParseError;
+-    function indexed_property_type(
+-        self,
+-        frame: IndexedAccessFrame,
+-    ) -> Type | IndexedPropertyReadFrame | null
+-        throws baml.errors.InvalidArgument | baml.errors.ParseError;
+     function template_type(self, texts: uint8array[]?, types: Type[]?) -> Type
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+     function string_mapping(self, symbol: root.ast.Symbol, type: Type) -> Type
+@@ -32,7 +20,7 @@ interface TypeInstantiationHost {
+         type: Type,
+         mapper: TypeMapper,
+         alias: TypeAlias?,
+-    ) -> Type | CheckerMappedInstantiationFrame
++    ) -> Type
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+     function conditional_instantiation(
+         self,
+@@ -50,72 +38,12 @@ interface TypeInstantiationHost {
+         throws baml.errors.InvalidArgument | baml.errors.ParseError;
+ }
+ 
++// A mapper on the stack of instantiations, with the types it has produced so far.
++// Entries stay in place for the next mapper at the same depth.
+ class ActiveInstantiationMapper {
+     mapper: TypeMapper,
+-    cache: map<string, Type>,
+-}
+-
+-enum TypeInstantiationPhase {
+-    Start,
+-    Mapper,
+-    Children,
+-    Alias,
+-    IndexedAccess,
+-    ObjectInstantiation,
+-}
+-
+-// One typed scheduler owns logical instantiation entries and the real service
+-// work between them. Service frames never increment Native instantiation depth.
+-type TypeInstantiationTask = TypeInstantiationFrame
+-    | IndexedAccessFrame
+-    | IndexedPropertyReadFrame
+-    | SignatureSymbolReadFrame
+-    | CheckerMappedInstantiationFrame;
+-
+-class TypeInstantiationFrame {
+-    type: Type,
+-    mapper: TypeMapper,
+-    alias: TypeAlias?,
+-    phase: TypeInstantiationPhase,
+-    active_index: int,
+-    owns_mapper: bool,
+-    key: string,
+-    source: Type,
+-    children: Type[]?,
+-    next_child: int,
+-    mapped: Type[]?,
+-    members: Type[]?,
+-    alias_count: int,
+-    child: Type?,
+-    mapper_tasks: TypeMappingTask[]?,
+-    mapper_result: Type,
+-    child_mapper: TypeMapper?,
+-}
+-
+-function type_instantiation_frame(
+-    type: Type,
+-    mapper: TypeMapper,
+-    alias: TypeAlias?,
+-) -> TypeInstantiationFrame throws never {
+-    TypeInstantiationFrame {
+-        type,
+-        mapper,
+-        alias,
+-        phase: TypeInstantiationPhase.Start,
+-        active_index: -1,
+-        owns_mapper: false,
+-        key: "",
+-        source: type,
+-        children: null,
+-        next_child: 0,
+-        mapped: null,
+-        members: null,
+-        alias_count: 0,
+-        child: null,
+-        mapper_tasks: null,
+-        mapper_result: type,
+-        child_mapper: null,
+-    }
++    types: map<int, Type>,
++    aliased: map<string, Type>,
+ }
+ 
+ function can_reuse_instantiation_input(type: Type) -> bool throws never {
+@@ -141,76 +69,6 @@ function instantiated_type_list(original: Type[]?, mapped: Type[]) -> Type[]? th
+     original
+ }
+ 
+-function resume_mapped_instantiation_frame(
+-    frame: CheckerMappedInstantiationFrame,
+-    frames: TypeInstantiationTask[],
+-) -> Type? {
+-    let next = checker_resume_mapped_instantiation(frame);
+-    match (next) {
+-        Type => {
+-            let publication = frame.publication;
+-            if (publication == null) {
+-                next
+-            } else {
+-                checker_finish_object_type_instantiation(frame.checker, publication, next)
+-            }
+-        },
+-        _ => {
+-            frames.push(next);
+-            null
+-        },
+-    }
+-}
+-
+-function resume_indexed_property_read(
+-    frame: IndexedPropertyReadFrame,
+-    frames: TypeInstantiationTask[],
+-) -> Type? {
+-    let child = frame.child;
+-    if (child != null) {
+-        return checker_finish_indexed_property_read(frame, child);
+-    }
+-    let read = checker_symbol_read_task(frame.checker, frame.property);
+-    match (read) {
+-        Type => {
+-            frame.child = read;
+-        },
+-        SignatureSymbolReadFrame => {
+-            frames.push(read);
+-        },
+-    };
+-    null
+-}
+-
+-function resume_signature_symbol_read(
+-    frame: SignatureSymbolReadFrame,
+-    frames: TypeInstantiationTask[],
+-) -> Type? {
+-    let child = frame.child;
+-    if (child == null) {
+-        let target = frame.links.target ?? baml.sys.panic("Instantiated symbol has no target");
+-        let read = checker_symbol_read_task(frame.checker, target);
+-        match (read) {
+-            Type => {
+-                frame.child = read;
+-            },
+-            SignatureSymbolReadFrame => {
+-                frames.push(read);
+-            },
+-        };
+-        return null;
+-    }
+-    let mapper = frame.links.mapper;
+-    if (!frame.instantiating && mapper != null && !can_reuse_instantiation_input(child)) {
+-        frame.instantiating = true;
+-        frame.child = null;
+-        frames.push(type_instantiation_frame(child, mapper, null));
+-        return null;
+-    }
+-    checker_publish_instantiated_symbol_read(frame, child);
+-    child
+-}
+-
+ class TypeInstantiationEngine {
+     host: TypeInstantiationHost,
+     variables: TypeVariableQueries,
+@@ -221,10 +79,13 @@ class TypeInstantiationEngine {
+     total_instantiation_count: int,
+     instantiation_stack: Type[],
+     active_mappers: ActiveInstantiationMapper[],
++    active_count: int,
+ 
+     function clear_active_mapper_caches(self) -> void throws never {
+-        for (let active in self.active_mappers) {
+-            active.cache = {};
++        for (let i = 0; i < self.active_count; i += 1) {
++            let active = self.active_mappers[i];
++            active.types.clear();
++            active.aliased.clear();
+         }
+     }
+ 
+@@ -275,462 +136,153 @@ class TypeInstantiationEngine {
+         mapper: TypeMapper?,
+         alias: TypeAlias?,
+     ) -> Type {
+-        if (mapper == null || can_reuse_instantiation_input(type)) {
++        if (mapper == null || can_reuse_instantiation_input(type) || !self.needs_instantiation(type)) {
+             return type;
+         }
+-        self.evaluate_frames([type_instantiation_frame(type, mapper, alias)])
+-    }
+-
+-    function evaluate_frames(self, frames: TypeInstantiationTask[]) -> Type {
+-        let stack_start = self.instantiation_stack.length();
+-        let mapper_start = self.active_mappers.length();
+-        self.evaluate_frames_worker(frames) catch (failure) {
+-            baml.errors.InvalidArgument | baml.errors.ParseError => {
+-                // Published child results and counters are Native effects. Only
+-                // this invocation's unfinished logical entries are unwound.
+-                while (self.instantiation_stack.length() > stack_start) {
+-                    self.instantiation_stack.pop();
+-                }
+-                while (self.active_mappers.length() > mapper_start) {
+-                    self.active_mappers.pop();
+-                }
+-                throw failure;
+-            },
+-        }
+-    }
+-
+-    function evaluate_frames_worker(self, frames: TypeInstantiationTask[]) -> Type {
+-        while (frames.length() > 0) {
+-            let task = frames[frames.length() - 1];
+-            // Each step returns a completed type or leaves work on the stack.
+-            let result = match (task) {
+-                TypeInstantiationFrame => self.resume_instantiation(task, frames),
+-                CheckerMappedInstantiationFrame => resume_mapped_instantiation_frame(task, frames),
+-                IndexedAccessFrame => self.resume_indexed_access(task, frames),
+-                IndexedPropertyReadFrame => resume_indexed_property_read(task, frames),
+-                SignatureSymbolReadFrame => resume_signature_symbol_read(task, frames),
+-            };
+-            if (result == null) {
+-                continue;
+-            }
+-            frames.pop();
+-            if (frames.length() == 0) {
+-                return result;
+-            }
+-            let parent = frames[frames.length() - 1];
+-            match (parent) {
+-                TypeInstantiationFrame => {
+-                    parent.child = result;
+-                },
+-                CheckerMappedInstantiationFrame => {
+-                    parent.child = result;
+-                },
+-                IndexedAccessFrame => {
+-                    parent.child = result;
+-                },
+-                IndexedPropertyReadFrame => {
+-                    parent.child = result;
+-                },
+-                SignatureSymbolReadFrame => {
+-                    parent.child = result;
+-                },
+-            };
+-        }
+-        baml.sys.panic("Instantiation ended without a result")
+-    }
+-
+-    function resume_indexed_access(
+-        self,
+-        frame: IndexedAccessFrame,
+-        frames: TypeInstantiationTask[],
+-    ) -> Type? {
+-        if (frame.awaiting_property) {
+-            frame.accept_property(
+-                frame.child ?? baml.sys.panic("Missing indexed property result"),
+-            );
+-            frame.child = null;
+-            frame.awaiting_property = false;
+-        }
+-        if (frame.finished()) {
+-            return frame.result() ?? if (frame.access_node != null) {
+-                frame.service.unions.error_type
+-            } else {
+-                frame.service.unions.unknown_type
+-            };
+-        }
+-        let property = self.host.indexed_property_type(frame);
+-        match (property) {
+-            IndexedPropertyReadFrame => {
+-                frame.awaiting_property = true;
+-                frames.push(property);
+-            },
+-            _ => {
+-                frame.accept_property(property);
+-            },
+-        };
+-        null
+-    }
+-
+-    function resume_instantiation(
+-        self,
+-        frame: TypeInstantiationFrame,
+-        frames: TypeInstantiationTask[],
+-    ) -> Type? {
+-        let result = match (frame.phase) {
+-            TypeInstantiationPhase.Start => self.begin_instantiation(frame, frames),
+-            TypeInstantiationPhase.Mapper => {
+-                let child = frame.child;
+-                if (child != null) {
+-                    frame.mapper_result = child;
+-                    frame.child = null;
+-                }
+-                let mapped = continue_instantiation_mapping(self, frame);
+-                if (mapped == null) {
+-                    let mapper =
+-                        frame.child_mapper ?? baml.sys.panic("Missing mapper continuation");
+-                    frame.child_mapper = null;
+-                    frames.push(type_instantiation_frame(frame.mapper_result, mapper, null));
+-                }
+-                mapped
+-            },
+-            TypeInstantiationPhase.Children | TypeInstantiationPhase.Alias =>
+-                self.resume_children(frame, frames),
+-            TypeInstantiationPhase.IndexedAccess | TypeInstantiationPhase.ObjectInstantiation => {
+-                let child = frame.child ?? baml.sys.panic("Missing indexed-access result");
+-                frame.child = null;
+-                child
+-            },
+-        };
+-
+-        if (result != null && frame.active_index >= 0) {
+-            if (frame.owns_mapper) {
+-                self.active_mappers.pop();
+-            } else {
+-                self.active_mappers[frame.active_index].cache[frame.key] = result;
+-            }
+-            self.instantiation_stack.pop();
+-        }
+-        result
+-    }
+-
+-    function begin_instantiation(
+-        self,
+-        frame: TypeInstantiationFrame,
+-        frames: TypeInstantiationTask[],
+-    ) -> Type? {
+-        let current = frame.type;
+-        if (!self.needs_instantiation(current)) {
+-            return current;
+-        }
+         if (self.instantiation_stack.length() == 100 || self.instantiation_count >= 5000000) {
+-            let recorder = self.error_type.factory.observer;
+-            if (recorder != null) {
+-                recorder.instantiation_limit(
+-                    current,
+-                    self.instantiation_stack.length(),
+-                    self.instantiation_count,
+-                );
+-            }
+-            let names = self.circular_type_names();
+-            let code = match (names.length()) {
+-                0 => 2589,
+-                1 => 5114,
+-                _ => 5115,
+-            };
+-            self.host.report_instantiation_limit(code, names);
+-            return self.error_type;
++            return self.report_limit(type);
+         }
+-
+-        let cached = self.enter_mapper(frame);
+-        if (cached != null) {
+-            // Cache hits have no stack entry to finish.
+-            frame.active_index = -1;
+-            return cached;
++        let index = self.active_count - 1;
++        while (index >= 0 && !root.identity.same(self.active_mappers[index].mapper, mapper)) {
++            index -= 1;
+         }
+-        self.instantiation_count += 1;
+-        self.total_instantiation_count += 1;
+-        self.instantiation_stack.push(current);
+-        frame.phase = TypeInstantiationPhase.Children;
+-        let started = self.start_worker(frame);
+-        match (started) {
+-            CheckerMappedInstantiationFrame => {
+-                frame.phase = TypeInstantiationPhase.ObjectInstantiation;
+-                frames.push(started);
+-                null
+-            },
+-            _ => started,
+-        }
+-    }
+-
+-    function enter_mapper(self, frame: TypeInstantiationFrame) -> Type? {
+-        for (let i = self.active_mappers.length() - 1; i >= 0; i -= 1) {
+-            if (root.identity.same(self.active_mappers[i].mapper, frame.mapper)) {
+-                frame.active_index = i;
+-                break;
+-            }
+-        }
+-        if (frame.active_index == -1) {
+-            frame.owns_mapper = true;
+-            frame.active_index = self.active_mappers.length();
+-            self.active_mappers.push(ActiveInstantiationMapper {
+-                mapper: frame.mapper,
+-                cache: {},
+-            });
+-        }
+-
+-        let alias = frame.alias;
++        let key = "";
+         if (alias != null) {
+             // Assign the alias symbol ID even for a fresh mapper.
              let builder = cache_key_builder();
-             builder.write_type(frame.type);
+-            builder.write_type(frame.type);
++            builder.write_type(type);
              builder.write_alias(self.identities, alias);
 -            frame.key = builder.hash().bytes().to_hex();
-+            frame.key = builder.key();
-         } else if (!frame.owns_mapper) {
-             // The prefix separates these u32 IDs from alias hashes.
-             frame.key = "i:" + (frame.type.id & 4294967295).to_string();
+-        } else if (!frame.owns_mapper) {
+-            // The prefix separates these u32 IDs from alias hashes.
+-            frame.key = "i:" + (frame.type.id & 4294967295).to_string();
++            key = builder.key();
+         }
+-        if (frame.owns_mapper) {
+-            return null;
+-        }
+-        self.active_mappers[frame.active_index].cache.get(frame.key)
+-    }
+-
+-    function resume_children(
+-        self,
+-        frame: TypeInstantiationFrame,
+-        frames: TypeInstantiationTask[],
+-    ) -> Type? {
+-        let children = frame.children;
+-        let child = frame.child;
+-        if (child != null) {
+-            let mapped = frame.mapped;
+-            if (mapped != null) {
+-                mapped.push(child);
+-            } else if (children != null && !same_type(children[frame.next_child], child)) {
+-                // Copy the unchanged prefix only when the first child changes.
+-                let changed = children.slice(0, frame.next_child);
+-                changed.push(child);
+-                frame.mapped = changed;
++        if (index < 0) {
++            self.activate(mapper);
++        } else {
++            let active = self.active_mappers[index];
++            let cached = if (alias == null) { active.types.get(type.id) } else { active.aliased.get(key) };
++            if (cached != null) {
++                return cached;
+             }
+-            frame.next_child += 1;
+-            frame.child = null;
+         }
+-        while (children != null && frame.next_child < children.length()) {
+-            let next = children[frame.next_child];
+-            if (!can_reuse_instantiation_input(next)) {
+-                frames.push(type_instantiation_frame(next, frame.mapper, null));
+-                return null;
+-            }
+-            let mapped = frame.mapped;
+-            if (mapped != null) {
+-                mapped.push(next);
+-            }
+-            frame.next_child += 1;
++        self.instantiation_count += 1;
++        self.total_instantiation_count += 1;
++        self.instantiation_stack.push(type);
++        let result = self.instantiate_worker(type, mapper, alias);
++        self.instantiation_stack.pop();
++        if (index < 0) {
++            self.active_count -= 1;
++        } else if (alias == null) {
++            self.active_mappers[index].types[type.id] = result;
++        } else {
++            self.active_mappers[index].aliased[key] = result;
+         }
++        result
++    }
+ 
+-        if (frame.phase == TypeInstantiationPhase.Alias) {
+-            let original = frame.type.alias ?? baml.sys.panic("Missing instantiation alias");
+-            frame.alias = TypeAlias {
+-                symbol: original.symbol,
+-                type_arguments: frame.mapped ?? original.type_arguments,
+-            };
+-            return self.finish_union(frame);
+-        }
+-        let finished = self.finish_worker(frame);
+-        match (finished) {
+-            IndexedAccessFrame => {
+-                frame.phase = TypeInstantiationPhase.IndexedAccess;
+-                frames.push(finished);
+-                null
+-            },
+-            _ => finished,
++    function activate(self, mapper: TypeMapper) -> void throws never {
++        if (self.active_count < self.active_mappers.length()) {
++            let active = self.active_mappers[self.active_count];
++            active.mapper = mapper;
++            active.types.clear();
++            active.aliased.clear();
++        } else {
++            self.active_mappers.push(ActiveInstantiationMapper { mapper, types: {}, aliased: {} });
+         }
++        self.active_count += 1;
+     }
+ 
+-    function start_object(
+-        self,
+-        frame: TypeInstantiationFrame,
+-    ) -> Type | CheckerMappedInstantiationFrame | null {
+-        let type = frame.type;
+-        let objects = type.object_flags;
+-        let instantiable = object_bit(ObjectFlag.Reference)
+-            | object_bit(ObjectFlag.Anonymous)
+-            | object_bit(ObjectFlag.Mapped);
+-        if ((objects & instantiable) == 0) {
+-            return type;
++    function report_limit(self, type: Type) -> Type {
++        let recorder = self.error_type.factory.observer;
++        if (recorder != null) {
++            recorder.instantiation_limit(type, self.instantiation_stack.length(), self.instantiation_count);
+         }
+-        let reference = type.as_type_reference();
+-        if (
+-            (objects & object_bit(ObjectFlag.Reference)) != 0
+-                && reference != null
+-                && reference.node == null
+-        ) {
+-            frame.children = reference.resolved_type_arguments;
+-            return null;
+-        }
+-        // The host also dispatches ReverseMapped before ordinary object instantiation.
+-        self.host.object_instantiation(type, frame.mapper, frame.alias)
++        let names = self.circular_type_names();
++        let code = match (names.length()) {
++            0 => 2589,
++            1 => 5114,
++            _ => 5115,
++        };
++        self.host.report_instantiation_limit(code, names);
++        self.error_type
+     }
+ 
+-    function start_worker(
+-        self,
+-        frame: TypeInstantiationFrame,
+-    ) -> Type | CheckerMappedInstantiationFrame | null {
+-        let type = frame.type;
++    function instantiate_worker(self, type: Type, mapper: TypeMapper, alias: TypeAlias?) -> Type {
+         let flags = type.flags;
+-        let data = type.data;
+         if ((flags & type_bit(TypeFlag.TypeParameter)) != 0) {
+-            let input = non_distributed_type_parameter(type);
+-            let leaf = map_type_leaf(frame.mapper.data, input);
+-            if (leaf != null) {
+-                return leaf;
+-            }
+-            frame.phase = TypeInstantiationPhase.Mapper;
+-            frame.mapper_tasks = [
+-                MapTypeInput {
+-                    mapper: frame.mapper,
+-                    type: input,
+-                },
+-            ];
+-            return null;
++            return mapper.map_type(non_distributed_type_parameter(type));
+         }
+         if ((flags & type_bit(TypeFlag.Object)) != 0) {
+-            return self.start_object(frame);
++            return self.instantiate_object(type, mapper, alias);
+         }
+         if ((flags & type_bit(TypeFlag.UnionOrIntersection)) != 0) {
+-            let origin = match (data) {
+-                UnionType => data.origin ?? type,
+-                _ => type,
+-            };
+-            if ((origin.flags & type_bit(TypeFlag.UnionOrIntersection)) != 0) {
+-                frame.source = origin;
+-            }
+-            frame.children = frame.source.types();
+-            return null;
++            return self.instantiate_members(type, mapper, alias);
+         }
++        let data = type.data;
+         match (data) {
+-            IndexType => {
+-                frame.children = [data.target ?? baml.sys.panic("Index has no target")];
+-            },
++            IndexType => self.host.index_type(
++                self.instantiate_type(data.target ?? baml.sys.panic("Index has no target"), mapper)),
+             IndexedAccessType => {
+-                let arguments: Type[] = if (frame.alias == null) {
+-                    type_alias_arguments(type.alias) ?? []
+-                } else {
+-                    []
+-                };
+-                frame.alias_count = arguments.length();
+-                frame.children = arguments.concat([
+-                    data.object_type ?? baml.sys.panic("Indexed access has no object"),
+-                    data.index_type ?? baml.sys.panic("Indexed access has no index"),
+-                ]);
+-            },
+-            TemplateLiteralType => {
+-                frame.children = data.types;
+-            },
+-            StringMappingType => {
+-                frame.children = [
+-                    data.target ?? baml.sys.panic("String mapping has no target"),
+-                ];
+-            },
+-            ConditionalType => {
+-                return self.host.conditional_instantiation(
+-                    type,
+-                    combine_type_mappers(self, data.mapper, frame.mapper),
+-                    frame.alias,
+-                );
+-            },
+-            SubstitutionType => {
+-                return self.host.substitution_instantiation(type, frame.mapper);
+-            },
+-            _ => {
+-                return type;
++                let new_alias = alias ?? instantiate_type_alias(type.alias, mapper, self);
++                let object = self.instantiate_type(
++                    data.object_type ?? baml.sys.panic("Indexed access has no object"), mapper);
++                let index = self.instantiate_type(
++                    data.index_type ?? baml.sys.panic("Indexed access has no index"), mapper);
++                self.host.indexed_access(object, index, data.access_flags, new_alias)
+             },
+-        };
+-        null
+-    }
+-
+-    function finish_union(self, frame: TypeInstantiationFrame) -> Type {
+-        if (frame.source.is_intersection()) {
+-            self.host.intersection_type(frame.members, frame.alias)
+-        } else {
+-            self.host.union_type(frame.members, frame.alias)
++            TemplateLiteralType =>
++                self.host.template_type(data.texts, instantiate_type_list(data.types, mapper, self)),
++            StringMappingType => self.host.string_mapping(
++                type.symbol ?? baml.sys.panic("String mapping has no symbol"),
++                self.instantiate_type(data.target ?? baml.sys.panic("String mapping has no target"), mapper)),
++            ConditionalType =>
++                self.host.conditional_instantiation(type, combine_type_mappers(self, data.mapper, mapper), alias),
++            SubstitutionType => self.host.substitution_instantiation(type, mapper),
++            _ => type,
+         }
+     }
+ 
+-    function indexed_access_alias(self, frame: TypeInstantiationFrame) -> TypeAlias? throws never {
+-        let original = frame.type.alias;
+-        if (frame.alias != null || original == null) {
+-            return frame.alias;
+-        }
+-        let arguments = original.type_arguments;
+-        let mapped = frame.mapped;
+-        if (mapped != null) {
+-            arguments = instantiated_type_list(arguments, mapped.slice(0, frame.alias_count));
++    function instantiate_object(self, type: Type, mapper: TypeMapper, alias: TypeAlias?) -> Type {
++        let objects = type.object_flags;
++        let instantiable = object_bit(ObjectFlag.Reference)
++            | object_bit(ObjectFlag.Anonymous)
++            | object_bit(ObjectFlag.Mapped);
++        if ((objects & instantiable) == 0) {
++            return type;
+         }
+-        TypeAlias {
+-            symbol: original.symbol,
+-            type_arguments: arguments,
++        if ((objects & object_bit(ObjectFlag.Reference)) != 0) {
++            let reference = type.as_type_reference() ?? baml.sys.panic("Reference has no payload");
++            if (reference.node == null) {
++                let arguments = reference.resolved_type_arguments;
++                let mapped = instantiate_type_list(arguments, mapper, self);
++                if (mapped == null || root.identity.same(arguments, mapped)) {
++                    return type;
++                }
++                return self.host.normalized_reference(
++                    type.target() ?? baml.sys.panic("Reference has no target"), mapped);
++            }
+         }
++        self.host.object_instantiation(type, mapper, alias)
+     }
+ 
+-    function finish_worker(
+-        self,
+-        frame: TypeInstantiationFrame,
+-    ) -> Type | IndexedAccessFrame | null {
+-        let type = frame.type;
++    function instantiate_members(self, type: Type, mapper: TypeMapper, alias: TypeAlias?) -> Type {
+         let data = type.data;
+-        let mapped = frame.mapped;
+-        let members = mapped ?? frame.children;
+-        if ((type.flags & type_bit(TypeFlag.UnionOrIntersection)) != 0) {
+-            if (
+-                mapped == null
+-                    && root.ast.same_symbol(
+-                        type_alias_symbol(frame.alias),
+-                        type_alias_symbol(type.alias),
+-                    )
+-            ) {
+-                return type;
+-            }
+-            frame.members = members;
+-            if (frame.alias == null && type.alias != null) {
+-                frame.phase = TypeInstantiationPhase.Alias;
+-                frame.children = type_alias_arguments(type.alias);
+-                frame.mapped = null;
+-                frame.next_child = 0;
+-                return null;
+-            }
+-            return self.finish_union(frame);
+-        }
+-        if ((type.object_flags & object_bit(ObjectFlag.Reference)) != 0) {
+-            if (mapped == null) {
+-                return type;
+-            }
+-            return self.host.normalized_reference(
+-                type.target() ?? baml.sys.panic("Reference has no target"),
+-                members,
+-            );
++        let origin = match (data) {
++            UnionType => data.origin ?? type,
++            _ => type,
++        };
++        let source = if ((origin.flags & type_bit(TypeFlag.UnionOrIntersection)) != 0) { origin } else { type };
++        let members = source.types();
++        let mapped = instantiate_type_list(members, mapper, self);
++        if (
++            (mapped == null || root.identity.same(members, mapped))
++                && root.ast.same_symbol(type_alias_symbol(alias), type_alias_symbol(type.alias))
++        ) {
++            return type;
+         }
+-        match (data) {
+-            IndexType =>
+-                self.host.index_type((members ?? baml.sys.panic("Missing index target"))[0]),
+-            IndexedAccessType => {
+-                let alias = self.indexed_access_alias(frame);
+-                let indexed_children = members ?? baml.sys.panic("Missing indexed access children");
+-                self.host.start_indexed_access(
+-                    indexed_children[frame.alias_count],
+-                    indexed_children[frame.alias_count + 1],
+-                    data.access_flags,
+-                    alias,
+-                )
+-            },
+-            TemplateLiteralType => self.host.template_type(data.texts, members),
+-            StringMappingType => {
+-                self.host.string_mapping(
+-                    type.symbol ?? baml.sys.panic("String mapping has no symbol"),
+-                    (members ?? baml.sys.panic("Missing string mapping target"))[0],
+-                )
+-            },
+-            _ => baml.sys.panic("Unexpected instantiation continuation"),
++        let new_alias = alias ?? instantiate_type_alias(type.alias, mapper, self);
++        if (source.is_intersection()) {
++            self.host.intersection_type(mapped, new_alias)
++        } else {
++            self.host.union_type(mapped, new_alias)
+         }
+     }
+ }
+@@ -756,5 +308,6 @@ function type_instantiation_engine(
+         total_instantiation_count: 0,
+         instantiation_stack: [],
+         active_mappers: [],
++        active_count: 0,
+     }
+ }
+diff --git a/ns_checker/type_instantiation_mapper.baml b/ns_checker/type_instantiation_mapper.baml
+deleted file mode 100644
+index 43e8f2d..0000000
+--- a/ns_checker/type_instantiation_mapper.baml
++++ /dev/null
+@@ -1,77 +0,0 @@
+-// Resume composite mappings on the engine's frame stack. Leaf mapping callbacks
+-// retain TypeMapper's behavior; a different instantiator remains a host callback.
+-function continue_instantiation_mapping(
+-    engine: TypeInstantiationEngine,
+-    frame: TypeInstantiationFrame,
+-) -> Type? {
+-    let tasks = frame.mapper_tasks ?? baml.sys.panic("Missing mapper tasks");
+-    let child: TypeMapper? = null;
+-    while (child == null) {
+-        let task = tasks.pop();
+-        let mapper = match (task) {
+-            null => {
+-                return frame.mapper_result;
+-            },
+-            CompleteCompositeMapping => {
+-                child = composite_child_mapper(engine, frame, task, tasks);
+-                continue;
+-            },
+-            MapTypeInput => {
+-                frame.mapper_result = task.type;
+-                task.mapper
+-            },
+-            MapTypeResult => task.mapper,
+-        };
+-        let input = frame.mapper_result;
+-        let data = mapper.data;
+-        let first = match (data) {
+-            MergedTypeMapper => {
+-                tasks.push(MapTypeResult {
+-                    mapper: data.second,
+-                });
+-                data.first
+-            },
+-            CompositeTypeMapper => {
+-                tasks.push(CompleteCompositeMapping {
+-                    original: input,
+-                    host: data.host,
+-                    mapper: data.second,
+-                });
+-                data.first
+-            },
+-            _ => {
+-                frame.mapper_result =
+-                    map_type_leaf(data, input) ?? baml.sys.panic("Missing mapper leaf");
+-                continue;
+-            },
+-        };
+-        tasks.push(MapTypeInput {
+-            mapper: first,
+-            type: input,
+-        });
+-    }
+-    frame.child_mapper = child;
+-    null
+-}
+-
+-// Only a changed input on this engine can require a child frame.
+-function composite_child_mapper(
+-    own_host: TypeInstantiator,
+-    frame: TypeInstantiationFrame,
+-    task: CompleteCompositeMapping,
+-    tasks: TypeMappingTask[],
+-) -> TypeMapper? {
+-    let second = task.mapper;
+-    let result = frame.mapper_result;
+-    if (same_type(result, task.original)) {
+-        tasks.push(MapTypeInput {
+-            mapper: second ?? baml.sys.panic("Composite type mapper has no second mapper"),
+-            type: task.original,
+-        });
+-    } else if (second != null && !root.identity.same(own_host, task.host)) {
+-        frame.mapper_result = task.host.instantiate_type(result, second);
+-    } else if (second != null && !can_reuse_instantiation_input(result)) {
+-        return second;
+-    }
+-    null
+-}
+diff --git a/ns_checker/type_mapper.baml b/ns_checker/type_mapper.baml
+index 9c0607f..6564f78 100644
+--- a/ns_checker/type_mapper.baml
++++ b/ns_checker/type_mapper.baml
+@@ -74,33 +74,7 @@ class CompositeTypeMapper {
+     second: TypeMapper?,
+ }
+ 
+-type TypeMappingTask = MapTypeInput | MapTypeResult | CompleteCompositeMapping;
+-
+-class MapTypeInput {
+-    mapper: TypeMapper,
+-    type: Type,
+-}
+-
+-class MapTypeResult {
+-    mapper: TypeMapper,
+-}
+-
+-class CompleteCompositeMapping {
+-    original: Type,
+-    host: TypeInstantiator,
+-    mapper: TypeMapper?,
+-
+-    // Only changed inputs take Native's instantiateType path, where a nil mapper is identity.
+-    function instantiate_changed(self, result: Type) -> Type {
+-        let second = self.mapper;
+-        if (second == null) {
+-            return result;
+-        }
+-        self.host.instantiate_type(result, second)
+-    }
+-}
+-
+-// Only merged and composite mappers need continuation tasks.
++// Merged and composite mappers have no result of their own.
+ function map_type_leaf(data: TypeMapperData, input: Type) -> Type? {
+     match (data) {
+         SimpleTypeMapper if same_type(input, data.source) => data.target,
+@@ -156,46 +130,26 @@ class TypeMapper {
+         sources.length() == 1 && is_this_type_parameter(sources[0])
+     }
+ 
+-    // A mapper can be a long chain of merges. Keep that chain off the VM stack.
+     function map_type(self, type: Type) -> Type {
+-        let leaf = map_type_leaf(self.data, type);
+-        if (leaf != null) {
+-            return leaf;
+-        }
+-        // Every mapper consumes the previous result. Only a composite needs the original input.
+-        let tasks: (TypeMapper | CompleteCompositeMapping)[] = [self];
++        let mapper = self;
+         let result = type;
+         while (true) {
+-            let task = tasks.pop();
+-            let mapper = match (task) {
+-                null => {
+-                    return result;
+-                },
+-                TypeMapper => task,
+-                CompleteCompositeMapping if same_type(result, task.original) => {
+-                    task.mapper ?? baml.sys.panic("Composite type mapper has no second mapper")
+-                },
+-                CompleteCompositeMapping => {
+-                    result = task.instantiate_changed(result);
+-                    continue;
+-                },
+-            };
+             let data = mapper.data;
+             match (data) {
+                 MergedTypeMapper => {
+-                    tasks.push(data.second);
+-                    tasks.push(data.first);
++                    result = data.first.map_type(result);
++                    mapper = data.second;
+                 },
+                 CompositeTypeMapper => {
+-                    tasks.push(CompleteCompositeMapping {
+-                        original: result,
+-                        host: data.host,
+-                        mapper: data.second,
+-                    });
+-                    tasks.push(data.first);
++                    let mapped = data.first.map_type(result);
++                    let second = data.second;
++                    if (!same_type(mapped, result)) {
++                        return if (second == null) { mapped } else { data.host.instantiate_type(mapped, second) };
++                    }
++                    mapper = second ?? baml.sys.panic("Composite type mapper has no second mapper");
+                 },
+                 _ => {
+-                    result = map_type_leaf(data, result) ?? baml.sys.panic("Missing mapper leaf");
++                    return map_type_leaf(data, result) ?? baml.sys.panic("Missing mapper leaf");
+                 },
+             };
+         }
 diff --git a/ns_checker/type_ordering.baml b/ns_checker/type_ordering.baml
 index 9535b06..d7d970e 100644
 --- a/ns_checker/type_ordering.baml
@@ -1310,6 +3638,207 @@ index 93a85a0..74ba755 100644
      }
  }
  
+diff --git a/ns_checker/type_variables.baml b/ns_checker/type_variables.baml
+index 37fbf40..6c256c7 100644
+--- a/ns_checker/type_variables.baml
++++ b/ns_checker/type_variables.baml
+@@ -58,130 +58,11 @@ function variable_object_tail(type: Type) -> bool throws never {
+     (symbol.flags & declarations) != 0
+ }
+ 
+-class TypeVariableFrame {
+-    type: Type,
+-    started: bool,
+-    cache_result: bool,
+-    object_tail: bool,
+-    children: Type[],
+-    index: int,
+-    waiting: bool,
+-    child: bool?,
+-}
+-
+-function type_variable_frame(type: Type) -> TypeVariableFrame throws never {
+-    TypeVariableFrame {
+-        type,
+-        started: false,
+-        cache_result: false,
+-        object_tail: false,
+-        children: [],
+-        index: 0,
+-        waiting: false,
+-        child: null,
+-    }
+-}
+-
+-// These paths finish before entering a traversal or calling the argument resolver.
+-function known_type_variable_result(type: Type) -> bool? throws never {
+-    let flags = type.flags;
+-    if ((flags & type_bit(TypeFlag.StructuredOrInstantiable)) == 0) {
+-        return false;
+-    }
+-    let object_flags = type.object_flags;
+-    let computed = object_bit(ObjectFlag.CouldContainTypeVariablesComputed);
+-    if ((object_flags & computed) != 0) {
+-        return (object_flags & object_bit(ObjectFlag.CouldContainTypeVariables)) != 0;
+-    }
+-    if ((flags & type_bit(TypeFlag.Instantiable)) != 0) {
+-        type.object_flags |= computed | object_bit(ObjectFlag.CouldContainTypeVariables);
+-        return true;
+-    }
+-    null
+-}
+-
+-// A null result leaves this frame on the stack to process its children.
+-function start_type_variable_frame(
+-    frame: TypeVariableFrame,
+-    arguments: TypeArgumentResolver,
+-) -> bool? {
+-    frame.started = true;
+-    let type = frame.type;
+-    let known = known_type_variable_result(type);
+-    if (known != null) {
+-        return known;
+-    }
+-    frame.cache_result = true;
+-    if ((type.flags & type_bit(TypeFlag.Object)) != 0) {
+-        if (non_generic_top_level_type(type)) {
+-            return false;
+-        }
+-        if ((type.object_flags & object_bit(ObjectFlag.Reference)) == 0) {
+-            return variable_object_tail(type);
+-        }
+-        let reference =
+-            type.as_type_reference() ?? baml.sys.panic("Reference has no reference payload");
+-        if (reference.node != null) {
+-            return true;
+-        }
+-        frame.children = arguments.type_arguments(type) ?? [];
+-        frame.object_tail = true;
+-        return null;
+-    }
+-    // The remaining structured types are unions and intersections.
+-    if ((type.flags & type_bit(TypeFlag.EnumLiteral)) != 0 || non_generic_top_level_type(type)) {
+-        return false;
+-    }
+-    frame.children = type.types() ?? [];
+-    null
+-}
+-
+-function advance_type_variable_frame(frame: TypeVariableFrame, stack: TypeVariableFrame[]) -> bool?
+-    throws never
+-{
+-    if (frame.waiting) {
+-        let child = frame.child ?? baml.sys.panic("Variable query child did not return");
+-        if (child) {
+-            return true;
+-        }
+-        frame.child = null;
+-        frame.waiting = false;
+-    }
+-    let children = frame.children;
+-    let count = children.length();
+-    for (let i = frame.index; i != count; i += 1) {
+-        let next = children[i];
+-        let known = known_type_variable_result(next);
+-        if (known == null) {
+-            frame.index = i + 1;
+-            frame.waiting = true;
+-            stack.push(type_variable_frame(next));
+-            return null;
+-        }
+-        if (known) {
+-            return true;
+-        }
+-    }
+-    frame.object_tail && variable_object_tail(frame.type)
+-}
+-
+-function cache_type_variable_result(frame: TypeVariableFrame, result: bool) -> void throws never {
+-    if (!frame.cache_result) {
+-        return;
+-    }
+-    let flags = object_bit(ObjectFlag.CouldContainTypeVariablesComputed);
+-    if (result) {
+-        flags |= object_bit(ObjectFlag.CouldContainTypeVariables);
+-    }
+-    frame.type.object_flags |= flags;
+-}
+-
+ class TypeVariableQueries {
+     arguments: TypeArgumentResolver,
+ 
+     function could_contain_type_variables(self, type: Type) -> bool {
+-        // Most queries finish from these flags. Start a traversal only when
+-        // the answer still needs to be computed.
++        // Most queries finish from these flags.
+         if ((type.flags & type_bit(TypeFlag.StructuredOrInstantiable)) == 0) {
+             return false;
+         }
+@@ -189,27 +70,45 @@ class TypeVariableQueries {
+         if ((object_flags & object_bit(ObjectFlag.CouldContainTypeVariablesComputed)) != 0) {
+             return (object_flags & object_bit(ObjectFlag.CouldContainTypeVariables)) != 0;
+         }
+-        let stack = [type_variable_frame(type)];
+-        while (stack.length() > 0) {
+-            let top = stack.length() - 1;
+-            let frame = stack[top];
+-            let result: bool? = null;
+-            if (!frame.started) {
+-                result = start_type_variable_frame(frame, self.arguments);
+-            }
+-            if (result == null) {
+-                result = advance_type_variable_frame(frame, stack);
+-            }
+-            if (result == null) {
+-                continue;
++        self.search(type)
++    }
++
++    function search(self, type: Type) -> bool {
++        let result = (type.flags & type_bit(TypeFlag.Instantiable)) != 0
++            || if ((type.flags & type_bit(TypeFlag.Object)) != 0) {
++                !non_generic_top_level_type(type) && self.object_contains(type)
++            } else {
++                (type.flags & type_bit(TypeFlag.EnumLiteral)) == 0
++                    && !non_generic_top_level_type(type)
++                    && self.any_contains(type.types())
++            };
++        let flags = object_bit(ObjectFlag.CouldContainTypeVariablesComputed);
++        if (result) {
++            flags |= object_bit(ObjectFlag.CouldContainTypeVariables);
++        }
++        type.object_flags |= flags;
++        result
++    }
++
++    function object_contains(self, type: Type) -> bool {
++        if ((type.object_flags & object_bit(ObjectFlag.Reference)) != 0) {
++            let reference =
++                type.as_type_reference() ?? baml.sys.panic("Reference has no reference payload");
++            if (reference.node != null || self.any_contains(self.arguments.type_arguments(type))) {
++                return true;
+             }
+-            cache_type_variable_result(frame, result);
+-            stack.pop();
+-            if (top == 0) {
+-                return result;
++        }
++        variable_object_tail(type)
++    }
++
++    function any_contains(self, types: Type[]?) -> bool {
++        if (types != null) {
++            for (let type in types) {
++                if (self.could_contain_type_variables(type)) {
++                    return true;
++                }
+             }
+-            stack[top - 1].child = result;
+         }
+-        baml.sys.panic("Type variable query ended without a result")
++        false
+     }
+ }
 diff --git a/ns_checker/union_construction.baml b/ns_checker/union_construction.baml
 index 6e2adce..29d24f6 100644
 --- a/ns_checker/union_construction.baml
