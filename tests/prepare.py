@@ -31,9 +31,11 @@ def extract(repo, revision, out, *paths):
 def stage_port(dest):
     for pattern in (
         "port/*.py",
+        "port/changes.patch",
         "scripts/build*",
         "src/host.c",
         "src/driver.rt",
+        "src/native.rt",
         "src/runtime.rt",
         "src/runtime/*.rt",
     ):
@@ -41,6 +43,9 @@ def stage_port(dest):
             out = dest / path.relative_to(ROOT)
             out.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy(path, out)
+    # A release starts from a heap that holds the library files.
+    if not (dest / "lib").exists():
+        (dest / "lib").symlink_to(ROOT / "lib", target_is_directory=True)
 
 
 def go_environment(cache):

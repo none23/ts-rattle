@@ -9252,14 +9252,14 @@ index 28cc891..08f4496 100644
 +    checker_iteration_protocol_global(checker, name, 3, false)
  }
 diff --git a/ns_checker/checker_object_literals.baml b/ns_checker/checker_object_literals.baml
-index 2f89e36..7c209ee 100644
+index 2f89e36..b07ca24 100644
 --- a/ns_checker/checker_object_literals.baml
 +++ b/ns_checker/checker_object_literals.baml
 @@ -3,6 +3,9 @@
  class CheckerObjectLiteralState {
      node: root.ast.Node,
      contextual: Type?,
-+    // Each member is a property or method with a name of its own, none of them computed.
++    // Each member is a property with a name of its own, none of them computed.
 +    plain: bool,
 +    // By name, unless it is plain.
      properties: root.ast.SymbolTable,
@@ -9363,17 +9363,20 @@ index 2f89e36..7c209ee 100644
          let all_properties = self.all_properties;
          if (all_properties != null) {
              all_properties.set(property.name, property);
-@@ -362,6 +379,29 @@ class CheckerObjectLiteralMembers {
+@@ -362,6 +379,32 @@ class CheckerObjectLiteralMembers {
      }
  }
  
-+// Two members with the same name share a symbol, which then has a declaration for each.
++// Two properties with the same name share a symbol, which then has a declaration for each. A
++// method can have a namesake with a symbol of its own, and a name that is no property name an
++// internal one.
 +function checker_object_literal_is_plain(properties: root.ast.Node[]) -> bool throws never {
 +    for (let property in properties) {
 +        match (property.kind) {
 +            root.ast.Kind.SpreadAssignment
 +            | root.ast.Kind.GetAccessor
-+            | root.ast.Kind.SetAccessor => {
++            | root.ast.Kind.SetAccessor
++            | root.ast.Kind.MethodDeclaration => {
 +                return false;
 +            },
 +            _ => {},
@@ -9381,7 +9384,7 @@ index 2f89e36..7c209ee 100644
 +        let name = root.ast.node_name(property);
 +        if (
 +            name == null
-+                || name.kind == root.ast.Kind.ComputedPropertyName
++                || name.kind != root.ast.Kind.Identifier && !root.ast.string_or_numeric(name)
 +                || (property.symbol?.declarations ?? []).length() != 1
 +        ) {
 +            return false;
@@ -9393,7 +9396,7 @@ index 2f89e36..7c209ee 100644
  function checker_check_object_literal(
      checker: Checker,
      node: root.ast.Node,
-@@ -374,9 +414,11 @@ function checker_check_object_literal(
+@@ -374,9 +417,11 @@ function checker_check_object_literal(
      }
      register_deferred_check_node(checker, node);
      let destructuring = root.ast.get_assignment_target(node) != null;
@@ -9407,7 +9410,7 @@ index 2f89e36..7c209ee 100644
          all_properties = root.ast.symbol_table();
      }
      let empty = checker.types.empty_object_type;
-@@ -409,11 +451,14 @@ function checker_check_object_literal(
+@@ -409,11 +454,14 @@ function checker_check_object_literal(
      } else {
          0
      };
@@ -9678,7 +9681,7 @@ index a5390cf..2e7972e 100644
  
  function checker_property_access_self_reference(
 diff --git a/ns_checker/checker_property_relations.baml b/ns_checker/checker_property_relations.baml
-index 5ae025f..a044192 100644
+index 5ae025f..b185aeb 100644
 --- a/ns_checker/checker_property_relations.baml
 +++ b/ns_checker/checker_property_relations.baml
 @@ -1,129 +1,181 @@
@@ -10240,7 +10243,7 @@ index 5ae025f..a044192 100644
              checker_property_relation_report_unmatched(
                  r,
                  source,
-@@ -391,39 +339,114 @@ function checker_property_relation_structural_init(
+@@ -391,39 +339,117 @@ function checker_property_relation_structural_init(
      }
      if (
          is_object_literal_type(target)
@@ -10291,7 +10294,10 @@ index 5ae025f..a044192 100644
 +            if (quick || checker_plain_member(property) && checker_plain_member(other)) {
 +                let from = checker_member_place(checker, matched.source, position);
 +                let to = checker_member_place(checker, matched.target, index);
-+                if (from.position == to.position && root.identity.same(from.members, to.members)) {
++                // Nothing asks for the type of a member that both have. It may still be open.
++                if (
++                    root.ast.same_symbol(other, property) && checker_same_member(from, to, property)
++                ) {
 +                    continue;
 +                }
 +                let related = checker_property_relation_member(
@@ -10371,7 +10377,7 @@ index 5ae025f..a044192 100644
                  ],
              });
          }
-@@ -432,30 +455,47 @@ function checker_property_relation_has_extra_source_property(
+@@ -432,30 +458,47 @@ function checker_property_relation_has_extra_source_property(
      false
  }
  
@@ -10435,7 +10441,7 @@ index 5ae025f..a044192 100644
  }
  
  function checker_property_relation_identical_modifiers(
-@@ -488,43 +528,3 @@ function checker_property_relation_identical_modifiers(
+@@ -488,43 +531,3 @@ function checker_property_relation_identical_modifiers(
      checker_identifier_readonly_symbol(checker, source)
          == checker_identifier_readonly_symbol(checker, target)
  }
@@ -16914,7 +16920,7 @@ index 535e769..200acc3 100644
 +    checker_structured_type_related(r, source, target, report_errors, intersection_state)
  }
 diff --git a/ns_checker/checker_structured_types.baml b/ns_checker/checker_structured_types.baml
-index 0e96128..50c6b1b 100644
+index 0e96128..a90ff7b 100644
 --- a/ns_checker/checker_structured_types.baml
 +++ b/ns_checker/checker_structured_types.baml
 @@ -3,7 +3,7 @@
@@ -17005,14 +17011,21 @@ index 0e96128..50c6b1b 100644
      // Compare against the original list so duplicates within one base survive.
      let additions: IndexInfo[] = [];
      for (let info in inherited) {
-@@ -143,10 +158,24 @@ function checker_set_structured_type_members(
+@@ -143,10 +158,31 @@ function checker_set_structured_type_members(
      constructs: Signature[]?,
      indices: IndexInfo[]?,
  ) -> void {
 +    let own: TypeMembers? = null;
 +    if (members != null && members.entries.length() != 0) {
 +        own = table_members(members, type.symbol);
++        // As in native, an alias among the members can resolve to another one of them, which
++        // is in the table already while there are no properties yet.
++        own.properties = [];
++        let data = type.as_structured_type() ?? baml.sys.panic("Structured type has no payload");
++        data.members = own;
++        type.object_flags |= object_bit(ObjectFlag.MembersResolved);
 +        own.properties = checker_structured_named_members(checker, members, type.symbol);
++        own.shape = null;
 +    }
 +    checker_publish_type_members(type, own, calls, constructs, indices);
 +}
@@ -17031,7 +17044,7 @@ index 0e96128..50c6b1b 100644
      data.signatures = checker_structured_concat_signatures(calls, constructs);
      data.call_signature_count = (calls ?? []).length();
      data.index_infos = indices;
-@@ -175,18 +204,7 @@ function checker_structured_add_inherited_members(
+@@ -175,18 +211,7 @@ function checker_structured_add_inherited_members(
  ) -> root.ast.SymbolTable? throws never {
      let result = members;
      for (let symbol in inherited ?? []) {
@@ -26426,10 +26439,10 @@ index 9c0607f..b881caa 100644
              first,
 diff --git a/ns_checker/type_members.baml b/ns_checker/type_members.baml
 new file mode 100644
-index 0000000..3b0395e
+index 0000000..66d2d45
 --- /dev/null
 +++ b/ns_checker/type_members.baml
-@@ -0,0 +1,639 @@
+@@ -0,0 +1,654 @@
 +// Microsoft TypeScript, Apache-2.0; see third_party/.
 +// Members of resolved structured types, from resolveObjectTypeMembers and
 +// resolveAnonymousTypeMembers in checker.go at fed0bf24149fb1ed36039212648bafdafc1ea10e.
@@ -26681,6 +26694,21 @@ index 0000000..3b0395e
 +        position = place;
 +    }
 +    MemberPlace { members, position }
++}
++
++// Whether two places whose shapes have the same symbol hold that symbol itself. Otherwise
++// each has one of its own.
++function checker_same_member(from: MemberPlace, to: MemberPlace, symbol: root.ast.Symbol) -> bool
++    throws never
++{
++    from.position == to.position && root.identity.same(from.members, to.members)
++        || checker_shares_member(from.members, symbol) && checker_shares_member(to.members, symbol)
++}
++
++function checker_shares_member(members: TypeMembers, symbol: root.ast.Symbol) -> bool throws never {
++    let mapper = members.mapper;
++    members.mapped == null
++        && (mapper == null || mapper.maps_this_only() && checker_structured_symbol_is_thisless(symbol))
 +}
 +
 +// The type of a member. An instantiated or mapped member needs no symbol for it.
