@@ -23,9 +23,11 @@ METHODS = {
 }  # fmt: skip
 READS = {"concat"}
 # Functions of the runtime that only read a list.
-RUNTIME = {"crate::taken", "crate::hash_types", "crate::hash_types_and_last", "crate::hash_declarations"}
+RUNTIME = {"crate::taken", "crate::join_bytes", "join_bytes", "crate::hash_types", "crate::hash_types_and_last", "crate::hash_declarations"}
 METHOD = re.compile(r"\.(\w+)\(")
 OPENS, CLOSES = "([{", ")]}"
+# A list of what a map holds, and the start of the statement that makes it.
+HELD = re.compile(r"^(?:let (\w+)(: [^=;\n]+)? = |for (\w+) in )([^;\n]*?)\.(keys|values)\(\)(;|\.walk\(\) \{)$", re.M)
 
 
 def blank(text):
@@ -249,6 +251,11 @@ class Proof:
                     start, end = start - 5, end + 1
                 if not self.argument(function, start, end + 1):
                     rows.append((None, m.start() + len(m[1] or ""), close, None, m[3]))
+            for m in HELD.finditer(body):
+                if m[1] and m[6] == ";" and not self.escapes(function, m[1], m.end() - 1):
+                    rows.append((m.start(), m.start(4), m.end(4), m[1], m[5]))
+                elif m[3] and m[6] != ";":
+                    rows.append((m.start(), m.start(4), m.end(4), m[3], m[5]))
             edits[key] = rows
         return edits
 
@@ -272,6 +279,10 @@ def keep(texts, macros):
                 if local:
                     start, frame = start + m.end(), f"_{local}_frame"
                     edits.append((start, start, f"let {frame} = crate::locals();\n"))
+                    if kind in ("keys", "values"):
+                        edits.append((value, value, f"{frame}.{kind}("))
+                        edits.append((close, close + len(f".{kind}()"), ")"))
+                        continue
                     if kind == "list":
                         items.append((value, close))
                     if not kind:

@@ -3098,7 +3098,7 @@ index 9e27650..f786795 100644
 +    signature.id * 8 + marker
  }
 diff --git a/ns_checker/checker.baml b/ns_checker/checker.baml
-index f0c112e..f1601b3 100644
+index f0c112e..ba0095a 100644
 --- a/ns_checker/checker.baml
 +++ b/ns_checker/checker.baml
 @@ -93,13 +93,14 @@ class CheckerHost {
@@ -3333,6 +3333,15 @@ index f0c112e..f1601b3 100644
              return symbol;
          }
          let key = self.existing_key(symbol);
+@@ -759,7 +732,7 @@ class Checker {
+         let type = checker_declared_class_or_interface_type(self, symbol);
+         let data =
+             type.as_interface_type() ?? baml.sys.panic("Global target has no interface payload");
+-        if ((data.type_parameters() ?? []).length() == arity) {
++        if (data.type_parameter_count() == arity) {
+             return type;
+         }
+         if (report_errors) {
 @@ -850,11 +823,11 @@ class Checker {
  
      function initialize_global_types(self) -> void {
@@ -3797,6 +3806,19 @@ index ba80ba0..be88a42 100644
              let unchecked = checker_property_access_unchecked_js(checker, left, right_type.symbol);
              checker_report_nonexistent_property(checker, left, right_type, unchecked);
          }
+diff --git a/ns_checker/checker_binary_traversal.baml b/ns_checker/checker_binary_traversal.baml
+index 7061d2a..02046e0 100644
+--- a/ns_checker/checker_binary_traversal.baml
++++ b/ns_checker/checker_binary_traversal.baml
+@@ -87,7 +87,7 @@ class CheckerBinaryFrame {
+     function end_trace(self) -> void {
+         let trace = self.trace;
+         if (trace != null) {
+-            trace.end();
++            root.runtime_profiling.trace_end(trace);
+             self.trace = null;
+         }
+     }
 diff --git a/ns_checker/checker_binding_element_types.baml b/ns_checker/checker_binding_element_types.baml
 index e56ca85..cb17c39 100644
 --- a/ns_checker/checker_binding_element_types.baml
@@ -3866,6 +3888,19 @@ index 2412888..933e399 100644
      if ((inferred_parameters ?? []).length() != 0) {
          let returned = checker_return_type_of_signature(checker, instantiated);
          let single = checker_get_single_signature(checker, returned, SignatureKind.Call, false)
+diff --git a/ns_checker/checker_call_resolution_arity.baml b/ns_checker/checker_call_resolution_arity.baml
+index 29b3633..530b02d 100644
+--- a/ns_checker/checker_call_resolution_arity.baml
++++ b/ns_checker/checker_call_resolution_arity.baml
+@@ -300,7 +300,7 @@ function checker_call_slice_tuple_type(
+     let tuple = target_tuple_type(type);
+     let constructor = checker_type_services(checker).base.tuples;
+     let arguments = checker.host.type_arguments(type) ?? [];
+-    let arity = (tuple.interface_type.type_parameters() ?? []).length();
++    let arity = tuple.interface_type.type_parameter_count();
+     let end = arity - if (end_skip_count > 0) {
+         end_skip_count
+     } else {
 diff --git a/ns_checker/checker_call_resolution_entry.baml b/ns_checker/checker_call_resolution_entry.baml
 index 48276f2..547a175 100644
 --- a/ns_checker/checker_call_resolution_entry.baml
@@ -4034,7 +4069,7 @@ index d0411fe..17554fc 100644
  }
  function checker_completion_block_inference(checker: Checker, node: root.ast.Node) -> void throws never {
 diff --git a/ns_checker/checker_conditional_source.baml b/ns_checker/checker_conditional_source.baml
-index f66b523..9fd393d 100644
+index f66b523..97cc6d4 100644
 --- a/ns_checker/checker_conditional_source.baml
 +++ b/ns_checker/checker_conditional_source.baml
 @@ -4,8 +4,7 @@ function checker_get_type_from_conditional_type_node(
@@ -4094,28 +4129,94 @@ index f66b523..9fd393d 100644
      result
  }
  
+@@ -144,13 +141,7 @@ class CheckerConditionalEvaluation {
+         }
+         let context = checker_new_inference_context(self.checker, parameters, null, 0);
+         let mapper = self.mapper;
+-        if (mapper != null) {
+-            context.non_fixing_mapper = combine_type_mappers(
+-                self.services.instantiation,
+-                context.non_fixing_mapper,
+-                mapper,
+-            );
+-        }
++        context.outer_mapper = mapper;
+         if (!deferred) {
+             checker_infer_types(
+                 self.checker,
+@@ -161,7 +152,7 @@ class CheckerConditionalEvaluation {
+                     | inference_priority_value(InferencePriority.AlwaysStrict),
+             );
+         }
+-        let fixing = context.mapper ?? baml.sys.panic("Conditional inference has no fixing mapper");
++        let fixing = checker_fixing_mapper(self.checker, context);
+         if (mapper == null) {
+             fixing
+         } else {
 diff --git a/ns_checker/checker_conditional_source_inference.baml b/ns_checker/checker_conditional_source_inference.baml
-index f954627..392fae0 100644
+index f954627..04207d1 100644
 --- a/ns_checker/checker_conditional_source_inference.baml
 +++ b/ns_checker/checker_conditional_source_inference.baml
-@@ -44,6 +44,8 @@ function checker_new_inference_context_worker(
+@@ -31,37 +31,19 @@ function checker_new_inference_context_worker(
+     flags: int,
+     compare_types: TypeRelationComparer,
+ ) -> InferenceContext throws never {
+-    let context = InferenceContext {
++    InferenceContext {
+         inferences,
+         signature,
+         flags,
+         compare_types,
+-        mapper: null,
++        fixing_mapper: null,
+         non_fixing_mapper: null,
++        outer_mapper: null,
+         return_mapper: null,
+         outer_return_mapper: null,
+         inferred_type_parameters: null,
          intra_expression_inference_sites: null,
-     };
-     context.mapper = TypeMapper {
-+        serial: 0,
-+        spilled: null,
-         data: FunctionTypeMapper {
-             callback: CheckerInferenceMapping {
-                 checker,
-@@ -53,6 +55,8 @@ function checker_new_inference_context_worker(
-         },
-     };
-     context.non_fixing_mapper = TypeMapper {
-+        serial: 0,
-+        spilled: null,
-         data: FunctionTypeMapper {
-             callback: CheckerInferenceMapping {
-                 checker,
+-    };
+-    context.mapper = TypeMapper {
+-        data: FunctionTypeMapper {
+-            callback: CheckerInferenceMapping {
+-                checker,
+-                context,
+-                fixing: true,
+-            },
+-        },
+-    };
+-    context.non_fixing_mapper = TypeMapper {
+-        data: FunctionTypeMapper {
+-            callback: CheckerInferenceMapping {
+-                checker,
+-                context,
+-                fixing: false,
+-            },
+-        },
+-    };
+-    context
++    }
+ }
+ 
+ class CheckerInferenceConstraintFilter {
+@@ -156,7 +138,7 @@ function checker_finish_inference(
+     let constraint = checker.host.type_parameter_constraint(info.type_parameter);
+     if (constraint != null) {
+         let instantiated = checker_type_services(checker).instantiation
+-            .instantiate_with_alias(constraint, context.non_fixing_mapper, null);
++            .instantiate_with_alias(constraint, checker_non_fixing_mapper(checker, context), null);
+         info.inferred_type =
+             checker_constrained_inference(checker, context, info, instantiated, inferred, fallback);
+     }
+@@ -181,7 +163,7 @@ function checker_signature_inference_default(
+         default_type,
+         merge_type_mappers(
+             checker_inference_backreference_mapper(checker, context, index),
+-            context.non_fixing_mapper ?? baml.sys.panic("Missing nonfixing inference mapper"),
++            checker_non_fixing_mapper(checker, context),
+         ),
+         null,
+     )
 diff --git a/ns_checker/checker_conditional_source_instantiation.baml b/ns_checker/checker_conditional_source_instantiation.baml
 index 7cfeb3c..22b9942 100644
 --- a/ns_checker/checker_conditional_source_instantiation.baml
@@ -4146,7 +4247,7 @@ index 7cfeb3c..22b9942 100644
  }
  
 diff --git a/ns_checker/checker_constructor_flow_types_super.baml b/ns_checker/checker_constructor_flow_types_super.baml
-index 8305485..2a53d1b 100644
+index 8305485..199b999 100644
 --- a/ns_checker/checker_constructor_flow_types_super.baml
 +++ b/ns_checker/checker_constructor_flow_types_super.baml
 @@ -1,10 +1,5 @@
@@ -4160,7 +4261,7 @@ index 8305485..2a53d1b 100644
  const THIS_PROPERTY_NONE = 0;
  const THIS_PROPERTY_ANNOTATED = 1;
  const THIS_PROPERTY_IN_CONSTRUCTOR = 2;
-@@ -16,58 +11,24 @@ class CheckerConstructorThisProperty {
+@@ -16,38 +11,21 @@ class CheckerConstructorThisProperty {
  }
  
  class CheckerConstructorFlowState {
@@ -4168,6 +4269,8 @@ index 8305485..2a53d1b 100644
 +    // By key_of. Only for nodes that several paths share.
 +    post_super: map<int, bool>,
      this_properties: map<string, CheckerConstructorThisProperty>,
++    // Of all symbols whose value isn't a binary expression.
++    no_this_property: CheckerConstructorThisProperty,
  }
  
  function checker_constructor_flow_state() -> CheckerConstructorFlowState throws never {
@@ -4175,9 +4278,9 @@ index 8305485..2a53d1b 100644
 -        post_super: [],
 +        post_super: {},
          this_properties: {},
-     }
- }
- 
+-    }
+-}
+-
 -const POST_SUPER_VISIT = 0;
 -const POST_SUPER_CACHE_SHARED = 1;
 -const POST_SUPER_CHECK_BRANCH = 2;
@@ -4199,11 +4302,14 @@ index 8305485..2a53d1b 100644
 -        no_cache_check,
 -        continuation: POST_SUPER_VISIT,
 -        branches: null,
--    }
--}
--
- function checker_constructor_is_post_super(
-     checker: Checker,
++        no_this_property: CheckerConstructorThisProperty {
++            kind: THIS_PROPERTY_NONE,
++            location: null,
++        },
+     }
+ }
+ 
+@@ -56,18 +34,7 @@ function checker_constructor_is_post_super(
      flow: root.ast.FlowNode,
      no_cache_check: bool,
  ) -> bool {
@@ -4223,7 +4329,7 @@ index 8305485..2a53d1b 100644
  }
  
  const POST_SUPER_SHARED = root.ast.flow_bit(root.ast.FlowFlag.Shared);
-@@ -76,152 +37,68 @@ const POST_SUPER_LINEAR_FLAGS = root.ast.flow_bit(root.ast.FlowFlag.Assignment)
+@@ -76,152 +43,68 @@ const POST_SUPER_LINEAR_FLAGS = root.ast.flow_bit(root.ast.FlowFlag.Assignment)
      | root.ast.flow_bit(root.ast.FlowFlag.ArrayMutation)
      | root.ast.flow_bit(root.ast.FlowFlag.SwitchClause);
  
@@ -4262,25 +4368,7 @@ index 8305485..2a53d1b 100644
 -    for (let entry in checker.constructor_flow.post_super) {
 -        if (root.ast.same_flow(entry.flow, flow)) {
 -            return entry;
-+) -> bool throws never {
-+    let cache = checker.constructor_flow.post_super;
-+    let flow = start;
-+    let skip_cache = no_cache_check;
-+    while (true) {
-+        let flags = flow.flags;
-+        if ((flags & POST_SUPER_SHARED) != 0) {
-+            if (!skip_cache) {
-+                let key = root.identity.key_of(flow);
-+                let known = cache.get(key);
-+                if (known != null) {
-+                    return known;
-+                }
-+                let result = checker_constructor_is_post_super_worker(checker, labels, flow, true);
-+                cache[key] = result;
-+                return result;
-+            }
-+            skip_cache = false;
-         }
+-        }
 -    }
 -    null
 -}
@@ -4335,7 +4423,25 @@ index 8305485..2a53d1b 100644
 -        let entry = checker_constructor_post_super_entry(checker, flow);
 -        if (entry != null) {
 -            return entry.result;
--        }
++) -> bool throws never {
++    let cache = checker.constructor_flow.post_super;
++    let flow = start;
++    let skip_cache = no_cache_check;
++    while (true) {
++        let flags = flow.flags;
++        if ((flags & POST_SUPER_SHARED) != 0) {
++            if (!skip_cache) {
++                let key = root.identity.key_of(flow);
++                let known = cache.get(key);
++                if (known != null) {
++                    return known;
++                }
++                let result = checker_constructor_is_post_super_worker(checker, labels, flow, true);
++                cache[key] = result;
++                return result;
++            }
++            skip_cache = false;
+         }
 -        frame.continuation = POST_SUPER_CACHE_SHARED;
 -        frames.push(checker_constructor_super_frame(flow, no_cache_check = true));
 -        return null;
@@ -4430,11 +4536,57 @@ index 8305485..2a53d1b 100644
  }
  
  function checker_constructor_this_property(
+@@ -230,10 +113,7 @@ function checker_constructor_this_property(
+ ) -> CheckerConstructorThisProperty {
+     let value = symbol.value_declaration;
+     if (value == null || value.kind != root.ast.Kind.BinaryExpression) {
+-        return CheckerConstructorThisProperty {
+-            kind: THIS_PROPERTY_NONE,
+-            location: null,
+-        };
++        return checker.constructor_flow.no_this_property;
+     }
+     let key = checker.key(symbol);
+     let cached = checker.constructor_flow.this_properties.get(key);
 diff --git a/ns_checker/checker_contextual_call_inference.baml b/ns_checker/checker_contextual_call_inference.baml
-index a0ab21e..f776962 100644
+index a0ab21e..27b2a6f 100644
 --- a/ns_checker/checker_contextual_call_inference.baml
 +++ b/ns_checker/checker_contextual_call_inference.baml
-@@ -62,7 +62,7 @@ function checker_infer_contextual_call_return(
+@@ -13,7 +13,7 @@ function checker_create_outer_return_mapper(
+         ?? baml.sys.panic("Missing outer inference snapshot");
+     let mapper = merge_type_mappers(
+         context.return_mapper,
+-        snapshot.mapper ?? baml.sys.panic("Missing snapshot inference mapper"),
++        checker_fixing_mapper(checker, snapshot),
+     );
+     context.outer_return_mapper = mapper;
+     mapper
+@@ -52,17 +52,26 @@ function checker_infer_contextual_call_return(
+             contextual,
+         );
+     if (!from_binding) {
+-        let snapshot = checker_clone_inference_context(
+-            checker,
+-            outer,
+-            extra_flags = inference_bit(InferenceFlag.NoDefault),
+-        );
+-        let source = instantiation.instantiate_with_alias(contextual, snapshot?.mapper, null);
++        let source = contextual;
++        if (instantiation.needs_instantiation(contextual)) {
++            let snapshot = checker_clone_inference_context(
++                checker,
++                outer,
++                extra_flags = inference_bit(InferenceFlag.NoDefault),
++            );
++            if (snapshot != null) {
++                source = instantiation.instantiate_with_alias(
++                    contextual,
++                    checker_fixing_mapper(checker, snapshot),
++                    null,
++                );
++            }
++        }
+         let call = checker_get_single_signature(checker, source, SignatureKind.Call, false);
          if (call != null && (call.type_parameters ?? []).length() != 0) {
              // Instantiate with the signature's own parameters so inference keeps
              // their identities instead of erasing them to any.
@@ -4443,6 +4595,14 @@ index a0ab21e..f776962 100644
                  .cached_instantiation(call, call.type_parameters);
              source = checker_get_or_create_type_from_signature(checker, signature_type);
          }
+@@ -83,5 +92,6 @@ function checker_infer_contextual_call_return(
+     }
+     let return_source = instantiation.instantiate_with_alias(contextual, outer_return_mapper, null);
+     checker_infer_types(checker, return_context.inferences, return_source, target);
+-    context.return_mapper = checker_clone_inferred_part_of_context(checker, return_context)?.mapper;
++    let inferred = checker_clone_inferred_part_of_context(checker, return_context);
++    context.return_mapper = if (inferred == null) { null } else { checker_fixing_mapper(checker, inferred) };
+ }
 diff --git a/ns_checker/checker_contextual_discrimination.baml b/ns_checker/checker_contextual_discrimination.baml
 index 3859009..8ef4527 100644
 --- a/ns_checker/checker_contextual_discrimination.baml
@@ -4471,9 +4631,18 @@ index 54a66b9..3198729 100644
      if (cached == null || !root.identity.same(checker.types.resolving_signature, cached)) {
          signature = checker_get_resolved_signature(checker, call);
 diff --git a/ns_checker/checker_contextual_types_inference.baml b/ns_checker/checker_contextual_types_inference.baml
-index d9dbfa9..129d07f 100644
+index d9dbfa9..95f0bc7 100644
 --- a/ns_checker/checker_contextual_types_inference.baml
 +++ b/ns_checker/checker_contextual_types_inference.baml
+@@ -70,7 +70,7 @@ function checker_instantiate_contextual_type(
+         let type = checker_instantiate_instantiable_types(
+             checker,
+             contextual_type,
+-            inference.non_fixing_mapper ?? baml.sys.panic("Inference has no nonfixing mapper"),
++            checker_non_fixing_mapper(checker, inference),
+         );
+         if ((type.flags & type_bit(TypeFlag.AnyOrUnknown)) == 0) {
+             return type;
 @@ -149,9 +149,17 @@ function checker_has_const_type_parameter_declaration(type: Type) -> bool throws
  }
  
@@ -4494,7 +4663,7 @@ index d9dbfa9..129d07f 100644
          return checker_has_const_type_parameter_declaration(type);
      }
 diff --git a/ns_checker/checker_contextual_types_members.baml b/ns_checker/checker_contextual_types_members.baml
-index bee6494..03d4d3a 100644
+index bee6494..b379c50 100644
 --- a/ns_checker/checker_contextual_types_members.baml
 +++ b/ns_checker/checker_contextual_types_members.baml
 @@ -206,9 +206,9 @@ function checker_contextual_concrete_property(
@@ -4518,6 +4687,15 @@ index bee6494..03d4d3a 100644
          return checker_contextual_property_type(checker, type, symbol.name, links.name_type);
      }
      let name = root.ast.node_name(element);
+@@ -412,7 +412,7 @@ implement UnionTypeTransform for CheckerContextualTupleElementMapping {
+             fixed_end = end_element_count(tuple, element_bit(ElementFlag.Fixed));
+             if (offset <= fixed_end) {
+                 // A reference may carry a this argument after its tuple elements.
+-                let arity = (tuple.interface_type.type_parameters() ?? []).length();
++                let arity = tuple.interface_type.type_parameter_count();
+                 return arguments[arity - offset];
+             }
+         }
 diff --git a/ns_checker/checker_contextual_types_signatures.baml b/ns_checker/checker_contextual_types_signatures.baml
 index 56afb57..246b5be 100644
 --- a/ns_checker/checker_contextual_types_signatures.baml
@@ -4667,10 +4845,10 @@ index 9286060..f66574b 100644
      if (
          (source.flags & type_bit(TypeFlag.TemplateLiteral)) != 0
 diff --git a/ns_checker/checker_deferred_source_relations_conditionals.baml b/ns_checker/checker_deferred_source_relations_conditionals.baml
-index 370dd2d..5a3f981 100644
+index 370dd2d..aafc5e1 100644
 --- a/ns_checker/checker_deferred_source_relations_conditionals.baml
 +++ b/ns_checker/checker_deferred_source_relations_conditionals.baml
-@@ -12,7 +12,7 @@ function checker_deferred_source_conditional_pair(r: CheckerStructuredRelater, s
+@@ -12,10 +12,10 @@ function checker_deferred_source_conditional_pair(r: CheckerStructuredRelater, s
      let mapper: TypeMapper? = null;
      if (parameters.length() != 0) {
          let context = checker_new_inference_context(checker, parameters, null, 0,
@@ -4678,7 +4856,11 @@ index 370dd2d..5a3f981 100644
 +            compare_types = r);
          checker_infer_types(checker, context.inferences, target_extends, extends_type,
              priority = inference_priority_value(InferencePriority.NoConstraints) | inference_priority_value(InferencePriority.AlwaysStrict));
-         let fixing = context.mapper ?? baml.sys.panic("Conditional relation inference has no mapper");
+-        let fixing = context.mapper ?? baml.sys.panic("Conditional relation inference has no mapper");
++        let fixing = checker_fixing_mapper(checker, context);
+         extends_type = checker.host.instantiate_type(extends_type, fixing);
+         mapper = fixing;
+     }
 diff --git a/ns_checker/checker_deferred_target_relations_services.baml b/ns_checker/checker_deferred_target_relations_services.baml
 index a0ec2a0..2b1161d 100644
 --- a/ns_checker/checker_deferred_target_relations_services.baml
@@ -5335,27 +5517,32 @@ index aed89e4..6578837 100644
      symbol
  }
 diff --git a/ns_checker/checker_function_expressions.baml b/ns_checker/checker_function_expressions.baml
-index b08b812..73ed75f 100644
+index b08b812..bbaebdf 100644
 --- a/ns_checker/checker_function_expressions.baml
 +++ b/ns_checker/checker_function_expressions.baml
-@@ -158,7 +158,7 @@ function checker_function_expression_parameter_context(
+@@ -158,18 +158,18 @@ function checker_function_expression_parameter_context(
          if (rest != null && (rest.flags & type_bit(TypeFlag.TypeParameter)) != 0) {
              let frame =
                  inference ?? baml.sys.panic("Inferential expression has no inference context");
 -            return checker_signature_instantiator(checker).instantiate(
 +            return checker_type_services(checker).signatures.instantiate(
                  context,
-                 frame.non_fixing_mapper ?? baml.sys.panic("Inference has no nonfixing mapper"),
+-                frame.non_fixing_mapper ?? baml.sys.panic("Inference has no nonfixing mapper"),
++                checker_non_fixing_mapper(checker, frame),
              );
-@@ -167,7 +167,7 @@ function checker_function_expression_parameter_context(
+         }
+     }
      if (inference == null) {
          return context;
      }
 -    checker_signature_instantiator(checker).instantiate(
 +    checker_type_services(checker).signatures.instantiate(
          context,
-         inference.mapper ?? baml.sys.panic("Inference has no fixing mapper"),
+-        inference.mapper ?? baml.sys.panic("Inference has no fixing mapper"),
++        checker_fixing_mapper(checker, inference),
      )
+ }
+ 
 diff --git a/ns_checker/checker_host_flow.baml b/ns_checker/checker_host_flow.baml
 index 3425f95..1cad6f7 100644
 --- a/ns_checker/checker_host_flow.baml
@@ -5442,18 +5629,26 @@ index f38b630..4e398fc 100644
      }
      let services = checker_type_services(checker);
 diff --git a/ns_checker/checker_host_types.baml b/ns_checker/checker_host_types.baml
-index 83e58a1..66e2088 100644
+index 83e58a1..2d0dd7c 100644
 --- a/ns_checker/checker_host_types.baml
 +++ b/ns_checker/checker_host_types.baml
-@@ -17,6 +17,7 @@ class CheckerTypeServices {
+@@ -17,9 +17,15 @@ class CheckerTypeServices {
      reduction: TypeReduction,
      apparent: ApparentTypes,
      normalization: CheckerTypeNormalization,
 +    signatures: SignatureInstantiator,
++    literals: LiteralTypes,
  }
  
  function checker_literal_types(checker: Checker) -> LiteralTypes throws never {
-@@ -112,7 +113,6 @@ function new_checker_type_services(checker: Checker) -> CheckerTypeServices thro
++    checker_type_services(checker).literals
++}
++
++function new_literal_types(checker: Checker) -> LiteralTypes throws never {
+     LiteralTypes {
+         resolver: CheckerModuleValueSpreadFactsHost { checker },
+         unknown_type: checker.types.unknown_type,
+@@ -112,7 +118,6 @@ function new_checker_type_services(checker: Checker) -> CheckerTypeServices thro
          relations: host,
          reporter: host,
          silent_never_type: types.silent_never_type,
@@ -5461,7 +5656,7 @@ index 83e58a1..66e2088 100644
      };
      let strings = StringMappingConstructor {
          templates: checker.templates,
-@@ -124,6 +124,8 @@ function new_checker_type_services(checker: Checker) -> CheckerTypeServices thro
+@@ -124,6 +129,8 @@ function new_checker_type_services(checker: Checker) -> CheckerTypeServices thro
          resolver: reduction,
          instantiator: host,
          unique_literal_mapper: TypeMapper {
@@ -5470,15 +5665,18 @@ index 83e58a1..66e2088 100644
              data: FunctionTypeMapper {
                  callback: CheckerUniqueLiteralMapping { type: types.unique_literal_type },
              },
-@@ -219,7 +221,6 @@ function new_checker_type_services(checker: Checker) -> CheckerTypeServices thro
+@@ -219,9 +226,9 @@ function new_checker_type_services(checker: Checker) -> CheckerTypeServices thro
          host: constraint_host,
          instantiator: host,
          constraints,
 -        restrictive_instantiations: variants.restrictive_types,
      };
      CheckerTypeServices {
++        literals: new_literal_types(checker),
          normalization: new_checker_type_normalization(checker),
-@@ -259,6 +260,13 @@ function new_checker_type_services(checker: Checker) -> CheckerTypeServices thro
+         instantiation,
+         variants,
+@@ -259,6 +266,13 @@ function new_checker_type_services(checker: Checker) -> CheckerTypeServices thro
              reading: {},
              writing: {},
          },
@@ -5492,7 +5690,7 @@ index 83e58a1..66e2088 100644
      }
  }
  
-@@ -288,16 +296,22 @@ implement TypeInstantiationHost for CheckerHost {
+@@ -288,16 +302,22 @@ implement TypeInstantiationHost for CheckerHost {
          checker_type_services(self.checker ?? baml.sys.panic("CheckerHost has no checker")).indices.index_type(type)
      }
      function indexed_access(self, object: Type, index: Type, flags: int, alias: TypeAlias?) -> Type {
@@ -5525,7 +5723,7 @@ index 83e58a1..66e2088 100644
      }
      function template_type(self, texts: uint8array[]?, types: Type[]?) -> Type {
          (self.checker ?? baml.sys.panic("CheckerHost has no checker")).templates.get_template_literal_type(texts ?? [], types ?? [])
-@@ -305,8 +319,8 @@ implement TypeInstantiationHost for CheckerHost {
+@@ -305,8 +325,8 @@ implement TypeInstantiationHost for CheckerHost {
      function string_mapping(self, symbol: root.ast.Symbol, type: Type) -> Type {
          checker_type_services(self.checker ?? baml.sys.panic("CheckerHost has no checker")).strings.get_string_mapping_type(symbol, type)
      }
@@ -5536,7 +5734,7 @@ index 83e58a1..66e2088 100644
      }
      function conditional_instantiation(self, type: Type, mapper: TypeMapper, alias: TypeAlias?) -> Type {
          checker_get_conditional_type_instantiation(self.checker ?? baml.sys.panic("CheckerHost has no checker"), type, mapper, false, alias)
-@@ -419,7 +433,7 @@ implement IntersectionTypeRelations for CheckerHost {
+@@ -419,7 +439,7 @@ implement IntersectionTypeRelations for CheckerHost {
  implement SymbolTypeWriter for CheckerHost {
      function set_resolved_type(self, symbol: root.ast.Symbol, type: Type) -> void throws never {
          let checker = self.checker ?? baml.sys.panic("CheckerHost has no checker");
@@ -5607,6 +5805,57 @@ index fca4352..fe4c5c0 100644
          };
          if (next != null) {
              result = next;
+diff --git a/ns_checker/checker_identifier_constraints.baml b/ns_checker/checker_identifier_constraints.baml
+index 2cd1721..e040711 100644
+--- a/ns_checker/checker_identifier_constraints.baml
++++ b/ns_checker/checker_identifier_constraints.baml
+@@ -17,25 +17,27 @@ function checker_identifier_has_constraint(
+     type: Type,
+     nonnullable: bool,
+ ) -> bool {
+-    let members = if (type.is_union()) {
+-        type.types() ?? []
+-    } else {
+-        [type]
+-    };
+-    let pending: Type[] = [];
+-    let index = 0;
+-    while (index < members.length() || pending.length() > 0) {
+-        let member = if (pending.length() == 0) {
+-            index += 1;
+-            members[index - 1]
+-        } else {
+-            let next = pending[pending.length() - 1];
+-            pending.pop();
+-            next
+-        };
+-        if (member.is_intersection()) {
+-            push_type_members_reversed(pending, member.types());
+-        } else if (checker_identifier_constraint_matches(checker, member, nonnullable)) {
++    if (!type.is_union()) {
++        return checker_identifier_member_has_constraint(checker, type, nonnullable);
++    }
++    for (let member in type.types() ?? []) {
++        if (checker_identifier_member_has_constraint(checker, member, nonnullable)) {
++            return true;
++        }
++    }
++    false
++}
++
++function checker_identifier_member_has_constraint(
++    checker: Checker,
++    type: Type,
++    nonnullable: bool,
++) -> bool {
++    if (!type.is_intersection()) {
++        return checker_identifier_constraint_matches(checker, type, nonnullable);
++    }
++    for (let member in type.types() ?? []) {
++        if (checker_identifier_member_has_constraint(checker, member, nonnullable)) {
+             return true;
+         }
+     }
 diff --git a/ns_checker/checker_identifier_queries.baml b/ns_checker/checker_identifier_queries.baml
 index a1e6d96..785dd3b 100644
 --- a/ns_checker/checker_identifier_queries.baml
@@ -5641,6 +5890,19 @@ index a1e6d96..785dd3b 100644
      let parent = symbol.parent;
      if (parent != null && (parent.flags & root.ast.symbol_bit(root.ast.SymbolFlag.Class)) != 0) {
          return modifiers;
+diff --git a/ns_checker/checker_identifier_symbol_narrowing.baml b/ns_checker/checker_identifier_symbol_narrowing.baml
+index cb4678c..2db367b 100644
+--- a/ns_checker/checker_identifier_symbol_narrowing.baml
++++ b/ns_checker/checker_identifier_symbol_narrowing.baml
+@@ -151,7 +151,7 @@ function checker_identifier_contextual_rest_type(checker: Checker, owner: root.a
+     }
+     let context = checker_get_inference_context(checker, owner);
+     let mapper = if (context != null) {
+-        context.non_fixing_mapper
++        checker_non_fixing_mapper(checker, context)
+     } else {
+         null
+     };
 diff --git a/ns_checker/checker_implied_binding_types.baml b/ns_checker/checker_implied_binding_types.baml
 index e962e72..68f87b1 100644
 --- a/ns_checker/checker_implied_binding_types.baml
@@ -5940,10 +6202,10 @@ index 51a9c2b..46df761 100644
          checker_inference_to_union(checker, state, source, targets)
      } else {
 diff --git a/ns_checker/checker_inference_structured_objects.baml b/ns_checker/checker_inference_structured_objects.baml
-index d9f110e..e6a4fab 100644
+index d9f110e..4c2dfb2 100644
 --- a/ns_checker/checker_inference_structured_objects.baml
 +++ b/ns_checker/checker_inference_structured_objects.baml
-@@ -92,10 +92,8 @@ function checker_inference_definitely_unrelated(
+@@ -92,16 +92,14 @@ function checker_inference_definitely_unrelated(
                          || t.fixed_length < s.fixed_length
                  );
      }
@@ -5956,6 +6218,13 @@ index d9f110e..e6a4fab 100644
  }
  
  function checker_inference_reference_arity(type: Type) -> int throws never {
+     let target = (type.target() ?? baml.sys.panic("Reference target absent")).as_interface_type()
+         ?? baml.sys.panic("Reference interface absent");
+-    (target.type_parameters() ?? []).length()
++    target.type_parameter_count()
+ }
+ 
+ function checker_inference_tuple_structure(source: Type, target: Type) -> bool throws never {
 @@ -269,6 +267,7 @@ function checker_inference_tuple_pair(
      let rest = element_bit(ElementFlag.Rest);
      if ((first & second & variadic) != 0) {
@@ -6258,10 +6527,85 @@ index da004bf..635e263 100644
      if (cached != null) { return cached; }
      let target = links.target ?? baml.sys.panic("Instantiated symbol has no target");
 diff --git a/ns_checker/checker_instantiation_expressions.baml b/ns_checker/checker_instantiation_expressions.baml
-index e64ddfa..7895252 100644
+index e64ddfa..d728b63 100644
 --- a/ns_checker/checker_instantiation_expressions.baml
 +++ b/ns_checker/checker_instantiation_expressions.baml
-@@ -163,7 +163,7 @@ function checker_instantiation_expression_object(
+@@ -11,7 +11,6 @@ class CheckerInstantiationExpressionRequest {
+ }
+ 
+ class CheckerInstantiationExpressionPart {
+-    request: CheckerInstantiationExpressionRequest,
+     has_signatures: bool,
+     has_applicable_signature: bool,
+ }
+@@ -73,11 +72,10 @@ function checker_instantiation_expression_type(
+     type: Type,
+ ) -> Type {
+     let part = CheckerInstantiationExpressionPart {
+-        request,
+         has_signatures: false,
+         has_applicable_signature: false,
+     };
+-    let result = checker_instantiation_expression_type_part(part, type);
++    let result = checker_instantiation_expression_type_part(request, part, type);
+     request.has_some_applicable_signature =
+         request.has_some_applicable_signature || part.has_applicable_signature;
+     if (
+@@ -89,19 +87,20 @@ function checker_instantiation_expression_type(
+ }
+ 
+ function checker_instantiation_expression_type_part(
++    request: CheckerInstantiationExpressionRequest,
+     part: CheckerInstantiationExpressionPart,
+     type: Type,
+ ) -> Type {
+-    let checker = part.request.checker;
++    let checker = request.checker;
+     if ((type.flags & type_bit(TypeFlag.Object)) != 0) {
+-        return checker_instantiation_expression_object(part, type);
++        return checker_instantiation_expression_object(request, part, type);
+     }
+     if ((type.flags & type_bit(TypeFlag.InstantiableNonPrimitive)) != 0) {
+         let constraint = checker_type_services(checker).base.base_constraint(type);
+         if (constraint == null) {
+             return type;
+         }
+-        let instantiated = checker_instantiation_expression_type_part(part, constraint);
++        let instantiated = checker_instantiation_expression_type_part(request, part, constraint);
+         return if (same_type(instantiated, constraint)) {
+             type
+         } else {
+@@ -112,7 +111,7 @@ function checker_instantiation_expression_type_part(
+         return (UnionTypeMapping {
+             unions: checker.unions,
+         })
+-            .map_type(type, part.request)
++            .map_type(type, request)
+             ?? baml.sys.panic("Instantiation expression mapping removed a type");
+     }
+     if (!type.is_intersection()) {
+@@ -121,7 +120,7 @@ function checker_instantiation_expression_type_part(
+     let original = type.types() ?? [];
+     let mapped: Type[] = [];
+     for (let member in original) {
+-        mapped.push(checker_instantiation_expression_type_part(part, member));
++        mapped.push(checker_instantiation_expression_type_part(request, part, member));
+     }
+     if (checker_structured_same_types(original, mapped)) {
+         mapped = original;
+@@ -130,10 +129,10 @@ function checker_instantiation_expression_type_part(
+ }
+ 
+ function checker_instantiation_expression_object(
++    request: CheckerInstantiationExpressionRequest,
+     part: CheckerInstantiationExpressionPart,
+     type: Type,
+ ) -> Type {
+-    let request = part.request;
+     let checker = request.checker;
+     let resolved = checker_resolve_structured_type_members(checker, type);
+     let original_calls = resolved.call_signatures();
+@@ -163,7 +162,7 @@ function checker_instantiation_expression_object(
      checker_set_structured_type_members(
          checker,
          result,
@@ -8316,6 +8660,19 @@ index b6d5cc1..ec97d61 100644
      }
      let cache = context.max_expansion_depth < 0;
      let enclosing = context.enclosing_declaration;
+diff --git a/ns_checker/checker_nodebuilder_type_references.baml b/ns_checker/checker_nodebuilder_type_references.baml
+index 3da7235..4addc04 100644
+--- a/ns_checker/checker_nodebuilder_type_references.baml
++++ b/ns_checker/checker_nodebuilder_type_references.baml
+@@ -191,7 +191,7 @@ function checker_nodebuilder_tuple_elements(
+             i < infos.length() && (infos[i].flags & element_bit(ElementFlag.Optional)) != 0;
+         actual.push(optionality.remove_missing_type(arguments[i], optional));
+     }
+-    let arity = (tuple.interface_type.type_parameters() ?? []).length();
++    let arity = tuple.interface_type.type_parameter_count();
+     let elements = checker_nodebuilder_map_to_type_nodes(builder, actual.slice(0, arity), false);
+     if (elements == null) {
+         return null;
 diff --git a/ns_checker/checker_object_literals.baml b/ns_checker/checker_object_literals.baml
 index 2f89e36..f42794e 100644
 --- a/ns_checker/checker_object_literals.baml
@@ -9910,11 +10267,15 @@ index 6721e87..c11ef3f 100644
 +    result
  }
 diff --git a/ns_checker/checker_property_relations_tuples.baml b/ns_checker/checker_property_relations_tuples.baml
-index 250bce4..b1dbfa1 100644
+index 250bce4..0924295 100644
 --- a/ns_checker/checker_property_relations_tuples.baml
 +++ b/ns_checker/checker_property_relations_tuples.baml
-@@ -6,36 +6,69 @@ function checker_property_relation_arity(type: Type) -> int throws never {
-     (data.type_parameters() ?? []).length()
+@@ -3,39 +3,72 @@ function checker_property_relation_arity(type: Type) -> int throws never {
+     let target = type.target() ?? baml.sys.panic("Type reference has no target");
+     let data =
+         target.as_interface_type() ?? baml.sys.panic("Type-reference target has no interface data");
+-    (data.type_parameters() ?? []).length()
++    data.type_parameter_count()
  }
  
 -function checker_property_relation_tuple(
@@ -12154,7 +12515,7 @@ index e29fb5a..0000000
 -    checker_signature_list_next_overload(r, frame)
 -}
 diff --git a/ns_checker/checker_signature_relations_helpers.baml b/ns_checker/checker_signature_relations_helpers.baml
-index 8568468..12cc37e 100644
+index 8568468..2453ed0 100644
 --- a/ns_checker/checker_signature_relations_helpers.baml
 +++ b/ns_checker/checker_signature_relations_helpers.baml
 @@ -41,11 +41,7 @@ function checker_signature_relation_canonical(checker: Checker, signature: Signa
@@ -12188,6 +12549,18 @@ index 8568468..12cc37e 100644
      let context = checker_new_inference_context(
          checker,
          instantiator.type_parameters_for_mapper(signature) ?? [],
+@@ -122,9 +118,9 @@ function checker_instantiate_signature_in_context_of(
+         mapper = if (
+             rest_type != null && (rest_type.flags & type_bit(TypeFlag.TypeParameter)) != 0
+         ) {
+-            inference_context.non_fixing_mapper
++            checker_non_fixing_mapper(checker, inference_context)
+         } else {
+-            inference_context.mapper
++            checker_fixing_mapper(checker, inference_context)
+         };
+     }
+     let source_signature = if (mapper == null) {
 @@ -326,48 +322,14 @@ function checker_signature_relation_predicates_related(
      reporter: TypeRelationErrorReporter?,
      compare_types: TypeRelationComparer,
@@ -12434,6 +12807,28 @@ index 90c25bc..851ec9e 100644
          checker_check_jsdoc_comments(checker, doc);
          let data: root.ast.JSDoc = doc.data else {
              baml.sys.panic("JSDoc has no payload")
+diff --git a/ns_checker/checker_source_files.baml b/ns_checker/checker_source_files.baml
+index 80e20cd..6dcf307 100644
+--- a/ns_checker/checker_source_files.baml
++++ b/ns_checker/checker_source_files.baml
+@@ -37,7 +37,7 @@ function checker_check_source_file(
+ ) -> void {
+     let trace = root.runtime_profiling.trace_push(null, b"check", b"checkSourceFile");
+     defer {
+-        trace.end();
++        root.runtime_profiling.trace_end(trace);
+     }
+     let previous_context = checker.context;
+     // Native installs a context even when cancellation is disabled. Effect's
+@@ -160,7 +160,7 @@ function checker_check_deferred_node(checker: Checker, node: root.ast.Node) -> v
+     let trace = root.runtime_profiling
+         .trace_node_push(checker.tracing, node, b"check", b"checkDeferredNode");
+     defer {
+-        trace.end();
++        root.runtime_profiling.trace_end(trace);
+     }
+     let saved = checker.current_node;
+     checker.current_node = node;
 diff --git a/ns_checker/checker_structured_relations.baml b/ns_checker/checker_structured_relations.baml
 index e2fc273..70a5b78 100644
 --- a/ns_checker/checker_structured_relations.baml
@@ -15224,7 +15619,7 @@ index 3d1d2d8..3c43201 100644
 -    }
 -}
 diff --git a/ns_checker/checker_structured_relations_recursion.baml b/ns_checker/checker_structured_relations_recursion.baml
-index 535e769..d0aef96 100644
+index 535e769..200acc3 100644
 --- a/ns_checker/checker_structured_relations_recursion.baml
 +++ b/ns_checker/checker_structured_relations_recursion.baml
 @@ -6,22 +6,18 @@ function checker_structured_reset_maybe(
@@ -15511,7 +15906,7 @@ index 535e769..d0aef96 100644
 +    };
 +    defer {
 +        if (trace != null) {
-+            trace.end();
++            root.runtime_profiling.trace_end(trace);
 +        }
      }
 -    frame.trace = null;
@@ -16248,6 +16643,20 @@ index ceb29f3..e635162 100644
      if (cached != null) { return cached; }
      let payload = node.data;
      let template = match (payload) {
+diff --git a/ns_checker/checker_this_contextual.baml b/ns_checker/checker_this_contextual.baml
+index ee9b399..2caf6e8 100644
+--- a/ns_checker/checker_this_contextual.baml
++++ b/ns_checker/checker_this_contextual.baml
+@@ -69,7 +69,8 @@ function checker_this_type_for_object_literal(checker: Checker, literal: root.as
+     let contextual = checker_get_apparent_type_of_contextual_type(checker, literal);
+     let type = checker_this_type_of_object_literal_context(checker, literal, contextual);
+     if (type != null) {
+-        let mapper = checker_get_inference_context(checker, literal)?.mapper;
++        let inference = checker_get_inference_context(checker, literal);
++        let mapper = if (inference == null) { null } else { checker_fixing_mapper(checker, inference) };
+         if (mapper == null) {
+             return type;
+         }
 diff --git a/ns_checker/checker_this_types.baml b/ns_checker/checker_this_types.baml
 index 4efc77e..af0359c 100644
 --- a/ns_checker/checker_this_types.baml
@@ -16280,7 +16689,7 @@ index bc69a12..1d7c666 100644
          return false;
      }
 diff --git a/ns_checker/checker_type_declaration_checks.baml b/ns_checker/checker_type_declaration_checks.baml
-index e0c3ddc..1445d9b 100644
+index e0c3ddc..3b9ba59 100644
 --- a/ns_checker/checker_type_declaration_checks.baml
 +++ b/ns_checker/checker_type_declaration_checks.baml
 @@ -42,9 +42,7 @@ function checker_check_type_parameter(checker: Checker, node: root.ast.Node) ->
@@ -16294,6 +16703,15 @@ index e0c3ddc..1445d9b 100644
      if (same_type(resolved_default, checker.types.circular_constraint_type)) {
          checker.error(data.default_type, 2716, arguments = [type_to_string(checker, parameter)]);
      }
+@@ -82,7 +80,7 @@ function checker_check_type_parameter_deferred(checker: Checker, node: root.ast.
+         || modifiers == root.ast.modifier_bit(root.ast.ModifierFlag.Out)) {
+         let trace = root.runtime_profiling.trace_push(null, b"checkTypes", b"checkTypeParameterDeferred");
+         let recorder = checker.tracing; if (recorder != null) { trace = root.runtime_profiling.trace_checker_push(recorder, b"checkTypes", b"checkTypeParameterDeferred", args = root.runtime_profiling.trace_values([b"parent", b"id"], [0n + checker_get_declared_type_of_symbol(checker, owner).id, 0n + parameter.id])); }
+-        defer { trace.end(); }
++        defer { root.runtime_profiling.trace_end(trace); }
+         checker_variance_check_annotation(checker, node, owner, parameter, modifiers);
+     }
+ }
 diff --git a/ns_checker/checker_type_declaration_checks_references.baml b/ns_checker/checker_type_declaration_checks_references.baml
 index 0be5a08..1e5bcab 100644
 --- a/ns_checker/checker_type_declaration_checks_references.baml
@@ -16500,10 +16918,46 @@ index e7e4a48..2a86ecb 100644
      checker: Checker,
      node: root.ast.Node,
 diff --git a/ns_checker/checker_type_references_instantiation.baml b/ns_checker/checker_type_references_instantiation.baml
-index 6c95197..b54b235 100644
+index 6c95197..abad3fd 100644
 --- a/ns_checker/checker_type_references_instantiation.baml
 +++ b/ns_checker/checker_type_references_instantiation.baml
-@@ -94,32 +94,12 @@ function checker_reference_node_types(checker: Checker, nodes: root.ast.Node[])
+@@ -9,12 +9,8 @@ function checker_type_reference_arguments(checker: Checker, type: Type) -> Type[
+     let target = (type.target() ?? baml.sys.panic("Deferred reference has no target"))
+         .as_interface_type()
+         ?? baml.sys.panic("Reference target has no interface payload");
+-    let errors: Type[] = [];
+-    for (let parameter in target.type_parameters() ?? []) {
+-        errors.push(checker.types.error_type);
+-    }
+     if (!checker.resolutions.push(type, TypeResolutionProperty.ResolvedTypeArguments)) {
+-        return errors;
++        return checker_error_type_arguments(checker, target);
+     }
+     let node = reference.node;
+     let arguments = if (node == null) {
+@@ -33,12 +29,20 @@ function checker_type_reference_arguments(checker: Checker, type: Type) -> Type[
+         return reference.resolved_type_arguments;
+     }
+     if (reference.resolved_type_arguments == null) {
+-        reference.resolved_type_arguments = errors;
++        reference.resolved_type_arguments = checker_error_type_arguments(checker, target);
+     }
+     checker_report_circular_type_arguments(checker, type, node);
+     reference.resolved_type_arguments
+ }
+ 
++function checker_error_type_arguments(checker: Checker, target: InterfaceType) -> Type[] throws never {
++    let errors: Type[] = [];
++    for (let i = target.type_parameter_count(); i > 0; i -= 1) {
++        errors.push(checker.types.error_type);
++    }
++    errors
++}
++
+ function checker_report_circular_type_arguments(
+     checker: Checker,
+     type: Type,
+@@ -94,32 +98,12 @@ function checker_reference_node_types(checker: Checker, nodes: root.ast.Node[])
      types
  }
  
@@ -16536,7 +16990,7 @@ index 6c95197..b54b235 100644
      if ((type.object_flags & object_bit(ObjectFlag.ReverseMapped)) != 0) {
          return checker_instantiate_reverse_mapped_type(checker, type, mapper);
      }
-@@ -133,19 +113,30 @@ function checker_start_object_type_instantiation(
+@@ -133,19 +117,30 @@ function checker_start_object_type_instantiation(
      } else {
          ((type.symbol ?? baml.sys.panic("Anonymous type has no symbol")).declarations ?? [])[0]
      };
@@ -16572,7 +17026,7 @@ index 6c95197..b54b235 100644
      }
      if (parameters.length() == 0) {
          return type;
-@@ -170,7 +161,7 @@ function checker_instantiate_object_with_parameters(
+@@ -170,7 +165,7 @@ function checker_instantiate_object_with_parameters(
      parameters: Type[],
      mapper: TypeMapper,
      alias: TypeAlias?,
@@ -16581,7 +17035,7 @@ index 6c95197..b54b235 100644
      let engine = checker_type_services(checker).instantiation;
      let object = type.as_object_type() ?? baml.sys.panic("Object instantiation has no payload");
      let arguments: Type[] = [];
-@@ -181,32 +172,24 @@ function checker_instantiate_object_with_parameters(
+@@ -181,32 +176,24 @@ function checker_instantiate_object_with_parameters(
      }
      let new_alias = alias ?? instantiate_type_alias(type.alias, mapper, engine);
      let data = target.as_object_type() ?? baml.sys.panic("Object target has no payload");
@@ -16625,7 +17079,7 @@ index 6c95197..b54b235 100644
              checker.factory,
              type.target() ?? baml.sys.panic("Missing deferred target"),
              (reference ?? baml.sys.panic("Missing reference payload")).node
-@@ -215,31 +198,15 @@ function checker_instantiate_object_with_parameters(
+@@ -215,31 +202,15 @@ function checker_instantiate_object_with_parameters(
              new_alias,
              checker.host,
              engine,
@@ -16666,7 +17120,7 @@ index 6c95197..b54b235 100644
  }
  
  function checker_instantiation_expression_node(type: Type) -> root.ast.Node {
-@@ -298,48 +265,38 @@ function checker_object_uses_parameter(
+@@ -298,48 +269,38 @@ function checker_object_uses_parameter(
      false
  }
  
@@ -18511,6 +18965,19 @@ index 570612e..1f8cddd 100644
 -    (data.call_signatures() ?? []).length() > 0 || (data.construct_signatures() ?? []).length() > 0
 +    (data.signatures ?? []).length() > 0
  }
+diff --git a/ns_checker/checker_variable_declarations.baml b/ns_checker/checker_variable_declarations.baml
+index 400ec25..7603213 100644
+--- a/ns_checker/checker_variable_declarations.baml
++++ b/ns_checker/checker_variable_declarations.baml
+@@ -39,7 +39,7 @@ function checker_check_variable_declaration(checker: Checker, node: root.ast.Nod
+     let trace = root.runtime_profiling
+         .trace_node_push(checker.tracing, node, b"check", b"checkVariableDeclaration");
+     defer {
+-        trace.end();
++        root.runtime_profiling.trace_end(trace);
+     }
+     checker_check_grammar_variable_declaration(checker, node);
+     checker_check_variable_like_declaration(checker, node);
 diff --git a/ns_checker/checker_variable_value_types.baml b/ns_checker/checker_variable_value_types.baml
 index e301a17..b36be03 100644
 --- a/ns_checker/checker_variable_value_types.baml
@@ -18525,7 +18992,7 @@ index e301a17..b36be03 100644
      if (cached != null) {
          return cached;
 diff --git a/ns_checker/checker_variances.baml b/ns_checker/checker_variances.baml
-index c75c4f3..316eb3b 100644
+index c75c4f3..b4d7ba1 100644
 --- a/ns_checker/checker_variances.baml
 +++ b/ns_checker/checker_variances.baml
 @@ -50,6 +50,9 @@ function checker_get_variances_worker(
@@ -18538,6 +19005,15 @@ index c75c4f3..316eb3b 100644
          return cached;
      }
  
+@@ -87,7 +90,7 @@ function checker_compute_variances(
+                 root.runtime_profiling.trace_variances(links.variances),
+             );
+         }
+-        trace.end();
++        root.runtime_profiling.trace_end(trace);
+     }
+ 
+     let stack_index = checker_variance_stack_index(checker, symbol);
 @@ -255,7 +258,7 @@ function checker_create_marker_type(
              instantiate_type_list(data.type_parameters(), mapper, checker.host),
          )
@@ -18880,7 +19356,7 @@ index d48a3bf..d82aba0 100644
  }
  
 diff --git a/ns_checker/flow_narrowing_graph.baml b/ns_checker/flow_narrowing_graph.baml
-index c89db72..4724496 100644
+index c89db72..cf26800 100644
 --- a/ns_checker/flow_narrowing_graph.baml
 +++ b/ns_checker/flow_narrowing_graph.baml
 @@ -1,57 +1,6 @@
@@ -18953,11 +19429,14 @@ index c89db72..4724496 100644
  // This is the common declaration-assignment case of flow_matching_reference
  // (or flow_contains_matching_reference for a plain dotted root).
  function flow_assignment_reference_root(reference: root.ast.Node) -> root.ast.Node? throws never {
-@@ -123,147 +67,159 @@ class ReferenceFlowTraversal {
+@@ -122,148 +66,163 @@ class ReferenceFlowTraversal {
+     initial_type: Type,
      container: root.ast.Node?,
      shared_start: int,
-     reduce_labels: root.ast.FlowReduceLabel[],
+-    reduce_labels: root.ast.FlowReduceLabel[],
 -    reference_key: root.hash.Hash128?,
++    // The labels that reduce the edges of another one, once there are any.
++    reduce_labels: root.ast.FlowReduceLabel[]?,
 +    reference_key: string?,
      assignment_root: root.ast.Node?,
      assignment_root_checked: bool,
@@ -19021,7 +19500,7 @@ index c89db72..4724496 100644
 +                } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Label)) != 0) {
 +                    let branches = (flags & root.ast.flow_bit(root.ast.FlowFlag.BranchLabel)) != 0;
 +                    let edges = if (branches) {
-+                        checker_flow_branch_antecedents(flow, self.reduce_labels)
++                        checker_flow_branch_antecedents(flow, self.reduce_labels ?? [])
 +                    } else {
 +                        flow.antecedents
 +                    } ?? baml.sys.panic("Branch label has no antecedents");
@@ -19065,9 +19544,11 @@ index c89db72..4724496 100644
 +                        self.before(flow, depth),
 +                    );
 +                } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.ReduceLabel)) != 0) {
-+                    self.reduce_labels.push(flow_reduce_label(flow));
++                    let labels = self.reduce_labels ?? [];
++                    self.reduce_labels = labels;
++                    labels.push(flow_reduce_label(flow));
 +                    result = self.before(flow, depth);
-+                    self.reduce_labels.pop();
++                    labels.pop();
 +                } else if ((flags & root.ast.flow_bit(root.ast.FlowFlag.Start)) != 0) {
 +                    next = self.outer_flow(flow);
 +                    if (next == null) {
@@ -19231,7 +19712,7 @@ index c89db72..4724496 100644
          let owner = match (data) {
              root.ast.Node => data,
              _ => null,
-@@ -276,21 +232,17 @@ class ReferenceFlowTraversal {
+@@ -276,21 +235,17 @@ class ReferenceFlowTraversal {
                  && kind != root.ast.Kind.ElementAccessExpression
                  && !(kind == root.ast.Kind.ThisKeyword && owner.kind != root.ast.Kind.ArrowFunction)
          ) {
@@ -19261,7 +19742,7 @@ index c89db72..4724496 100644
          }
          if (!self.assignment_root_checked) {
              self.assignment_root = flow_assignment_reference_root(self.reference);
-@@ -298,289 +250,202 @@ class ReferenceFlowTraversal {
+@@ -298,289 +253,202 @@ class ReferenceFlowTraversal {
          }
          let base = self.assignment_root;
          if (base == null) {
@@ -19708,7 +20189,7 @@ index c89db72..4724496 100644
      }
  
      function finish_condition(
-@@ -613,55 +478,14 @@ class ReferenceFlowTraversal {
+@@ -613,55 +481,14 @@ class ReferenceFlowTraversal {
      }
  }
  
@@ -19769,7 +20250,7 @@ index c89db72..4724496 100644
  function flow_type_at_node(
      checker: Checker,
      reference: root.ast.Node,
-@@ -676,7 +500,9 @@ function flow_type_at_node(
+@@ -676,7 +503,9 @@ function flow_type_at_node(
      let stack_start = saved_stack.length();
      let saved_expression_types = state.expression_types;
      defer {
@@ -19780,7 +20261,12 @@ index c89db72..4724496 100644
          while (saved_stack.length() > stack_start) {
              saved_stack.pop();
          }
-@@ -695,37 +521,10 @@ function flow_type_at_node(
+@@ -691,41 +520,14 @@ function flow_type_at_node(
+         initial_type,
+         container,
+         shared_start,
+-        reduce_labels: [],
++        reduce_labels: null,
          reference_key: null,
          assignment_root: null,
          assignment_root_checked: false,
@@ -19820,7 +20306,7 @@ index c89db72..4724496 100644
  }
  
  function flow_type_subset_of(checker: Checker, source: Type, target: Type) -> bool throws never {
-@@ -741,7 +540,7 @@ function flow_type_subset_of(checker: Checker, source: Type, target: Type) -> bo
+@@ -741,7 +543,7 @@ function flow_type_subset_of(checker: Checker, source: Type, target: Type) -> bo
          [source]
      };
      for (let member in members) {
@@ -19829,7 +20315,7 @@ index c89db72..4724496 100644
              return false;
          }
      }
-@@ -911,20 +710,9 @@ function flow_same_type_members(left: Type[], right: Type[]) -> bool throws neve
+@@ -911,20 +713,9 @@ function flow_same_type_members(left: Type[], right: Type[]) -> bool throws neve
  
  // Binder graphs have acyclic antecedent lists even when their flow nodes form loops.
  function flow_antecedent_nodes(flow: root.ast.FlowNode) -> root.ast.FlowNode[] throws never {
@@ -20778,7 +21264,7 @@ index 4a10537..f0b8277 100644
      }
  }
 diff --git a/ns_checker/inference.baml b/ns_checker/inference.baml
-index 2932fd0..11d9e53 100644
+index 2932fd0..6519eb1 100644
 --- a/ns_checker/inference.baml
 +++ b/ns_checker/inference.baml
 @@ -11,12 +11,52 @@ class CheckerInferenceState {
@@ -20837,43 +21323,67 @@ index 2932fd0..11d9e53 100644
      AliasArguments,
      ReferenceArguments,
      Conditional,
-@@ -40,6 +80,7 @@ function checker_inference_info(state: CheckerInferenceState, type: Type) -> Inf
+@@ -39,14 +79,15 @@ function checker_inference_info(state: CheckerInferenceState, type: Type) -> Inf
+     null
  }
  
- function checker_inference_state(
+-function checker_inference_state(
++function checker_infer_types(
 +    checker: Checker,
      inferences: InferenceInfo[],
      source: Type,
      target: Type,
-@@ -56,9 +97,12 @@ function checker_inference_state(
+     priority: int = 0,
+     contravariant: bool = false,
+-) -> CheckerInferenceState throws never {
+-    CheckerInferenceState {
++) -> void {
++    let state = CheckerInferenceState {
+         inferences,
+         original_source: source,
+         original_target: target,
+@@ -56,32 +97,14 @@ function checker_inference_state(
          bivariant: false,
          expanding_flags: 0,
          propagation_type: null,
 -        visited: {},
 -        source_stack: [],
 -        target_stack: [],
+-    }
+-}
+-
+-function checker_infer_types(
+-    checker: Checker,
+-    inferences: InferenceInfo[],
+-    source: Type,
+-    target: Type,
+-    priority: int = 0,
+-    contravariant: bool = false,
+-) -> void {
+-    checker_infer_from_types(
+-        checker,
+-        checker_inference_state(
+-            inferences,
+-            source,
+-            target,
+-            priority = priority,
+-            contravariant = contravariant,
+-        ),
+-        source,
+-        target,
+-    );
 +        visits: null,
 +        source_stack: null,
 +        target_stack: null,
 +        memo: checker_inference_memo(checker, inferences),
 +        record: null,
 +        unsettled: false,
-     }
++    };
++    checker_inference_start(checker, state, source, target);
  }
  
-@@ -70,9 +114,10 @@ function checker_infer_types(
-     priority: int = 0,
-     contravariant: bool = false,
- ) -> void {
--    checker_infer_from_types(
-+    checker_inference_start(
-         checker,
-         checker_inference_state(
-+            checker,
-             inferences,
-             source,
-             target,
-@@ -97,14 +142,40 @@ function checker_infer_from_types(
+ function checker_infer_from_types(
+@@ -97,14 +120,40 @@ function checker_infer_from_types(
      ) {
          return;
      }
@@ -20914,7 +21424,7 @@ index 2932fd0..11d9e53 100644
          return;
      }
      let source_alias = input_source.alias;
-@@ -242,6 +313,16 @@ function checker_inference_record_candidate(
+@@ -242,6 +291,16 @@ function checker_inference_record_candidate(
      target: Type,
      info: InferenceInfo,
  ) -> void {
@@ -20931,7 +21441,7 @@ index 2932fd0..11d9e53 100644
      if (
          (source.object_flags & object_bit(ObjectFlag.NonInferrableType)) != 0
              || same_type(source, checker.types.non_inferrable_any_type)
-@@ -281,19 +362,17 @@ function checker_inference_add_candidate(
+@@ -281,19 +340,17 @@ function checker_inference_add_candidate(
      candidate: Type,
  ) -> void {
      let contra = state.contravariant && !state.bivariant;
@@ -20961,10 +21471,60 @@ index 2932fd0..11d9e53 100644
      clear_cached_inferences(state.inferences);
  }
 diff --git a/ns_checker/inference_context.baml b/ns_checker/inference_context.baml
-index 3cd7652..521e5f8 100644
+index 3cd7652..c6cea01 100644
 --- a/ns_checker/inference_context.baml
 +++ b/ns_checker/inference_context.baml
-@@ -83,7 +83,7 @@ function checker_inference_backreference_mapper(checker: Checker, context: Infer
+@@ -6,8 +6,11 @@ class InferenceContext {
+     signature: Signature?,
+     flags: int,
+     compare_types: TypeRelationComparer,
+-    mapper: TypeMapper?,
++    // Made on demand: see checker_fixing_mapper and checker_non_fixing_mapper.
++    fixing_mapper: TypeMapper?,
+     non_fixing_mapper: TypeMapper?,
++    // Comes after the mapper that doesn't fix, if there is one.
++    outer_mapper: TypeMapper?,
+     return_mapper: TypeMapper?,
+     outer_return_mapper: TypeMapper?,
+     inferred_type_parameters: Type[]?,
+@@ -20,6 +23,36 @@ class CheckerInferenceMapping {
+     fixing: bool,
+ }
+ 
++function checker_inference_mapping(checker: Checker, context: InferenceContext, fixing: bool) -> TypeMapper throws never {
++    TypeMapper {
++        serial: 0,
++        spilled: null,
++        data: FunctionTypeMapper { callback: CheckerInferenceMapping { checker, context, fixing } },
++    }
++}
++
++// Maps each parameter to its inferred type, which it fixes.
++function checker_fixing_mapper(checker: Checker, context: InferenceContext) -> TypeMapper throws never {
++    let known = context.fixing_mapper;
++    if (known != null) { return known; }
++    let mapper = checker_inference_mapping(checker, context, true);
++    context.fixing_mapper = mapper;
++    mapper
++}
++
++// Maps each parameter to what its inferences give so far.
++function checker_non_fixing_mapper(checker: Checker, context: InferenceContext) -> TypeMapper throws never {
++    let known = context.non_fixing_mapper;
++    if (known != null) { return known; }
++    let mapper = checker_inference_mapping(checker, context, false);
++    let outer = context.outer_mapper;
++    if (outer != null) {
++        mapper = combine_type_mappers(checker_type_services(checker).instantiation, mapper, outer);
++    }
++    context.non_fixing_mapper = mapper;
++    mapper
++}
++
+ implement TypeMappingFunction for CheckerInferenceMapping {
+     function map_type(self, type: Type) -> Type {
+         for (let index = 0; index < self.context.inferences.length(); index += 1) {
+@@ -83,7 +116,7 @@ function checker_inference_backreference_mapper(checker: Checker, context: Infer
          sources.push(context.inferences[offset].type_parameter);
      }
      // The native implementation uses unknown, despite its historical comment.
@@ -21364,10 +21924,10 @@ index 0000000..e19de6d
 +    }
 +}
 diff --git a/ns_checker/intersection_construction.baml b/ns_checker/intersection_construction.baml
-index a1b526a..6c3fabd 100644
+index a1b526a..b1d4e35 100644
 --- a/ns_checker/intersection_construction.baml
 +++ b/ns_checker/intersection_construction.baml
-@@ -6,83 +6,26 @@ interface IntersectionTypeRelations {
+@@ -6,83 +6,27 @@ interface IntersectionTypeRelations {
          throws baml.errors.InvalidArgument | baml.errors.ParseError;
  }
  
@@ -21386,6 +21946,7 @@ index a1b526a..6c3fabd 100644
      flags: int,
 -    alias: TypeAlias?,
 -    phase: IntersectionConstructionPhase,
++    // The input until `prepare` replaces it.
      members: Type[],
      includes: int,
      object_flags: int,
@@ -21463,7 +22024,7 @@ index a1b526a..6c3fabd 100644
  }
  
  class ExcludeIntersectionNullable {
-@@ -103,7 +46,6 @@ class IntersectionTypeConstructor {
+@@ -103,7 +47,6 @@ class IntersectionTypeConstructor {
      relations: IntersectionTypeRelations,
      reporter: TypeConstructionReporter,
      silent_never_type: Type,
@@ -21471,7 +22032,7 @@ index a1b526a..6c3fabd 100644
  
      function primitive_or_object_or_empty(self, type: Type) -> bool {
          (type.flags & (type_bit(TypeFlag.Primitive) | type_bit(TypeFlag.NonPrimitive))) != 0
-@@ -232,7 +174,7 @@ class IntersectionTypeConstructor {
+@@ -232,7 +175,7 @@ class IntersectionTypeConstructor {
          null
      }
  
@@ -21480,7 +22041,7 @@ index a1b526a..6c3fabd 100644
          let members = frame.members;
          let variable_index = if ((members[0].flags & type_bit(TypeFlag.TypeVariable)) != 0) {
              0
-@@ -308,10 +250,12 @@ class IntersectionTypeConstructor {
+@@ -308,10 +251,12 @@ class IntersectionTypeConstructor {
                  && (includes & type_bit(TypeFlag.DefinitelyNonNullable)) != 0
      }
  
@@ -21495,7 +22056,7 @@ index a1b526a..6c3fabd 100644
              includes: 0,
          };
          self.operations.add_types(set, frame.input);
-@@ -373,216 +317,132 @@ class IntersectionTypeConstructor {
+@@ -373,216 +318,132 @@ class IntersectionTypeConstructor {
          true
      }
  
@@ -21766,7 +22327,7 @@ index a1b526a..6c3fabd 100644
 +        let construction = IntersectionConstruction {
 +            input: types,
 +            flags,
-+            members: [],
++            members: types,
 +            includes: 0,
 +            object_flags: 0,
 +        };
@@ -22131,6 +22692,46 @@ index 75ce74d..a70e439 100644
          ) {
              return constraint;
          }
+diff --git a/ns_checker/pattern_types.baml b/ns_checker/pattern_types.baml
+index bbeea76..97f6149 100644
+--- a/ns_checker/pattern_types.baml
++++ b/ns_checker/pattern_types.baml
+@@ -15,6 +15,11 @@ class PatternQueryFrame {
+     seen_placeholder: bool,
+ }
+ 
++const PATTERN_PLACEHOLDER_FLAGS = type_bit(TypeFlag.Any)
++    | type_bit(TypeFlag.String)
++    | type_bit(TypeFlag.Number)
++    | type_bit(TypeFlag.BigInt);
++
+ function pattern_query_frame(type: Type, placeholder: bool) -> PatternQueryFrame throws never {
+     PatternQueryFrame {
+         type,
+@@ -33,11 +38,7 @@ function pattern_query_start(frame: PatternQueryFrame) -> bool? throws never {
+             frame.members = frame.type.types() ?? [];
+             return null;
+         }
+-        let placeholder_flags = type_bit(TypeFlag.Any)
+-            | type_bit(TypeFlag.String)
+-            | type_bit(TypeFlag.Number)
+-            | type_bit(TypeFlag.BigInt);
+-        if ((frame.type.flags & placeholder_flags) != 0) {
++        if ((frame.type.flags & PATTERN_PLACEHOLDER_FLAGS) != 0) {
+             return true;
+         }
+     }
+@@ -103,6 +104,10 @@ function pattern_query_step(frames: PatternQueryFrame[], result: bool) -> bool?
+ 
+ // Template placeholders and string mappings can nest without a fixed depth limit.
+ function pattern_type_query(type: Type, placeholder: bool) -> bool throws never {
++    let nesting = type_bit(TypeFlag.TemplateLiteral) | type_bit(TypeFlag.StringMapping);
++    if ((type.flags & nesting) == 0 && !(placeholder && type.is_intersection())) {
++        return placeholder && (type.flags & PATTERN_PLACEHOLDER_FLAGS) != 0;
++    }
+     let frames = [pattern_query_frame(type, placeholder)];
+     let result = false;
+     while (frames.length() > 0) {
 diff --git a/ns_checker/recursion_identity.baml b/ns_checker/recursion_identity.baml
 index 4987223..6d0e988 100644
 --- a/ns_checker/recursion_identity.baml
@@ -22719,7 +23320,7 @@ index b99b826..815306b 100644
 -    result
  }
 diff --git a/ns_checker/statements.baml b/ns_checker/statements.baml
-index 7559e60..e5a7cae 100644
+index 7559e60..65e6c4b 100644
 --- a/ns_checker/statements.baml
 +++ b/ns_checker/statements.baml
 @@ -233,6 +233,11 @@ function convert_auto_to_any(checker: Checker, type: Type) -> Type throws never
@@ -22765,6 +23366,15 @@ index 7559e60..e5a7cae 100644
      type
  }
  
+@@ -461,7 +464,7 @@ function check_expression_worker(checker: Checker, node: root.ast.Node) -> Type
+     let trace =
+         root.runtime_profiling.trace_node_push(recorder, node, b"check", b"checkExpression");
+     defer {
+-        trace.end();
++        root.runtime_profiling.trace_end(trace);
+     }
+     checker_expression_worker_complete(checker, node)
+ }
 diff --git a/ns_checker/symbol_factory.baml b/ns_checker/symbol_factory.baml
 index 2dc16c9..d5332da 100644
 --- a/ns_checker/symbol_factory.baml
@@ -22819,7 +23429,7 @@ index d017da0..64327b1 100644
          if (cached != null) {
              return cached;
 diff --git a/ns_checker/tuple_construction.baml b/ns_checker/tuple_construction.baml
-index e08473d..b6ae8d9 100644
+index e08473d..ccca34a 100644
 --- a/ns_checker/tuple_construction.baml
 +++ b/ns_checker/tuple_construction.baml
 @@ -18,50 +18,6 @@ class NormalizedTupleElements {
@@ -22873,6 +23483,15 @@ index e08473d..b6ae8d9 100644
  class TupleTypeConstructor {
      targets: TupleTypeTargets,
      references: TypeReferenceConstructor,
+@@ -128,7 +84,7 @@ class TupleTypeConstructor {
+         let args = self.arguments.type_arguments(type);
+         let target = type.target() ?? baml.sys.panic("Tuple has no target");
+         let data = target.as_interface_type() ?? baml.sys.panic("Tuple target is not an interface");
+-        let arity = (data.type_parameters() ?? []).length();
++        let arity = data.type_parameter_count();
+         let count = (args ?? []).length();
+         if (count == arity) {
+             return args;
 @@ -277,48 +233,30 @@ class TupleTypeConstructor {
          result
      }
@@ -23029,6 +23648,19 @@ index e08473d..b6ae8d9 100644
 +        self.distribute_tuple_union(target, types, object_flags, i, element)
      }
  }
+diff --git a/ns_checker/tuple_element_types.baml b/ns_checker/tuple_element_types.baml
+index 1fa45ef..84f95d0 100644
+--- a/ns_checker/tuple_element_types.baml
++++ b/ns_checker/tuple_element_types.baml
+@@ -12,7 +12,7 @@ class TupleElementTypes {
+     ) -> Type? {
+         let target = type.target() ?? baml.sys.panic("Tuple has no target");
+         let interface_type = target.as_interface_type() ?? baml.sys.panic("Tuple has no interface data");
+-        let length = (interface_type.type_parameters() ?? []).length() - end_skip_count;
++        let length = interface_type.type_parameter_count() - end_skip_count;
+         if (index >= length) {
+             return null;
+         }
 diff --git a/ns_checker/tuple_queries.baml b/ns_checker/tuple_queries.baml
 index 76ada66..a08f3ee 100644
 --- a/ns_checker/tuple_queries.baml
@@ -26892,7 +27524,7 @@ index ecf246c..3a89c7e 100644
  }
  
 diff --git a/ns_checker/union_construction.baml b/ns_checker/union_construction.baml
-index 6e2adce..6d44364 100644
+index 6e2adce..3a22dfc 100644
 --- a/ns_checker/union_construction.baml
 +++ b/ns_checker/union_construction.baml
 @@ -35,7 +35,8 @@ class UnionTypeConstructor {
@@ -26969,7 +27601,20 @@ index 6e2adce..6d44364 100644
      }
  
      function get_union_type_worker(
-@@ -107,11 +105,15 @@ class UnionTypeConstructor {
+@@ -98,7 +96,11 @@ class UnionTypeConstructor {
+         alias: TypeAlias?,
+         origin: Type?,
+     ) -> Type {
+-        let set = add_types_to_union(
++        let collected: Type[] = [];
++        root.identity.make_room(collected, types.length());
++        let set = UnionTypeSet { types: collected, includes: 0 };
++        add_types_to_union(
++            set,
+             self.cache.ordering,
+             types,
+             self.strict_null_checks,
+@@ -107,11 +109,15 @@ class UnionTypeConstructor {
          );
          let members = set.types;
          let includes = set.includes;
@@ -26985,7 +27630,7 @@ index 6e2adce..6d44364 100644
              if (reduced == null) {
                  return self.error_type;
              }
-@@ -226,6 +228,7 @@ class UnionTypeConstructor {
+@@ -226,6 +232,7 @@ class UnionTypeConstructor {
                  reduced = insert_type(self.cache.ordering, reduced, union).types ?? [];
              }
              origin = self.cache.factory.new_union_type(0, reduced);
@@ -26993,7 +27638,7 @@ index 6e2adce..6d44364 100644
          }
          self.cache.from_sorted_list(
              members,
-@@ -257,7 +260,7 @@ class UnionTypeConstructor {
+@@ -257,7 +264,7 @@ class UnionTypeConstructor {
  
      function named_unions_contain(self, named: Type[], type: Type) -> bool throws never {
          for (let union in named) {
@@ -27002,7 +27647,7 @@ index 6e2adce..6d44364 100644
                  return true;
              }
          }
-@@ -325,10 +328,10 @@ class UnionTypeConstructor {
+@@ -325,10 +332,10 @@ class UnionTypeConstructor {
              return baml.sys.panic("Constrained type variable has no base constraint");
          }
          if (!constraint.is_union()) {
@@ -27015,7 +27660,7 @@ index 6e2adce..6d44364 100644
                  return false;
              }
          }
-@@ -343,7 +346,7 @@ class UnionTypeConstructor {
+@@ -343,7 +350,7 @@ class UnionTypeConstructor {
      ) -> Type[] throws never {
          for (let i = types.length() - 1; i >= 0; i -= 1) {
              let primitive = constrained_primitive_for(types[i], variable);
@@ -27139,7 +27784,7 @@ index dfacca0..29b7617 100644
  
      function map_type_with_alias(
 diff --git a/ns_checker/union_types.baml b/ns_checker/union_types.baml
-index 3b6ae39..f6a4690 100644
+index 3b6ae39..ea5e9c5 100644
 --- a/ns_checker/union_types.baml
 +++ b/ns_checker/union_types.baml
 @@ -3,7 +3,21 @@ class UnionTypeCache {
@@ -27226,22 +27871,32 @@ index 3b6ae39..f6a4690 100644
  }
  
  class InsertedType {
-@@ -211,8 +221,10 @@ function add_types_to_union(
-     wildcard_type: Type,
-     error_type: Type,
- ) -> UnionTypeSet throws never {
-+    let types: Type[] = [];
-+    root.identity.make_room(types, (source ?? []).length());
-     let result = UnionTypeSet {
--        types: [],
-+        types,
-         includes: 0,
-     };
-     let last: Type? = null;
-@@ -242,6 +254,15 @@ function add_types_to_union(
-     result
+@@ -205,16 +215,13 @@ class UnionTypeSet {
  }
  
+ function add_types_to_union(
++    result: UnionTypeSet,
+     ordering: TypeOrdering,
+     source: Type[]?,
+     strict_null_checks: bool,
+     wildcard_type: Type,
+     error_type: Type,
+-) -> UnionTypeSet throws never {
+-    let result = UnionTypeSet {
+-        types: [],
+-        includes: 0,
+-    };
++) -> void throws never {
+     let last: Type? = null;
+     for (let type in source ?? []) {
+         if (same_type(type, last)) {
+@@ -239,7 +246,15 @@ function add_types_to_union(
+         }
+     }
+     result.types = sorted_unique_types(ordering, result.types);
+-    result
++}
++
 +function ascending_types(ordering: TypeOrdering, types: Type[]) -> bool throws never {
 +    for (let i = 1; i < types.length(); i += 1) {
 +        if (same_type(types[i - 1], types[i]) || ordering.compare_types(types[i - 1], types[i]) > 0) {
@@ -27249,17 +27904,22 @@ index 3b6ae39..f6a4690 100644
 +        }
 +    }
 +    true
-+}
-+
- function add_type_to_union(
-     result: UnionTypeSet,
-     type: Type,
-@@ -280,9 +301,13 @@ function add_type_to_union(
+ }
  
- // Native union collection uses a stable sort before deduplicating references.
+ function add_type_to_union(
+@@ -278,25 +293,56 @@ function add_type_to_union(
+     result.types.push(type);
+ }
+ 
+-// Native union collection uses a stable sort before deduplicating references.
++// Native union collection uses a stable sort before deduplicating references. The list is the
++// caller's own.
  function sorted_unique_types(ordering: TypeOrdering, types: Type[]) -> Type[] throws never {
 +    if (ascending_types(ordering, types)) {
 +        return types;
++    }
++    if (types.length() <= SMALL_TYPE_SORT) {
++        return unique_types(insertion_sorted_types(ordering, types));
 +    }
      let sorted = types;
      for (let width = 1; width < sorted.length(); width *= 2) {
@@ -27268,7 +27928,47 @@ index 3b6ae39..f6a4690 100644
          for (let start = 0; start < sorted.length(); start += width * 2) {
              merge_type_runs(ordering, sorted, start, width, merged);
          }
-@@ -405,7 +430,7 @@ function remove_redundant_literal_types(
+         sorted = merged;
+     }
+-    let unique: Type[] = [];
++    unique_types(sorted)
++}
++
++const SMALL_TYPE_SORT = 16;
++
++// Sorts the list itself.
++function insertion_sorted_types(ordering: TypeOrdering, types: Type[]) -> Type[] throws never {
++    for (let i = 1; i < types.length(); i += 1) {
++        let type = types[i];
++        let at = i;
++        while (at > 0 && ordering.compare_types(types[at - 1], type) > 0) {
++            types[at] = types[at - 1];
++            at -= 1;
++        }
++        types[at] = type;
++    }
++    types
++}
++
++// Drops repetitions from the sorted list itself.
++function unique_types(sorted: Type[]) -> Type[] throws never {
++    let count = 0;
+     let previous: Type? = null;
+     for (let type in sorted) {
+         if (!same_type(type, previous)) {
+-            unique.push(type);
++            sorted[count] = type;
++            count += 1;
+             previous = type;
+         }
+     }
+-    unique
++    while (sorted.length() > count) { sorted.pop(); }
++    sorted
+ }
+ 
+ function merge_type_runs(
+@@ -405,7 +451,7 @@ function remove_redundant_literal_types(
              LiteralType => data.regular_type,
              _ => null,
          };
@@ -27430,10 +28130,57 @@ index 59d0e7e..60e37ed 100644
          root.contentmapper.parse_mapped_source(
              options,
              text,
+diff --git a/ns_compiler/emit_source.baml b/ns_compiler/emit_source.baml
+index 57d394e..bb72e00 100644
+--- a/ns_compiler/emit_source.baml
++++ b/ns_compiler/emit_source.baml
+@@ -271,7 +271,7 @@ function emit_source_files(
+         separate = true,
+     );
+     defer {
+-        trace.end();
++        root.runtime_profiling.trace_end(trace);
+     }
+     let result = new_source_emit_result();
+     // HandleNoEmitOptions returns EmitSkipped only for an explicit target slice.
+@@ -515,7 +515,7 @@ function source_emit_one(
+         separate = true,
+     );
+     defer {
+-        trace.end();
++        root.runtime_profiling.trace_end(trace);
+     }
+     let paths = source_emit_paths(host, source, root.outputpaths.ForceEmitPaths {
+         dts: force_dts,
+@@ -699,7 +699,7 @@ function source_emit_transform_js(
+         source.path_key,
+     );
+     defer {
+-        trace.end();
++        root.runtime_profiling.trace_end(trace);
+     }
+     let erased = root.transformers.erase_typescript(
+         original,
+@@ -920,7 +920,7 @@ function source_emit_print_js(
+         separate = true,
+     );
+     defer {
+-        trace.end();
++        root.runtime_profiling.trace_end(trace);
+     }
+     let printer_options = root.printer.default_printer_options();
+     printer_options.target = options.target;
 diff --git a/ns_compiler/file_loader.baml b/ns_compiler/file_loader.baml
-index 029b023..14f73ab 100644
+index 029b023..6b1eb89 100644
 --- a/ns_compiler/file_loader.baml
 +++ b/ns_compiler/file_loader.baml
+@@ -1,5 +1,5 @@
+ class FileLoader {
+-    tracing: root.runtime_profiling.Tracing?, root_trace: root.runtime_profiling.TraceBlock,
++    tracing: root.runtime_profiling.Tracing?, root_trace: root.runtime_profiling.TraceBlock?,
+     options: ProgramConfig,
+     host: CompilerHost,
+     resolver: root.module.Resolver,
 @@ -18,6 +18,8 @@ class FileLoader {
      resolution_error: string?,
      total_file_count: int,
@@ -27443,7 +28190,34 @@ index 029b023..14f73ab 100644
  
      function explain(
          self,
-@@ -170,6 +172,44 @@ class FileLoader {
+@@ -110,7 +112,7 @@ class FileLoader {
+ 
+     function resolve_automatic_types(self, task: ParseTask) -> void {
+         let trace = root.runtime_profiling.trace_push(self.tracing, b"program", b"processTypeReferences");
+-        defer { trace.end(); }
++        defer { root.runtime_profiling.trace_end(trace); }
+         let names = root.module.automatic_type_names(
+             self.options.config.parsed_config.compiler_options,
+             self.options.config.base_directory,
+@@ -132,7 +134,7 @@ class FileLoader {
+             }
+             let directive_trace = root.runtime_profiling.trace_push(null, b"program", b"processTypeReferenceDirective");
+             if (self.tracing != null) { directive_trace = root.runtime_profiling.trace_push(self.tracing, b"program", b"processTypeReferenceDirective", args = root.runtime_profiling.trace_values([b"directive", b"hasResolved", b"refKind"], [name, resolved.is_resolved(), 6n])); }
+-            defer { directive_trace.end(); }
++            defer { root.runtime_profiling.trace_end(directive_trace); }
+             resolutions[mode_aware_key(name, 0)] = resolved;
+             traces = append_resolution_traces(traces, result.traces);
+             let reason = file_include_reason(6, 0);
+@@ -157,7 +159,7 @@ class FileLoader {
+ 
+     function parse_source_file(self, task: ParseTask) -> root.ast.SourceFile? {
+         let trace = root.runtime_profiling.trace_argument_push(self.tracing, b"parse", b"createSourceFile", b"path", task.file_name, separate = true);
+-        defer { trace.end(); }
++        defer { root.runtime_profiling.trace_end(trace); }
+         let options = self.references.compiler_options_for_file(task);
+         let parse_options = root.ast.SourceFileParseOptions {
+             file_name: task.file_name,
+@@ -170,12 +172,50 @@ class FileLoader {
          self.host.get_source_file(parse_options)
      }
  
@@ -27488,6 +28262,40 @@ index 029b023..14f73ab 100644
      function resolve_type_references(self, task: ParseTask, file: root.ast.SourceFile) -> void {
          if (file.type_references.length() == 0) {
              return;
+         }
+         let resolution_trace = root.runtime_profiling.trace_argument_push(self.tracing, b"program", b"resolveTypeReferenceDirectiveNamesWorker", b"containingFileName", file.file_name);
+-        defer { resolution_trace.end(); }
++        defer { root.runtime_profiling.trace_end(resolution_trace); }
+         let resolutions: map<string, root.module.ResolvedTypeReferenceDirective?> = {};
+         let traces: root.packagejson.TraceMessage[]? = null;
+         for (let i = 0; i < file.type_references.length(); i += 1) {
+@@ -200,7 +240,7 @@ class FileLoader {
+             }
+             let directive_trace = root.runtime_profiling.trace_push(null, b"program", b"processTypeReferenceDirective");
+             if (self.tracing != null) { directive_trace = root.runtime_profiling.trace_push(self.tracing, b"program", b"processTypeReferenceDirective", args = root.runtime_profiling.trace_values([b"directive", b"hasResolved", b"refKind", b"refPath"], [reference.file_name, resolved.is_resolved(), 2n, task.path])); }
+-            defer { directive_trace.end(); }
++            defer { root.runtime_profiling.trace_end(directive_trace); }
+             resolutions[mode_aware_key(reference.file_name, mode)] = resolved;
+             traces = append_resolution_traces(traces, result.traces);
+             let reason = self.reference_reason(2, task.path, i);
+@@ -348,7 +388,7 @@ class FileLoader {
+ 
+     function resolve_imports(self, task: ParseTask, file: root.ast.SourceFile) -> void {
+         let trace = root.runtime_profiling.trace_argument_push(self.tracing, b"program", b"resolveModuleNamesWorker", b"containingFileName", file.file_name);
+-        defer { trace.end(); }
++        defer { root.runtime_profiling.trace_end(trace); }
+         let names: root.ast.Node[] = [];
+         let is_js = file.script_kind == 1 || file.script_kind == 2;
+         let redirect = self.references.redirect_for_resolution(file);
+@@ -515,7 +555,7 @@ implement FileTaskLoader for FileLoader {
+         if (task.automatic_type_directive) { self.resolve_automatic_types(task); return; }
+         if (task.failed_lookup) { return; }
+         let trace = root.runtime_profiling.trace_argument_push(self.tracing, b"program", b"findSourceFile", b"fileName", task.file_name);
+-        defer { trace.end(); }
++        defer { root.runtime_profiling.trace_end(trace); }
+         let redirect = self.references.parse_file_redirect(task);
+         if (redirect.file.length() > 0) { redirect_parse_task(task, redirect.file, redirect.path); return; }
+         let options = self.options.config.parsed_config.compiler_options;
 @@ -524,6 +564,7 @@ implement FileTaskLoader for FileLoader {
          if (file == null) { file = self.parse_source_file(task); }
          if (file == null) { return; }
@@ -27512,17 +28320,19 @@ index 029b023..14f73ab 100644
      };
      let roots = config.parsed_config.file_names;
      loader.root_trace = root.runtime_profiling.trace_argument_push(tracing, b"program", b"processRootFiles", b"count", 0n + roots.length());
-@@ -663,8 +706,9 @@ function process_all_program_files(
+@@ -663,9 +706,10 @@ function process_all_program_files(
      resolver_factory: root.module.ResolverFactory?,
      characters: root.scanner.CharacterTables,
      catalog: root.diagnostics.MessageCatalog, tracing: root.runtime_profiling.Tracing? = null,
 +    binding: root.binder.BindingContext? = null,
  ) -> ProgramFilesResult {
 -    let loader = file_loader(options, host, resolver_factory, characters, catalog, tracing = tracing);
+-    defer { loader.root_trace.end(); }
 +    let loader = file_loader(options, host, resolver_factory, characters, catalog, tracing = tracing, binding = binding);
-     defer { loader.root_trace.end(); }
++    defer { root.runtime_profiling.trace_end(loader.root_trace); }
      files_parser_run(loader.parser, loader, loader.roots, program_files_single_threaded(options));
      let files = collect_processed_files(
+         loader.parser,
 diff --git a/ns_compiler/files_parser.baml b/ns_compiler/files_parser.baml
 index fe033ae..c37ba72 100644
 --- a/ns_compiler/files_parser.baml
@@ -27604,6 +28414,19 @@ index a58932e..64a9495 100644
          }
          let work = QueuedParseTask { task, data: data ?? baml.sys.panic("Parse task registration missing"), existed, depth };
          let job = ParallelParseWork { owner, work, predecessor: owner.tails.get(key) };
+diff --git a/ns_compiler/libraries.baml b/ns_compiler/libraries.baml
+index c10eb17..59a21d5 100644
+--- a/ns_compiler/libraries.baml
++++ b/ns_compiler/libraries.baml
+@@ -35,7 +35,7 @@ class LibraryFiles {
+             let library_name = library_name_from_lib_file_name(name);
+             let from = inferred_library_name_resolve_from(self.base_directory, name);
+             let trace = root.runtime_profiling.trace_argument_push(self.tracing, b"program", b"resolveLibrary", b"resolveFrom", from);
+-            defer { trace.end(); }
++            defer { root.runtime_profiling.trace_end(trace); }
+             let result = self.resolver.resolve_module_name(library_name, from, 1, null);
+             if (self.resolution_error == null) {
+                 self.resolution_error = result.error;
 diff --git a/ns_compiler/prebuilt.baml b/ns_compiler/prebuilt.baml
 new file mode 100644
 index 0000000..15b7a6e
@@ -27714,6 +28537,32 @@ index 8a5d939..a793928 100644
          diagnostics: null,
          mapper_option_diagnostics: null,
          options_verified: false,
+diff --git a/ns_compiler/program_syntax.baml b/ns_compiler/program_syntax.baml
+index eccf083..e113fa1 100644
+--- a/ns_compiler/program_syntax.baml
++++ b/ns_compiler/program_syntax.baml
+@@ -117,7 +117,7 @@ function bind_program_file(
+     characters: root.scanner.CharacterTables,
+ ) -> void {
+     let trace = root.runtime_profiling.trace_argument_push(if (file.is_bound) { null } else { state.tracing }, b"bind", b"bindSourceFile", b"path", file.path_key, separate = true);
+-    defer { trace.end(); }
++    defer { root.runtime_profiling.trace_end(trace); }
+     let node = file.node;
+     if (node == null) {
+         return baml.sys.panic("SourceFile node is missing");
+diff --git a/ns_compiler/project_references.baml b/ns_compiler/project_references.baml
+index 8b21976..ff0f02b 100644
+--- a/ns_compiler/project_references.baml
++++ b/ns_compiler/project_references.baml
+@@ -343,7 +343,7 @@ class ProjectReferenceParser {
+             let task = self.queue[self.queue.length() - 1];
+             self.queue = self.queue.slice(0, self.queue.length() - 1);
+             let trace = root.runtime_profiling.trace_argument_push(self.tracing, b"parse", b"parseJsonSourceFileConfigFileContent", b"path", task.name);
+-            defer { trace.end(); }
++            defer { root.runtime_profiling.trace_end(trace); }
+             let resolved = self.host.get_resolved_project_reference(
+                 task.name,
+                 root.path.path_key(task.name, self.builder.host.case_sensitivity()),
 diff --git a/ns_diagnostics/messages.baml b/ns_diagnostics/messages.baml
 index 4594b89..17c6c78 100644
 --- a/ns_diagnostics/messages.baml
@@ -28009,6 +28858,19 @@ index e826174..e610485 100644
  function index_of<T>(values: T[], target: T) -> int? throws never {
      let wanted = marker(target);
      for (let i = 0; i < values.length(); i += 1) {
+diff --git a/ns_incremental/program_build_info.baml b/ns_incremental/program_build_info.baml
+index d172d9f..f2eec75 100644
+--- a/ns_incremental/program_build_info.baml
++++ b/ns_incremental/program_build_info.baml
+@@ -91,7 +91,7 @@ function update_build_info_pending(program: Program) -> void {
+ function emit_program_build_info(program: Program, options: ProgramEmitOptions) -> ProgramEmitResult? {
+     let traced_state = program.state;
+     let trace = root.runtime_profiling.trace_push(if (traced_state == null) { null } else { traced_state.tracing }, b"emit", b"emitBuildInfo", separate = true);
+-    defer { trace.end(); }
++    defer { root.runtime_profiling.trace_end(trace); }
+     let state = program.current();
+     let name = state.includes.config.build_info_file_name();
+     if (name.length() == 0 || state.is_emit_blocked(name)) { return null; }
 diff --git a/ns_jsnum/number.baml b/ns_jsnum/number.baml
 index f4b6c02..4d811b2 100644
 --- a/ns_jsnum/number.baml
@@ -31576,7 +32438,7 @@ index 0000000..1153db1
 +    list
 +}
 diff --git a/ns_parser/lists.baml b/ns_parser/lists.baml
-index fe72cc0..373c54c 100644
+index fe72cc0..df8ff56 100644
 --- a/ns_parser/lists.baml
 +++ b/ns_parser/lists.baml
 @@ -318,7 +318,7 @@ function try_delimited_list(
@@ -31654,7 +32516,7 @@ index fe72cc0..373c54c 100644
      while (next_list_element(p, context, false)) {
          let node = if (context == ListContext.SourceElements) {
              top_level_statement(p, nodes.length())
-@@ -680,8 +693,9 @@ function node_list(
+@@ -680,12 +693,13 @@ function node_list(
          };
          for (let reparse in p.reparse_list) {
              match (reparse.kind) {
@@ -31666,6 +32528,11 @@ index fe72cc0..373c54c 100644
                  _ => nodes.push(reparse),
              };
          }
+-        p.reparse_list = [];
++        if (p.reparse_list.length() != 0) { p.reparse_list = []; }
+         nodes.push(node);
+     }
+     p.reparse_list = outer_reparse_list;
 @@ -693,7 +707,7 @@ function node_list(
      root.ast.NodeList {
          start,
@@ -32350,17 +33217,24 @@ index af90e0c..bd6086f 100644
  
  function union_constituent(p: Parser, union: bool, leading: bool) -> Node {
 diff --git a/ns_path/case.baml b/ns_path/case.baml
-index cc1dda7..5904fe2 100644
+index cc1dda7..d305b02 100644
 --- a/ns_path/case.baml
 +++ b/ns_path/case.baml
-@@ -60,23 +60,25 @@ function file_name_lower_case(
+@@ -60,23 +60,32 @@ function file_name_lower_case(
      path: uint8array,
      tables: root.text.CaseTables,
  ) -> uint8array throws never {
 -    let result = b"";
+     let i = 0;
++    while (i < path.length() && path[i] < 128 && !(path[i] >= 65 && path[i] <= 90)) {
++        i += 1;
++    }
++    if (i == path.length()) {
++        return path;
++    }
 +    let result: int[] = [];
 +    root.identity.make_room(result, path.length());
-     let i = 0;
++    i = 0;
      while (i < path.length()) {
 +        if (path[i] < 128) {
 +            result.push(tables.convert(path[i], true));
@@ -32391,7 +33265,7 @@ index cc1dda7..5904fe2 100644
  }
  
  class TrimmedPrefix {
-@@ -171,15 +173,6 @@ function compare_paths(
+@@ -171,15 +180,6 @@ function compare_paths(
      compare_int(ac.length(), bc.length())
  }
  
@@ -32408,7 +33282,7 @@ index cc1dda7..5904fe2 100644
      parent: uint8array,
      child: uint8array,
 diff --git a/ns_path/components.baml b/ns_path/components.baml
-index 83f5bd9..abb4ab3 100644
+index 83f5bd9..4d2d7c4 100644
 --- a/ns_path/components.baml
 +++ b/ns_path/components.baml
 @@ -8,16 +8,13 @@ function ends_with(path: uint8array, suffix: uint8array) -> bool throws never {
@@ -32455,7 +33329,35 @@ index 83f5bd9..abb4ab3 100644
      for (let i = 1; i < components.length(); i += 1) {
          let part = components[i];
          if (part.length() == 0 || part == b".") {
-@@ -219,16 +220,20 @@ function ensure_non_module_name(path: uint8array) -> uint8array throws never {
+@@ -129,17 +130,21 @@ function from_components(components: uint8array[]) -> uint8array throws never {
+     if (components.length() == 0) {
+         return b"";
+     }
+-    let result = components[0];
+-    if (result.length() > 0) {
+-        result = ensure_trailing_separator(result);
++    let start = components[0];
++    if (start.length() > 0) {
++        start = ensure_trailing_separator(start);
++    }
++    if (components.length() == 1) {
++        return start;
+     }
++    let parts = [start];
+     for (let i = 1; i < components.length(); i += 1) {
+         if (i > 1) {
+-            result = result.concat(b"/");
++            parts.push(b"/");
+         }
+-        result = result.concat(components[i]);
++        parts.push(components[i]);
+     }
+-    result
++    root.bytes.join(parts, b"")
+ }
+ 
+ function normalized_components(
+@@ -219,16 +224,20 @@ function ensure_non_module_name(path: uint8array) -> uint8array throws never {
  // ComparePaths uses a byte-string fast path only when no segment needs reduction.
  function has_relative_segment(path: uint8array) -> bool throws never {
      let start = 0;
@@ -32484,7 +33386,7 @@ index 83f5bd9..abb4ab3 100644
  }
  
  class VolumePath {
-@@ -237,16 +242,6 @@ class VolumePath {
+@@ -237,16 +246,6 @@ class VolumePath {
      found: bool,
  }
  
@@ -32613,10 +33515,115 @@ index fd5f1c4..b5d7f71 100644
      root.text.compute_line_of_position(starts, right)
          - root.text.compute_line_of_position(starts, left)
  }
+diff --git a/ns_runtime_profiling/measurements.baml b/ns_runtime_profiling/measurements.baml
+index bba1418..cd2098c 100644
+--- a/ns_runtime_profiling/measurements.baml
++++ b/ns_runtime_profiling/measurements.baml
+@@ -32,7 +32,7 @@ class CompilationMeasure {
+     system: root.build.BuildSystem, times: root.build.BuildCompileTimes, tracing: Tracing?,
+ }
+ class CompilationPhase {
+-    measure: CompilationMeasure, phase: int, started: bigint, trace: TraceBlock,
++    measure: CompilationMeasure, phase: int, started: bigint, trace: TraceBlock?,
+     function end(self) -> void throws never {
+         let elapsed = self.measure.system.since_start() - self.started;
+         let times = self.measure.times;
+@@ -41,7 +41,7 @@ class CompilationPhase {
+         else if (self.phase == 2) { times.check = elapsed; }
+         else if (self.phase == 3) { times.emit += elapsed; }
+         else { baml.sys.panic("Unknown measured compiler phase"); }
+-        self.trace.end();
++        trace_end(self.trace);
+     }
+ }
+ function compilation_measure(system: root.build.BuildSystem, tracing: Tracing? = null) -> CompilationMeasure throws never {
+diff --git a/ns_runtime_profiling/trace_callers.baml b/ns_runtime_profiling/trace_callers.baml
+index fc89486..ef4d0f1 100644
+--- a/ns_runtime_profiling/trace_callers.baml
++++ b/ns_runtime_profiling/trace_callers.baml
+@@ -2,12 +2,12 @@ function trace_single_argument(key: uint8array, value: root.options.OptionValue)
+     let args = root.options.option_object(); args.set(key, value); args
+ }
+ function trace_argument_push(tracing: Tracing?, phase: uint8array, name: uint8array,
+-    key: uint8array, value: root.options.OptionValue, separate: bool = false) -> TraceBlock throws never {
+-    if (tracing == null) { return trace_push(null, phase, name); }
++    key: uint8array, value: root.options.OptionValue, separate: bool = false) -> TraceBlock? throws never {
++    if (tracing == null) { return null; }
+     trace_push(tracing, phase, name, args = trace_single_argument(key, value), separate = separate)
+ }
+-function trace_node_push(recorder: TypeTracer?, node: root.ast.Node, phase: uint8array, name: uint8array) -> TraceBlock throws never {
+-    if (recorder == null) { return trace_push(null, phase, name); }
++function trace_node_push(recorder: TypeTracer?, node: root.ast.Node, phase: uint8array, name: uint8array) -> TraceBlock? throws never {
++    if (recorder == null) { return null; }
+     let args = root.options.option_object(); args.set(b"kind", 0n + root.ast.kind_value(node.kind));
+     args.set(b"pos", 0n + node.start); args.set(b"end", 0n + node.end); args.set(b"path", root.checker.node_source_file(node).file_name);
+     trace_checker_push(recorder, phase, name, args = args)
+@@ -22,10 +22,10 @@ function trace_variances(variances: int[]?) -> root.options.OptionArray throws n
+     root.options.OptionArray { values, native_strings: false }
+ }
+ class TraceScope {
+-    block: TraceBlock, closed: bool,
+-    function end(self) -> void throws never { if (!self.closed) { self.closed = true; self.block.end(); } }
++    block: TraceBlock?, closed: bool,
++    function end(self) -> void throws never { if (!self.closed) { self.closed = true; trace_end(self.block); } }
+ }
+-function trace_scope(block: TraceBlock) -> TraceScope throws never { TraceScope { block, closed: false } }
++function trace_scope(block: TraceBlock?) -> TraceScope throws never { TraceScope { block, closed: false } }
+ function trace_large_unions(recorder: TypeTracer?, source: root.checker.Type, target: root.checker.Type) -> void throws never {
+     if (recorder == null) { return; }
+     let flags = root.checker.type_bit(root.checker.TypeFlag.UnionOrIntersection);
+diff --git a/ns_runtime_profiling/trace_events.baml b/ns_runtime_profiling/trace_events.baml
+index 1de33e5..b70ab4a 100644
+--- a/ns_runtime_profiling/trace_events.baml
++++ b/ns_runtime_profiling/trace_events.baml
+@@ -42,7 +42,6 @@ class TraceStart { tracing: Tracing?, error: uint8array? }
+ class TraceBlock {
+     tracing: Tracing?, phase: uint8array, name: uint8array, args: root.options.OptionObject?,
+     separate: bool, start: bigint, thread: bigint, checker: int?,
+-    function end(self) -> void throws never { trace_end(self); }
+ }
+ function trace_float(value: uint8array) -> float throws never {
+     root.jsnum.from_string(value) catch (error) {
+@@ -138,9 +137,9 @@ function trace_instant(tr: Tracing?, phase: uint8array, name: uint8array, args:
+     trace_append_event(tr, trace_event(thread, b"I", phase, ts, name, b"g", null, args)); trace_flush(tr);
+ }
+ function trace_push(tr: Tracing?, phase: uint8array, name: uint8array,
+-    args: root.options.OptionObject? = null, separate: bool = false) -> TraceBlock throws never {
++    args: root.options.OptionObject? = null, separate: bool = false) -> TraceBlock? throws never {
++    if (tr == null || !tr.active) { return null; }
+     let block = TraceBlock { tracing: null, phase, name, args, separate, start: 0n, thread: 1n, checker: null };
+-    if (tr == null || !tr.active) { return block; }
+     if (separate) {
+         let ts = trace_timestamp(tr); block.thread = trace_thread(tr, args); block.tracing = tr;
+         trace_append_event(tr, trace_event(block.thread, b"B", phase, ts, name, b"", null, args)); trace_flush(tr);
+@@ -149,7 +148,8 @@ function trace_push(tr: Tracing?, phase: uint8array, name: uint8array,
+     }
+     block
+ }
+-function trace_end(block: TraceBlock) -> void throws never {
++function trace_end(block: TraceBlock?) -> void throws never {
++    if (block == null) { return; }
+     let tr = block.tracing; if (tr == null || !tr.active) { return; }
+     if (block.separate) {
+         let ts = trace_timestamp(tr); let args = block.args; let checker = block.checker;
 diff --git a/ns_runtime_profiling/trace_types.baml b/ns_runtime_profiling/trace_types.baml
-index b8caf1f..d6594ec 100644
+index b8caf1f..fe0eb2a 100644
 --- a/ns_runtime_profiling/trace_types.baml
 +++ b/ns_runtime_profiling/trace_types.baml
+@@ -29,10 +29,10 @@ function trace_checker_args(recorder: TypeTracer, args: root.options.OptionObjec
+     result.set(b"checkerId", 0n + recorder.index); result
+ }
+ function trace_checker_push(recorder: TypeTracer?, phase: uint8array, name: uint8array,
+-    args: root.options.OptionObject? = null, separate: bool = false) -> TraceBlock throws never {
+-    if (recorder == null) { return trace_push(null, phase, name); }
++    args: root.options.OptionObject? = null, separate: bool = false) -> TraceBlock? throws never {
++    if (recorder == null) { return null; }
+     let block = trace_push(recorder.tracing, phase, name, args = trace_checker_args(recorder, args), separate = separate);
+-    if (separate) { block.args = args; block.checker = recorder.index; } block
++    if (block != null && separate) { block.args = args; block.checker = recorder.index; } block
+ }
+ function trace_checker_instant(recorder: TypeTracer?, phase: uint8array, name: uint8array,
+     args: root.options.OptionObject? = null) -> void throws never {
 @@ -62,7 +62,7 @@ function trace_source_position(source: root.ast.Node, file: root.ast.SourceFile,
      }
      let entry = TraceSourcePosition {
@@ -34173,6 +35180,28 @@ index 8859b4d..98e87d0 100644
      let syntax = docs[0].data;
      let doc = match (syntax) { root.ast.JSDoc => syntax, _ => baml.sys.panic("JSDoc has no payload") };
      let description = root.scanner.text_of_jsdoc_comment(doc.comment); if (description.length() == 0) { return; }
+diff --git a/ns_transformers/declaration_emit.baml b/ns_transformers/declaration_emit.baml
+index 78f6e32..7e1c0ea 100644
+--- a/ns_transformers/declaration_emit.baml
++++ b/ns_transformers/declaration_emit.baml
+@@ -23,7 +23,7 @@ function declaration_run_emit_transformers(
+     let trace = root.runtime_profiling.trace_argument_push(
+         state.tracing, b"emit", b"transformNodes", b"path", source.path_key,
+     );
+-    defer { trace.end(); }
++    defer { root.runtime_profiling.trace_end(trace); }
+     let tx = declaration_transformer(state, checker, source, declaration_path = declaration_path, emit_context = emit);
+     let force_paths = emit_only == 3 || force_emit && emit_only == 2;
+     let supplemental = declaration_supplemental_transformer(state, source, declaration_path, force_paths);
+@@ -42,7 +42,7 @@ function declaration_emit_file(state: root.compiler.ProgramFileState, source: ro
+     let options = state.options();
+     if (source == null || emit_only == 1 || declaration_path.length() == 0) { return result; }
+     let trace = root.runtime_profiling.trace_argument_push(state.tracing, b"emit", b"emitDeclarationFileOrBundle", b"declarationFilePath", declaration_path, separate = true);
+-    defer { trace.end(); }
++    defer { root.runtime_profiling.trace_end(trace); }
+     let emit_map = emit_only != 3 && options.declaration_map == 2;
+     let checker_slot = root.compiler.program_checker_slot(); defer { checker_slot.release(); }
+     let checker = held_checker ?? root.compiler.program_acquire_checker(state, root.scanner.character_tables(),
 diff --git a/ns_transformers/declaration_subtrees.baml b/ns_transformers/declaration_subtrees.baml
 index 086715c..57b5650 100644
 --- a/ns_transformers/declaration_subtrees.baml

@@ -838,34 +838,49 @@ impl<K: Key, V: Copy> Id<Table<K, V>> {
         change.done();
     }
     pub fn keys(self) -> List<K> {
-        let change = change();
-        let table = *self.get();
-        let at = room::<K>(table.live as usize);
-        let mut count = 0u32;
-        for i in 0..table.used {
-            let entry = unsafe { &*row::<Entry<K, V>>(table.entries).add(i as usize) };
-            if entry.hash() != 0 {
-                unsafe { *(at as *mut K).add(count as usize) = entry.key };
-                count += 1;
-            }
-        }
-        change.done();
-        header((at >> 3) as u32, count, count)
+        self.keys_in(|count| room_for_list::<K>(count))
     }
     pub fn values(self) -> List<V> {
+        self.values_in(|count| room_for_list::<V>(count))
+    }
+    // The same in the place that `room` finds for the header of the list and its items.
+    #[inline(always)]
+    pub fn keys_in(self, room: impl Fn(usize) -> usize + Drop) -> List<K> {
+        self.held(room, |entry| entry.key)
+    }
+    #[inline(always)]
+    pub fn values_in(self, room: impl Fn(usize) -> usize + Drop) -> List<V> {
+        self.held(room, |entry| entry.value)
+    }
+    #[inline(always)]
+    fn held<T: Copy>(
+        self,
+        room: impl Fn(usize) -> usize + Drop,
+        part: impl Fn(&Entry<K, V>) -> T + Drop,
+    ) -> List<T> {
         let change = change();
         let table = *self.get();
-        let at = room::<V>(table.live as usize);
-        let mut count = 0u32;
+        let at = room(table.live as usize);
+        let mut count = 0;
         for i in 0..table.used {
             let entry = unsafe { &*row::<Entry<K, V>>(table.entries).add(i as usize) };
             if entry.hash() != 0 {
-                unsafe { *(at as *mut V).add(count as usize) = entry.value };
+                unsafe { *((at + 16) as *mut T).add(count) = part(entry) };
                 count += 1;
             }
         }
         change.done();
-        header((at >> 3) as u32, count, count)
+        list_at(at, count, count)
+    }
+}
+
+// Room for the header of a list and its items.
+fn room_for_list<T>(count: usize) -> usize {
+    let size = 16 + rounded(size_of::<T>() * count);
+    if align_of::<T>() > 8 {
+        (reserve(size + 8) + 15) & !15
+    } else {
+        reserve(size)
     }
 }
 
