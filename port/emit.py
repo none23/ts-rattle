@@ -173,7 +173,11 @@ NATIVE = {
     "checker.hash_types": "hash_types",
     "bytes.join": "join_bytes",
     "checker.same_type_lists": "same_type_lists",
+    "ast.kind_value": "kind_number",
     "scanner.plain_comment_end": "plain_comment_end",
+    "scanner.plain_name_end": "plain_name_end",
+    "scanner.source_range": "source_range",
+    "parser.next_import_or_require": "next_import_or_require",
 }
 
 
@@ -231,7 +235,7 @@ def terminates(block):
 # the compiler. Bit sets have no sign.
 NARROW = {
     "ast.Node", "ast.NodeList", "ast.Symbol", "ast.FlowNode",
-    "scanner.State", "scanner.Mark", "parser.ParserState", "binder.NameLookup",
+    "scanner.State", "scanner.Mark", "scanner.ScannedToken", "parser.ParserState", "binder.NameLookup",
     "checker.Type", "checker.StructuredType", "checker.Signature", "checker.CheckerSymbolLinks",
     "checker.CheckerNodeLinks", "checker.ReferenceFlowTraversal",
     "checker.InferenceInfo",
@@ -257,7 +261,7 @@ class Port:
     # Short immutable values have no observable object identity in either
     # source revision. A write or identity comparison would fail to compile.
     values = {
-        "text.Rune", "scanner.Mark", "parser.ParserState",
+        "text.Rune", "scanner.Mark", "scanner.ScannedToken", "parser.ParserState",
         "checker.TypeOptionality", "checker.CacheKeyBuilder",
         "checker.StringIndexSignatureQueries", "checker.IndexInfoQueries",
         "checker.TypeFactsEvaluator", "checker.CheckerModuleValueSpreadFactsHost",
@@ -1892,6 +1896,13 @@ class Lower:
                 return native("bool", name, "string")
         raise ValueError(f"unresolved call {pretty(base)}.{name}/{len(args)}")
 
+    @staticmethod
+    def check_order(match, cases):
+        """Stop unless a match over an enum gives each case its place in the declaration."""
+        numbers = [(arm[0], arm[-1]) for arm in match[2]]
+        if numbers != [([f"Kind.{case}"], ("literal", str(i))) for i, case in enumerate(cases)]:
+            raise ValueError(f"not the order of the cases: {pretty(str(match[2][:3]))}")
+
     def function(self):
         sig = self.sig
         names = []
@@ -1902,7 +1913,9 @@ class Lower:
         native = NATIVE.get(sig.key)
         if native:
             args = ", ".join(rust(key) for key, _, _ in sig.args)
-            return f"{decl} {{ crate::{native}({args}) }}\n"
+            if native == "kind_number":
+                self.check_order(sig.fn.body[2], self.port.c.enums[sig.args[0][1]])
+            return f"#[inline(always)]\n{decl} {{ crate::{native}({args}) }}\n"
         self.unchanged = unchanged(sig.fn.body)
         self.pushed = set(pushed(sig.fn.body))
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)

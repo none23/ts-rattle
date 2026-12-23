@@ -945,23 +945,74 @@ macro_rules! bytes {
     };
 }
 
-// The first byte in a comment that its scan has to look at. It reads 32 bytes at a time,
-// so it can read past the end of the text, but not past the mapping.
-pub fn plain_comment_end(source: Bytes, pos: i64, end: i64) -> i64 {
-    let text = source.0.get();
+type Block = u8x32;
+
+// The 32 bytes from a position on. They can lie past the end of the text, but not past the
+// mapping.
+#[inline(always)]
+fn block(text: Bytes, at: i64) -> Block {
+    Block::from_array(unsafe { *((text.0.get().data + at as usize) as *const [u8; 32]) })
+}
+
+// The first position before `end` that `stops` picks from the blocks, or `end`.
+#[inline(always)]
+fn first_stop(pos: i64, end: i64, stops: impl Fn(i64) -> Mask<i8, 32> + Drop) -> i64 {
     let mut at = pos;
     while at < end {
-        let block = unsafe { *((text.data + at as usize) as *const [u8; 32]) };
-        let block = u8x32::from_array(block);
-        let stops = block.simd_eq(u8x32::splat(b'*'))
-            | block.simd_eq(u8x32::splat(b'@'))
-            | block.simd_eq(u8x32::splat(b'\n'))
-            | block.simd_eq(u8x32::splat(b'\r'))
-            | block.simd_ge(u8x32::splat(128));
-        if let Some(first) = stops.first_set() {
+        if let Some(first) = stops(at).first_set() {
             return (at + first as i64).min(end);
         }
         at += 32;
     }
     end
+}
+
+// The first byte in a comment that its scan has to look at.
+pub fn plain_comment_end(source: Bytes, pos: i64, end: i64) -> i64 {
+    let is = |block: Block, byte: u8| block.simd_eq(Block::splat(byte));
+    first_stop(pos, end, |at| {
+        let (here, next) = (block(source, at), block(source, at + 1));
+        is(here, b'*') & is(next, b'/')
+            | is(here, 0xe2) & is(next, 0x80)
+            | is(here, b'@')
+            | is(here, b'\n')
+            | is(here, b'\r')
+    })
+}
+
+// The first byte that isn't a letter, a digit, an underscore or a dollar sign.
+#[inline(always)]
+pub fn plain_name_end(source: Bytes, pos: i64, end: i64) -> i64 {
+    let within = |block: Block, first: u8, count: u8| (block - Block::splat(first)).simd_lt(Block::splat(count));
+    first_stop(pos, end, |at| {
+        let here = block(source, at);
+        !(within(here | Block::splat(0x20), b'a', 26)
+            | within(here, b'0', 10)
+            | here.simd_eq(Block::splat(b'_'))
+            | here.simd_eq(Block::splat(b'$')))
+    })
+}
+
+// The first position where the text could be "import" or "require", or its length.
+pub fn next_import_or_require(text: Bytes, position: i64) -> i64 {
+    let end = text.length();
+    first_stop(position, end, |at| {
+        let (here, third) = (block(text, at), block(text, at + 2));
+        here.simd_eq(Block::splat(b'i')) & third.simd_eq(Block::splat(b'p'))
+            | here.simd_eq(Block::splat(b'r')) & third.simd_eq(Block::splat(b'q'))
+    })
+}
+
+// A slice of a source whose bounds are known to be in range.
+#[inline(always)]
+pub fn source_range(source: Bytes, start: i64, end: i64) -> Bytes {
+    source.share();
+    let from = source.0.get().data + start as usize;
+    Bytes::header(reserve(16), from, (end - start) as usize, SHARED)
+}
+
+// The kinds are declared in the order of their numbers; the generator checks it.
+#[inline(always)]
+pub fn kind_number(kind: ast::Kind) -> i64 {
+    kind as i64
 }

@@ -39,10 +39,36 @@ pub struct Mark {
     pub directives: List<Id<scanner::Directive>>,
     pub jsdoc_asterisks: i32,
 }
-// Written in Rattle. The first byte at or after pos that a comment has to look at: an
-// asterisk, an at sign, a line feed, a carriage return, or a byte outside ASCII.
+// A scanned token, for a scan that starts at the same place again. The parser often
+// looks at the next token and goes back.
+#[derive(Clone, Copy)]
+pub struct ScannedToken {
+    pub full_start: i32,
+    pub start: i32,
+    pub pos: i32,
+    pub kind: ast::Kind,
+    pub flags: u32,
+    pub value: Bytes,
+}
+// Written in Rattle. The first byte at or after pos that a comment has to look at: the
+// start of its end, an at sign, a line feed, a carriage return, or what could be a line
+// or paragraph separator.
+#[inline(always)]
 pub fn plain_comment_end(source: Bytes, pos: i64, end: i64) -> i64 {
     crate::plain_comment_end(source, pos, end)
+}
+
+// Written in Rattle. The first byte at or after pos that isn't a letter, a digit, an
+// underscore or a dollar sign.
+#[inline(always)]
+pub fn plain_name_end(source: Bytes, pos: i64, end: i64) -> i64 {
+    crate::plain_name_end(source, pos, end)
+}
+
+// Written in Rattle. The bytes from start to end, which must be in range.
+#[inline(always)]
+pub fn source_range(source: Bytes, start: i64, end: i64) -> Bytes {
+    crate::source_range(source, start, end)
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +88,8 @@ pub struct Scanner {
     pub state: Id<scanner::State>,
     pub directives_shared: bool,
     pub diagnostics: List<Id<scanner::Diagnostic>>,
+    pub recent: List<scanner::ScannedToken>,
+    pub repeatable: bool,
 }
 
 pub fn scanner_Scanner_byte_at(self_: Id<scanner::Scanner>, pos: i64) -> i64 {
@@ -101,6 +129,7 @@ pub fn scanner_Scanner_report_args(
     length: i64,
     arguments: List<Text>,
 ) -> () {
+    put!(self_, repeatable, false);
     self_.get().diagnostics.push(alloc(scanner::Diagnostic {
         code,
         start,
@@ -324,27 +353,12 @@ pub fn scanner_Scanner_scan_ascii_identifier(
 ) -> bool {
     // Native scanIdentifier keeps ordinary ASCII names as a source slice.
     let source = self_.get().source;
-    let end = self_.get().end;
-    let mut pos = (identifier_start).checked_add(1i64).unwrap();
-    let mut next = (1i64).checked_neg().unwrap();
-    while (pos < end) {
-        {
-            next = source.byte(pos);
-            let lower = (next | 0x20i64);
-            if (!(((((lower >= 97i64) && (lower <= 122i64)) || ((next >= 48i64) && (next <= 57i64)))
-                || (next == 95i64))
-                || (next == 36i64)))
-            {
-                break;
-            };
-            pos = (pos).checked_add(1i64).unwrap();
-        };
-    }
-    if ((pos < end) && ((next >= 0x80i64) || (next == 92i64))) {
+    let pos = scanner::plain_name_end(source, (identifier_start).checked_add(1i64).unwrap(), self_.get().end);
+    if ((pos < self_.get().end) && ((source.byte(pos) >= 0x80i64) || (source.byte(pos) == 92i64))) {
         return scanner::scanner_Scanner_scan_identifier_text(self_, start, identifier_start, variant);
     };
     put!(self_.get().state, pos, to_i32(pos));
-    put!(self_.get().state, value, source.slice(start, pos));
+    put!(self_.get().state, value, scanner::source_range(source, start, pos));
     true
 }
 
@@ -428,6 +442,7 @@ pub fn scanner_Scanner_process_directive(self_: Id<scanner::Scanner>, start: i64
         );
         put!(self_, directives_shared, false);
     };
+    put!(self_, repeatable, false);
     self_
         .get()
         .state
@@ -455,24 +470,32 @@ pub fn scanner_Scanner_jsdoc_tag_flags(
     self_: Id<scanner::Scanner>,
     pos: i64,
     end: i64,
-    mut flags: i64,
+    flags: i64,
     deprecated: i64,
     see_or_link: i64,
 ) -> i64 {
-    if (((flags & deprecated) == 0i64)
-        && scanner::scanner_Scanner_has_jsdoc_tag(self_, pos, end, text!(537380261, "deprecated")))
-    {
-        flags = (flags | deprecated);
-    };
-    if (((flags & see_or_link) == 0i64)
-        && (((scanner::scanner_Scanner_has_jsdoc_tag(self_, pos, end, text!(537408516, "see"))
-            || scanner::scanner_Scanner_has_jsdoc_tag(self_, pos, end, text!(536907710, "link")))
-            || scanner::scanner_Scanner_has_jsdoc_tag(self_, pos, end, text!(537408519, "linkcode")))
-            || scanner::scanner_Scanner_has_jsdoc_tag(self_, pos, end, text!(537408522, "linkplain"))))
-    {
-        flags = (flags | see_or_link);
-    };
-    flags
+    match scanner::scanner_Scanner_byte_at(self_, pos) {
+        _case1 if (_case1 == 100i64) => {
+            if scanner::scanner_Scanner_has_jsdoc_tag(self_, pos, end, text!(537380261, "deprecated")) {
+                (flags | deprecated)
+            } else {
+                flags
+            }
+        }
+        _case1 if (_case1 == 108i64) || (_case1 == 115i64) => {
+            if (((flags & see_or_link) == 0i64)
+                && (((scanner::scanner_Scanner_has_jsdoc_tag(self_, pos, end, text!(537408516, "see"))
+                    || scanner::scanner_Scanner_has_jsdoc_tag(self_, pos, end, text!(536907710, "link")))
+                    || scanner::scanner_Scanner_has_jsdoc_tag(self_, pos, end, text!(537408519, "linkcode")))
+                    || scanner::scanner_Scanner_has_jsdoc_tag(self_, pos, end, text!(537408522, "linkplain"))))
+            {
+                (flags | see_or_link)
+            } else {
+                flags
+            }
+        }
+        _case1 => flags,
+    }
 }
 
 pub fn scanner_Scanner_conflict_marker(self_: Id<scanner::Scanner>, pos: i64) -> bool {
@@ -560,11 +583,7 @@ pub fn scanner_Scanner_scan_multiline_comment(self_: Id<scanner::Scanner>) -> ()
                 break;
             };
             match source.byte(pos) {
-                _case1
-                    if (_case1 == 42i64)
-                        && (((pos).checked_add(1i64).unwrap() < end)
-                            && (source.byte((pos).checked_add(1i64).unwrap()) == 47i64)) =>
-                {
+                _case1 if (_case1 == 42i64) && ((pos).checked_add(1i64).unwrap() < end) => {
                     break;
                 }
                 _case1 if (_case1 == 64i64) && jsdoc => {
@@ -771,26 +790,58 @@ pub fn scanner_Scanner_scan_newline(self_: Id<scanner::Scanner>, ch: i64) -> Opt
 }
 
 pub fn scanner_Scanner_scan(self_: Id<scanner::Scanner>) -> ast::Kind {
+    let state = self_.get().state;
+    let full_start = (state.get().pos as i64);
+    if (((!self_.get().skip_trivia) || ((state.get().jsdoc_asterisks as i64) != 0i64)) || (full_start < 0i64)) {
+        return scanner::scanner_Scanner_scan_token(self_);
+    };
+    let known = self_.get().recent.item((full_start & 7i64));
+    if ((known.full_start as i64) == full_start) {
+        put!(state, full_start, to_i32(full_start));
+        put!(state, start, to_i32((known.start as i64)));
+        put!(state, pos, to_i32((known.pos as i64)));
+        put!(state, kind, known.kind);
+        put!(state, flags, to_u32((known.flags as i64)));
+        put!(state, value, known.value);
+        return known.kind;
+    };
+    let kind = scanner::scanner_Scanner_scan_token(self_);
+    if self_.get().repeatable {
+        self_.get().recent.replace(
+            (full_start & 7i64),
+            (scanner::ScannedToken {
+                full_start: to_i32(full_start),
+                start: to_i32((state.get().start as i64)),
+                pos: to_i32((state.get().pos as i64)),
+                kind,
+                flags: to_u32((state.get().flags as i64)),
+                value: state.get().value,
+            }),
+        );
+    } else {
+        put!(self_, repeatable, true);
+    };
+    kind
+}
+
+pub fn scanner_Scanner_scan_token(self_: Id<scanner::Scanner>) -> ast::Kind {
     let source = self_.get().source;
     let end = self_.get().end;
-    put!(
-        self_.get().state,
-        full_start,
-        to_i32((self_.get().state.get().pos as i64))
-    );
-    put!(self_.get().state, flags, 0);
+    let state = self_.get().state;
+    let mut pos = (state.get().pos as i64);
+    put!(state, full_start, to_i32(pos));
+    put!(state, flags, 0);
     while true {
         {
-            let mut pos = (self_.get().state.get().pos as i64);
             if self_.get().skip_trivia {
                 while (((pos >= 0i64) && (pos < end)) && (source.byte(pos) == 32i64)) {
                     {
                         pos = (pos).checked_add(1i64).unwrap();
                     };
                 }
-                put!(self_.get().state, pos, to_i32(pos));
+                put!(state, pos, to_i32(pos));
             };
-            put!(self_.get().state, start, to_i32(pos));
+            put!(state, start, to_i32(pos));
             if ((pos < 0i64) || (pos >= end)) {
                 return scanner::scanner_Scanner_finish(self_, ast::Kind::EndOfFile, 0i64);
             };
@@ -805,16 +856,13 @@ pub fn scanner_Scanner_scan(self_: Id<scanner::Scanner>) -> ast::Kind {
                     scanner::IdentifierVariant::Standard,
                 ))
             {
-                return scanner::scanner_Scanner_finish(
-                    self_,
-                    scanner::identifier_kind_bytes(self_.get().state.get().value),
-                    0i64,
-                );
+                return scanner::scanner_Scanner_finish(self_, scanner::identifier_kind_bytes(state.get().value), 0i64);
             };
             let kind = scanner::scanner_Scanner_scan_other(self_, ch, pos);
             if (kind).is_some() {
                 return (kind).unwrap();
-            }
+            };
+            pos = (state.get().pos as i64);
         };
     }
     unreachable!()
@@ -938,6 +986,18 @@ pub fn scanner_Scanner_rescan_template(self_: Id<scanner::Scanner>, tagged: bool
     scanner::scanner_Scanner_finish(self_, scanner::scan_template(self_, (!tagged)), 0i64)
 }
 
+pub fn no_scanned_tokens() -> List<scanner::ScannedToken> {
+    let none = (scanner::ScannedToken {
+        full_start: to_i32((1i64).checked_neg().unwrap()),
+        start: 0,
+        pos: 0,
+        kind: ast::Kind::Unknown,
+        flags: 0,
+        value: bytes!(536871491, b"").suffix(0),
+    });
+    crate::list([none, none, none, none, none, none, none, none])
+}
+
 pub fn create(
     source: Bytes,
     skip_trivia: bool,
@@ -963,5 +1023,7 @@ pub fn create(
         }),
         directives_shared: false,
         diagnostics: new_list::<Id<scanner::Diagnostic>>(),
+        recent: scanner::no_scanned_tokens(),
+        repeatable: true,
     })
 }

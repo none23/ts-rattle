@@ -27214,7 +27214,7 @@ index 09d1f20..76f9f64 100644
          reparse_list: [],
          has_deprecated_tag: false,
 diff --git a/ns_parser/references.baml b/ns_parser/references.baml
-index 6c725e6..2e308ed 100644
+index 6c725e6..be6dd54 100644
 --- a/ns_parser/references.baml
 +++ b/ns_parser/references.baml
 @@ -175,7 +175,7 @@ function reference_children(file: Node, source_file: root.ast.NodeData, current:
@@ -27226,6 +27226,30 @@ index 6c725e6..2e308ed 100644
                      children.push(doc);
                  }
              }
+@@ -281,6 +281,10 @@ function dynamic_module_reference(node: Node, javascript: bool) -> Node? throws
+     null
+ }
+ 
++// Written in Rattle. The first position from here on where the text could be "import" or
++// "require", or its length.
++function next_import_or_require(text: uint8array, position: int) -> int throws never { position }
++
+ function collect_external_module_references(node: Node, file: root.ast.SourceFile) -> void
+     throws never
+ {
+@@ -299,7 +303,11 @@ function collect_external_module_references(node: Node, file: root.ast.SourceFil
+     // deliberately preserves duplicates from strings and skips escaped spellings.
+     let text = file.text;
+     let position = 0;
+-    while (position < text.length()) {
++    while (true) {
++        position = next_import_or_require(text, position);
++        if (position == text.length()) {
++            break;
++        }
+         let spelling = match (text[position]) {
+             105 => b"import",
+             114 => b"require",
 diff --git a/ns_parser/source_file.baml b/ns_parser/source_file.baml
 index 457e6bb..e5189b8 100644
 --- a/ns_parser/source_file.baml
@@ -27595,10 +27619,10 @@ index d9e553f..ad6d9ea 100644
  
      function class_set_union(self, complement: bool, start: int, operand: uint8array) -> void {
 diff --git a/ns_scanner/scanner.baml b/ns_scanner/scanner.baml
-index cf3a0f3..0a6840f 100644
+index cf3a0f3..a09513f 100644
 --- a/ns_scanner/scanner.baml
 +++ b/ns_scanner/scanner.baml
-@@ -25,6 +25,22 @@ class State {
+@@ -25,6 +25,43 @@ class State {
      jsdoc_asterisks: int,
  }
  
@@ -27614,14 +27638,46 @@ index cf3a0f3..0a6840f 100644
 +    jsdoc_asterisks: int,
 +}
 +
-+// Written in Rattle. The first byte at or after pos that a comment has to look at: an
-+// asterisk, an at sign, a line feed, a carriage return, or a byte outside ASCII.
++// A scanned token, for a scan that starts at the same place again. The parser often
++// looks at the next token and goes back.
++class ScannedToken {
++    full_start: int,
++    start: int,
++    pos: int,
++    kind: Kind,
++    flags: int,
++    value: uint8array,
++}
++
++// Written in Rattle. The first byte at or after pos that a comment has to look at: the
++// start of its end, an at sign, a line feed, a carriage return, or what could be a line
++// or paragraph separator.
 +function plain_comment_end(source: uint8array, pos: int, end: int) -> int throws never { pos }
++
++// Written in Rattle. The first byte at or after pos that isn't a letter, a digit, an
++// underscore or a dollar sign.
++function plain_name_end(source: uint8array, pos: int, end: int) -> int throws never { pos }
++
++// Written in Rattle. The bytes from start to end, which must be in range.
++function source_range(source: uint8array, start: int, end: int) -> uint8array throws never {
++    source.slice(start, end)
++}
 +
  class Escape {
      code_point: int,
      end: int,
-@@ -55,16 +71,8 @@ class Scanner {
+@@ -41,6 +78,10 @@ class Scanner {
+     state: State,
+     directives_shared: bool,
+     diagnostics: Diagnostic[],
++    // The last tokens, each at the low bits of its full start.
++    recent: ScannedToken[],
++    // Another scan of the current token would do no more than the first one.
++    repeatable: bool,
+ 
+     function byte_at(self, pos: int) -> int throws never {
+         if (pos >= 0 && pos < self.end) {
+@@ -55,16 +96,8 @@ class Scanner {
      }
  
      function matches_at(self, pos: int, text: string) -> bool throws never {
@@ -27640,7 +27696,15 @@ index cf3a0f3..0a6840f 100644
      }
  
      function report(self, code: int, start: int, length: int) -> void throws never {
-@@ -97,10 +105,10 @@ class Scanner {
+@@ -82,6 +115,7 @@ class Scanner {
+     function report_args(self, code: int, start: int, length: int, arguments: string[]) -> void
+         throws never
+     {
++        self.repeatable = false;
+         self.diagnostics.push(Diagnostic {
+             code,
+             start,
+@@ -97,10 +131,10 @@ class Scanner {
      }
  
      /// Copy mutable scanner state. Diagnostics are callbacks, so rewind does not undo them.
@@ -27653,7 +27717,7 @@ index cf3a0f3..0a6840f 100644
              pos: s.pos,
              full_start: s.full_start,
              start: s.start,
-@@ -112,10 +120,17 @@ class Scanner {
+@@ -112,10 +146,17 @@ class Scanner {
          }
      }
  
@@ -27675,7 +27739,7 @@ index cf3a0f3..0a6840f 100644
      }
  
      function reset_token_state(self, pos: int) -> void throws never {
-@@ -191,7 +206,8 @@ class Scanner {
+@@ -191,7 +232,8 @@ class Scanner {
      }
  
      function read_identifier(self, first: bool, variant: IdentifierVariant) -> uint8array {
@@ -27685,7 +27749,7 @@ index cf3a0f3..0a6840f 100644
          while (true) {
              let rune = self.rune_at(self.state.pos);
              let escape = self.identifier_escape(self.state.pos);
-@@ -208,16 +224,20 @@ class Scanner {
+@@ -208,16 +250,20 @@ class Scanner {
              if (!valid) {
                  break;
              }
@@ -27708,16 +27772,40 @@ index cf3a0f3..0a6840f 100644
      }
  
      function scan_identifier(
-@@ -264,7 +284,7 @@ class Scanner {
+@@ -242,29 +288,12 @@ class Scanner {
+     ) -> bool {
+         // Native scanIdentifier keeps ordinary ASCII names as a source slice.
+         let source = self.source;
+-        let end = self.end;
+-        let pos = identifier_start + 1;
+-        let next = -1;
+-        while (pos < end) {
+-            next = source[pos];
+-            let lower = next | 0x20;
+-            if (
+-                !(
+-                    (lower >= 97 && lower <= 122)
+-                        || (next >= 48 && next <= 57)
+-                        || next == 95
+-                        || next == 36
+-                )
+-            ) {
+-                break;
+-            }
+-            pos += 1;
+-        }
+-        if (pos < end && (next >= 0x80 || next == 92)) {
++        let pos = plain_name_end(source, identifier_start + 1, self.end);
++        if (pos < self.end && (source[pos] >= 0x80 || source[pos] == 92)) {
              return self.scan_identifier_text(start, identifier_start, variant);
          }
          self.state.pos = pos;
 -        self.state.value = token_bytes(source, start, pos);
-+        self.state.value = source.slice(start, pos);
++        self.state.value = source_range(source, start, pos);
          true
      }
  
-@@ -279,7 +299,7 @@ class Scanner {
+@@ -279,7 +308,7 @@ class Scanner {
          if (text.length() == 0) {
              return false;
          }
@@ -27726,7 +27814,57 @@ index cf3a0f3..0a6840f 100644
          true
      }
  
-@@ -431,13 +451,11 @@ class Scanner {
+@@ -328,6 +357,7 @@ class Scanner {
+             self.state.directives = directives.slice(0, directives.length());
+             self.directives_shared = false;
+         }
++        self.repeatable = false;
+         self.state.directives.push(Directive { start, end, kind });
+     }
+ 
+@@ -351,21 +381,27 @@ class Scanner {
+         deprecated: int,
+         see_or_link: int,
+     ) -> int throws never {
+-        if ((flags & deprecated) == 0 && self.has_jsdoc_tag(pos, end, "deprecated")) {
+-            flags |= deprecated;
+-        }
+-        if (
+-            (flags & see_or_link) == 0
+-                && (
+-                    self.has_jsdoc_tag(pos, end, "see")
+-                        || self.has_jsdoc_tag(pos, end, "link")
+-                        || self.has_jsdoc_tag(pos, end, "linkcode")
+-                        || self.has_jsdoc_tag(pos, end, "linkplain")
+-                )
+-        ) {
+-            flags |= see_or_link;
++        match (self.byte_at(pos)) {
++            100 => if (self.has_jsdoc_tag(pos, end, "deprecated")) {
++                flags | deprecated
++            } else {
++                flags
++            },
++            108 | 115 => if (
++                (flags & see_or_link) == 0
++                    && (
++                        self.has_jsdoc_tag(pos, end, "see")
++                            || self.has_jsdoc_tag(pos, end, "link")
++                            || self.has_jsdoc_tag(pos, end, "linkcode")
++                            || self.has_jsdoc_tag(pos, end, "linkplain")
++                    )
++            ) {
++                flags | see_or_link
++            } else {
++                flags
++            },
++            _ => flags,
+         }
+-        flags
+     }
+ 
+     function conflict_marker(self, pos: int) -> bool throws never {
+@@ -431,14 +467,12 @@ class Scanner {
          let flags = self.state.flags;
          let last_line_start = self.state.start;
          while (pos < end) {
@@ -27740,11 +27878,13 @@ index cf3a0f3..0a6840f 100644
 +                break;
              }
 -            match (ch) {
+-                42 if pos + 1 < end && source[pos + 1] == 47 => {
 +            match (source[pos]) {
-                 42 if pos + 1 < end && source[pos + 1] == 47 => {
++                42 if pos + 1 < end => {
                      break;
                  },
-@@ -449,7 +467,7 @@ class Scanner {
+                 64 if jsdoc => {
+@@ -449,7 +483,7 @@ class Scanner {
                  10 | 13 => {
                      pos += 1;
                  },
@@ -27753,37 +27893,87 @@ index cf3a0f3..0a6840f 100644
                      pos += 1;
                      continue;
                  },
-@@ -572,19 +590,23 @@ class Scanner {
+@@ -572,30 +606,68 @@ class Scanner {
      }
  
      function scan(self) -> Kind {
+-        self.state.full_start = self.state.pos;
+-        self.state.flags = 0;
++        let state = self.state;
++        let full_start = state.pos;
++        if (!self.skip_trivia || state.jsdoc_asterisks != 0 || full_start < 0) {
++            return self.scan_token();
++        }
++        let known = self.recent[full_start & 7];
++        if (known.full_start == full_start) {
++            state.full_start = full_start;
++            state.start = known.start;
++            state.pos = known.pos;
++            state.kind = known.kind;
++            state.flags = known.flags;
++            state.value = known.value;
++            return known.kind;
++        }
++        let kind = self.scan_token();
++        if (self.repeatable) {
++            self.recent[full_start & 7] = ScannedToken {
++                full_start,
++                start: state.start,
++                pos: state.pos,
++                kind,
++                flags: state.flags,
++                value: state.value,
++            };
++        } else {
++            self.repeatable = true;
++        }
++        kind
++    }
++
++    function scan_token(self) -> Kind {
 +        let source = self.source;
 +        let end = self.end;
-         self.state.full_start = self.state.pos;
-         self.state.flags = 0;
++        let state = self.state;
++        let pos = state.pos;
++        state.full_start = pos;
++        state.flags = 0;
          while (true) {
-             let pos = self.state.pos;
+-            let pos = self.state.pos;
+-            self.state.start = pos;
+-            if (pos < 0 || pos >= self.end) {
+-                return self.finish(root.ast.Kind.EndOfFile, 0);
 +            if (self.skip_trivia) {
 +                while (pos >= 0 && pos < end && source[pos] == 32) {
 +                    pos += 1;
 +                }
-+                self.state.pos = pos;
-+            }
-             self.state.start = pos;
--            if (pos < 0 || pos >= self.end) {
-+            if (pos < 0 || pos >= end) {
-                 return self.finish(root.ast.Kind.EndOfFile, 0);
++                state.pos = pos;
              }
 -            let ch = self.source[pos];
 -            if (ch == 32 && self.skip_trivia) {
 -                self.state.pos += 1;
 -                continue;
--            }
++            state.start = pos;
++            if (pos < 0 || pos >= end) {
++                return self.finish(root.ast.Kind.EndOfFile, 0);
+             }
 +            let ch = source[pos];
              let lower = ch | 0x20; // Fold ASCII case for the letter range test.
              if (
                  ((lower >= 97 && lower <= 122) || ch == 95 || ch == 36)
-@@ -640,7 +662,8 @@ class Scanner {
+                     && self.scan_ascii_identifier(pos, pos, IdentifierVariant.Standard)
+             ) {
+-                return self.finish(identifier_kind_bytes(self.state.value), 0);
++                return self.finish(identifier_kind_bytes(state.value), 0);
+             }
+             let kind = self.scan_other(ch, pos);
+             if (kind != null) {
+                 return kind;
+             }
++            pos = state.pos;
+         }
+     }
+ 
+@@ -640,7 +712,8 @@ class Scanner {
          }
          for (let width = 4; width > 0; width -= 1) {
              if (self.state.start + width <= self.end) {
@@ -27793,8 +27983,31 @@ index cf3a0f3..0a6840f 100644
                      .to_string();
                  let kind = punctuation_kind(candidate);
                  if (kind != null) {
-@@ -693,17 +716,3 @@ function create(
+@@ -666,6 +739,18 @@ class Scanner {
+     }
+ }
+ 
++function no_scanned_tokens() -> ScannedToken[] throws never {
++    let none = ScannedToken {
++        full_start: -1,
++        start: 0,
++        pos: 0,
++        kind: root.ast.Kind.Unknown,
++        flags: 0,
++        value: b"",
++    };
++    [none, none, none, none, none, none, none, none]
++}
++
+ function create(
+     source: uint8array,
+     skip_trivia: bool,
+@@ -691,19 +776,7 @@ function create(
+         },
+         directives_shared: false,
          diagnostics: [],
++        recent: no_scanned_tokens(),
++        repeatable: true,
      }
  }
 -
