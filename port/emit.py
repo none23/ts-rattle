@@ -109,9 +109,11 @@ class Literals:
 
     @staticmethod
     def hash(data):
-        """hash_memory in strings.rt"""
+        """hash_text in strings.rt"""
         mask = (1 << 64) - 1
         k = 0x9E3779B97F4A7C15
+        if re.fullmatch(rb"0|[1-9][0-9]{0,17}", data):
+            return (int(data) * k & mask) >> 34 | 1
         n = len(data)
         h = n * k & mask
 
@@ -130,7 +132,7 @@ class Literals:
             mix(word(0, 4) << 32 | word(n - 4, 4))
         elif n:
             mix(data[0] << 16 | data[n // 2] << 8 | data[n - 1])
-        return (h >> 32) ^ (h & 0xFFFFFFFF) | 1
+        return ((h >> 32) ^ h) & 0x3FFFFFFF | 1
 
     def add(self, data, extra, key):
         if key not in self.known:
@@ -155,6 +157,20 @@ class Literals:
 
 
 LITERALS = Literals()
+# The terms of each string concatenation by its code.
+SUMS = {}
+# The source only declares these. They are written by hand in Rattle.
+NATIVE = {
+    **{
+        f"watch_host.native_{name}": f"native::{name}"
+        for name in (
+            "call helper is_file is_directory read entries real_path write print"
+        ).split()
+    },
+    "checker.push_key_word": "push_key_word",
+    "checker.push_key_text": "push_key_text",
+    "checker.cache_key_text": "cache_key_text",
+}
 
 
 def parts(ty):
@@ -214,12 +230,6 @@ class Port:
 
     def __init__(self, catalog):
         self.c = catalog
-        # A key is always a stream of bytes. The source masks every write or
-        # copies from a byte slice. Keep its mutable storage byte-sized too.
-        fields = self.c.classes["checker.CacheKeyBuilder"]
-        if fields["data"] != "int[]":
-            raise ValueError("Unexpected cache-key representation")
-        fields["data"] = "uint8array"
         # Collections that go into a union, which needs a tag for each.
         self.stores = set()
         self.intrinsics = Counter()
@@ -768,7 +778,7 @@ class Lower:
                 return self.builtin(name, r, args, targs, hint)
         else:
             return self.invoke(self.make(callee), args)
-        if sig.key in ("identity.same", "identity.index_of", "identity.contains"):
+        if sig.ns == "identity":
             return self.identity(sig.name, args)
         constant = self.fold(sig, [x for _, x in args]) if not r else None
         if constant is not None:
@@ -851,6 +861,8 @@ class Lower:
         return None
 
     def identity(self, name, args):
+        if name == "key_of":
+            return Expr("int", f"({self.present(self.make(args[0][1])).code}.slot() as i64)")
         a, b = [self.make(v) for _, v in args]
         if name == "same":
             if a.ty == "null" or b.ty == "null":
@@ -949,7 +961,11 @@ class Lower:
     def arithmetic(self, left, right, op):
         a, b = self.present(left), self.present(right)
         if op == "+" and a.ty == "string":
-            return Expr("string", f"{a.code}.plus({b.code})")
+            # Flatten a chain so that it writes its text once.
+            parts = SUMS.pop(a.code, [a.code]) + [b.code]
+            code = "crate::sum([" + ", ".join(parts) + "])"
+            SUMS[code] = parts
+            return Expr("string", code)
         if op in ("<", ">", "<=", ">=") and a.ty in ("string", "uint8array"):
             return Expr("bool", f"({a.code}.compare({b.code}) {op} 0)")
         ty = a.ty
@@ -1301,7 +1317,9 @@ class Lower:
                 arr = self.present(self.make(items))
                 if arr.ty.endswith("[]"):
                     ty = element(arr.ty)
-                    iterator = f"{arr.code}.walk()"
+                    # A list that is only walked needs no place in the heap.
+                    fixed = re.fullmatch(r"crate::list\((\[.*\])\)", arr.code, re.S)
+                    iterator = fixed[1] if fixed else f"{arr.code}.walk()"
                 elif arr.ty == "uint8array":
                     ty = "int"
                     iterator = f"{arr.code}.octets()"
@@ -1656,10 +1674,10 @@ class Lower:
             names.append(f"{self.binding(key)}: {self.rt(self.special(ty))}")
         stem = fn_name(sig) if not self.spec else self.port.generics[sig.key, self.spec][1]
         decl = "pub fn " + stem + "(" + ", ".join(names) + ") -> " + self.rt(self.result)
-        if sig.key.startswith("watch_host.native_") and sig.key != "watch_host.native_facts":
-            # The source only declares these. src/native.rt has them.
+        native = NATIVE.get(sig.key)
+        if native:
             args = ", ".join(rust(key) for key, _, _ in sig.args)
-            return f"{decl} {{ crate::native::{sig.name.removeprefix('native_')}({args}) }}\n"
+            return f"{decl} {{ crate::{native}({args}) }}\n"
         lines, val = self.statements(sig.fn.body[1], sig.fn.body[2], self.result)
         before = ""
         if sig.key == "api.CallbackTransport.register":
