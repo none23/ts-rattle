@@ -17,7 +17,10 @@ from emit import (
     LITERALS,
     Lower,
     Port,
+    MAPPERS,
+    PLACES,
     RARE,
+    SMALL,
     ROOT,
     bare,
     element,
@@ -90,7 +93,9 @@ def dispatch(p, sig):
 
 
 def schema(p, sym):
-    fields = p.c.classes[sym]
+    if sym == "checker.TypeMapper":
+        return "pub use crate::TypeMapper;"
+    fields = {name: ty for name, ty in p.c.classes[sym].items() if (sym, name) not in PLACES}
     title = rust(sym.split(".")[-1])
 
     def struct(title, names, derived="Clone, Copy"):
@@ -100,6 +105,8 @@ def schema(p, sym):
         for name in names:
             ty = path(fields[name]) if FIRST.get(sym) == name else p.rt(fields[name])
             small = p.stored(sym, name)
+            if (sym, name) in SMALL:
+                ty = "Small"
             out.append(f"pub {rust(name)}: {ty.replace('i64', small) if small else ty},")
         return out
 
@@ -209,7 +216,8 @@ def early(p):
 
 def stores(p):
     """Number the classes and collections that can stand behind a union."""
-    rows = sorted(path(t) for t in p.c.classes)
+    first = [path(t) for t in MAPPERS]
+    rows = first + sorted(path(t) for t in p.c.classes if path(t) not in first)
     code = ["use crate::*;"]
     for tag, t in enumerate(rows + sorted(p.stores), 1):
         if t.startswith(("List<", "Map<")):

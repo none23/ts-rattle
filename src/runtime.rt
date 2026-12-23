@@ -360,6 +360,63 @@ impl<T> Id<T> {
     }
 }
 
+// A reference to one of several classes in six bytes.
+#[derive(Clone, Copy)]
+pub struct Small([u16; 3]);
+impl Small {
+    #[inline(always)]
+    pub fn new(value: Variant) -> Self {
+        let mut small = Self([value.tag.get() as u16, 0, 0]);
+        unsafe { (&raw mut small.0[1] as *mut u32).write_unaligned(value.bits) };
+        small
+    }
+    #[inline(always)]
+    pub fn variant(self) -> Variant {
+        tagged(self.0[0] as u32, unsafe { (&raw const self.0[1] as *const u32).read_unaligned() })
+    }
+}
+
+// Tells the objects of a class apart. A newer one has a higher number.
+#[inline(always)]
+pub fn place_number<T>(object: Id<T>) -> i64 {
+    object.slot() as i64 - (BASE >> 3) as i64
+}
+
+// A type mapper and, after it, its data. The low bits of the state say which class that has,
+// and the others are the serial number.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TypeMapper {
+    state: u32,
+    pub spilled: Option<Id<crate::checker::SpilledInstantiations>>,
+}
+impl TypeMapper {
+    // Only for a mapper in its place.
+    #[inline(always)]
+    pub fn data(&self) -> Variant {
+        tagged((self.state & 7) + 1, (&raw const *self as usize >> 3) as u32 + 1)
+    }
+    #[inline(always)]
+    pub fn serial(&self) -> i64 {
+        (self.state >> 3) as i64
+    }
+}
+#[inline(always)]
+pub fn type_mapper<T: Copy + Stored>(data: T) -> Id<TypeMapper> {
+    assert!(T::TAG <= 8 && align_of::<T>() <= 8);
+    let at = reserve(8 + rounded(size_of::<T>()));
+    unsafe {
+        *(at as *mut TypeMapper) = TypeMapper { state: T::TAG - 1, spilled: None };
+        *((at + 8) as *mut T) = data;
+    }
+    Id::from_address(at)
+}
+#[inline(always)]
+pub fn set_serial(mapper: Id<TypeMapper>, serial: i64) {
+    let state = to_u32(serial << 3) | mapper.get().state & 7;
+    unsafe { (*mapper.ptr()).state = state };
+}
+
 // The object's first field, which is an object itself.
 #[inline(always)]
 pub fn first<F, T>(object: Id<T>) -> Id<F> {

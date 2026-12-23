@@ -332,11 +332,19 @@ RARE = {
         "local_symbol", "locals", "next_container", "end_flow_node", "return_flow_node",
         "fallthrough_flow_node", "cached_subtree_facts",
     },
-    "ast.Symbol": {"export_symbol", "api_id"},
+    "ast.Symbol": {"export_symbol", "api_id", "has_merge_entry"},
     "checker.CheckerSymbolLinks": {
-        "write_type", "name_type", "containing_type", "deferred_type", "key_type", "alias", "origins",
+        "write_type", "name_type", "containing_type", "deferred_type", "key_type", "alias", "second_origin",
     },
 }
+# Numbers that only tell the objects of a class apart and say which of two is older. The address
+# does that too, so these fields don't exist.
+PLACES = {
+    ("ast.Node", "id"), ("ast.Symbol", "id"),
+    ("checker.CheckerSymbolLinks", "key"), ("checker.CheckerNodeLinks", "key"),
+}  # fmt: skip
+# References to one of several classes that leave two bytes for another field.
+SMALL = {("ast.Node", "data")}
 # A payload of a type begins with the payload it extends, as in Go. The address of the one is
 # the address of the other.
 FIRST = {
@@ -357,9 +365,15 @@ FIRST = {
 ORDER = {
     "checker.Type": "flags object_flags alias data id symbol structured instantiated instantiated_by "
     "instantiated_serial recursion_key permissive restrictive factory generic_arguments is_marker",
-    "ast.Node": "kind flags data parent flow_node symbol start end links",
+    "ast.Node": "kind data flags parent flow_node symbol start end links",
     "ast.Symbol": "flags check_flags links value_declaration name declarations members parent exports",
 }
+# The data of a type mapper follows it in the same object (`type_mapper`). The generator gives
+# these classes the first tags in this order.
+MAPPERS = [
+    "checker." + kind + "TypeMapper"
+    for kind in "Identity Simple Array ArrayToSingle Deferred Function Merged Composite".split()
+]
 LINE = {"checker.Type"}
 
 
@@ -384,6 +398,8 @@ class Port:
 
     def storing(self, owner, key, code):
         """A field's value as its class stores it."""
+        if (owner, key) in SMALL:
+            return f"Small::new({code})"
         small = self.stored(owner, key)
         if not small:
             return code
@@ -919,6 +935,12 @@ class Lower:
                 code = f"crate::first::<{path(fields[key])}, _>({r.code})"
             if key in RARE.get(r.ty, ()):
                 code = f"{value}.rare.and_then(|rare| rare.get().{rust(key)})"
+            if (r.ty, key) in PLACES:
+                return Expr("int", f"crate::place_number({r.code})")
+            if (r.ty, key) in SMALL:
+                return Expr(fields[key], f"{code}.variant()")
+            if r.ty == "checker.TypeMapper" and key in ("data", "serial"):
+                return Expr(fields[key], code + "()")
             if self.port.stored(r.ty, key):
                 code = f"{code}.map(|it| it as i64)" if fields[key].endswith("?") else f"({code} as i64)"
             return Expr(fields[key], code)
@@ -949,10 +971,17 @@ class Lower:
         args = []
         rare = {}
         base = None
-        used = set()
+        used = {key for owner, key in PLACES if owner == ty}
+        if ty == "checker.TypeMapper":
+            values = {key: self.value(item, schema[key]) for key, item in fields}
+            data = re.fullmatch(r"pack\(alloc\((.*)\)\)", values["data"], re.S)
+            assert values["serial"] == "0i64" and values["spilled"] == "None" and data, values
+            return Expr(ty, f"crate::type_mapper({data[1]})")
         for key, item in fields:
             if key is None:
                 base = self.value(item, ty)
+            elif (ty, key) in PLACES:
+                continue
             else:
                 used.add(key)
                 val = self.port.storing(ty, key, self.value(item, schema[key], key))
@@ -1471,6 +1500,8 @@ class Lower:
             target = Expr(ty, "")
 
             def write(val):
+                if (obj.ty, key) == ("checker.TypeMapper", "serial"):
+                    return f"crate::set_serial({obj.code}, {val});"
                 val = self.port.storing(obj.ty, key, val)
                 if key in RARE.get(obj.ty, ()):
                     return f"put_rare!({obj.code}, {rust(key)}, {val}, {path(obj.ty)}Rare);"
