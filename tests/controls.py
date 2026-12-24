@@ -51,8 +51,8 @@ def prepare(repo, original_order):
         "tests/compiler-suite/ns_compiler_baselines",
         "scripts",
     )
-    # Two stale test inputs in the Git snapshot have fixes in the local BAML
-    # checkout. Only repair test setup, leaving all expected labels untouched.
+    # Two stale test inputs in the Git snapshot have
+    # fixes here. Only repair test setup, leaving all expected labels untouched.
     shutil.copyfile(ROOT / "tests/cases/custom_markup.baml", API / "ns_lsp_hover/custom_markup.baml")
     file = API / "ns_declaration_functions/assertions.baml"
     file.write_text(
@@ -195,7 +195,7 @@ def test(compiler, selected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "generate", "test"))
-    parser.add_argument("--baml", type=Path, default=ROOT.parent / "ts-baml")
+    parser.add_argument("--source", type=Path, help="Git checkout of the BAML source and its tests")
     parser.add_argument("--compiler", type=Path, default=DEST / "target/ts-rattle")
     parser.add_argument("--suite", action="append", default=[])
     parser.add_argument(
@@ -203,7 +203,9 @@ def main():
     )
     args = parser.parse_args()
     if args.action == "prepare":
-        prepare(args.baml.resolve(), args.original_order)
+        if not args.source:
+            parser.error("Supply --source")
+        prepare(args.source.resolve(), args.original_order)
     elif args.action == "generate":
         generate()
     else:

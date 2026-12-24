@@ -1,6 +1,6 @@
 """Compare the packed compiler protocol against the pinned upstream test runner.
 
-The BAML checkout supplies only test adapters. The executable under test reads
+The BAML source supplies only test adapters. The executable under test reads
 source files and options, never a reference compiler's outputs.
 """
 
@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+from prepare import REFERENCE, ROOT
 
 
 def alarm(*_):
@@ -140,9 +140,7 @@ def main():
     )
     parser.add_argument("--adapters", type=Path, default=ROOT / ".tools/source/tests/compiler-suite")
     parser.add_argument("--oracle", type=Path, default=ROOT / "target/oracle")
-    parser.add_argument(
-        "--reference", type=Path, default=ROOT.parent / "ts-baml/.tools/typescript-reference"
-    )
+    parser.add_argument("--reference", type=Path, default=REFERENCE, help="Microsoft TypeScript Git clone")
     parser.add_argument("--output", type=Path, default=ROOT / "target/corpus")
     parser.add_argument(
         "--limit", type=int, default=100, help="Number of cases, or zero for the full corpus"

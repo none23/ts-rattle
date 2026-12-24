@@ -1,4 +1,4 @@
-"""Compare Effect projects to the Rust CLI pinned by the BAML checkout."""
+"""Compare Effect projects to the pinned ts-rust CLI."""
 
 import argparse
 import json

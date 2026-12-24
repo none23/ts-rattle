@@ -33,7 +33,7 @@ def compile_project(work, cli, flags):
             *flags,
         ],
         cwd=work,
-        env=dict(os.environ, GOMAXPROCS="1", BAML_TELEMETRY="off", TS_BAML_RECORDING="off"),
+        env=dict(os.environ, GOMAXPROCS="1"),
         capture_output=True,
         timeout=1200,
     )

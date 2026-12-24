@@ -3,8 +3,7 @@
 Before `main`, a Rattle program makes a table for each specialized function that a pointer may
 lead to. We have a thousand, and they took two million cycles of every run. A table depends on
 nothing but the code, and is never changed or freed. So this puts the tables of one run into the
-program, and lets its start jump over the calls that make them. Theo's ts-rattle does this too, in
-tools/prestart.py.
+program, and lets its start jump over the calls that make them.
 """
 
 import ctypes

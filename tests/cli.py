@@ -136,8 +136,8 @@ def project(compiler, d):
 
 
 def effect(compiler, d):
-    # The pinned Go compiler has no Effect extension. Exercise the BAML
-    # project's positive globalDate fixture against one reused build-info file.
+    # The pinned Go compiler has no Effect extension. Exercise a
+    # positive globalDate fixture against one reused build-info file.
     (d / "src").mkdir(parents=True)
     source = d / "src/index.ts"
     date = "export const date = new Date();\n"

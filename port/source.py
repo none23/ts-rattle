@@ -38,7 +38,7 @@ def extract(repo, revision=REVISION):
         with tarfile.open(fileobj=archive.stdout, mode="r|") as tar:
             tar.extractall(SOURCE, filter="data")
     if archive.returncode:
-        raise RuntimeError("Could not extract ts-baml at " + revision)
+        raise RuntimeError(f"Could not extract {revision} from {repo}")
     sys.path.insert(0, str(SOURCE / "scripts"))
     from baml_closure import closure
 
@@ -110,7 +110,7 @@ def save():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("repo", type=Path, nargs="?", default=ROOT.parent / "ts-baml")
+    parser.add_argument("repo", type=Path, nargs="?", help="Git checkout of the BAML source")
     parser.add_argument("--revision", default=REVISION)
     parser.add_argument("--edit", action="store_true", help=f"Lay the changed source out in {WORK}")
     parser.add_argument("--save", action="store_true", help=f"Write {WORK} back to {CHANGES}")
@@ -119,5 +119,7 @@ if __name__ == "__main__":
         edit()
     elif args.save:
         save()
-    else:
+    elif args.repo:
         extract(args.repo, args.revision)
+    else:
+        parser.error("Supply the checkout of the BAML source, --edit or --save")

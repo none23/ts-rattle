@@ -87,8 +87,6 @@ def main():
             GOMAXPROCS="1",
             RAYON_NUM_THREADS="1",
             DO_NOT_TRACK="1",
-            BAML_TELEMETRY="off",
-            TS_BAML_RECORDING="off",
         )
         cmd = [binary, "--watch", "--pretty", "false", "--preserveWatchOutput"]
         with subprocess.Popen(

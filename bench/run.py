@@ -45,8 +45,6 @@ def sample(binary, mode, *, probe=None):
         GOMAXPROCS="1",
         RAYON_NUM_THREADS="1",
         DO_NOT_TRACK="1",
-        BAML_TELEMETRY="off",
-        TS_BAML_RECORDING="off",
     )
     args = [binary, "--singleThreaded", "--pretty", "false", "-p", "tsconfig.matched.json", "--listFiles"]
     if mode == "frontend":

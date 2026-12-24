@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 
-from prepare import ROOT, SOURCE, TARGET, TS, extract, go_environment, stage_port
+from prepare import REFERENCE, ROOT, SOURCE, TARGET, TS, extract, find_go, go_environment, stage_port
 
 SUITE = SOURCE / "tests/compiler-suite"
 DEST = TARGET / "scenarios"
@@ -50,9 +50,7 @@ def generate():
 def bridge(args):
     import upstream_build
 
-    cache = args.baml.resolve() / ".tools"
-    reference = (args.reference or cache / "typescript-reference").resolve()
-    go = (args.go or cache / "go-1.27.1/bin/go").resolve(strict=True)
+    reference, go = args.reference.resolve(), find_go(args.go)
     if upstream_build.PIN != TS["commit"]:
         raise ValueError("Unexpected TypeScript revision in test adapter")
     upstream_build.ROOT = ROOT
@@ -76,7 +74,7 @@ def bridge(args):
         upstream_build.prepare_watch(BRIDGE, PROJECT)
     recipe = json.loads((BRIDGE / "ready.json").read_text())
     subprocess.run(
-        [go, *recipe["compile_command"][1:]], env=go_environment(cache), cwd=PROJECT, check=True
+        [go, *recipe["compile_command"][1:]], env=go_environment(), cwd=PROJECT, check=True
     )
 
 
@@ -188,9 +186,8 @@ def main():
     parser.add_argument("--suite", choices=SELECTIONS, default=SELECTIONS[0])
     parser.add_argument("--family", action="append")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--baml", type=Path, default=ROOT.parent / "ts-baml")
-    parser.add_argument("--reference", type=Path)
-    parser.add_argument("--go", type=Path)
+    parser.add_argument("--reference", type=Path, default=REFERENCE, help="Microsoft TypeScript Git clone")
+    parser.add_argument("--go", default="go", help="Go 1.27 toolchain")
     args = parser.parse_args()
     DEST.mkdir(exist_ok=True, parents=True)
     if args.action == "generate":
