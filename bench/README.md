@@ -1,6 +1,6 @@
 # Measure the compilers
 
-[RESULTS.md](RESULTS.md) has the findings. This page covers the inputs and how to repeat the measurements. Run everything from the repository root, after `scripts/build --release` and [the first two steps of the tests](../tests/README.md#what-you-can-run), which build Microsoft's Go compiler as `target/ts-go`. The runners take any compiler with TypeScript's command line, as `NAME=BINARY`.
+[RESULTS.md](RESULTS.md) has the findings. This page covers the inputs and how to repeat the measurements. Run everything from the repository root, after `scripts/build --release` and [the first two steps of the tests](../README.md#how-it-is-tested), which build Microsoft's Go compiler as `target/ts-go`. The runners take any compiler with TypeScript's command line, as `NAME=BINARY`.
 
 ## Workload
 
@@ -21,12 +21,6 @@ The runner requests ordinary 4 KiB pages for every compiler, which removes a sou
 - `wall_s` measures the time until the command returns and closes its output streams. `tree_wall_s` includes waiting for any remaining children, since a compiler may release its memory in one.
 - `cpu_s` is user and system time across the waited processes. `max_rss_kib` is the largest resident peak of one process.
 
-[instructions.py](instructions.py) counts user-space instructions and cycles on the same project with `perf stat`.
-
-```sh
-python3 -B bench/instructions.py ours target/ts-rattle --cpu 4
-```
-
 ### Eleven projects
 
 [projects.py](projects.py) times whole commands with every core available, as a user runs them. It adds Effect's own source to the benchmark project, with TypeScript's own libraries, and the nine npm packages that [our profile](../scripts/profile) was recorded on. It downloads what is missing and checks the hashes.
@@ -46,8 +40,6 @@ export const probe: ProjectClonePhase = "queued";
 ```
 
 The phase type is inferred from Effect's schema. The full check must return exit code 2 and the exact TS2322 diagnostic from the pinned Go compiler. With `--noCheck` the same assignment must produce no diagnostic.
-
-`python3 -B bench/check_emit.py` emits the project twice in a temporary copy and compares both process streams, exit status, output paths and file hashes against Go. The declaration build fails on purpose. Five inferred types are too large to serialize, and both compilers must still write the same 308 files.
 
 ## Memory across watch edits
 

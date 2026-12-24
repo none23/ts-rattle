@@ -1,4 +1,4 @@
-"""Build Microsoft's Go CLI, and with --source its test harness, from pinned Git objects."""
+"""Build Microsoft's Go compiler from the pinned commit, as target/ts-go."""
 
 import argparse
 import json
@@ -6,14 +6,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "port"))
-from source import REVISION, SOURCE
-
 TS = json.loads((ROOT / "UPSTREAM.json").read_text())["typescript_reference"]
 TARGET = ROOT / "target"
 REFERENCE = ROOT / ".tools/typescript"
@@ -27,27 +23,6 @@ def extract(repo, revision, out, *paths):
             archive.extractall(out, filter="data")
     if process.returncode:
         raise RuntimeError(f"Missing {revision} in {repo}")
-
-
-def stage_port(dest):
-    for pattern in (
-        "port/*.py",
-        "port/changes.patch",
-        "scripts/*.py",
-        "scripts/build",
-        "src/host.c",
-        "src/driver.rt",
-        "src/native.rt",
-        "src/runtime.rt",
-        "src/runtime/*.rt",
-    ):
-        for path in ROOT.glob(pattern):
-            out = dest / path.relative_to(ROOT)
-            out.parent.mkdir(exist_ok=True, parents=True)
-            shutil.copy(path, out)
-    # A release starts from a heap that holds the library files.
-    if not (dest / "lib").exists():
-        (dest / "lib").symlink_to(ROOT / "lib", target_is_directory=True)
 
 
 def find_go(name):
@@ -70,76 +45,32 @@ def go_environment():
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, default=REFERENCE, help="Microsoft TypeScript Git clone")
-    parser.add_argument("--go", default="go", help="Go 1.27 toolchain")
-    parser.add_argument("--source", type=Path, help="Git checkout of the BAML source and its tests")
-    args = parser.parse_args()
-    go, env = find_go(args.go), go_environment()
+def go_compiler(reference, go):
+    """Build the compiler. Return the folder with its source and a function that builds more from there."""
+    go, env = find_go(go), go_environment()
     print(subprocess.check_output([go, "version"], text=True, env=env).strip(), flush=True)
     out = TARGET / "oracle"
     out.mkdir(exist_ok=True, parents=True)
-
-    # The test harness calls runtime.Caller to locate its own go.mod and test
-    # data at startup. Keep the pinned source at the path recorded by Go.
     root = out / ("typescript-" + TS["commit"])
     if not root.exists():
         with tempfile.TemporaryDirectory(dir=out) as directory:
-            extract(args.reference, TS["commit"], directory, "tsc")
+            extract(reference, TS["commit"], directory, "tsc")
             (Path(directory) / "tsc").rename(root)
 
     def build(*args):
         print("Building", args[-1], flush=True)
         subprocess.run([go, *args], cwd=root, check=True, env=env)
 
-    # Build the ordinary CLI before adding the upstream harness's test-only bridges.
     build("build", "-tags=embed", "-o", TARGET / "ts-go", "./cmd/tsc")
-    if not args.source:
-        return
+    return root, build
 
-    extract(
-        args.source,
-        REVISION,
-        SOURCE,
-        "UPSTREAM.json",
-        "baml_src/ns_ast/kinds_generated.baml",
-        "scripts",
-        "tests/compiler-suite",
-        "tests/cli-smoke/lsp_lifecycle.py",
-        "tests/compiler-api/native_api_replay.py",
-        "tests/compiler-api/ns_native_api_compiler_acceptance/native.py",
-        "tests/compiler-api/ns_native_api_session/native.py",
-        "tests/compiler-api/ns_native_api_source_methods/native.py",
-        "tests/compiler-api/ns_lsp_server/native.py",
-        "tests/compiler-api/ns_lsp_hover/native.py",
-        "tests/compiler-api/ns_lsp_hover/fixture.ts",
-        *(
-            f"tests/compiler-api/ns_lsp_{name}/cases.json"
-            for name in ("display", "auto_insert", "unknown_script_fallback", "completion")
-        ),
-    )
-    suite = SOURCE / "tests/compiler-suite"
-    if json.loads((suite / "corpus.json").read_text())["upstream_commit"] != TS["commit"]:
-        raise ValueError("Wrong TypeScript pin in corpus")
-    native = suite / "native"
-    shutil.copytree(
-        native / "mapper-driver", root / "cmd/compiler-suite-mapper-driver", dirs_exist_ok=True
-    )
-    for filename, dest in [
-        ("adapter_test.go", "testrunner/compiler_suite_adapter_test.go"),
-        ("harness_bridge.go", "testutil/harnessutil/compiler_suite_bridge.go"),
-        ("type_symbol_bridge.go", "testutil/tsbaseline/compiler_suite_type_symbols.go"),
-    ]:
-        shutil.copyfile(native / filename, root / "internal" / dest)
-    flags = [
-        f"-gcflags=github.com/microsoft/TypeScript/tsc/internal/{name}=-N -l"
-        for name in ("ast", "checker")
-    ]
-    build("test", *flags, "-c", "-o", out / "harness.test", "./internal/testrunner")
-    build("build", *flags, "-o", out / "mapper-driver", "./cmd/compiler-suite-mapper-driver")
-    subprocess.run([out / "harness.test", "-test.run=^$"], check=True)
-    (out / "upstream-commit").write_text(TS["commit"] + "\n")
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference", type=Path, default=REFERENCE, help="Microsoft TypeScript Git clone")
+    parser.add_argument("--go", default="go", help="Go 1.27 toolchain")
+    args = parser.parse_args()
+    go_compiler(args.reference, args.go)
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ scripts/build --release
 ./ts-rattle --api
 ```
 
-`scripts/build` without `--release` makes a development build, and `--check` stops after checking the source. `THREADS` sets the number of compile jobs. The release build uses `-O3 --whole-program --no-fallback` and [a recorded profile](port/profile.txt). [A layout tool](third_party/README.md#build-tools) then puts the code that runs side by side. `LAYOUT=no` leaves that step out.
+`scripts/build` without `--release` makes a development build, and `--check` stops after checking the source. `THREADS` sets the number of compile jobs. The release build uses `-O3 --whole-program --no-fallback` and [a recorded profile](scripts/profile.txt). [A layout tool](third_party/README.md#build-tools) then puts the code that runs side by side. `LAYOUT=no` leaves that step out.
 
 A release is two programs. `target/ts-rattle` runs batch commands, and starts `target/ts-rattle-server` for watch, `--lsp` and `--api`. Keep them together, along with [lib](lib) and [host](host). The host is Python. It provides OS services to sessions, while a batch command reads and writes files itself.
 
@@ -44,9 +44,9 @@ Memory is reclaimed at exit, so prefer short-lived commands. In a [one-file watc
 
 ## How it works
 
-- **Generated code.** Most of [src](src) is plain Rattle that [port](port) translates from a BAML source, which isn't published. Each generated file names the module it comes from. The checked-in files build without that source.
+- **Generated code.** Most of [src](src) is plain Rattle, translated from a [BAML](https://github.com/BoundaryML/baml) source that isn't published. Each generated file names the module it comes from. The files here build without it, but the next translation overwrites edits to them.
 - **Handwritten code.** The [runtime](src/runtime.rt), its [helpers](src/runtime), the [entry point](src/main.rt) and [host.c](src/host.c), which maps the heap and calls the operating system.
-- **Heap.** All objects are in one mapping at a fixed address. A handle is the object's address divided by eight, in 32 bits. Allocation moves a pointer. [Objects that a function doesn't let out](port/local.py) go on a second stack. Each identifier in the program has one name object, so most name lookups compare handles.
+- **Heap.** All objects are in one mapping at a fixed address. A handle is the object's address divided by eight, in 32 bits. Allocation moves a pointer. Objects that a function doesn't let out go on a second stack. Each identifier in the program has one name object, so most name lookups compare handles.
 - **First heap.** A release appends a heap to each program with the [library files](lib) already parsed and bound, and tables such as the diagnostic messages. A process maps it privately.
 - **Several processes.** Without `--singleThreaded`, four processes check a program with enough files. User files are divided the way Go divides them, so diagnostics come out the same. The library files are shared out, and a checker that is done takes files from one that isn't. Workers also emit.
 - **Arithmetic.** Plain Rattle leaves overflow and bounds to the programmer. Generated integer operations check overflow, shifts mask the count, and list accesses check positions. [Floating-point operations](src/runtime/floats.rt) follow JavaScript.
@@ -55,15 +55,31 @@ The TypeScript 6 JavaScript API, WebAssembly, Windows and macOS are out of scope
 
 ## How it is tested
 
-Microsoft's compiler tests have 12,826 cases. Its Go harness rejects 29 that use obsolete settings, and the other 12,797 expand to 15,205 variants. [The results](tests/results/corpus.json) against Microsoft's Go compiler:
+Microsoft's compiler tests have 12,826 cases. Its Go harness rejects 29 that use obsolete settings, and the other 12,797 expand to 15,205 variants. The results against Microsoft's Go compiler:
 
 | | Same | Different | Skipped upstream |
 | --- | ---: | ---: | ---: |
 | Diagnostics and emit | 15,205 | 0 | 0 |
-| Emit with `--noCheck` | 15,203 | [2](tests/README.md#the-two-differences-with-checking-disabled) | 0 |
+| Emit with `--noCheck` | 15,203 | 2 | 0 |
 | Inferred types and symbols | 14,215 | 0 | 990 |
 
-Microsoft's 555 command line, build and watch scenarios pass, as do comparisons of the language server and the native API. Of 1,078 Effect projects, [one](tests/README.md#effect-projects) gets an extra warning. [The test page](tests/README.md) covers them, and says which of them you can run. Some need fixtures that aren't published.
+The two differences are in how [Microsoft's harness](https://github.com/microsoft/TypeScript/blob/fed0bf24149fb1ed36039212648bafdafc1ea10e/tsc/internal/testutil/harnessutil/harnessutil.go#L666-L693) words a missing global type when nothing is checked. On the command line both compilers print the same.
+
+Microsoft's 555 command line, build and watch scenarios pass, as do comparisons of the language server and the native API. Of 1,078 Effect projects, one gets an extra warning, on the re-export of an experimental type.
+
+The tools for those comparisons live with the BAML source. The tests here need Go 1.27 and a clone of Microsoft's TypeScript. Run them after a release build.
+
+```sh
+git clone --revision=fed0bf24149fb1ed36039212648bafdafc1ea10e --depth 1 \
+  https://github.com/microsoft/TypeScript .tools/typescript
+python3 -B tests/prepare.py    # builds Microsoft's compiler as target/ts-go
+python3 -B tests/services.py   # both transports of the native API, an editor session and a watch edit
+python3 -B tests/cli.py        # options, written files, incremental builds and clean, compared with Go
+python3 -B bench/prepare.py    # downloads the benchmark project
+python3 -B tests/parallel.py   # one process, several, and several with one killed
+```
+
+`--go` and `--reference` of `tests/prepare.py` name a Go toolchain and a TypeScript clone in other places.
 
 ## License
 
