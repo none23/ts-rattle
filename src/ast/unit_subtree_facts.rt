@@ -1,279 +1,87 @@
 // Ported from ns_ast/subtree_facts.baml
 use crate::*;
 
-// Pinned Native AST facts use postorder evaluation, cache only composite nodes,
-// and propagate scope masks separately. Keep those continuations on the heap.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SubtreeFactsMode {
-    Facts,
-    Compute,
-    Propagate,
-    ObjectRest,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SubtreeFactsReduction {
-    Union,
-    BindingElement,
-    ObjectBindingElement,
-    ObjectRest,
-}
-#[derive(Clone, Copy)]
-pub struct SubtreeFactsStep {
-    pub node: Id<ast::Node>,
-    pub mode: ast::SubtreeFactsMode,
-    pub reduction: ast::SubtreeFactsReduction,
-    pub mask: i64,
-}
-#[derive(Clone, Copy)]
-pub struct SubtreeFactsFrame {
-    pub node: Id<ast::Node>,
-    pub mode: ast::SubtreeFactsMode,
-    pub entered: bool,
-    pub steps: List<Id<ast::SubtreeFactsStep>>,
-    pub next: i64,
-    pub facts: i64,
-    pub rest_children: bool,
-    pub publish_cache: bool,
-}
-pub fn subtree_facts_frame(node: Id<ast::Node>, mode: ast::SubtreeFactsMode) -> Id<ast::SubtreeFactsFrame> {
-    alloc(ast::SubtreeFactsFrame {
-        node,
-        mode,
-        entered: false,
-        steps: new_list::<Id<ast::SubtreeFactsStep>>(),
-        next: 0i64,
-        facts: 0i64,
-        rest_children: false,
-        publish_cache: false,
-    })
-}
-
-pub fn subtree_facts_child(
-    frame: Id<ast::SubtreeFactsFrame>,
-    node: Option<Id<ast::Node>>,
-    mode: ast::SubtreeFactsMode,
-    reduction: ast::SubtreeFactsReduction,
-    mask: i64,
-) -> () {
-    if (node).is_some() {
-        frame.get().steps.push(alloc(ast::SubtreeFactsStep {
-            node: (node).unwrap(),
-            mode,
-            reduction,
-            mask,
-        }));
-    }
-}
-
-pub fn subtree_facts_list(frame: Id<ast::SubtreeFactsFrame>, list: Option<Id<ast::NodeList>>) -> () {
-    if (list).is_some() {
-        for node in (list).unwrap().get().nodes.walk() {
-            ast::subtree_facts_child(
-                frame,
-                Some(node),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-        }
-    }
-}
-
-pub fn evaluate_subtree_facts(node: Id<ast::Node>, mode: ast::SubtreeFactsMode) -> i64 {
-    let _frames_frame = crate::locals();
-    let frames = _frames_frame.items([ast::subtree_facts_frame(node, mode)]);
-    while (frames.length() > 0i64) {
-        {
-            let frame = frames.item((frames.length()).checked_sub(1i64).unwrap());
-            if (!frame.get().entered) {
-                ast::enter_subtree_frame(frame);
-            };
-            if (frame.get().mode == ast::SubtreeFactsMode::ObjectRest) {
-                ast::advance_object_rest(frame);
-            };
-            if (frame.get().next < frame.get().steps.length()) {
-                let step = frame.get().steps.item(frame.get().next);
-                put!(frame, next, (frame.get().next).checked_add(1i64).unwrap());
-                frames.push(ast::subtree_facts_frame(step.get().node, step.get().mode));
-                continue;
-            };
-            let facts = frame.get().facts;
-            if frame.get().publish_cache {
-                put_rare!(
-                    frame.get().node,
-                    cached_subtree_facts,
-                    (Some(facts)).map(to_u32),
-                    ast::NodeRare
-                );
-            };
-            frames.pop();
-            if (frames.length() == 0i64) {
-                return facts;
-            };
-            let parent = frames.item((frames.length()).checked_sub(1i64).unwrap());
-            let step = parent.get().steps.item((parent.get().next).checked_sub(1i64).unwrap());
-            put!(
-                parent,
-                facts,
-                (parent.get().facts | ast::reduce_subtree_facts(step, facts))
-            );
-        };
-    }
-    panic_at(
-        text!(536882868, "ast.evaluate_subtree_facts"),
-        text!(536882874, "Missing subtree facts result"),
-    )
-}
-
-pub fn enter_subtree_frame(frame: Id<ast::SubtreeFactsFrame>) -> () {
-    put!(frame, entered, true);
-    if (frame.get().mode == ast::SubtreeFactsMode::Propagate) {
-        ast::plan_subtree_propagation(frame);
-        return ();
-    };
-    if (frame.get().mode == ast::SubtreeFactsMode::ObjectRest) {
-        ast::subtree_facts_child(
-            frame,
-            Some(frame.get().node),
-            ast::SubtreeFactsMode::Facts,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-        return ();
-    };
-    let cacheable =
-        ((frame.get().mode == ast::SubtreeFactsMode::Facts) && ast::has_cached_subtree_facts(frame.get().node));
-    let cached = frame
-        .get()
-        .node
+// AST facts of a node and of what it contains. As in Go, only composite nodes keep them, and
+// each parent leaves out what its child's scope hides.
+pub fn subtree_facts(node: Id<ast::Node>) -> i64 {
+    let cached = node
         .get()
         .rare
         .and_then(|rare| rare.get().cached_subtree_facts)
         .map(|it| it as i64);
-    if (cacheable && (cached).is_some()) {
-        put!(frame, facts, (cached).unwrap());
-        return ();
+    if (cached).is_some() {
+        return (cached).unwrap();
     };
-    put!(frame, publish_cache, cacheable);
-    ast::plan_subtree_facts(frame);
-    ()
-}
-
-pub fn plan_subtree_propagation(frame: Id<ast::SubtreeFactsFrame>) -> () {
-    let node = frame.get().node;
-    if ast::is_type_syntax_node(node) {
-        put!(frame, facts, 1i64);
-        return ();
-    };
-    ast::subtree_facts_child(
-        frame,
-        Some(node),
-        ast::SubtreeFactsMode::Facts,
-        ast::SubtreeFactsReduction::Union,
-        (4294967295i64 ^ ast::subtree_bit(ast::subtree_propagation_exclusion(node))),
-    );
-    if ((((node.get().kind == ast::Kind::MethodDeclaration) || (node.get().kind == ast::Kind::GetAccessor))
-        || (node.get().kind == ast::Kind::SetAccessor))
-        || (node.get().kind == ast::Kind::PropertyDeclaration))
-    {
-        // Native publishes the raw cache before re-propagating a computed name.
-        ast::subtree_facts_child(
-            frame,
-            ast::node_name(node),
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-    }
-}
-
-pub fn advance_object_rest(frame: Id<ast::SubtreeFactsFrame>) -> () {
-    if frame.get().rest_children {
-        // ContainsObjectRestOrSpread stops at the first matching assignment target.
-        if (frame.get().facts != 0i64) {
-            put!(frame, next, frame.get().steps.length());
-        };
-        return ();
-    };
-    if (frame.get().next < frame.get().steps.length()) {
-        return ();
-    };
-    let facts = frame.get().facts;
-    put!(frame, steps, new_list::<Id<ast::SubtreeFactsStep>>());
-    put!(frame, next, 0i64);
-    put!(frame, rest_children, true);
-    put!(frame, facts, 0i64);
-    if ((facts & 131072i64) != 0i64) {
-        put!(frame, facts, 1i64);
-    } else if ((facts & 1024i64) != 0i64) {
-        let data = frame.get().node.get().data.variant();
-        let elements: List<Id<ast::Node>> = match data {
-            _case1 if is::<Id<ast::BindingPattern>>(_case1) => {
-                unpack::<Id<ast::BindingPattern>>(data).get().elements.get().nodes
-            }
-            _case1 if is::<Id<ast::CollectionLiteral>>(_case1) => {
-                ast::node_list_nodes(unpack::<Id<ast::CollectionLiteral>>(data).get().elements)
-            }
-            _case1 => new_list::<Id<ast::Node>>(),
-        };
-        for element in elements.walk() {
-            let target = ast::binding_or_assignment_target(element);
-            if ((target).is_some() && ast::is_assignment_pattern((target).unwrap())) {
-                ast::subtree_facts_child(
-                    frame,
-                    Some((target).unwrap()),
-                    ast::SubtreeFactsMode::ObjectRest,
-                    ast::SubtreeFactsReduction::Union,
-                    4294967295i64,
-                );
-            }
-        }
-    }
-}
-
-pub fn reduce_subtree_facts(step: Id<ast::SubtreeFactsStep>, child_facts: i64) -> i64 {
-    let mut facts = (child_facts & step.get().mask);
-    match step.get().reduction {
-        _case1 if (_case1 == ast::SubtreeFactsReduction::BindingElement) => {
-            facts = (facts & (4294967295i64 ^ 65536i64));
-        }
-        _case1 if (_case1 == ast::SubtreeFactsReduction::ObjectBindingElement) => {
-            if ((facts & 65536i64) != 0i64) {
-                facts = (facts | (131072i64 | 1024i64));
-            };
-            facts = (facts & (4294967295i64 ^ 65536i64));
-        }
-        _case1 if (_case1 == ast::SubtreeFactsReduction::ObjectRest) => {
-            facts = if (facts != 0i64) { 131072i64 } else { 0i64 };
-        }
-        _case1 => {}
+    let facts = ast::computed_subtree_facts(node);
+    if ast::has_cached_subtree_facts(node) {
+        put_rare!(node, cached_subtree_facts, (Some(facts)).map(to_u32), ast::NodeRare);
     };
     facts
 }
 
-pub fn subtree_facts(node: Id<ast::Node>) -> i64 {
-    ast::evaluate_subtree_facts(node, ast::SubtreeFactsMode::Facts)
-}
-
-// The transformer also requests recomputation of a node whose children may
-// already be cached. Native computeSubtreeFacts does not publish that root.
-pub fn compute_subtree_facts(node: Id<ast::Node>) -> i64 {
-    ast::evaluate_subtree_facts(node, ast::SubtreeFactsMode::Compute)
+// What a node adds to the facts of its parent.
+pub fn propagate_subtree_facts(node: Option<Id<ast::Node>>) -> i64 {
+    if (node).is_none() {
+        return 0i64;
+    };
+    if ast::is_type_syntax_node((node).unwrap()) {
+        return 1i64;
+    };
+    let facts = (ast::subtree_facts((node).unwrap())
+        & (4294967295i64 ^ ast::subtree_bit(ast::subtree_propagation_exclusion((node).unwrap()))));
+    match (node).unwrap().get().kind {
+        _case1
+            if (_case1 == ast::Kind::MethodDeclaration)
+                || (_case1 == ast::Kind::GetAccessor)
+                || (_case1 == ast::Kind::SetAccessor)
+                || (_case1 == ast::Kind::PropertyDeclaration) =>
+        {
+            (facts | ast::propagate_subtree_facts(ast::node_name((node).unwrap())))
+        }
+        _case1 => facts,
+    }
 }
 
 pub fn propagate_subtree_list(list: Option<Id<ast::NodeList>>) -> i64 {
-    if (list).is_none() {
-        return 0i64;
+    let mut facts = 0i64;
+    if (list).is_some() {
+        for node in (list).unwrap().get().nodes.walk() {
+            facts = (facts | ast::propagate_subtree_facts(Some(node)));
+        }
     };
-    ast::propagate_subtree_nodes((list).unwrap().get().nodes)
+    facts
 }
 
-pub fn propagate_subtree_nodes(nodes: List<Id<ast::Node>>) -> i64 {
-    let mut facts = 0i64;
-    for node in nodes.walk() {
-        facts = (facts | ast::propagate_subtree_facts(Some(node)));
+// Stops at the first matching assignment target.
+pub fn contains_object_rest_or_spread(node: Id<ast::Node>) -> bool {
+    let facts = ast::subtree_facts(node);
+    if ((facts & 131072i64) != 0i64) {
+        return true;
+    };
+    if ((facts & 1024i64) == 0i64) {
+        return false;
+    };
+    let data = node.get().data.variant();
+    let elements: List<Id<ast::Node>> = match data {
+        _case1 if is::<Id<ast::BindingPattern>>(_case1) => {
+            unpack::<Id<ast::BindingPattern>>(data).get().elements.get().nodes
+        }
+        _case1 if is::<Id<ast::CollectionLiteral>>(_case1) => {
+            ast::node_list_nodes(unpack::<Id<ast::CollectionLiteral>>(data).get().elements)
+        }
+        _case1 => {
+            return false;
+        }
+    };
+    for element in elements.walk() {
+        let target = ast::binding_or_assignment_target(element);
+        if (((target).is_some() && ast::is_assignment_pattern((target).unwrap()))
+            && ast::contains_object_rest_or_spread((target).unwrap()))
+        {
+            return true;
+        }
     }
-    facts
+    false
 }
 
 pub fn subtree_propagation_exclusion(node: Id<ast::Node>) -> ast::SubtreeFlag {
@@ -390,79 +198,34 @@ pub fn token_subtree_facts(kind: ast::Kind) -> i64 {
     }
 }
 
-pub fn plan_function_subtree_facts(frame: Id<ast::SubtreeFactsFrame>, data: Id<ast::FunctionLike>) -> () {
-    let kind = frame.get().node.get().kind;
-    let modifiers = ast::modifier_flags(frame.get().node);
+pub fn function_subtree_facts(node: Id<ast::Node>, data: Id<ast::FunctionLike>) -> i64 {
+    let kind = node.get().kind;
+    let modifiers = ast::modifier_flags(node);
     if (((kind == ast::Kind::FunctionDeclaration) && ((modifiers & 128i64) != 0i64))
         || (((data.get().body).is_none() && (kind != ast::Kind::FunctionExpression))
             && (kind != ast::Kind::ArrowFunction)))
     {
-        put!(frame, facts, 1i64);
-        return ();
+        return 1i64;
     };
-    ast::subtree_facts_list(frame, data.get().modifiers);
+    let mut facts = (((((ast::propagate_subtree_list(data.get().modifiers)
+        | ast::propagate_subtree_list(data.get().parameters))
+        | ast::propagate_subtree_facts(data.get().body))
+        | ast::erased_subtree_list(data.get().type_parameters))
+        | ast::erased_subtree(data.get().return_type))
+        | ast::erased_subtree(data.get().full_signature));
     if ast::can_have_asterisk(kind) {
-        ast::subtree_facts_child(
-            frame,
-            data.get().asterisk,
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
+        facts = (facts | ast::propagate_subtree_facts(data.get().asterisk));
     };
     if ((kind != ast::Kind::Constructor) && (kind != ast::Kind::ArrowFunction)) {
-        ast::subtree_facts_child(
-            frame,
-            data.get().name,
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
+        facts = (facts | ast::propagate_subtree_facts(data.get().name));
     };
     if (kind == ast::Kind::MethodDeclaration) {
-        put!(
-            frame,
-            facts,
-            (frame.get().facts | ast::erased_subtree(data.get().postfix))
-        );
-    };
-    put!(
-        frame,
-        facts,
-        (frame.get().facts | ast::erased_subtree_list(data.get().type_parameters))
-    );
-    ast::subtree_facts_list(frame, data.get().parameters);
-    if (kind == ast::Kind::MethodDeclaration) {
-        ast::subtree_facts_child(
-            frame,
-            data.get().body,
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-    };
-    put!(
-        frame,
-        facts,
-        (frame.get().facts
-            | (ast::erased_subtree(data.get().return_type) | ast::erased_subtree(data.get().full_signature)))
-    );
-    if (kind != ast::Kind::MethodDeclaration) {
-        ast::subtree_facts_child(
-            frame,
-            data.get().body,
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
+        facts = (facts | ast::erased_subtree(data.get().postfix));
     };
     if ((modifiers & 1024i64) != 0i64) {
-        put!(
-            frame,
-            facts,
-            (frame.get().facts | ast::async_function_subtree_facts(kind, data))
-        );
-    }
+        facts = (facts | ast::async_function_subtree_facts(kind, data));
+    };
+    facts
 }
 
 pub fn async_function_subtree_facts(kind: ast::Kind, data: Id<ast::FunctionLike>) -> i64 {
@@ -483,538 +246,197 @@ pub fn subtree_flag_if(condition: bool, flag: ast::SubtreeFlag) -> i64 {
     if condition { ast::subtree_bit(flag) } else { 0i64 }
 }
 
-pub fn plan_subtree_facts(frame: Id<ast::SubtreeFactsFrame>) -> () {
-    let node = frame.get().node;
+pub fn computed_subtree_facts(node: Id<ast::Node>) -> i64 {
     if ast::is_type_syntax_node(node) {
-        put!(frame, facts, 1i64);
-        return ();
+        return 1i64;
     };
     let data = node.get().data.variant();
     match data {
-        _case1 if is::<Id<ast::KeywordType>>(_case1) => {
-            put!(frame, facts, 1i64);
-        }
-        _case1 if is::<Id<ast::Token>>(_case1) => {
-            put!(frame, facts, ast::token_subtree_facts(node.get().kind));
-        }
+        _case1 if is::<Id<ast::KeywordType>>(_case1) => 1i64,
+        _case1 if is::<Id<ast::Token>>(_case1) => ast::token_subtree_facts(node.get().kind),
         _case1 if is::<Id<ast::Identifier>>(_case1) => {
-            put!(
-                frame,
-                facts,
-                if (node.get().kind == ast::Kind::PrivateIdentifier) {
-                    1048576i64
-                } else {
-                    4194304i64
-                }
-            );
+            ast::subtree_bit(if (node.get().kind == ast::Kind::PrivateIdentifier) {
+                ast::SubtreeFlag::ContainsClassFields
+            } else {
+                ast::SubtreeFlag::ContainsIdentifier
+            })
         }
-        _case1 if is::<Id<ast::Literal>>(_case1) => {
-            ast::plan_literal_subtree_facts(frame, unpack::<Id<ast::Literal>>(data));
-        }
+        _case1 if is::<Id<ast::Literal>>(_case1) => ast::literal_subtree_facts(node, unpack::<Id<ast::Literal>>(data)),
         _case1 if is::<Id<ast::QualifiedName>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::QualifiedName>>(data).get().left),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::QualifiedName>>(data).get().right),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                ast::subtree_flag_if(
+            ((ast::propagate_subtree_facts(Some(unpack::<Id<ast::QualifiedName>>(data).get().left))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::QualifiedName>>(data).get().right)))
+                | ast::subtree_flag_if(
                     (node.get().kind == ast::Kind::JsxNamespacedName),
-                    ast::SubtreeFlag::ContainsJsx
-                )
-            );
+                    ast::SubtreeFlag::ContainsJsx,
+                ))
         }
-        _case1 if is::<Id<ast::WrappedExpression>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::WrappedExpression>>(data).get().expression),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                ast::wrapped_expression_facts(node.get().kind, 4294967295i64),
-            );
-            put!(frame, facts, ast::wrapped_expression_facts(node.get().kind, 0i64));
-        }
+        _case1 if is::<Id<ast::WrappedExpression>>(_case1) => ast::wrapped_expression_facts(
+            node.get().kind,
+            ast::propagate_subtree_facts(Some(unpack::<Id<ast::WrappedExpression>>(data).get().expression)),
+        ),
         _case1 if is::<Id<ast::BinaryExpression>>(_case1) => {
-            ast::plan_binary_subtree_facts(frame, unpack::<Id<ast::BinaryExpression>>(data));
+            ast::binary_subtree_facts(unpack::<Id<ast::BinaryExpression>>(data))
         }
         _case1 if is::<Id<ast::UnaryExpression>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::UnaryExpression>>(data).get().operand),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            ast::propagate_subtree_facts(Some(unpack::<Id<ast::UnaryExpression>>(data).get().operand))
         }
         _case1 if is::<Id<ast::SyntheticReference>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::SyntheticReference>>(data).get().expression),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::SyntheticReference>>(data).get().this_arg),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            (ast::propagate_subtree_facts(Some(unpack::<Id<ast::SyntheticReference>>(data).get().expression))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::SyntheticReference>>(data).get().this_arg)))
         }
         _case1 if is::<Id<ast::ConditionalExpression>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ConditionalExpression>>(data).get().condition),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ConditionalExpression>>(data).get().question_token),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ConditionalExpression>>(data).get().when_true),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ConditionalExpression>>(data).get().colon_token),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ConditionalExpression>>(data).get().when_false),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            ((((ast::propagate_subtree_facts(Some(unpack::<Id<ast::ConditionalExpression>>(data).get().condition))
+                | ast::propagate_subtree_facts(Some(
+                    unpack::<Id<ast::ConditionalExpression>>(data).get().question_token,
+                )))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ConditionalExpression>>(data).get().when_true)))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ConditionalExpression>>(data).get().colon_token)))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ConditionalExpression>>(data).get().when_false)))
         }
         _case1 if is::<Id<ast::TaggedTemplate>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::TaggedTemplate>>(data).get().tag),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::TaggedTemplate>>(data).get().question_dot,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                ast::erased_subtree_list(unpack::<Id<ast::TaggedTemplate>>(data).get().type_arguments)
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::TaggedTemplate>>(data).get().template),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            (((ast::propagate_subtree_facts(Some(unpack::<Id<ast::TaggedTemplate>>(data).get().tag))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::TaggedTemplate>>(data).get().question_dot))
+                | ast::erased_subtree_list(unpack::<Id<ast::TaggedTemplate>>(data).get().type_arguments))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::TaggedTemplate>>(data).get().template)))
         }
         _case1 if is::<Id<ast::AccessExpression>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::AccessExpression>>(data).get().expression),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::AccessExpression>>(data).get().question_dot,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::AccessExpression>>(data).get().name),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            if ((node.get().kind == ast::Kind::PropertyAccessExpression)
-                && (unpack::<Id<ast::AccessExpression>>(data).get().name.get().kind != ast::Kind::Identifier))
-            {
-                put!(frame, facts, 8388608i64);
-            }
+            (((ast::propagate_subtree_facts(Some(unpack::<Id<ast::AccessExpression>>(data).get().expression))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::AccessExpression>>(data).get().question_dot))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::AccessExpression>>(data).get().name)))
+                | ast::subtree_flag_if(
+                    ((node.get().kind == ast::Kind::PropertyAccessExpression)
+                        && (unpack::<Id<ast::AccessExpression>>(data).get().name.get().kind != ast::Kind::Identifier)),
+                    ast::SubtreeFlag::ContainsPrivateIdentifierInExpression,
+                ))
         }
         _case1 if is::<Id<ast::CallExpression>>(_case1) => {
-            ast::plan_call_subtree_facts(frame, unpack::<Id<ast::CallExpression>>(data));
+            ast::call_subtree_facts(node, unpack::<Id<ast::CallExpression>>(data))
         }
         _case1 if is::<Id<ast::CollectionLiteral>>(_case1) => {
-            ast::subtree_facts_list(frame, unpack::<Id<ast::CollectionLiteral>>(data).get().elements);
+            ast::propagate_subtree_list(unpack::<Id<ast::CollectionLiteral>>(data).get().elements)
         }
         _case1 if is::<Id<ast::PropertyAssignment>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::PropertyAssignment>>(data).get().name),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::PropertyAssignment>>(data).get().type_,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::PropertyAssignment>>(data).get().initializer),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            ((ast::propagate_subtree_facts(Some(unpack::<Id<ast::PropertyAssignment>>(data).get().name))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::PropertyAssignment>>(data).get().type_))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::PropertyAssignment>>(data).get().initializer)))
         }
         _case1 if is::<Id<ast::ShorthandProperty>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ShorthandProperty>>(data).get().name),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ShorthandProperty>>(data).get().type_,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ShorthandProperty>>(data).get().initializer,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(frame, facts, 1i64);
+            (((ast::propagate_subtree_facts(Some(unpack::<Id<ast::ShorthandProperty>>(data).get().name))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ShorthandProperty>>(data).get().type_))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ShorthandProperty>>(data).get().initializer))
+                | 1i64)
         }
         _case1 if is::<Id<ast::TemplateExpression>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::TemplateExpression>>(data).get().head),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_list(frame, Some(unpack::<Id<ast::TemplateExpression>>(data).get().spans));
+            (ast::propagate_subtree_facts(Some(unpack::<Id<ast::TemplateExpression>>(data).get().head))
+                | ast::propagate_subtree_list(Some(unpack::<Id<ast::TemplateExpression>>(data).get().spans)))
         }
         _case1 if is::<Id<ast::TemplateSpan>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::TemplateSpan>>(data).get().expression),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::TemplateSpan>>(data).get().literal),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            (ast::propagate_subtree_facts(Some(unpack::<Id<ast::TemplateSpan>>(data).get().expression))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::TemplateSpan>>(data).get().literal)))
         }
         _case1 if is::<Id<ast::MetaProperty>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::MetaProperty>>(data).get().name),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                (4294967295i64 ^ 4194304i64),
-            );
+            (ast::propagate_subtree_facts(Some(unpack::<Id<ast::MetaProperty>>(data).get().name))
+                & (4294967295i64 ^ 4194304i64))
         }
         _case1 if is::<Id<ast::YieldExpression>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::YieldExpression>>(data).get().expression,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(frame, facts, 2048i64);
+            (ast::propagate_subtree_facts(unpack::<Id<ast::YieldExpression>>(data).get().expression) | 2048i64)
         }
         _case1 if is::<Id<ast::SourceFile>>(_case1) => {
-            ast::subtree_facts_list(frame, Some(unpack::<Id<ast::SourceFile>>(data).get().statements));
+            ast::propagate_subtree_list(Some(unpack::<Id<ast::SourceFile>>(data).get().statements))
         }
         _case1 if is::<Id<ast::TypedExpression>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::TypedExpression>>(data).get().expression),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(frame, facts, 1i64);
+            (ast::propagate_subtree_facts(Some(unpack::<Id<ast::TypedExpression>>(data).get().expression)) | 1i64)
         }
         _case1 if is::<Id<ast::Instantiation>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::Instantiation>>(data).get().expression),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                ast::erased_subtree_list(unpack::<Id<ast::Instantiation>>(data).get().arguments)
-            );
+            (ast::propagate_subtree_facts(Some(unpack::<Id<ast::Instantiation>>(data).get().expression))
+                | ast::erased_subtree_list(unpack::<Id<ast::Instantiation>>(data).get().arguments))
         }
         _case1 if is::<Id<ast::FunctionLike>>(_case1) => {
-            ast::plan_function_subtree_facts(frame, unpack::<Id<ast::FunctionLike>>(data));
+            ast::function_subtree_facts(node, unpack::<Id<ast::FunctionLike>>(data))
         }
-        _case1 if is::<Id<ast::Parameter>>(_case1) => {
-            ast::plan_parameter_subtree_facts(frame, unpack::<Id<ast::Parameter>>(data));
-        }
+        _case1 if is::<Id<ast::Parameter>>(_case1) => ast::parameter_subtree_facts(unpack::<Id<ast::Parameter>>(data)),
         _case1 if is::<Id<ast::BindingPattern>>(_case1) => {
-            ast::plan_binding_subtree_facts(frame, unpack::<Id<ast::BindingPattern>>(data));
+            ast::binding_subtree_facts(node.get().kind, unpack::<Id<ast::BindingPattern>>(data))
         }
         _case1 if is::<Id<ast::BindingElement>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::BindingElement>>(data).get().property_name,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::BindingElement>>(data).get().name,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::BindingElement>>(data).get().initializer,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                ast::subtree_flag_if(
+            (((ast::propagate_subtree_facts(unpack::<Id<ast::BindingElement>>(data).get().property_name)
+                | ast::propagate_subtree_facts(unpack::<Id<ast::BindingElement>>(data).get().name))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::BindingElement>>(data).get().initializer))
+                | ast::subtree_flag_if(
                     (unpack::<Id<ast::BindingElement>>(data).get().rest).is_some(),
-                    ast::SubtreeFlag::ContainsRestOrSpread
-                )
-            );
+                    ast::SubtreeFlag::ContainsRestOrSpread,
+                ))
         }
+        _case1 => ast::statement_subtree_facts(node),
+    }
+}
+
+pub fn statement_subtree_facts(node: Id<ast::Node>) -> i64 {
+    let data = node.get().data.variant();
+    match data {
         _case1 if is::<Id<ast::StatementBlock>>(_case1) => {
-            ast::subtree_facts_list(frame, Some(unpack::<Id<ast::StatementBlock>>(data).get().statements));
+            ast::propagate_subtree_list(Some(unpack::<Id<ast::StatementBlock>>(data).get().statements))
         }
-        _case1 if is::<Id<ast::StatementOperand>>(_case1) => {
-            ast::plan_statement_operand_subtree_facts(frame, unpack::<Id<ast::StatementOperand>>(data));
-        }
+        _case1 if is::<Id<ast::StatementOperand>>(_case1) => match node.get().kind {
+            _case2 if (_case2 == ast::Kind::ReturnStatement) => {
+                (ast::propagate_subtree_facts(unpack::<Id<ast::StatementOperand>>(data).get().operand) | 2048i64)
+            }
+            _case2 if (_case2 == ast::Kind::ExpressionStatement) || (_case2 == ast::Kind::ThrowStatement) => {
+                ast::propagate_subtree_facts(unpack::<Id<ast::StatementOperand>>(data).get().operand)
+            }
+            _case2 => 0i64,
+        },
         _case1 if is::<Id<ast::IfStatement>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::IfStatement>>(data).get().expression),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::IfStatement>>(data).get().then_statement),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::IfStatement>>(data).get().else_statement,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            ((ast::propagate_subtree_facts(Some(unpack::<Id<ast::IfStatement>>(data).get().expression))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::IfStatement>>(data).get().then_statement)))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::IfStatement>>(data).get().else_statement))
         }
         _case1 if is::<Id<ast::GuardedStatement>>(_case1) => {
-            ast::plan_guarded_statement_subtree_facts(frame, unpack::<Id<ast::GuardedStatement>>(data));
+            (ast::propagate_subtree_facts(Some(unpack::<Id<ast::GuardedStatement>>(data).get().expression))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::GuardedStatement>>(data).get().statement)))
         }
         _case1 if is::<Id<ast::ForStatement>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ForStatement>>(data).get().initializer,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ForStatement>>(data).get().condition,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ForStatement>>(data).get().incrementor,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ForStatement>>(data).get().statement),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            (((ast::propagate_subtree_facts(unpack::<Id<ast::ForStatement>>(data).get().initializer)
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ForStatement>>(data).get().condition))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ForStatement>>(data).get().incrementor))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ForStatement>>(data).get().statement)))
         }
         _case1 if is::<Id<ast::ForInOfStatement>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ForInOfStatement>>(data).get().initializer,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ForInOfStatement>>(data).get().expression),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ForInOfStatement>>(data).get().statement),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                ast::subtree_flag_if(
+            (((ast::propagate_subtree_facts(unpack::<Id<ast::ForInOfStatement>>(data).get().initializer)
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ForInOfStatement>>(data).get().expression)))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ForInOfStatement>>(data).get().statement)))
+                | ast::subtree_flag_if(
                     (unpack::<Id<ast::ForInOfStatement>>(data).get().await_token).is_some(),
-                    ast::SubtreeFlag::ContainsForAwaitOrAsyncGenerator
-                )
-            );
+                    ast::SubtreeFlag::ContainsForAwaitOrAsyncGenerator,
+                ))
         }
         _case1 if is::<Id<ast::LabeledStatement>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::LabeledStatement>>(data).get().label),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::LabeledStatement>>(data).get().statement),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            (ast::propagate_subtree_facts(Some(unpack::<Id<ast::LabeledStatement>>(data).get().label))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::LabeledStatement>>(data).get().statement)))
         }
         _case1 if is::<Id<ast::SwitchStatement>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::SwitchStatement>>(data).get().expression),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::SwitchStatement>>(data).get().case_block),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            (ast::propagate_subtree_facts(Some(unpack::<Id<ast::SwitchStatement>>(data).get().expression))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::SwitchStatement>>(data).get().case_block)))
         }
         _case1 if is::<Id<ast::CaseBlock>>(_case1) => {
-            ast::subtree_facts_list(frame, Some(unpack::<Id<ast::CaseBlock>>(data).get().clauses));
+            ast::propagate_subtree_list(Some(unpack::<Id<ast::CaseBlock>>(data).get().clauses))
         }
         _case1 if is::<Id<ast::CaseClause>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::CaseClause>>(data).get().expression,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_list(frame, Some(unpack::<Id<ast::CaseClause>>(data).get().statements));
+            (ast::propagate_subtree_facts(unpack::<Id<ast::CaseClause>>(data).get().expression)
+                | ast::propagate_subtree_list(Some(unpack::<Id<ast::CaseClause>>(data).get().statements)))
         }
         _case1 if is::<Id<ast::TryStatement>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::TryStatement>>(data).get().try_block),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::TryStatement>>(data).get().catch_clause,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::TryStatement>>(data).get().finally_block,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            ((ast::propagate_subtree_facts(Some(unpack::<Id<ast::TryStatement>>(data).get().try_block))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::TryStatement>>(data).get().catch_clause))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::TryStatement>>(data).get().finally_block))
         }
         _case1 if is::<Id<ast::CatchClause>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::CatchClause>>(data).get().variable,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::CatchClause>>(data).get().block),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                ast::subtree_flag_if(
+            ((ast::propagate_subtree_facts(unpack::<Id<ast::CatchClause>>(data).get().variable)
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::CatchClause>>(data).get().block)))
+                | ast::subtree_flag_if(
                     (unpack::<Id<ast::CatchClause>>(data).get().variable).is_none(),
-                    ast::SubtreeFlag::ContainsMissingCatchClauseVariable
-                )
-            );
+                    ast::SubtreeFlag::ContainsMissingCatchClauseVariable,
+                ))
         }
         _case1
             if is::<Id<ast::VariableStatement>>(_case1)
@@ -1022,502 +444,172 @@ pub fn plan_subtree_facts(frame: Id<ast::SubtreeFactsFrame>) -> () {
                 || is::<Id<ast::EnumDeclaration>>(_case1)
                 || is::<Id<ast::ModuleDeclaration>>(_case1) =>
         {
-            ast::plan_ambient_capable_subtree_facts(frame);
+            ast::ambient_capable_subtree_facts(node)
         }
         _case1 if is::<Id<ast::VariableDeclarationList>>(_case1) => {
-            ast::subtree_facts_list(
-                frame,
-                Some(unpack::<Id<ast::VariableDeclarationList>>(data).get().declarations),
-            );
-            put!(
-                frame,
-                facts,
-                ast::subtree_flag_if(
-                    (((node.get().flags as i64) & 4i64) != 0i64),
-                    ast::SubtreeFlag::ContainsUsing
-                )
-            );
+            (ast::propagate_subtree_list(Some(
+                unpack::<Id<ast::VariableDeclarationList>>(data).get().declarations,
+            )) | ast::subtree_flag_if(
+                (((node.get().flags as i64) & 4i64) != 0i64),
+                ast::SubtreeFlag::ContainsUsing,
+            ))
         }
         _case1 if is::<Id<ast::VariableDeclaration>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::VariableDeclaration>>(data).get().name),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                (ast::erased_subtree(unpack::<Id<ast::VariableDeclaration>>(data).get().exclamation)
-                    | ast::erased_subtree(unpack::<Id<ast::VariableDeclaration>>(data).get().type_))
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::VariableDeclaration>>(data).get().initializer,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            (((ast::propagate_subtree_facts(Some(unpack::<Id<ast::VariableDeclaration>>(data).get().name))
+                | ast::erased_subtree(unpack::<Id<ast::VariableDeclaration>>(data).get().exclamation))
+                | ast::erased_subtree(unpack::<Id<ast::VariableDeclaration>>(data).get().type_))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::VariableDeclaration>>(data).get().initializer))
         }
-        _case1 if is::<Id<ast::HeritageClause>>(_case1) => {
-            ast::plan_heritage_subtree_facts(frame, unpack::<Id<ast::HeritageClause>>(data));
-        }
+        _case1 if is::<Id<ast::HeritageClause>>(_case1) => match unpack::<Id<ast::HeritageClause>>(data).get().token {
+            _case3 if (_case3 == ast::Kind::ExtendsKeyword) => {
+                ast::propagate_subtree_list(Some(unpack::<Id<ast::HeritageClause>>(data).get().types))
+            }
+            _case3 if (_case3 == ast::Kind::ImplementsKeyword) => 1i64,
+            _case3 => 0i64,
+        },
         _case1 if is::<Id<ast::PropertyDeclaration>>(_case1) => {
-            ast::subtree_facts_list(frame, unpack::<Id<ast::PropertyDeclaration>>(data).get().modifiers);
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::PropertyDeclaration>>(data).get().name),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                ((ast::erased_subtree(unpack::<Id<ast::PropertyDeclaration>>(data).get().postfix)
-                    | ast::erased_subtree(unpack::<Id<ast::PropertyDeclaration>>(data).get().type_))
-                    | 1048576i64)
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::PropertyDeclaration>>(data).get().initializer,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            (((((ast::propagate_subtree_list(unpack::<Id<ast::PropertyDeclaration>>(data).get().modifiers)
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::PropertyDeclaration>>(data).get().name)))
+                | ast::erased_subtree(unpack::<Id<ast::PropertyDeclaration>>(data).get().postfix))
+                | ast::erased_subtree(unpack::<Id<ast::PropertyDeclaration>>(data).get().type_))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::PropertyDeclaration>>(data).get().initializer))
+                | 1048576i64)
         }
         _case1 if is::<Id<ast::ClassStaticBlock>>(_case1) => {
-            ast::subtree_facts_list(frame, unpack::<Id<ast::ClassStaticBlock>>(data).get().modifiers);
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ClassStaticBlock>>(data).get().body),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(frame, facts, 1048576i64);
+            ((ast::propagate_subtree_list(unpack::<Id<ast::ClassStaticBlock>>(data).get().modifiers)
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ClassStaticBlock>>(data).get().body)))
+                | 1048576i64)
         }
         _case1 if is::<Id<ast::EnumMember>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::EnumMember>>(data).get().name),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::EnumMember>>(data).get().initializer,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(frame, facts, 1i64);
+            ((ast::propagate_subtree_facts(Some(unpack::<Id<ast::EnumMember>>(data).get().name))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::EnumMember>>(data).get().initializer))
+                | 1i64)
         }
         _case1
             if is::<Id<ast::ImportEqualsDeclaration>>(_case1)
                 || is::<Id<ast::ImportClause>>(_case1)
                 || is::<Id<ast::ImportExportSpecifier>>(_case1)
-                || is::<Id<ast::ModuleBinding>>(_case1) =>
+                || is::<Id<ast::ModuleBinding>>(_case1)
+                || is::<Id<ast::ImportDeclaration>>(_case1)
+                || is::<Id<ast::ModuleSpecifiers>>(_case1)
+                || is::<Id<ast::ExportDeclaration>>(_case1)
+                || is::<Id<ast::ExportAssignment>>(_case1)
+                || is::<Id<ast::ImportAttributes>>(_case1)
+                || is::<Id<ast::ImportAttribute>>(_case1) =>
         {
-            ast::plan_module_binding_subtree_facts(frame);
+            ast::module_subtree_facts(node)
         }
-        _case1 if is::<Id<ast::ImportDeclaration>>(_case1) => {
-            ast::subtree_facts_list(frame, unpack::<Id<ast::ImportDeclaration>>(data).get().modifiers);
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ImportDeclaration>>(data).get().clause,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ImportDeclaration>>(data).get().specifier),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ImportDeclaration>>(data).get().attributes,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-        }
-        _case1 if is::<Id<ast::ModuleSpecifiers>>(_case1) => {
-            ast::subtree_facts_list(frame, Some(unpack::<Id<ast::ModuleSpecifiers>>(data).get().elements));
-        }
-        _case1 if is::<Id<ast::ExportDeclaration>>(_case1) => {
-            ast::subtree_facts_list(frame, unpack::<Id<ast::ExportDeclaration>>(data).get().modifiers);
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ExportDeclaration>>(data).get().clause,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ExportDeclaration>>(data).get().specifier,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ExportDeclaration>>(data).get().attributes,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                ast::subtree_flag_if(
-                    unpack::<Id<ast::ExportDeclaration>>(data).get().is_type_only,
-                    ast::SubtreeFlag::ContainsTypeScript
-                )
-            );
-        }
-        _case1 if is::<Id<ast::ExportAssignment>>(_case1) => {
-            ast::subtree_facts_list(frame, unpack::<Id<ast::ExportAssignment>>(data).get().modifiers);
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ExportAssignment>>(data).get().type_,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ExportAssignment>>(data).get().expression),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                ast::subtree_flag_if(
-                    unpack::<Id<ast::ExportAssignment>>(data).get().is_export_equals,
-                    ast::SubtreeFlag::ContainsTypeScript
-                )
-            );
-        }
-        _case1 if is::<Id<ast::ImportAttributes>>(_case1) => {
-            ast::subtree_facts_list(frame, Some(unpack::<Id<ast::ImportAttributes>>(data).get().elements));
-        }
-        _case1 if is::<Id<ast::ImportAttribute>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ImportAttribute>>(data).get().name,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ImportAttribute>>(data).get().value),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-        }
-        _case1 if is::<Id<ast::JsxElement>>(_case1) => {
-            ast::plan_jsx_element_subtree_facts(frame, unpack::<Id<ast::JsxElement>>(data));
-        }
-        _case1 if is::<Id<ast::JsxOpening>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::JsxOpening>>(data).get().tag),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                (ast::erased_subtree_list(unpack::<Id<ast::JsxOpening>>(data).get().type_arguments) | 2i64)
-            );
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::JsxOpening>>(data).get().attributes),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-        }
-        _case1 if is::<Id<ast::JsxClosing>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::JsxClosing>>(data).get().tag),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(frame, facts, 2i64);
-        }
-        _case1 if is::<Id<ast::JsxAttributes>>(_case1) => {
-            ast::subtree_facts_list(frame, Some(unpack::<Id<ast::JsxAttributes>>(data).get().properties));
-            put!(frame, facts, 2i64);
-        }
-        _case1 if is::<Id<ast::JsxAttribute>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::JsxAttribute>>(data).get().name),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::JsxAttribute>>(data).get().initializer,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(frame, facts, 2i64);
-        }
-        _case1 if is::<Id<ast::JsxExpression>>(_case1) => {
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::JsxExpression>>(data).get().expression,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(frame, facts, 2i64);
-        }
-        _case1 if is::<Id<ast::JsxText>>(_case1) => {
-            put!(frame, facts, 2i64);
-        }
-        _case1 => {}
-    };
-    ()
+        _case1 => ast::jsx_subtree_facts(node),
+    }
 }
 
-pub fn plan_literal_subtree_facts(frame: Id<ast::SubtreeFactsFrame>, data: Id<ast::Literal>) -> () {
-    let node = frame.get().node;
+pub fn literal_subtree_facts(node: Id<ast::Node>, data: Id<ast::Literal>) -> i64 {
     let template = ((((node.get().kind == ast::Kind::NoSubstitutionTemplateLiteral)
         || (node.get().kind == ast::Kind::TemplateHead))
         || (node.get().kind == ast::Kind::TemplateMiddle))
         || (node.get().kind == ast::Kind::TemplateTail));
-    if (template && ((data.get().template_flags & 2048i64) != 0i64)) {
-        put!(frame, facts, 16777216i64);
-    }
+    ast::subtree_flag_if(
+        (template && ((data.get().template_flags & 2048i64) != 0i64)),
+        ast::SubtreeFlag::ContainsInvalidTemplateEscape,
+    )
 }
 
-pub fn plan_binary_subtree_facts(frame: Id<ast::SubtreeFactsFrame>, data: Id<ast::BinaryExpression>) -> () {
-    ast::subtree_facts_list(frame, data.get().modifiers);
-    ast::subtree_facts_child(
-        frame,
-        Some(data.get().left),
-        ast::SubtreeFactsMode::Propagate,
-        ast::SubtreeFactsReduction::Union,
-        4294967295i64,
-    );
-    ast::subtree_facts_child(
-        frame,
-        data.get().type_,
-        ast::SubtreeFactsMode::Propagate,
-        ast::SubtreeFactsReduction::Union,
-        4294967295i64,
-    );
-    ast::subtree_facts_child(
-        frame,
-        Some(data.get().operator_token),
-        ast::SubtreeFactsMode::Propagate,
-        ast::SubtreeFactsReduction::Union,
-        4294967295i64,
-    );
-    ast::subtree_facts_child(
-        frame,
-        Some(data.get().right),
-        ast::SubtreeFactsMode::Propagate,
-        ast::SubtreeFactsReduction::Union,
-        4294967295i64,
-    );
+pub fn binary_subtree_facts(data: Id<ast::BinaryExpression>) -> i64 {
+    let mut facts = ((((ast::propagate_subtree_list(data.get().modifiers)
+        | ast::propagate_subtree_facts(Some(data.get().left)))
+        | ast::propagate_subtree_facts(data.get().type_))
+        | ast::propagate_subtree_facts(Some(data.get().operator_token)))
+        | ast::propagate_subtree_facts(Some(data.get().right)));
     if ((data.get().operator_token.get().kind == ast::Kind::InKeyword)
         && (data.get().left.get().kind == ast::Kind::PrivateIdentifier))
     {
-        put!(frame, facts, (1048576i64 | 8388608i64));
+        facts = (facts | (1048576i64 | 8388608i64));
     };
-    if ((data.get().operator_token.get().kind == ast::Kind::EqualsToken) && ast::is_assignment_pattern(data.get().left))
+    if (((data.get().operator_token.get().kind == ast::Kind::EqualsToken)
+        && ast::is_assignment_pattern(data.get().left))
+        && ast::contains_object_rest_or_spread(data.get().left))
     {
-        ast::subtree_facts_child(
-            frame,
-            Some(data.get().left),
-            ast::SubtreeFactsMode::ObjectRest,
-            ast::SubtreeFactsReduction::ObjectRest,
-            4294967295i64,
-        );
-    }
-}
-
-pub fn plan_call_subtree_facts(frame: Id<ast::SubtreeFactsFrame>, data: Id<ast::CallExpression>) -> () {
-    let node = frame.get().node;
-    ast::subtree_facts_child(
-        frame,
-        Some(data.get().expression),
-        ast::SubtreeFactsMode::Propagate,
-        ast::SubtreeFactsReduction::Union,
-        4294967295i64,
-    );
-    if (node.get().kind == ast::Kind::CallExpression) {
-        ast::subtree_facts_child(
-            frame,
-            data.get().question_dot,
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
+        facts = (facts | 131072i64);
     };
-    put!(frame, facts, ast::erased_subtree_list(data.get().type_arguments));
-    ast::subtree_facts_list(frame, data.get().arguments);
-    if ((node.get().kind == ast::Kind::CallExpression) && ast::is_import_call(Some(node))) {
-        put!(frame, facts, (frame.get().facts | 524288i64));
-    }
+    facts
 }
 
-pub fn plan_parameter_subtree_facts(frame: Id<ast::SubtreeFactsFrame>, data: Id<ast::Parameter>) -> () {
+pub fn call_subtree_facts(node: Id<ast::Node>, data: Id<ast::CallExpression>) -> i64 {
+    let mut facts = ((ast::propagate_subtree_facts(Some(data.get().expression))
+        | ast::erased_subtree_list(data.get().type_arguments))
+        | ast::propagate_subtree_list(data.get().arguments));
+    if (node.get().kind == ast::Kind::CallExpression) {
+        facts = (facts
+            | (ast::propagate_subtree_facts(data.get().question_dot)
+                | ast::subtree_flag_if(ast::is_import_call(Some(node)), ast::SubtreeFlag::ContainsDynamicImport)));
+    };
+    facts
+}
+
+pub fn parameter_subtree_facts(data: Id<ast::Parameter>) -> i64 {
     if ((data.get().name.get().kind == ast::Kind::Identifier)
         && same_bytes(early_ast_Node_text!(data.get().name), bytes!(536882861, b"this")))
     {
-        put!(frame, facts, 1i64);
-    } else {
-        ast::subtree_facts_list(frame, data.get().modifiers);
-        ast::subtree_facts_child(
-            frame,
-            Some(data.get().name),
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-        put!(
-            frame,
-            facts,
-            (ast::erased_subtree(data.get().question) | ast::erased_subtree(data.get().type_))
-        );
-        ast::subtree_facts_child(
-            frame,
-            data.get().initializer,
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-    }
+        return 1i64;
+    };
+    ((((ast::propagate_subtree_list(data.get().modifiers) | ast::propagate_subtree_facts(Some(data.get().name)))
+        | ast::erased_subtree(data.get().question))
+        | ast::erased_subtree(data.get().type_))
+        | ast::propagate_subtree_facts(data.get().initializer))
 }
 
-pub fn plan_binding_subtree_facts(frame: Id<ast::SubtreeFactsFrame>, data: Id<ast::BindingPattern>) -> () {
-    let node = frame.get().node;
-    let reduction = match node.get().kind {
-        _case1 if (_case1 == ast::Kind::ObjectBindingPattern) => ast::SubtreeFactsReduction::ObjectBindingElement,
-        _case1 if (_case1 == ast::Kind::ArrayBindingPattern) => ast::SubtreeFactsReduction::BindingElement,
+pub fn binding_subtree_facts(kind: ast::Kind, data: Id<ast::BindingPattern>) -> i64 {
+    if ((kind != ast::Kind::ObjectBindingPattern) && (kind != ast::Kind::ArrayBindingPattern)) {
+        return 0i64;
+    };
+    let mut facts = ast::propagate_subtree_list(Some(data.get().elements));
+    let rest = 65536i64;
+    if ((kind == ast::Kind::ObjectBindingPattern) && ((facts & rest) != 0i64)) {
+        facts = (facts | (131072i64 | 1024i64));
+    };
+    (facts & (4294967295i64 ^ rest))
+}
+
+pub fn jsx_subtree_facts(node: Id<ast::Node>) -> i64 {
+    let data = node.get().data.variant();
+    let facts = match data {
+        _case1 if is::<Id<ast::JsxElement>>(_case1) => {
+            (ast::propagate_subtree_list(Some(unpack::<Id<ast::JsxElement>>(data).get().children_list))
+                | if (node.get().kind == ast::Kind::JsxElement) {
+                    (ast::propagate_subtree_facts(Some(unpack::<Id<ast::JsxElement>>(data).get().opening))
+                        | ast::propagate_subtree_facts(Some(unpack::<Id<ast::JsxElement>>(data).get().closing)))
+                } else {
+                    0i64
+                })
+        }
+        _case1 if is::<Id<ast::JsxOpening>>(_case1) => {
+            ((ast::propagate_subtree_facts(Some(unpack::<Id<ast::JsxOpening>>(data).get().tag))
+                | ast::erased_subtree_list(unpack::<Id<ast::JsxOpening>>(data).get().type_arguments))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::JsxOpening>>(data).get().attributes)))
+        }
+        _case1 if is::<Id<ast::JsxClosing>>(_case1) => {
+            ast::propagate_subtree_facts(Some(unpack::<Id<ast::JsxClosing>>(data).get().tag))
+        }
+        _case1 if is::<Id<ast::JsxAttributes>>(_case1) => {
+            ast::propagate_subtree_list(Some(unpack::<Id<ast::JsxAttributes>>(data).get().properties))
+        }
+        _case1 if is::<Id<ast::JsxAttribute>>(_case1) => {
+            (ast::propagate_subtree_facts(Some(unpack::<Id<ast::JsxAttribute>>(data).get().name))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::JsxAttribute>>(data).get().initializer))
+        }
+        _case1 if is::<Id<ast::JsxExpression>>(_case1) => {
+            ast::propagate_subtree_facts(unpack::<Id<ast::JsxExpression>>(data).get().expression)
+        }
+        _case1 if is::<Id<ast::JsxText>>(_case1) => 0i64,
         _case1 => {
-            return ();
+            return 0i64;
         }
     };
-    for element in data.get().elements.get().nodes.walk() {
-        ast::subtree_facts_child(
-            frame,
-            Some(element),
-            ast::SubtreeFactsMode::Propagate,
-            reduction,
-            4294967295i64,
-        );
-    }
-    ()
+    (facts | 2i64)
 }
 
-pub fn plan_statement_operand_subtree_facts(frame: Id<ast::SubtreeFactsFrame>, data: Id<ast::StatementOperand>) -> () {
-    let node = frame.get().node;
-    if (node.get().kind == ast::Kind::ReturnStatement) {
-        ast::subtree_facts_child(
-            frame,
-            data.get().operand,
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-        put!(frame, facts, 2048i64);
-    } else if ((node.get().kind == ast::Kind::ExpressionStatement) || (node.get().kind == ast::Kind::ThrowStatement)) {
-        ast::subtree_facts_child(
-            frame,
-            data.get().operand,
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-    }
-}
-
-pub fn plan_guarded_statement_subtree_facts(frame: Id<ast::SubtreeFactsFrame>, data: Id<ast::GuardedStatement>) -> () {
-    let node = frame.get().node;
-    if (node.get().kind == ast::Kind::DoStatement) {
-        ast::subtree_facts_child(
-            frame,
-            Some(data.get().statement),
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-    };
-    ast::subtree_facts_child(
-        frame,
-        Some(data.get().expression),
-        ast::SubtreeFactsMode::Propagate,
-        ast::SubtreeFactsReduction::Union,
-        4294967295i64,
-    );
-    if (node.get().kind != ast::Kind::DoStatement) {
-        ast::subtree_facts_child(
-            frame,
-            Some(data.get().statement),
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-    }
-}
-
-pub fn plan_heritage_subtree_facts(frame: Id<ast::SubtreeFactsFrame>, data: Id<ast::HeritageClause>) -> () {
-    if (data.get().token == ast::Kind::ExtendsKeyword) {
-        ast::subtree_facts_list(frame, Some(data.get().types));
-    } else if (data.get().token == ast::Kind::ImplementsKeyword) {
-        put!(frame, facts, 1i64);
-    }
-}
-
-pub fn plan_jsx_element_subtree_facts(frame: Id<ast::SubtreeFactsFrame>, data: Id<ast::JsxElement>) -> () {
-    let node = frame.get().node;
-    if (node.get().kind == ast::Kind::JsxElement) {
-        ast::subtree_facts_child(
-            frame,
-            Some(data.get().opening),
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-    };
-    ast::subtree_facts_list(frame, Some(data.get().children_list));
-    if (node.get().kind == ast::Kind::JsxElement) {
-        ast::subtree_facts_child(
-            frame,
-            Some(data.get().closing),
-            ast::SubtreeFactsMode::Propagate,
-            ast::SubtreeFactsReduction::Union,
-            4294967295i64,
-        );
-    };
-    put!(frame, facts, 2i64);
-    ()
-}
-
-pub fn plan_module_binding_subtree_facts(frame: Id<ast::SubtreeFactsFrame>) -> () {
-    let node = frame.get().node;
+pub fn module_subtree_facts(node: Id<ast::Node>) -> i64 {
+    let erased = 1i64;
     let data = node.get().data.variant();
     match data {
         _case1 if is::<Id<ast::ImportEqualsDeclaration>>(_case1) => {
@@ -1529,151 +621,109 @@ pub fn plan_module_binding_subtree_facts(frame: Id<ast::SubtreeFactsFrame>) -> (
                     .kind
                     != ast::Kind::ExternalModuleReference))
             {
-                put!(frame, facts, 1i64);
+                erased
             } else {
-                ast::subtree_facts_list(frame, unpack::<Id<ast::ImportEqualsDeclaration>>(data).get().modifiers);
-                ast::subtree_facts_child(
-                    frame,
-                    Some(unpack::<Id<ast::ImportEqualsDeclaration>>(data).get().name),
-                    ast::SubtreeFactsMode::Propagate,
-                    ast::SubtreeFactsReduction::Union,
-                    4294967295i64,
-                );
-                ast::subtree_facts_child(
-                    frame,
-                    Some(unpack::<Id<ast::ImportEqualsDeclaration>>(data).get().reference),
-                    ast::SubtreeFactsMode::Propagate,
-                    ast::SubtreeFactsReduction::Union,
-                    4294967295i64,
-                );
+                ((ast::propagate_subtree_list(unpack::<Id<ast::ImportEqualsDeclaration>>(data).get().modifiers)
+                    | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ImportEqualsDeclaration>>(data).get().name)))
+                    | ast::propagate_subtree_facts(Some(
+                        unpack::<Id<ast::ImportEqualsDeclaration>>(data).get().reference,
+                    )))
             }
         }
         _case1 if is::<Id<ast::ImportClause>>(_case1) => {
             if (unpack::<Id<ast::ImportClause>>(data).get().phase == ast::Kind::TypeKeyword) {
-                put!(frame, facts, 1i64);
+                erased
             } else {
-                ast::subtree_facts_child(
-                    frame,
-                    unpack::<Id<ast::ImportClause>>(data).get().name,
-                    ast::SubtreeFactsMode::Propagate,
-                    ast::SubtreeFactsReduction::Union,
-                    4294967295i64,
-                );
-                ast::subtree_facts_child(
-                    frame,
-                    unpack::<Id<ast::ImportClause>>(data).get().bindings,
-                    ast::SubtreeFactsMode::Propagate,
-                    ast::SubtreeFactsReduction::Union,
-                    4294967295i64,
-                );
+                (ast::propagate_subtree_facts(unpack::<Id<ast::ImportClause>>(data).get().name)
+                    | ast::propagate_subtree_facts(unpack::<Id<ast::ImportClause>>(data).get().bindings))
             }
         }
         _case1 if is::<Id<ast::ImportExportSpecifier>>(_case1) => {
             if unpack::<Id<ast::ImportExportSpecifier>>(data).get().is_type_only {
-                put!(frame, facts, 1i64);
+                erased
             } else {
-                ast::subtree_facts_child(
-                    frame,
-                    unpack::<Id<ast::ImportExportSpecifier>>(data).get().property_name,
-                    ast::SubtreeFactsMode::Propagate,
-                    ast::SubtreeFactsReduction::Union,
-                    4294967295i64,
-                );
-                ast::subtree_facts_child(
-                    frame,
-                    Some(unpack::<Id<ast::ImportExportSpecifier>>(data).get().name),
-                    ast::SubtreeFactsMode::Propagate,
-                    ast::SubtreeFactsReduction::Union,
-                    4294967295i64,
-                );
+                (ast::propagate_subtree_facts(unpack::<Id<ast::ImportExportSpecifier>>(data).get().property_name)
+                    | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ImportExportSpecifier>>(data).get().name)))
             }
         }
         _case1 if is::<Id<ast::ModuleBinding>>(_case1) => {
             if (node.get().kind == ast::Kind::NamespaceExportDeclaration) {
-                put!(frame, facts, 1i64);
+                erased
             } else {
-                ast::subtree_facts_child(
-                    frame,
-                    Some(unpack::<Id<ast::ModuleBinding>>(data).get().name),
-                    ast::SubtreeFactsMode::Propagate,
-                    ast::SubtreeFactsReduction::Union,
-                    4294967295i64,
-                );
+                ast::propagate_subtree_facts(Some(unpack::<Id<ast::ModuleBinding>>(data).get().name))
             }
         }
-        _case1 => {}
-    };
-    ()
+        _case1 if is::<Id<ast::ImportDeclaration>>(_case1) => {
+            (((ast::propagate_subtree_list(unpack::<Id<ast::ImportDeclaration>>(data).get().modifiers)
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ImportDeclaration>>(data).get().clause))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ImportDeclaration>>(data).get().specifier)))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ImportDeclaration>>(data).get().attributes))
+        }
+        _case1 if is::<Id<ast::ModuleSpecifiers>>(_case1) => {
+            ast::propagate_subtree_list(Some(unpack::<Id<ast::ModuleSpecifiers>>(data).get().elements))
+        }
+        _case1 if is::<Id<ast::ExportDeclaration>>(_case1) => {
+            ((((ast::propagate_subtree_list(unpack::<Id<ast::ExportDeclaration>>(data).get().modifiers)
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ExportDeclaration>>(data).get().clause))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ExportDeclaration>>(data).get().specifier))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ExportDeclaration>>(data).get().attributes))
+                | if unpack::<Id<ast::ExportDeclaration>>(data).get().is_type_only {
+                    erased
+                } else {
+                    0i64
+                })
+        }
+        _case1 if is::<Id<ast::ExportAssignment>>(_case1) => {
+            (((ast::propagate_subtree_list(unpack::<Id<ast::ExportAssignment>>(data).get().modifiers)
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ExportAssignment>>(data).get().type_))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ExportAssignment>>(data).get().expression)))
+                | if unpack::<Id<ast::ExportAssignment>>(data).get().is_export_equals {
+                    erased
+                } else {
+                    0i64
+                })
+        }
+        _case1 if is::<Id<ast::ImportAttributes>>(_case1) => {
+            ast::propagate_subtree_list(Some(unpack::<Id<ast::ImportAttributes>>(data).get().elements))
+        }
+        _case1 if is::<Id<ast::ImportAttribute>>(_case1) => {
+            (ast::propagate_subtree_facts(unpack::<Id<ast::ImportAttribute>>(data).get().name)
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ImportAttribute>>(data).get().value)))
+        }
+        _case1 => 0i64,
+    }
 }
 
-pub fn plan_ambient_capable_subtree_facts(frame: Id<ast::SubtreeFactsFrame>) -> () {
-    let node = frame.get().node;
+pub fn ambient_capable_subtree_facts(node: Id<ast::Node>) -> i64 {
+    let erased = 1i64;
     if ((ast::modifier_flags(node) & 128i64) != 0i64) {
-        put!(frame, facts, 1i64);
-        return ();
+        return erased;
     };
     let data = node.get().data.variant();
     match data {
         _case1 if is::<Id<ast::VariableStatement>>(_case1) => {
-            ast::subtree_facts_list(frame, unpack::<Id<ast::VariableStatement>>(data).get().modifiers);
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::VariableStatement>>(data).get().declarations),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            (ast::propagate_subtree_list(unpack::<Id<ast::VariableStatement>>(data).get().modifiers)
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::VariableStatement>>(data).get().declarations)))
         }
         _case1 if is::<Id<ast::ClassLike>>(_case1) => {
-            ast::subtree_facts_list(frame, unpack::<Id<ast::ClassLike>>(data).get().modifiers);
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ClassLike>>(data).get().name,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            put!(
-                frame,
-                facts,
-                ast::erased_subtree_list(unpack::<Id<ast::ClassLike>>(data).get().type_parameters)
-            );
-            ast::subtree_facts_list(frame, unpack::<Id<ast::ClassLike>>(data).get().heritage);
-            ast::subtree_facts_list(frame, unpack::<Id<ast::ClassLike>>(data).get().members);
+            ((((ast::propagate_subtree_list(unpack::<Id<ast::ClassLike>>(data).get().modifiers)
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ClassLike>>(data).get().name))
+                | ast::erased_subtree_list(unpack::<Id<ast::ClassLike>>(data).get().type_parameters))
+                | ast::propagate_subtree_list(unpack::<Id<ast::ClassLike>>(data).get().heritage))
+                | ast::propagate_subtree_list(unpack::<Id<ast::ClassLike>>(data).get().members))
         }
         _case1 if is::<Id<ast::EnumDeclaration>>(_case1) => {
-            put!(frame, facts, 1i64);
-            ast::subtree_facts_list(frame, unpack::<Id<ast::EnumDeclaration>>(data).get().modifiers);
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::EnumDeclaration>>(data).get().name),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_list(frame, Some(unpack::<Id<ast::EnumDeclaration>>(data).get().members));
+            (((erased | ast::propagate_subtree_list(unpack::<Id<ast::EnumDeclaration>>(data).get().modifiers))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::EnumDeclaration>>(data).get().name)))
+                | ast::propagate_subtree_list(Some(unpack::<Id<ast::EnumDeclaration>>(data).get().members)))
         }
         _case1 if is::<Id<ast::ModuleDeclaration>>(_case1) => {
-            put!(frame, facts, 1i64);
-            ast::subtree_facts_list(frame, unpack::<Id<ast::ModuleDeclaration>>(data).get().modifiers);
-            ast::subtree_facts_child(
-                frame,
-                Some(unpack::<Id<ast::ModuleDeclaration>>(data).get().name),
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
-            ast::subtree_facts_child(
-                frame,
-                unpack::<Id<ast::ModuleDeclaration>>(data).get().body,
-                ast::SubtreeFactsMode::Propagate,
-                ast::SubtreeFactsReduction::Union,
-                4294967295i64,
-            );
+            (((erased | ast::propagate_subtree_list(unpack::<Id<ast::ModuleDeclaration>>(data).get().modifiers))
+                | ast::propagate_subtree_facts(Some(unpack::<Id<ast::ModuleDeclaration>>(data).get().name)))
+                | ast::propagate_subtree_facts(unpack::<Id<ast::ModuleDeclaration>>(data).get().body))
         }
-        _case1 => {}
-    };
-    ()
+        _case1 => 0i64,
+    }
 }
 
 pub fn is_binding_pattern(node: Option<Id<ast::Node>>) -> bool {
@@ -1745,15 +795,4 @@ pub fn assignment_target_initializer(node: Id<ast::Node>) -> Option<Id<ast::Node
         }
         _case1 => None,
     }
-}
-
-pub fn contains_object_rest_or_spread(node: Id<ast::Node>) -> bool {
-    (ast::evaluate_subtree_facts(node, ast::SubtreeFactsMode::ObjectRest) != 0i64)
-}
-
-pub fn propagate_subtree_facts(node: Option<Id<ast::Node>>) -> i64 {
-    if (node).is_none() {
-        return 0i64;
-    };
-    ast::evaluate_subtree_facts((node).unwrap(), ast::SubtreeFactsMode::Propagate)
 }

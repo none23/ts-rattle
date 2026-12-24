@@ -765,30 +765,752 @@ index bcd60d1..b45b0cc 100644
          reparsed_clones: [],
          has_lazy_jsdoc: false,
 diff --git a/ns_ast/subtree_facts.baml b/ns_ast/subtree_facts.baml
-index 34b5cb1..750d4c0 100644
+index 34b5cb1..26aefbd 100644
 --- a/ns_ast/subtree_facts.baml
 +++ b/ns_ast/subtree_facts.baml
-@@ -173,11 +173,6 @@ function compute_subtree_facts(node: Node) -> int throws never {
-     evaluate_subtree_facts(node, SubtreeFactsMode.Compute)
- }
- 
--function propagate_subtree_facts(node: Node?) -> int throws never {
--    if (node == null) { return 0; }
--    evaluate_subtree_facts(node, SubtreeFactsMode.Propagate)
+@@ -1,194 +1,51 @@
+-// Pinned Native AST facts use postorder evaluation, cache only composite nodes,
+-// and propagate scope masks separately. Keep those continuations on the heap.
+-enum SubtreeFactsMode {
+-    Facts
+-    Compute
+-    Propagate
+-    ObjectRest
 -}
 -
- function propagate_subtree_list(list: NodeList?) -> int throws never {
-     if (list == null) { return 0; }
-     propagate_subtree_nodes(list.nodes)
-@@ -664,3 +659,8 @@ function assignment_target_initializer(node: Node) -> Node? throws never {
- function contains_object_rest_or_spread(node: Node) -> bool throws never {
-     evaluate_subtree_facts(node, SubtreeFactsMode.ObjectRest) != 0
+-enum SubtreeFactsReduction {
+-    Union
+-    BindingElement
+-    ObjectBindingElement
+-    ObjectRest
+-}
+-
+-class SubtreeFactsStep {
+-    node: Node,
+-    mode: SubtreeFactsMode,
+-    reduction: SubtreeFactsReduction,
+-    mask: int,
+-}
+-
+-class SubtreeFactsFrame {
+-    node: Node,
+-    mode: SubtreeFactsMode,
+-    entered: bool,
+-    steps: SubtreeFactsStep[],
+-    next: int,
+-    facts: int,
+-    rest_children: bool,
+-    publish_cache: bool,
+-}
+-
+-function subtree_facts_frame(node: Node, mode: SubtreeFactsMode) -> SubtreeFactsFrame throws never {
+-    SubtreeFactsFrame { node, mode, entered: false, steps: [], next: 0, facts: 0, rest_children: false, publish_cache: false }
+-}
+-
+-function subtree_facts_child(
+-    frame: SubtreeFactsFrame,
+-    node: Node?,
+-    mode: SubtreeFactsMode = SubtreeFactsMode.Propagate,
+-    reduction: SubtreeFactsReduction = SubtreeFactsReduction.Union,
+-    mask: int = 4294967295,
+-) -> void throws never {
+-    if (node != null) { frame.steps.push(SubtreeFactsStep { node, mode, reduction, mask }); }
+-}
+-
+-function subtree_facts_list(frame: SubtreeFactsFrame, list: NodeList?) -> void throws never {
+-    if (list != null) {
+-        for (let node in list.nodes) { subtree_facts_child(frame, node); }
+-    }
+-}
+-
+-function evaluate_subtree_facts(node: Node, mode: SubtreeFactsMode) -> int throws never {
+-    let frames = [subtree_facts_frame(node, mode)];
+-    while (frames.length() > 0) {
+-        let frame = frames[frames.length() - 1];
+-        if (!frame.entered) { enter_subtree_frame(frame); }
+-        if (frame.mode == SubtreeFactsMode.ObjectRest) { advance_object_rest(frame); }
+-        if (frame.next < frame.steps.length()) {
+-            let step = frame.steps[frame.next];
+-            frame.next += 1;
+-            frames.push(subtree_facts_frame(step.node, step.mode));
+-            continue;
+-        }
+-        let facts = frame.facts;
+-        if (frame.publish_cache) {
+-            frame.node.cached_subtree_facts = facts;
+-        }
+-        frames.pop();
+-        if (frames.length() == 0) { return facts; }
+-        let parent = frames[frames.length() - 1];
+-        let step = parent.steps[parent.next - 1];
+-        parent.facts |= reduce_subtree_facts(step, facts);
+-    }
+-    baml.sys.panic("Missing subtree facts result")
+-}
+-
+-function enter_subtree_frame(frame: SubtreeFactsFrame) -> void throws never {
+-    frame.entered = true;
+-    if (frame.mode == SubtreeFactsMode.Propagate) {
+-        plan_subtree_propagation(frame);
+-        return;
+-    }
+-    if (frame.mode == SubtreeFactsMode.ObjectRest) {
+-        subtree_facts_child(frame, frame.node, mode = SubtreeFactsMode.Facts);
+-        return;
+-    }
+-    let cacheable = frame.mode == SubtreeFactsMode.Facts && has_cached_subtree_facts(frame.node);
+-    let cached = frame.node.cached_subtree_facts;
+-    if (cacheable && cached != null) {
+-        frame.facts = cached;
+-        return;
+-    }
+-    frame.publish_cache = cacheable;
+-    plan_subtree_facts(frame);
+-}
+-
+-function plan_subtree_propagation(frame: SubtreeFactsFrame) -> void throws never {
+-    let node = frame.node;
+-    if (is_type_syntax_node(node)) {
+-        frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript);
+-        return;
+-    }
+-    subtree_facts_child(frame, node, mode = SubtreeFactsMode.Facts,
+-        mask = 4294967295 ^ subtree_bit(subtree_propagation_exclusion(node)));
+-    if (node.kind == Kind.MethodDeclaration || node.kind == Kind.GetAccessor
+-        || node.kind == Kind.SetAccessor || node.kind == Kind.PropertyDeclaration) {
+-        // Native publishes the raw cache before re-propagating a computed name.
+-        subtree_facts_child(frame, node_name(node));
+-    }
+-}
+-
+-function advance_object_rest(frame: SubtreeFactsFrame) -> void throws never {
+-    if (frame.rest_children) {
+-        // ContainsObjectRestOrSpread stops at the first matching assignment target.
+-        if (frame.facts != 0) { frame.next = frame.steps.length(); }
+-        return;
+-    }
+-    if (frame.next < frame.steps.length()) { return; }
+-    let facts = frame.facts;
+-    frame.steps = [];
+-    frame.next = 0;
+-    frame.rest_children = true;
+-    frame.facts = 0;
+-    if ((facts & subtree_bit(SubtreeFlag.ContainsObjectRestOrSpread)) != 0) {
+-        frame.facts = 1;
+-    } else if ((facts & subtree_bit(SubtreeFlag.ContainsESObjectRestOrSpread)) != 0) {
+-        let data = frame.node.data;
+-        let elements: Node[] = match (data) {
+-            BindingPattern => data.elements.nodes,
+-            CollectionLiteral => node_list_nodes(data.elements),
+-            _ => [],
+-        };
+-        for (let element in elements) {
+-            let target = binding_or_assignment_target(element);
+-            if (target != null && is_assignment_pattern(target)) {
+-                subtree_facts_child(frame, target, mode = SubtreeFactsMode.ObjectRest);
+-            }
+-        }
+-    }
+-}
+-
+-function reduce_subtree_facts(step: SubtreeFactsStep, child_facts: int) -> int throws never {
+-    let facts = child_facts & step.mask;
+-    match (step.reduction) {
+-        SubtreeFactsReduction.BindingElement => {
+-            facts &= 4294967295 ^ subtree_bit(SubtreeFlag.ContainsRestOrSpread);
+-        },
+-        SubtreeFactsReduction.ObjectBindingElement => {
+-            if ((facts & subtree_bit(SubtreeFlag.ContainsRestOrSpread)) != 0) {
+-                facts |= subtree_bit(SubtreeFlag.ContainsObjectRestOrSpread)
+-                    | subtree_bit(SubtreeFlag.ContainsESObjectRestOrSpread);
+-            }
+-            facts &= 4294967295 ^ subtree_bit(SubtreeFlag.ContainsRestOrSpread);
+-        },
+-        SubtreeFactsReduction.ObjectRest => {
+-            facts = if (facts != 0) { subtree_bit(SubtreeFlag.ContainsObjectRestOrSpread) } else { 0 };
+-        },
+-        _ => {},
+-    };
+-    facts
+-}
+-
++// AST facts of a node and of what it contains. As in Go, only composite nodes keep them, and
++// each parent leaves out what its child's scope hides.
+ function subtree_facts(node: Node) -> int throws never {
+-    evaluate_subtree_facts(node, SubtreeFactsMode.Facts)
+-}
+-
+-// The transformer also requests recomputation of a node whose children may
+-// already be cached. Native computeSubtreeFacts does not publish that root.
+-function compute_subtree_facts(node: Node) -> int throws never {
+-    evaluate_subtree_facts(node, SubtreeFactsMode.Compute)
++    let cached = node.cached_subtree_facts;
++    if (cached != null) { return cached; }
++    let facts = computed_subtree_facts(node);
++    if (has_cached_subtree_facts(node)) { node.cached_subtree_facts = facts; }
++    facts
  }
-+
-+function propagate_subtree_facts(node: Node?) -> int throws never {
-+    if (node == null) { return 0; }
-+    evaluate_subtree_facts(node, SubtreeFactsMode.Propagate)
+ 
++// What a node adds to the facts of its parent.
+ function propagate_subtree_facts(node: Node?) -> int throws never {
+     if (node == null) { return 0; }
+-    evaluate_subtree_facts(node, SubtreeFactsMode.Propagate)
++    if (is_type_syntax_node(node)) { return subtree_bit(SubtreeFlag.ContainsTypeScript); }
++    let facts = subtree_facts(node) & (4294967295 ^ subtree_bit(subtree_propagation_exclusion(node)));
++    match (node.kind) {
++        Kind.MethodDeclaration | Kind.GetAccessor | Kind.SetAccessor | Kind.PropertyDeclaration =>
++            facts | propagate_subtree_facts(node_name(node)),
++        _ => facts,
++    }
+ }
+ 
+ function propagate_subtree_list(list: NodeList?) -> int throws never {
+-    if (list == null) { return 0; }
+-    propagate_subtree_nodes(list.nodes)
+-}
+-
+-function propagate_subtree_nodes(nodes: Node[]) -> int throws never {
+     let facts = 0;
+-    for (let node in nodes) { facts |= propagate_subtree_facts(node); }
++    if (list != null) {
++        for (let node in list.nodes) { facts |= propagate_subtree_facts(node); }
++    }
+     facts
+ }
+ 
++// Stops at the first matching assignment target.
++function contains_object_rest_or_spread(node: Node) -> bool throws never {
++    let facts = subtree_facts(node);
++    if ((facts & subtree_bit(SubtreeFlag.ContainsObjectRestOrSpread)) != 0) { return true; }
++    if ((facts & subtree_bit(SubtreeFlag.ContainsESObjectRestOrSpread)) == 0) { return false; }
++    let data = node.data;
++    let elements: Node[] = match (data) {
++        BindingPattern => data.elements.nodes,
++        CollectionLiteral => node_list_nodes(data.elements),
++        _ => { return false; },
++    };
++    for (let element in elements) {
++        let target = binding_or_assignment_target(element);
++        if (target != null && is_assignment_pattern(target) && contains_object_rest_or_spread(target)) { return true; }
++    }
++    false
 +}
++
+ function subtree_propagation_exclusion(node: Node) -> SubtreeFlag throws never {
+     match (node.kind) {
+         Kind.CatchClause | Kind.VariableDeclarationList | Kind.ObjectLiteralExpression => {
+@@ -310,28 +167,21 @@ function token_subtree_facts(kind: Kind) -> int throws never {
+     }
+ }
+ 
+-function plan_function_subtree_facts(frame: SubtreeFactsFrame, data: FunctionLike) -> void throws never {
+-    let kind = frame.node.kind;
+-    let modifiers = modifier_flags(frame.node);
++function function_subtree_facts(node: Node, data: FunctionLike) -> int throws never {
++    let kind = node.kind;
++    let modifiers = modifier_flags(node);
+     if ((kind == Kind.FunctionDeclaration && (modifiers & modifier_bit(ModifierFlag.Ambient)) != 0)
+         || (data.body == null && kind != Kind.FunctionExpression && kind != Kind.ArrowFunction)) {
+-        frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript);
+-        return;
+-    }
+-    subtree_facts_list(frame, data.modifiers);
+-    if (can_have_asterisk(kind)) {
+-        subtree_facts_child(frame, data.asterisk);
+-    }
+-    if (kind != Kind.Constructor && kind != Kind.ArrowFunction) { subtree_facts_child(frame, data.name); }
+-    if (kind == Kind.MethodDeclaration) { frame.facts |= erased_subtree(data.postfix); }
+-    frame.facts |= erased_subtree_list(data.type_parameters);
+-    subtree_facts_list(frame, data.parameters);
+-    if (kind == Kind.MethodDeclaration) { subtree_facts_child(frame, data.body); }
+-    frame.facts |= erased_subtree(data.return_type) | erased_subtree(data.full_signature);
+-    if (kind != Kind.MethodDeclaration) { subtree_facts_child(frame, data.body); }
+-    if ((modifiers & modifier_bit(ModifierFlag.Async)) != 0) {
+-        frame.facts |= async_function_subtree_facts(kind, data);
++        return subtree_bit(SubtreeFlag.ContainsTypeScript);
+     }
++    let facts = propagate_subtree_list(data.modifiers) | propagate_subtree_list(data.parameters)
++        | propagate_subtree_facts(data.body) | erased_subtree_list(data.type_parameters)
++        | erased_subtree(data.return_type) | erased_subtree(data.full_signature);
++    if (can_have_asterisk(kind)) { facts |= propagate_subtree_facts(data.asterisk); }
++    if (kind != Kind.Constructor && kind != Kind.ArrowFunction) { facts |= propagate_subtree_facts(data.name); }
++    if (kind == Kind.MethodDeclaration) { facts |= erased_subtree(data.postfix); }
++    if ((modifiers & modifier_bit(ModifierFlag.Async)) != 0) { facts |= async_function_subtree_facts(kind, data); }
++    facts
+ }
+ 
+ function async_function_subtree_facts(kind: Kind, data: FunctionLike) -> int throws never {
+@@ -346,275 +196,223 @@ function subtree_flag_if(condition: bool, flag: SubtreeFlag) -> int throws never
+     if (condition) { subtree_bit(flag) } else { 0 }
+ }
+ 
+-function plan_subtree_facts(frame: SubtreeFactsFrame) -> void throws never {
+-    let node = frame.node;
+-    if (is_type_syntax_node(node)) {
+-        frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript);
+-        return;
++function computed_subtree_facts(node: Node) -> int throws never {
++    if (is_type_syntax_node(node)) { return subtree_bit(SubtreeFlag.ContainsTypeScript); }
++    let data = node.data;
++    match (data) {
++        KeywordType => subtree_bit(SubtreeFlag.ContainsTypeScript),
++        Token => token_subtree_facts(node.kind),
++        Identifier => subtree_bit(if (node.kind == Kind.PrivateIdentifier) {
++            SubtreeFlag.ContainsClassFields
++        } else { SubtreeFlag.ContainsIdentifier }),
++        Literal => literal_subtree_facts(node, data),
++        QualifiedName => propagate_subtree_facts(data.left) | propagate_subtree_facts(data.right)
++            | subtree_flag_if(node.kind == Kind.JsxNamespacedName, SubtreeFlag.ContainsJsx),
++        WrappedExpression => wrapped_expression_facts(node.kind, propagate_subtree_facts(data.expression)),
++        BinaryExpression => binary_subtree_facts(data),
++        UnaryExpression => propagate_subtree_facts(data.operand),
++        SyntheticReference => propagate_subtree_facts(data.expression) | propagate_subtree_facts(data.this_arg),
++        ConditionalExpression => propagate_subtree_facts(data.condition) | propagate_subtree_facts(data.question_token)
++            | propagate_subtree_facts(data.when_true) | propagate_subtree_facts(data.colon_token)
++            | propagate_subtree_facts(data.when_false),
++        TaggedTemplate => propagate_subtree_facts(data.tag) | propagate_subtree_facts(data.question_dot)
++            | erased_subtree_list(data.type_arguments) | propagate_subtree_facts(data.template),
++        AccessExpression => propagate_subtree_facts(data.expression) | propagate_subtree_facts(data.question_dot)
++            | propagate_subtree_facts(data.name)
++            | subtree_flag_if(node.kind == Kind.PropertyAccessExpression && data.name.kind != Kind.Identifier,
++                SubtreeFlag.ContainsPrivateIdentifierInExpression),
++        CallExpression => call_subtree_facts(node, data),
++        CollectionLiteral => propagate_subtree_list(data.elements),
++        PropertyAssignment => propagate_subtree_facts(data.name) | propagate_subtree_facts(data.type)
++            | propagate_subtree_facts(data.initializer),
++        ShorthandProperty => propagate_subtree_facts(data.name) | propagate_subtree_facts(data.type)
++            | propagate_subtree_facts(data.initializer) | subtree_bit(SubtreeFlag.ContainsTypeScript),
++        TemplateExpression => propagate_subtree_facts(data.head) | propagate_subtree_list(data.spans),
++        TemplateSpan => propagate_subtree_facts(data.expression) | propagate_subtree_facts(data.literal),
++        MetaProperty => propagate_subtree_facts(data.name) & (4294967295 ^ subtree_bit(SubtreeFlag.ContainsIdentifier)),
++        YieldExpression => propagate_subtree_facts(data.expression)
++            | subtree_bit(SubtreeFlag.ContainsForAwaitOrAsyncGenerator),
++        SourceFile => propagate_subtree_list(data.statements),
++        TypedExpression => propagate_subtree_facts(data.expression) | subtree_bit(SubtreeFlag.ContainsTypeScript),
++        Instantiation => propagate_subtree_facts(data.expression) | erased_subtree_list(data.arguments),
++        FunctionLike => function_subtree_facts(node, data),
++        Parameter => parameter_subtree_facts(data),
++        BindingPattern => binding_subtree_facts(node.kind, data),
++        BindingElement => propagate_subtree_facts(data.property_name) | propagate_subtree_facts(data.name)
++            | propagate_subtree_facts(data.initializer) | subtree_flag_if(data.rest != null, SubtreeFlag.ContainsRestOrSpread),
++        _ => statement_subtree_facts(node),
+     }
++}
++
++function statement_subtree_facts(node: Node) -> int throws never {
+     let data = node.data;
+     match (data) {
+-        KeywordType => { frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript); },
+-        Token => { frame.facts = token_subtree_facts(node.kind); },
+-        Identifier => {
+-            frame.facts = if (node.kind == Kind.PrivateIdentifier) { subtree_bit(SubtreeFlag.ContainsClassFields) }
+-                else { subtree_bit(SubtreeFlag.ContainsIdentifier) };
+-        },
+-        Literal => { plan_literal_subtree_facts(frame, data); },
+-        QualifiedName => {
+-            subtree_facts_child(frame, data.left); subtree_facts_child(frame, data.right);
+-            frame.facts = subtree_flag_if(node.kind == Kind.JsxNamespacedName, SubtreeFlag.ContainsJsx);
+-        },
+-        WrappedExpression => {
+-            subtree_facts_child(frame, data.expression, mask = wrapped_expression_facts(node.kind, 4294967295));
+-            frame.facts = wrapped_expression_facts(node.kind, 0);
+-        },
+-        BinaryExpression => { plan_binary_subtree_facts(frame, data); },
+-        UnaryExpression => { subtree_facts_child(frame, data.operand); },
+-        SyntheticReference => { subtree_facts_child(frame, data.expression); subtree_facts_child(frame, data.this_arg); },
+-        ConditionalExpression => {
+-            subtree_facts_child(frame, data.condition); subtree_facts_child(frame, data.question_token);
+-            subtree_facts_child(frame, data.when_true); subtree_facts_child(frame, data.colon_token); subtree_facts_child(frame, data.when_false);
+-        },
+-        TaggedTemplate => {
+-            subtree_facts_child(frame, data.tag); subtree_facts_child(frame, data.question_dot);
+-            frame.facts = erased_subtree_list(data.type_arguments); subtree_facts_child(frame, data.template);
+-        },
+-        AccessExpression => {
+-            subtree_facts_child(frame, data.expression); subtree_facts_child(frame, data.question_dot); subtree_facts_child(frame, data.name);
+-            if (node.kind == Kind.PropertyAccessExpression && data.name.kind != Kind.Identifier) {
+-                frame.facts = subtree_bit(SubtreeFlag.ContainsPrivateIdentifierInExpression);
+-            }
+-        },
+-        CallExpression => { plan_call_subtree_facts(frame, data); },
+-        CollectionLiteral => { subtree_facts_list(frame, data.elements); },
+-        PropertyAssignment => {
+-            subtree_facts_child(frame, data.name); subtree_facts_child(frame, data.type); subtree_facts_child(frame, data.initializer);
+-        },
+-        ShorthandProperty => {
+-            subtree_facts_child(frame, data.name); subtree_facts_child(frame, data.type); subtree_facts_child(frame, data.initializer);
+-            frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript);
+-        },
+-        TemplateExpression => { subtree_facts_child(frame, data.head); subtree_facts_list(frame, data.spans); },
+-        TemplateSpan => { subtree_facts_child(frame, data.expression); subtree_facts_child(frame, data.literal); },
+-        MetaProperty => { subtree_facts_child(frame, data.name, mask = 4294967295 ^ subtree_bit(SubtreeFlag.ContainsIdentifier)); },
+-        YieldExpression => { subtree_facts_child(frame, data.expression); frame.facts = subtree_bit(SubtreeFlag.ContainsForAwaitOrAsyncGenerator); },
+-        SourceFile => { subtree_facts_list(frame, data.statements); },
+-        TypedExpression => { subtree_facts_child(frame, data.expression); frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript); },
+-        Instantiation => { subtree_facts_child(frame, data.expression); frame.facts = erased_subtree_list(data.arguments); },
+-        FunctionLike => { plan_function_subtree_facts(frame, data); },
+-        Parameter => { plan_parameter_subtree_facts(frame, data); },
+-        BindingPattern => { plan_binding_subtree_facts(frame, data); },
+-        BindingElement => {
+-            subtree_facts_child(frame, data.property_name); subtree_facts_child(frame, data.name); subtree_facts_child(frame, data.initializer);
+-            frame.facts = subtree_flag_if(data.rest != null, SubtreeFlag.ContainsRestOrSpread);
+-        },
+-        StatementBlock => { subtree_facts_list(frame, data.statements); },
+-        StatementOperand => { plan_statement_operand_subtree_facts(frame, data); },
+-        IfStatement => {
+-            subtree_facts_child(frame, data.expression); subtree_facts_child(frame, data.then_statement); subtree_facts_child(frame, data.else_statement);
+-        },
+-        GuardedStatement => { plan_guarded_statement_subtree_facts(frame, data); },
+-        ForStatement => {
+-            subtree_facts_child(frame, data.initializer); subtree_facts_child(frame, data.condition);
+-            subtree_facts_child(frame, data.incrementor); subtree_facts_child(frame, data.statement);
+-        },
+-        ForInOfStatement => {
+-            subtree_facts_child(frame, data.initializer); subtree_facts_child(frame, data.expression); subtree_facts_child(frame, data.statement);
+-            frame.facts = subtree_flag_if(data.await_token != null, SubtreeFlag.ContainsForAwaitOrAsyncGenerator);
+-        },
+-        LabeledStatement => { subtree_facts_child(frame, data.label); subtree_facts_child(frame, data.statement); },
+-        SwitchStatement => { subtree_facts_child(frame, data.expression); subtree_facts_child(frame, data.case_block); },
+-        CaseBlock => { subtree_facts_list(frame, data.clauses); },
+-        CaseClause => { subtree_facts_child(frame, data.expression); subtree_facts_list(frame, data.statements); },
+-        TryStatement => {
+-            subtree_facts_child(frame, data.try_block); subtree_facts_child(frame, data.catch_clause); subtree_facts_child(frame, data.finally_block);
+-        },
+-        CatchClause => {
+-            subtree_facts_child(frame, data.variable); subtree_facts_child(frame, data.block);
+-            frame.facts = subtree_flag_if(data.variable == null, SubtreeFlag.ContainsMissingCatchClauseVariable);
+-        },
+-        VariableStatement | ClassLike | EnumDeclaration | ModuleDeclaration => {
+-            plan_ambient_capable_subtree_facts(frame);
+-        },
+-        VariableDeclarationList => {
+-            subtree_facts_list(frame, data.declarations);
+-            frame.facts = subtree_flag_if((node.flags & node_bit(NodeFlag.Using)) != 0, SubtreeFlag.ContainsUsing);
+-        },
+-        VariableDeclaration => {
+-            subtree_facts_child(frame, data.name); frame.facts = erased_subtree(data.exclamation) | erased_subtree(data.type);
+-            subtree_facts_child(frame, data.initializer);
+-        },
+-        HeritageClause => { plan_heritage_subtree_facts(frame, data); },
+-        PropertyDeclaration => {
+-            subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.name);
+-            frame.facts = erased_subtree(data.postfix) | erased_subtree(data.type) | subtree_bit(SubtreeFlag.ContainsClassFields);
+-            subtree_facts_child(frame, data.initializer);
+-        },
+-        ClassStaticBlock => {
+-            subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.body); frame.facts = subtree_bit(SubtreeFlag.ContainsClassFields);
+-        },
+-        EnumMember => {
+-            subtree_facts_child(frame, data.name); subtree_facts_child(frame, data.initializer); frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript);
+-        },
+-        ImportEqualsDeclaration | ImportClause | ImportExportSpecifier | ModuleBinding => {
+-            plan_module_binding_subtree_facts(frame);
+-        },
+-        ImportDeclaration => {
+-            subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.clause);
+-            subtree_facts_child(frame, data.specifier); subtree_facts_child(frame, data.attributes);
+-        },
+-        ModuleSpecifiers => { subtree_facts_list(frame, data.elements); },
+-        ExportDeclaration => {
+-            subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.clause);
+-            subtree_facts_child(frame, data.specifier); subtree_facts_child(frame, data.attributes);
+-            frame.facts = subtree_flag_if(data.is_type_only, SubtreeFlag.ContainsTypeScript);
+-        },
+-        ExportAssignment => {
+-            subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.type); subtree_facts_child(frame, data.expression);
+-            frame.facts = subtree_flag_if(data.is_export_equals, SubtreeFlag.ContainsTypeScript);
+-        },
+-        ImportAttributes => { subtree_facts_list(frame, data.elements); },
+-        ImportAttribute => { subtree_facts_child(frame, data.name); subtree_facts_child(frame, data.value); },
+-        JsxElement => { plan_jsx_element_subtree_facts(frame, data); },
+-        JsxOpening => {
+-            subtree_facts_child(frame, data.tag); frame.facts = erased_subtree_list(data.type_arguments) | subtree_bit(SubtreeFlag.ContainsJsx);
+-            subtree_facts_child(frame, data.attributes);
+-        },
+-        JsxClosing => { subtree_facts_child(frame, data.tag); frame.facts = subtree_bit(SubtreeFlag.ContainsJsx); },
+-        JsxAttributes => { subtree_facts_list(frame, data.properties); frame.facts = subtree_bit(SubtreeFlag.ContainsJsx); },
+-        JsxAttribute => {
+-            subtree_facts_child(frame, data.name); subtree_facts_child(frame, data.initializer); frame.facts = subtree_bit(SubtreeFlag.ContainsJsx);
+-        },
+-        JsxExpression => { subtree_facts_child(frame, data.expression); frame.facts = subtree_bit(SubtreeFlag.ContainsJsx); },
+-        JsxText => { frame.facts = subtree_bit(SubtreeFlag.ContainsJsx); },
+-        _ => {},
+-    };
++        StatementBlock => propagate_subtree_list(data.statements),
++        StatementOperand => match (node.kind) {
++            Kind.ReturnStatement => propagate_subtree_facts(data.operand)
++                | subtree_bit(SubtreeFlag.ContainsForAwaitOrAsyncGenerator),
++            Kind.ExpressionStatement | Kind.ThrowStatement => propagate_subtree_facts(data.operand),
++            _ => 0,
++        },
++        IfStatement => propagate_subtree_facts(data.expression) | propagate_subtree_facts(data.then_statement)
++            | propagate_subtree_facts(data.else_statement),
++        GuardedStatement => propagate_subtree_facts(data.expression) | propagate_subtree_facts(data.statement),
++        ForStatement => propagate_subtree_facts(data.initializer) | propagate_subtree_facts(data.condition)
++            | propagate_subtree_facts(data.incrementor) | propagate_subtree_facts(data.statement),
++        ForInOfStatement => propagate_subtree_facts(data.initializer) | propagate_subtree_facts(data.expression)
++            | propagate_subtree_facts(data.statement)
++            | subtree_flag_if(data.await_token != null, SubtreeFlag.ContainsForAwaitOrAsyncGenerator),
++        LabeledStatement => propagate_subtree_facts(data.label) | propagate_subtree_facts(data.statement),
++        SwitchStatement => propagate_subtree_facts(data.expression) | propagate_subtree_facts(data.case_block),
++        CaseBlock => propagate_subtree_list(data.clauses),
++        CaseClause => propagate_subtree_facts(data.expression) | propagate_subtree_list(data.statements),
++        TryStatement => propagate_subtree_facts(data.try_block) | propagate_subtree_facts(data.catch_clause)
++            | propagate_subtree_facts(data.finally_block),
++        CatchClause => propagate_subtree_facts(data.variable) | propagate_subtree_facts(data.block)
++            | subtree_flag_if(data.variable == null, SubtreeFlag.ContainsMissingCatchClauseVariable),
++        VariableStatement | ClassLike | EnumDeclaration | ModuleDeclaration => ambient_capable_subtree_facts(node),
++        VariableDeclarationList => propagate_subtree_list(data.declarations)
++            | subtree_flag_if((node.flags & node_bit(NodeFlag.Using)) != 0, SubtreeFlag.ContainsUsing),
++        VariableDeclaration => propagate_subtree_facts(data.name) | erased_subtree(data.exclamation)
++            | erased_subtree(data.type) | propagate_subtree_facts(data.initializer),
++        HeritageClause => match (data.token) {
++            Kind.ExtendsKeyword => propagate_subtree_list(data.types),
++            Kind.ImplementsKeyword => subtree_bit(SubtreeFlag.ContainsTypeScript),
++            _ => 0,
++        },
++        PropertyDeclaration => propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.name)
++            | erased_subtree(data.postfix) | erased_subtree(data.type) | propagate_subtree_facts(data.initializer)
++            | subtree_bit(SubtreeFlag.ContainsClassFields),
++        ClassStaticBlock => propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.body)
++            | subtree_bit(SubtreeFlag.ContainsClassFields),
++        EnumMember => propagate_subtree_facts(data.name) | propagate_subtree_facts(data.initializer)
++            | subtree_bit(SubtreeFlag.ContainsTypeScript),
++        ImportEqualsDeclaration | ImportClause | ImportExportSpecifier | ModuleBinding | ImportDeclaration
++            | ModuleSpecifiers | ExportDeclaration | ExportAssignment | ImportAttributes | ImportAttribute =>
++            module_subtree_facts(node),
++        _ => jsx_subtree_facts(node),
++    }
+ }
+ 
+-function plan_literal_subtree_facts(frame: SubtreeFactsFrame, data: Literal) -> void throws never {
+-    let node = frame.node;
++function literal_subtree_facts(node: Node, data: Literal) -> int throws never {
+     let template = node.kind == Kind.NoSubstitutionTemplateLiteral || node.kind == Kind.TemplateHead
+         || node.kind == Kind.TemplateMiddle || node.kind == Kind.TemplateTail;
+-    if (template && (data.template_flags & root.scanner.bit(root.scanner.Flag.ContainsInvalidEscape)) != 0) {
+-        frame.facts = subtree_bit(SubtreeFlag.ContainsInvalidTemplateEscape);
+-    }
++    subtree_flag_if(
++        template && (data.template_flags & root.scanner.bit(root.scanner.Flag.ContainsInvalidEscape)) != 0,
++        SubtreeFlag.ContainsInvalidTemplateEscape,
++    )
+ }
+ 
+-function plan_binary_subtree_facts(frame: SubtreeFactsFrame, data: BinaryExpression) -> void throws never {
+-    subtree_facts_list(frame, data.modifiers);
+-    subtree_facts_child(frame, data.left); subtree_facts_child(frame, data.type);
+-    subtree_facts_child(frame, data.operator_token); subtree_facts_child(frame, data.right);
++function binary_subtree_facts(data: BinaryExpression) -> int throws never {
++    let facts = propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.left)
++        | propagate_subtree_facts(data.type) | propagate_subtree_facts(data.operator_token)
++        | propagate_subtree_facts(data.right);
+     if (data.operator_token.kind == Kind.InKeyword && data.left.kind == Kind.PrivateIdentifier) {
+-        frame.facts = subtree_bit(SubtreeFlag.ContainsClassFields) | subtree_bit(SubtreeFlag.ContainsPrivateIdentifierInExpression);
++        facts |= subtree_bit(SubtreeFlag.ContainsClassFields)
++            | subtree_bit(SubtreeFlag.ContainsPrivateIdentifierInExpression);
+     }
+-    if (data.operator_token.kind == Kind.EqualsToken && is_assignment_pattern(data.left)) {
+-        subtree_facts_child(frame, data.left, mode = SubtreeFactsMode.ObjectRest, reduction = SubtreeFactsReduction.ObjectRest);
++    if (data.operator_token.kind == Kind.EqualsToken && is_assignment_pattern(data.left)
++        && contains_object_rest_or_spread(data.left)) {
++        facts |= subtree_bit(SubtreeFlag.ContainsObjectRestOrSpread);
+     }
++    facts
+ }
+ 
+-function plan_call_subtree_facts(frame: SubtreeFactsFrame, data: CallExpression) -> void throws never {
+-    let node = frame.node;
+-    subtree_facts_child(frame, data.expression);
+-    if (node.kind == Kind.CallExpression) { subtree_facts_child(frame, data.question_dot); }
+-    frame.facts = erased_subtree_list(data.type_arguments); subtree_facts_list(frame, data.arguments);
+-    if (node.kind == Kind.CallExpression && is_import_call(node)) { frame.facts |= subtree_bit(SubtreeFlag.ContainsDynamicImport); }
+-}
+-
+-function plan_parameter_subtree_facts(frame: SubtreeFactsFrame, data: Parameter) -> void throws never {
+-    if (data.name.kind == Kind.Identifier && data.name.text() == b"this") { frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript); }
+-    else {
+-        subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.name);
+-        frame.facts = erased_subtree(data.question) | erased_subtree(data.type); subtree_facts_child(frame, data.initializer);
++function call_subtree_facts(node: Node, data: CallExpression) -> int throws never {
++    let facts = propagate_subtree_facts(data.expression) | erased_subtree_list(data.type_arguments)
++        | propagate_subtree_list(data.arguments);
++    if (node.kind == Kind.CallExpression) {
++        facts |= propagate_subtree_facts(data.question_dot)
++            | subtree_flag_if(is_import_call(node), SubtreeFlag.ContainsDynamicImport);
+     }
++    facts
+ }
+ 
+-function plan_binding_subtree_facts(frame: SubtreeFactsFrame, data: BindingPattern) -> void throws never {
+-    let node = frame.node;
+-    let reduction = match (node.kind) {
+-        Kind.ObjectBindingPattern => SubtreeFactsReduction.ObjectBindingElement,
+-        Kind.ArrayBindingPattern => SubtreeFactsReduction.BindingElement,
+-        _ => { return; },
+-    };
+-    for (let element in data.elements.nodes) {
+-        subtree_facts_child(frame, element, reduction = reduction);
++function parameter_subtree_facts(data: Parameter) -> int throws never {
++    if (data.name.kind == Kind.Identifier && data.name.text() == b"this") {
++        return subtree_bit(SubtreeFlag.ContainsTypeScript);
+     }
++    propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.name) | erased_subtree(data.question)
++        | erased_subtree(data.type) | propagate_subtree_facts(data.initializer)
+ }
+ 
+-function plan_statement_operand_subtree_facts(frame: SubtreeFactsFrame, data: StatementOperand) -> void throws never {
+-    let node = frame.node;
+-    if (node.kind == Kind.ReturnStatement) {
+-        subtree_facts_child(frame, data.operand); frame.facts = subtree_bit(SubtreeFlag.ContainsForAwaitOrAsyncGenerator);
+-    } else if (node.kind == Kind.ExpressionStatement || node.kind == Kind.ThrowStatement) { subtree_facts_child(frame, data.operand); }
+-}
+-
+-function plan_guarded_statement_subtree_facts(frame: SubtreeFactsFrame, data: GuardedStatement) -> void throws never {
+-    let node = frame.node;
+-    if (node.kind == Kind.DoStatement) { subtree_facts_child(frame, data.statement); }
+-    subtree_facts_child(frame, data.expression);
+-    if (node.kind != Kind.DoStatement) { subtree_facts_child(frame, data.statement); }
+-}
+-
+-function plan_heritage_subtree_facts(frame: SubtreeFactsFrame, data: HeritageClause) -> void throws never {
+-    if (data.token == Kind.ExtendsKeyword) { subtree_facts_list(frame, data.types); }
+-    else if (data.token == Kind.ImplementsKeyword) { frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript); }
++function binding_subtree_facts(kind: Kind, data: BindingPattern) -> int throws never {
++    if (kind != Kind.ObjectBindingPattern && kind != Kind.ArrayBindingPattern) { return 0; }
++    let facts = propagate_subtree_list(data.elements);
++    let rest = subtree_bit(SubtreeFlag.ContainsRestOrSpread);
++    if (kind == Kind.ObjectBindingPattern && (facts & rest) != 0) {
++        facts |= subtree_bit(SubtreeFlag.ContainsObjectRestOrSpread)
++            | subtree_bit(SubtreeFlag.ContainsESObjectRestOrSpread);
++    }
++    facts & (4294967295 ^ rest)
+ }
+ 
+-function plan_jsx_element_subtree_facts(frame: SubtreeFactsFrame, data: JsxElement) -> void throws never {
+-    let node = frame.node;
+-    if (node.kind == Kind.JsxElement) { subtree_facts_child(frame, data.opening); }
+-    subtree_facts_list(frame, data.children_list);
+-    if (node.kind == Kind.JsxElement) { subtree_facts_child(frame, data.closing); }
+-    frame.facts = subtree_bit(SubtreeFlag.ContainsJsx);
++function jsx_subtree_facts(node: Node) -> int throws never {
++    let data = node.data;
++    let facts = match (data) {
++        JsxElement => propagate_subtree_list(data.children_list) | if (node.kind == Kind.JsxElement) {
++            propagate_subtree_facts(data.opening) | propagate_subtree_facts(data.closing)
++        } else { 0 },
++        JsxOpening => propagate_subtree_facts(data.tag) | erased_subtree_list(data.type_arguments)
++            | propagate_subtree_facts(data.attributes),
++        JsxClosing => propagate_subtree_facts(data.tag),
++        JsxAttributes => propagate_subtree_list(data.properties),
++        JsxAttribute => propagate_subtree_facts(data.name) | propagate_subtree_facts(data.initializer),
++        JsxExpression => propagate_subtree_facts(data.expression),
++        JsxText => 0,
++        _ => { return 0; },
++    };
++    facts | subtree_bit(SubtreeFlag.ContainsJsx)
+ }
+ 
+-function plan_module_binding_subtree_facts(frame: SubtreeFactsFrame) -> void throws never {
+-    let node = frame.node;
++function module_subtree_facts(node: Node) -> int throws never {
++    let erased = subtree_bit(SubtreeFlag.ContainsTypeScript);
+     let data = node.data;
+     match (data) {
+-        ImportEqualsDeclaration => {
+-            if (data.is_type_only || data.reference.kind != Kind.ExternalModuleReference) { frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript); }
+-            else { subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.name); subtree_facts_child(frame, data.reference); }
+-        },
+-        ImportClause => {
+-            if (data.phase == Kind.TypeKeyword) { frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript); }
+-            else { subtree_facts_child(frame, data.name); subtree_facts_child(frame, data.bindings); }
+-        },
+-        ImportExportSpecifier => {
+-            if (data.is_type_only) { frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript); }
+-            else { subtree_facts_child(frame, data.property_name); subtree_facts_child(frame, data.name); }
+-        },
+-        ModuleBinding => {
+-            if (node.kind == Kind.NamespaceExportDeclaration) { frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript); }
+-            else { subtree_facts_child(frame, data.name); }
+-        },
+-        _ => {},
+-    };
++        ImportEqualsDeclaration => if (data.is_type_only || data.reference.kind != Kind.ExternalModuleReference) {
++            erased
++        } else {
++            propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.name)
++                | propagate_subtree_facts(data.reference)
++        },
++        ImportClause => if (data.phase == Kind.TypeKeyword) { erased } else {
++            propagate_subtree_facts(data.name) | propagate_subtree_facts(data.bindings)
++        },
++        ImportExportSpecifier => if (data.is_type_only) { erased } else {
++            propagate_subtree_facts(data.property_name) | propagate_subtree_facts(data.name)
++        },
++        ModuleBinding => if (node.kind == Kind.NamespaceExportDeclaration) { erased } else {
++            propagate_subtree_facts(data.name)
++        },
++        ImportDeclaration => propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.clause)
++            | propagate_subtree_facts(data.specifier) | propagate_subtree_facts(data.attributes),
++        ModuleSpecifiers => propagate_subtree_list(data.elements),
++        ExportDeclaration => propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.clause)
++            | propagate_subtree_facts(data.specifier) | propagate_subtree_facts(data.attributes)
++            | if (data.is_type_only) { erased } else { 0 },
++        ExportAssignment => propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.type)
++            | propagate_subtree_facts(data.expression) | if (data.is_export_equals) { erased } else { 0 },
++        ImportAttributes => propagate_subtree_list(data.elements),
++        ImportAttribute => propagate_subtree_facts(data.name) | propagate_subtree_facts(data.value),
++        _ => 0,
++    }
+ }
+ 
+-function plan_ambient_capable_subtree_facts(frame: SubtreeFactsFrame) -> void throws never {
+-    let node = frame.node;
+-    if ((modifier_flags(node) & modifier_bit(ModifierFlag.Ambient)) != 0) {
+-        frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript);
+-        return;
+-    }
++function ambient_capable_subtree_facts(node: Node) -> int throws never {
++    let erased = subtree_bit(SubtreeFlag.ContainsTypeScript);
++    if ((modifier_flags(node) & modifier_bit(ModifierFlag.Ambient)) != 0) { return erased; }
+     let data = node.data;
+     match (data) {
+-        VariableStatement => { subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.declarations); },
+-        ClassLike => {
+-            subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.name);
+-            frame.facts = erased_subtree_list(data.type_parameters); subtree_facts_list(frame, data.heritage); subtree_facts_list(frame, data.members);
+-        },
+-        EnumDeclaration => {
+-            frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript);
+-            subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.name); subtree_facts_list(frame, data.members);
+-        },
+-        ModuleDeclaration => {
+-            frame.facts = subtree_bit(SubtreeFlag.ContainsTypeScript);
+-            subtree_facts_list(frame, data.modifiers); subtree_facts_child(frame, data.name); subtree_facts_child(frame, data.body);
+-        },
+-        _ => {},
+-    };
++        VariableStatement => propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.declarations),
++        ClassLike => propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.name)
++            | erased_subtree_list(data.type_parameters) | propagate_subtree_list(data.heritage)
++            | propagate_subtree_list(data.members),
++        EnumDeclaration => erased | propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.name)
++            | propagate_subtree_list(data.members),
++        ModuleDeclaration => erased | propagate_subtree_list(data.modifiers) | propagate_subtree_facts(data.name)
++            | propagate_subtree_facts(data.body),
++        _ => 0,
++    }
+ }
+ 
+ function is_binding_pattern(node: Node?) -> bool throws never {
+@@ -660,7 +458,3 @@ function assignment_target_initializer(node: Node) -> Node? throws never {
+         _ => null,
+     }
+ }
+-
+-function contains_object_rest_or_spread(node: Node) -> bool throws never {
+-    evaluate_subtree_facts(node, SubtreeFactsMode.ObjectRest) != 0
+-}
 diff --git a/ns_ast/symbols.baml b/ns_ast/symbols.baml
 index 051619a..1ff4273 100644
 --- a/ns_ast/symbols.baml
@@ -1743,6 +2465,22 @@ index 322e0d2..622193a 100644
      statistics.symbols &= 4294967295n;
      statistics.types &= 4294967295n;
      statistics.instantiations &= 4294967295n;
+diff --git a/ns_bytes/buffer.baml b/ns_bytes/buffer.baml
+index 3e83eb8..f260e48 100644
+--- a/ns_bytes/buffer.baml
++++ b/ns_bytes/buffer.baml
+@@ -9,6 +9,11 @@ function append(output: int[], input: uint8array) -> void throws never {
+     for (let i = 0; i < input.length(); i += 1) { output.push(input[i]); }
+ }
+ 
++// Written in Rattle. The same for bytes that keep room to grow.
++function extend(output: uint8array, input: uint8array) -> void throws never {
++    for (let i = 0; i < input.length(); i += 1) { output.push(input[i]); }
++}
++
+ function zeros(length: int) -> uint8array throws never {
+     uint8array.zeroes(length) catch (error) {
+         baml.errors.InvalidArgument => baml.sys.panic("negative byte buffer length"),
 diff --git a/ns_checker/apparent_types.baml b/ns_checker/apparent_types.baml
 index f95a34e..7c17b35 100644
 --- a/ns_checker/apparent_types.baml
@@ -30130,7 +30868,7 @@ index 59d0e7e..60e37ed 100644
              options,
              text,
 diff --git a/ns_compiler/emit_source.baml b/ns_compiler/emit_source.baml
-index 57d394e..d2b6df5 100644
+index 57d394e..58a491b 100644
 --- a/ns_compiler/emit_source.baml
 +++ b/ns_compiler/emit_source.baml
 @@ -271,7 +271,7 @@ function emit_source_files(
@@ -30142,6 +30880,15 @@ index 57d394e..d2b6df5 100644
      }
      let result = new_source_emit_result();
      // HandleNoEmitOptions returns EmitSkipped only for an explicit target slice.
+@@ -301,7 +301,7 @@ function emit_source_files(
+     ) ?? [];
+ 
+     let blocked = source_emit_blocked_paths(host);
+-    if (source_emit_needs_enum_owner(host, selected, blocked) && state == null) {
++    if (state == null && source_emit_needs_enum_owner(host, selected, blocked)) {
+         result.unsupported = source_emit_prepare_enum_owner(host);
+         if (result.unsupported != null) {
+             return result;
 @@ -515,7 +515,7 @@ function source_emit_one(
          separate = true,
      );
@@ -30151,7 +30898,75 @@ index 57d394e..d2b6df5 100644
      }
      let paths = source_emit_paths(host, source, root.outputpaths.ForceEmitPaths {
          dts: force_dts,
-@@ -699,7 +699,7 @@ function source_emit_transform_js(
+@@ -525,9 +525,6 @@ function source_emit_one(
+     let emit: root.transformers.TypeScriptEraseContext? = null;
+     if (source_emit_should_write_js(batch, paths)) {
+         let js = source_emit_transform_js(batch, source, checker);
+-        if (js == null) {
+-            return;
+-        }
+         source_emit_print_js(batch, selection, paths, js);
+         if (batch.result.unsupported != null) {
+             return;
+@@ -600,41 +597,6 @@ class SourceEmitJavaScript {
+     names: root.printer.NameGenerator?,
+ }
+ 
+-function source_emit_prime_facts(
+-    original: root.ast.Node,
+-    options: root.options.CompilerOptions,
+-) -> void {
+-    root.transformers.typescript_parameter_prime_facts(original);
+-    // A cached parent can stop the first pass early. The module-elision
+-    // queries below also populate subtree facts for original runtime nodes.
+-    let originals = [original];
+-    while (originals.length() > 0) {
+-        let node = originals.pop() ?? baml.sys.panic("Source emit: missing original node");
+-        // The native type eraser drops these subtrees without visiting
+-        // their contents. ExpressionWithTypeArguments retains .expression.
+-        if (
+-            (root.ast.is_type_node(node) && node.kind != root.ast.Kind.ExpressionWithTypeArguments)
+-                || node.kind == root.ast.Kind.TypeParameter
+-                || node.kind == root.ast.Kind.IndexSignature
+-                || node.kind == root.ast.Kind.TypeAliasDeclaration
+-                || node.kind == root.ast.Kind.JSTypeAliasDeclaration
+-                || node.kind == root.ast.Kind.InterfaceDeclaration
+-        ) {
+-            continue;
+-        }
+-        if (
+-            root.transformers
+-                .typescript_erase_module_elided(node, options.verbatim_module_syntax == 2)
+-                || root.transformers.typescript_erase_module_ambient(node)
+-        ) {
+-            continue;
+-        }
+-        for (let child in node.children()) {
+-            originals.push(child);
+-        }
+-    }
+-}
+-
+ // Both JSX and decorator metadata install their checker-backed references before erasure.
+ function source_emit_bind_transform_checker(
+     host: SourceEmitHost,
+@@ -652,14 +614,13 @@ function source_emit_transform_js(
+     batch: SourceEmitBatch,
+     source: root.ast.SourceFile,
+     source_checker: root.checker.Checker?,
+-) -> SourceEmitJavaScript? {
++) -> SourceEmitJavaScript {
+     let host = batch.host;
+     let context = host.context;
+     let options = host.compiler_options;
+     let file_module_kind = source_emit_module_format(source, options, context);
+     let cjs = source_emit_uses_commonjs(options, file_module_kind);
+     let original = source.node ?? baml.sys.panic("Source emit: missing source node");
+-    source_emit_prime_facts(original, options);
+     let jsx_resolver: root.transformers.JSXEmitResolver? = null;
+     if (root.options.jsx_transform_enabled(options) && source.language_variant == 1) {
+         let checker = source_emit_bind_transform_checker(host, source_checker);
+@@ -699,21 +660,16 @@ function source_emit_transform_js(
          source.path_key,
      );
      defer {
@@ -30160,7 +30975,21 @@ index 57d394e..d2b6df5 100644
      }
      let erased = root.transformers.erase_typescript(
          original,
-@@ -793,12 +793,7 @@ function source_emit_name_generator(
+         verbatim_module_syntax = options.verbatim_module_syntax == 2,
+-        ordinary_enums = context.enum_values != null,
+         namespace_options = options,
+         namespace_references = namespace_references ?? batch.syntax_references,
+         metadata_resolver = metadata_resolver,
+         generated_allocator = allocator,
+     );
+-    if (erased.unsupported.length() > 0) {
+-        batch.result.unsupported = "TypeScript erasure: " + erased.unsupported[0].kind.to_string();
+-        return null;
+-    }
+     // Semantic import elision follows TypeEraser and precedes RuntimeSyntax.
+     if (options.verbatim_module_syntax != 2 && !root.ast.is_in_js_file(original)) {
+         erased.node = root.transformers.import_elision_transform_source(
+@@ -793,12 +749,7 @@ function source_emit_name_generator(
          return null;
      }
      let names = erased.context.generated_names
@@ -30174,7 +31003,7 @@ index 57d394e..d2b6df5 100644
      if (owner != null) {
          erased.context.enum_values = owner;
          for (let i = 0; i < owner.files.length(); i += 1) {
-@@ -817,7 +812,7 @@ function source_emit_name_generator(
+@@ -817,7 +768,7 @@ function source_emit_name_generator(
  
      root.printer.name_generator(
          names,
@@ -30183,7 +31012,7 @@ index 57d394e..d2b6df5 100644
      )
  }
  
-@@ -920,7 +915,7 @@ function source_emit_print_js(
+@@ -920,7 +871,7 @@ function source_emit_print_js(
          separate = true,
      );
      defer {
@@ -30192,7 +31021,7 @@ index 57d394e..d2b6df5 100644
      }
      let printer_options = root.printer.default_printer_options();
      printer_options.target = options.target;
-@@ -946,7 +941,6 @@ function source_emit_print_js(
+@@ -946,7 +897,6 @@ function source_emit_print_js(
          root.printer.print_source_file(
              js.file,
              printer_options,
@@ -36579,9 +37408,18 @@ index fd5f1c4..738f672 100644
  
  function printer_get_separating_lines(
 diff --git a/ns_printer/change_tracker_lists.baml b/ns_printer/change_tracker_lists.baml
-index 050e71d..868c2b8 100644
+index 050e71d..6f530f4 100644
 --- a/ns_printer/change_tracker_lists.baml
 +++ b/ns_printer/change_tracker_lists.baml
+@@ -55,7 +55,7 @@ function printer_layout_list_event(
+     if (list == null || printer.list_hooks == null) {
+         return;
+     }
+-    let work = print_work(if (before) {
++    let work = printer.work(if (before) {
+         PrintAction.ModifierListBefore
+     } else {
+         PrintAction.ModifierListAfter
 @@ -237,7 +237,7 @@ function printer_layout_trailing_comma(
      if (parent == null) {
          return true;
@@ -36609,6 +37447,47 @@ index 050e71d..868c2b8 100644
              precedence = if ((format & LF_SPACE_BETWEEN_SIBLINGS) != 0) {
                  1
              } else {
+@@ -392,7 +392,7 @@ function printer_layout_list_items(
+         } else {
+             0
+         };
+-        let work = print_work(
++        let work = printer.work(
+             action,
+             node = child,
+             pos = child.start,
+diff --git a/ns_printer/comments.baml b/ns_printer/comments.baml
+index 833b09b..6ade82f 100644
+--- a/ns_printer/comments.baml
++++ b/ns_printer/comments.baml
+@@ -267,6 +267,9 @@ class CommentEmitter {
+             triple_slash = elided;
+         }
+         pos = self.resume_after_detached_comments(pos);
++        if (!root.scanner.may_have_comments(source.text, pos, false)) {
++            return false;
++        }
+         let ranges = root.scanner.comment_ranges(source.text, pos, false);
+         self.emit_leading_comment_ranges(
+             pos,
+@@ -293,7 +296,7 @@ class CommentEmitter {
+         separator: CommentSeparator = CommentSeparator.Before,
+     ) -> void throws never {
+         let source = self.trailing_comment_source(pos);
+-        if (source != null) {
++        if (source != null && root.scanner.may_have_comments(source.text, pos, true)) {
+             let ranges = root.scanner.comment_ranges(source.text, pos, true);
+             self.emit_comments(self.select_comments(source.text, ranges), separator);
+         }
+@@ -323,7 +326,7 @@ class CommentEmitter {
+         force_no_newline: bool,
+     ) -> void throws never {
+         let source = self.trailing_comment_source(pos);
+-        if (source == null) {
++        if (source == null || !root.scanner.may_have_comments(source.text, pos, true)) {
+             return;
+         }
+         let ranges = root.scanner.comment_ranges(source.text, pos, true);
 diff --git a/ns_printer/deep_clone.baml b/ns_printer/deep_clone.baml
 index 998529c..91d8e65 100644
 --- a/ns_printer/deep_clone.baml
@@ -37069,7 +37948,7 @@ index 0000000..e7581d0
 +    EmitNodes { table: {} }
 +}
 diff --git a/ns_printer/emitter.baml b/ns_printer/emitter.baml
-index 1ee7ed8..ed21085 100644
+index 1ee7ed8..0cabaa9 100644
 --- a/ns_printer/emitter.baml
 +++ b/ns_printer/emitter.baml
 @@ -28,55 +28,18 @@ function default_printer_options() -> PrinterOptions throws never {
@@ -37133,7 +38012,7 @@ index 1ee7ed8..ed21085 100644
      }
  }
  
-@@ -144,6 +107,7 @@ class PrintWork {
+@@ -144,59 +107,72 @@ class PrintWork {
      declaration_end: int,
      in_extends: bool,
      comments_active: bool,
@@ -37141,15 +38020,35 @@ index 1ee7ed8..ed21085 100644
      source_map_state: PrinterSourceMapState?,
      statement_comments: PrinterDetachedCommentsState?,
      list: root.ast.NodeList?,
-@@ -167,6 +131,7 @@ function print_work(
-         declaration_end: -1,
-         in_extends: false,
-         comments_active: false,
-+        emit: null,
-         source_map_state: null,
-         statement_comments: null,
-         list: null,
-@@ -179,26 +144,19 @@ class AstPrinter {
+ }
+ 
+-function print_work(
+-    action: PrintAction,
+-    node: root.ast.Node? = null,
+-    text: uint8array = b"",
+-    pos: int = -1,
+-    precedence: int = -1,
+-) -> PrintWork throws never {
+-    PrintWork {
+-        action,
+-        node,
+-        text,
+-        pos,
+-        precedence,
+-        container_pos: -1,
+-        container_end: -1,
+-        declaration_end: -1,
+-        in_extends: false,
+-        comments_active: false,
+-        source_map_state: null,
+-        statement_comments: null,
+-        list: null,
+-    }
+-}
+-
+ class AstPrinter {
+     options: PrinterOptions,
+     context: PrinterEmitContext,
      generated_names: NameGenerator?,
      unique_helper_names: map<string, root.ast.Node>?,
      external_helpers_module_name: root.ast.Node?,
@@ -37159,6 +38058,8 @@ index 1ee7ed8..ed21085 100644
      writer: EmitTextWriter,
      comments: CommentEmitter,
      pending: PrintWork[],
++    // Done, and free to be used again.
++    done: PrintWork[],
      next_list_element_pos: int,
 -    factory: PrinterFactory,
 +    factory: root.ast.Factory,
@@ -37172,24 +38073,71 @@ index 1ee7ed8..ed21085 100644
 -        let factory = printer_materialize_factory(self.factory);
 -        self.factory = factory;
 -        factory
--    }
--
++    function work(
++        self,
++        action: PrintAction,
++        node: root.ast.Node? = null,
++        text: uint8array = b"",
++        pos: int = -1,
++        precedence: int = -1,
++    ) -> PrintWork throws never {
++        let work = self.done.pop();
++        if (work == null) {
++            return PrintWork {
++                action,
++                node,
++                text,
++                pos,
++                precedence,
++                container_pos: -1,
++                container_end: -1,
++                declaration_end: -1,
++                in_extends: false,
++                comments_active: false,
++                emit: null,
++                source_map_state: null,
++                statement_comments: null,
++                list: null,
++            };
++        }
++        work.action = action;
++        work.node = node;
++        work.text = text;
++        work.pos = pos;
++        work.precedence = precedence;
++        work.in_extends = false;
++        work.comments_active = false;
++        work.emit = null;
++        work.source_map_state = null;
++        work.statement_comments = null;
++        work.list = null;
++        work
+     }
+ 
      function push(
-         self,
-         action: PrintAction,
-@@ -237,8 +195,10 @@ class AstPrinter {
+@@ -207,7 +183,7 @@ class AstPrinter {
+         pos: int = -1,
+         precedence: int = -1,
+     ) -> void throws never {
+-        self.pending.push(print_work(
++        self.pending.push(self.work(
+             action,
+             node = node,
+             text = text,
+@@ -237,8 +213,10 @@ class AstPrinter {
  
      function enter(self, node: root.ast.Node, no_source_map: bool = false) -> void throws never {
          printer_position_event(self, node, true);
 -        let range = self.context.comment_range(node);
+-        let state = print_work(PrintAction.Exit, node = node);
 +        let emit = self.context.nodes.find(node);
 +        let flags = if (emit == null) { 0 } else { emit.flags };
-         let state = print_work(PrintAction.Exit, node = node);
++        let state = self.work(PrintAction.Exit, node = node);
 +        state.emit = emit;
          state.container_pos = self.comments.container_pos;
          state.container_end = self.comments.container_end;
          state.declaration_end = self.comments.declaration_list_container_end;
-@@ -246,14 +206,19 @@ class AstPrinter {
+@@ -246,14 +224,19 @@ class AstPrinter {
              && self.source != null
              && !self.comments.comments_disabled;
          self.pending.push(state);
@@ -37214,7 +38162,7 @@ index 1ee7ed8..ed21085 100644
              self.comments.comments_disabled = true;
          }
          let maps = self.source_maps;
-@@ -261,55 +226,34 @@ class AstPrinter {
+@@ -261,55 +244,34 @@ class AstPrinter {
              let source = self.source;
              state.source_map_state = maps.before_node(
                  node,
@@ -37227,17 +38175,17 @@ index 1ee7ed8..ed21085 100644
      }
  
 -    function has_node_comments(self, node: root.ast.Node, range: root.text.TextRange) -> bool
--        throws never
--    {
++    function enter_comment_range(self, node: root.ast.Node, flags: int, start: int, end: int) -> void
+         throws never
+     {
 -        node.kind != root.ast.Kind.SourceFile
 -            && !self.comments.comments_disabled
 -            && range.start != range.end
 -    }
 -
 -    function enter_comment_range(self, node: root.ast.Node, range: root.text.TextRange) -> void
-+    function enter_comment_range(self, node: root.ast.Node, flags: int, start: int, end: int) -> void
-         throws never
-     {
+-        throws never
+-    {
 -        if (!self.has_emit_flag(node, EF_NO_LEADING_COMMENTS) && node.kind != root.ast.Kind.JsxText) {
 +        if ((flags & EF_NO_LEADING_COMMENTS) == 0 && node.kind != root.ast.Kind.JsxText) {
              self.comments.emit_leading_comments(
@@ -37280,7 +38228,7 @@ index 1ee7ed8..ed21085 100644
      }
  
      function exit(self, node: root.ast.Node, state: PrintWork) -> void throws never {
-@@ -317,55 +261,55 @@ class AstPrinter {
+@@ -317,55 +279,55 @@ class AstPrinter {
          if (maps != null) {
              maps.after_node(node, state.source_map_state);
          }
@@ -37368,7 +38316,7 @@ index 1ee7ed8..ed21085 100644
                  && (type_node.start >= 0 || type_node.end >= 0)
                  && type_node.start != type_node.end
          ) {
-@@ -421,7 +365,7 @@ class AstPrinter {
+@@ -421,7 +383,7 @@ class AstPrinter {
          if (context == null) {
              return null;
          }
@@ -37377,7 +38325,7 @@ index 1ee7ed8..ed21085 100644
          if (parsed != null && context.kind == parsed.kind && !no_comments && pos >= 0) {
              return context;
          }
-@@ -482,7 +426,7 @@ class AstPrinter {
+@@ -482,7 +444,7 @@ class AstPrinter {
              token,
              start,
              if (context != null) {
@@ -37386,7 +38334,7 @@ index 1ee7ed8..ed21085 100644
              } else {
                  0
              },
-@@ -668,7 +612,6 @@ class AstPrinter {
+@@ -668,7 +630,6 @@ class AstPrinter {
      {
          let naming_generator = self.generated_names;
          if (naming_generator != null) {
@@ -37394,7 +38342,7 @@ index 1ee7ed8..ed21085 100644
              naming_generator.push_scope(
                  self.has_emit_flag(node, EF_REUSE_TEMP_VARIABLE_SCOPE),
              );
-@@ -729,7 +672,8 @@ class AstPrinter {
+@@ -729,7 +690,8 @@ class AstPrinter {
      {
          let initializer = data.initializer;
          let type_node = data.type;
@@ -37404,7 +38352,7 @@ index 1ee7ed8..ed21085 100644
          let initializer_pos = data.name.end;
          if (type_node != null && type_node.end > initializer_pos) {
              initializer_pos = type_node.end;
-@@ -1022,7 +966,7 @@ class AstPrinter {
+@@ -1022,7 +984,7 @@ class AstPrinter {
  
      function property_dot_token(self, start: int, end: int) -> root.ast.Node throws never {
          let dot = self
@@ -37413,7 +38361,15 @@ index 1ee7ed8..ed21085 100644
              .node(root.ast.Kind.DotToken, root.ast.Token {});
          dot.start = start;
          dot.end = end;
-@@ -1389,14 +1333,12 @@ class PrinterNameState {
+@@ -1366,6 +1328,7 @@ class AstPrinter {
+             let work = self.pending[self.pending.length() - 1];
+             self.pending.pop();
+             self.process_work(work);
++            self.done.push(work);
+         }
+         self.writer.text()
+     }
+@@ -1389,14 +1352,12 @@ class PrinterNameState {
      generated_names: NameGenerator?,
      unique_helper_names: map<string, root.ast.Node>?,
      external_helpers_module_name: root.ast.Node?,
@@ -37429,7 +38385,7 @@ index 1ee7ed8..ed21085 100644
      generated_names: NameGenerator?,
      options: PrinterOptions,
  ) -> PrinterNameState throws never {
-@@ -1404,40 +1346,19 @@ function printer_name_state(
+@@ -1404,40 +1365,19 @@ function printer_name_state(
      let external_helpers_module_name: root.ast.Node? = null;
      let source_node = if (source != null) { source.node } else { null };
      if (source_node != null) {
@@ -37475,7 +38431,7 @@ index 1ee7ed8..ed21085 100644
      }
      PrinterNameState {
          generated_names,
-@@ -1455,7 +1376,6 @@ function print_node(
+@@ -1455,7 +1395,6 @@ function print_node(
      source: root.ast.SourceFile?,
      options: PrinterOptions,
      context: PrinterEmitContext? = null,
@@ -37483,7 +38439,7 @@ index 1ee7ed8..ed21085 100644
      generated_names: NameGenerator? = null,
      writer_override: EmitTextWriter? = null,
      synthetic_comments: PrinterSyntheticComments? = null,
-@@ -1485,15 +1405,13 @@ function print_node(
+@@ -1485,15 +1424,13 @@ function print_node(
      } else {
          null
      };
@@ -37500,7 +38456,15 @@ index 1ee7ed8..ed21085 100644
          synthetic_comments,
          list_hooks,
          position_hooks,
-@@ -1529,7 +1447,6 @@ function print_source_file(
+@@ -1501,6 +1438,7 @@ function print_node(
+         source,
+         writer,
+         pending: [],
++        done: [],
+         next_list_element_pos: -1,
+         in_extends: false,
+         source_maps: maps,
+@@ -1529,7 +1467,6 @@ function print_source_file(
      file: root.ast.SourceFile,
      options: PrinterOptions,
      context: PrinterEmitContext? = null,
@@ -37508,7 +38472,7 @@ index 1ee7ed8..ed21085 100644
      generated_names: NameGenerator? = null,
      synthetic_comments: PrinterSyntheticComments? = null,
      source_map_generator: root.sourcemap.Generator? = null,
-@@ -1545,7 +1462,6 @@ function print_source_file(
+@@ -1545,7 +1482,6 @@ function print_source_file(
          file,
          options,
          context = context,
@@ -37675,6 +38639,28 @@ index 8d1a5b7..79b1f40 100644
          options,
      };
      name_generator(names, host)
+diff --git a/ns_printer/emitter_modifiers.baml b/ns_printer/emitter_modifiers.baml
+index 88bd9ad..2a59516 100644
+--- a/ns_printer/emitter_modifiers.baml
++++ b/ns_printer/emitter_modifiers.baml
+@@ -142,7 +142,7 @@ function printer_modifier_list(
+     }
+ 
+     let position = parent.start.max(list.nodes[list.nodes.length() - 1].end);
+-    let after = print_work(PrintAction.ModifierListAfter);
++    let after = printer.work(PrintAction.ModifierListAfter);
+     after.list = list;
+     printer.pending.push(after);
+     let decorators = allow_decorators && printer_all_decorators(list.nodes);
+@@ -151,7 +151,7 @@ function printer_modifier_list(
+     } else {
+         printer_emit_mixed_modifier_chunks(printer, parent, list, allow_decorators);
+     }
+-    let before = print_work(PrintAction.ModifierListBefore);
++    let before = printer.work(PrintAction.ModifierListBefore);
+     before.list = list;
+     printer.pending.push(before);
+     position
 diff --git a/ns_printer/emitter_modules.baml b/ns_printer/emitter_modules.baml
 index ba86823..0b218ba 100644
 --- a/ns_printer/emitter_modules.baml
@@ -37917,8 +38903,30 @@ index a906c4d..9e6831b 100644
 +        emit_flags = printer.context.nodes.flags(current),
      )
  }
+diff --git a/ns_printer/emitter_types.baml b/ns_printer/emitter_types.baml
+index 335d259..174c801 100644
+--- a/ns_printer/emitter_types.baml
++++ b/ns_printer/emitter_types.baml
+@@ -66,7 +66,7 @@ function printer_type(
+     precedence: int = 0,
+     in_extends: bool = false,
+ ) -> void throws never {
+-    let work = print_work(PrintAction.Type, node = node, precedence = precedence);
++    let work = printer.work(PrintAction.Type, node = node, precedence = precedence);
+     work.in_extends = in_extends;
+     printer.pending.push(work);
+ }
+@@ -76,7 +76,7 @@ function printer_type_work(printer: AstPrinter, work: PrintWork) -> void throws
+     if (node == null) {
+         return;
+     }
+-    let restore = print_work(PrintAction.TypeRestore);
++    let restore = printer.work(PrintAction.TypeRestore);
+     restore.in_extends = printer.in_extends;
+     printer.pending.push(restore);
+     printer.in_extends = work.in_extends;
 diff --git a/ns_printer/emitter_types_lists.baml b/ns_printer/emitter_types_lists.baml
-index 9a03c19..c47eec5 100644
+index 9a03c19..6792776 100644
 --- a/ns_printer/emitter_types_lists.baml
 +++ b/ns_printer/emitter_types_lists.baml
 @@ -59,8 +59,8 @@ function printer_type_list_sibling_line(
@@ -37932,6 +38940,15 @@ index 9a03c19..c47eec5 100644
      printer.source != null
          && printer_has_source_range(previous)
          && printer_has_source_range(current)
+@@ -80,7 +80,7 @@ function printer_type_list_element(
+     if (indent_child) {
+         printer.push(PrintAction.Dedent);
+     }
+-    let work = print_work(
++    let work = printer.work(
+         action,
+         node = node,
+         pos = node.start,
 @@ -112,7 +112,7 @@ function printer_type_list_separator(
          if (!modifier_nodes && delimited && current.start >= 0) {
              printer.push(
@@ -38552,9 +39569,24 @@ index 0bd89a5..70bc7bc 100644
  
      function after_node(self, node: root.ast.Node, state: PrinterSourceMapState?) -> void throws never {
 diff --git a/ns_printer/statement_comments.baml b/ns_printer/statement_comments.baml
-index 2a1752e..ba364e3 100644
+index 2a1752e..d0f255a 100644
 --- a/ns_printer/statement_comments.baml
 +++ b/ns_printer/statement_comments.baml
+@@ -3,12 +3,12 @@
+ class PrinterDetachedCommentsState { active: bool, emit_flags: int }
+ function printer_end_statement_comments(printer: AstPrinter, node: root.ast.Node, end: int) -> PrinterDetachedCommentsState throws never {
+     let state = PrinterDetachedCommentsState { active: false, emit_flags: 0 };
+-    let work = print_work(PrintAction.EndStatements, node = node, pos = end);
++    let work = printer.work(PrintAction.EndStatements, node = node, pos = end);
+     work.statement_comments = state; printer.pending.push(work); state
+ }
+ function printer_begin_statement_comments(printer: AstPrinter, node: root.ast.Node, start: int,
+     state: PrinterDetachedCommentsState) -> void throws never {
+-    let work = print_work(PrintAction.Detached, node = node, pos = start);
++    let work = printer.work(PrintAction.Detached, node = node, pos = start);
+     work.statement_comments = state; printer.pending.push(work);
+ }
+ function printer_should_emit_detached_comments(node: root.ast.Node) -> bool throws never {
 @@ -24,7 +24,7 @@ function printer_should_emit_detached_comments(node: root.ast.Node) -> bool thro
  function printer_detached_comments_before(printer: AstPrinter, node: root.ast.Node, start: int,
      state: PrinterDetachedCommentsState) -> void throws never {
@@ -38585,6 +39617,129 @@ index def3bcd..0bda39b 100644
          list_hooks = writer, position_hooks = writer, generated_names = generated_names,
          synthetic_comments = synthetic_comments);
      if (new_line.length() != 0 && root.path.ends_with(text, new_line)) { text = text.slice(0, text.length() - new_line.length()); }
+diff --git a/ns_printer/text_writer.baml b/ns_printer/text_writer.baml
+index 33f8b74..8b3f08a 100644
+--- a/ns_printer/text_writer.baml
++++ b/ns_printer/text_writer.baml
+@@ -42,7 +42,7 @@ function ends_with_whitespace(last_written: uint8array) -> bool throws never {
+ class TextWriter {
+     new_line: uint8array,
+     indent_size: bigint,
+-    output: int[],
++    output: uint8array,
+     last_written: uint8array,
+     indent: int,
+     line_start: bool,
+@@ -53,6 +53,10 @@ class TextWriter {
+     /// Track lines in text just appended to output. Only text itself is
+     /// scanned, so a line break split across writes is not counted.
+     function update_line_count_and_pos_for(self, text: uint8array) -> void throws never {
++        if (root.text.next_line_end(text, 0, text.length()) == text.length()) {
++            self.line_start = false;
++            return;
++        }
+         let starts = root.text.compute_ecma_line_starts(text);
+         if (starts.length() > 1) {
+             let length = self.output.length();
+@@ -78,13 +82,13 @@ class TextWriter {
+             }
+             self.line_start = false;
+         }
+-        root.bytes.append(self.output, text);
++        root.bytes.extend(self.output, text);
+         self.last_written = text;
+         self.update_line_count_and_pos_for(text);
+     }
+ 
+     function write_line_raw(self) -> void throws never {
+-        root.bytes.append(self.output, self.new_line);
++        root.bytes.extend(self.output, self.new_line);
+         self.last_written = self.new_line;
+         self.line_count += 1;
+         self.line_pos = self.output.length();
+@@ -102,7 +106,7 @@ function new_text_writer(new_line: uint8array, indent_size: int) -> TextWriter t
+         } else {
+             0n + indent_size
+         },
+-        output: [],
++        output: b"",
+         last_written: b"",
+         indent: 0,
+         line_start: true,
+@@ -134,7 +138,7 @@ implement EmitTextWriter for TextWriter {
+ 
+     function raw_write(self, text: uint8array) -> void throws never {
+         if (text.length() != 0) {
+-            root.bytes.append(self.output, text);
++            root.bytes.extend(self.output, text);
+             self.last_written = text;
+             self.has_trailing_comment_state = false;
+         }
+@@ -162,7 +166,7 @@ implement EmitTextWriter for TextWriter {
+     }
+ 
+     function clear(self) -> void throws never {
+-        self.output = [];
++        self.output = b"";
+         self.last_written = b"";
+         self.indent = 0;
+         self.line_start = true;
+@@ -172,7 +176,7 @@ implement EmitTextWriter for TextWriter {
+     }
+ 
+     function text(self) -> uint8array throws never {
+-        root.bytes.pack(self.output)
++        self.output.slice(0, self.output.length())
+     }
+ 
+     function get_text_pos(self) -> int throws never {
+@@ -187,7 +191,7 @@ implement EmitTextWriter for TextWriter {
+         if (self.line_start) {
+             formatter_column(root.sourcemap.signed64((0n + self.indent) * self.indent_size))
+         } else {
+-            root.text.utf16_len(root.bytes.pack(self.output.slice(self.line_pos, self.output.length())), 0, self.output.length() - self.line_pos)
++            root.text.utf16_len(self.output, self.line_pos, self.output.length())
+         }
+     }
+ 
+@@ -312,19 +316,19 @@ implement EmitTextWriter for TrailingSemicolonDeferringWriter {
+ /// Writer for one-line type and symbol display. Line breaks become a space,
+ /// indentation is ignored, and line, column, and comment state stay zero.
+ class SingleLineStringWriter {
+-    output: int[],
++    output: uint8array,
+     last_written: uint8array,
+ 
+     function append(self, text: uint8array) -> void throws never {
+         self.last_written = text;
+-        root.bytes.append(self.output, text);
++        root.bytes.extend(self.output, text);
+     }
+ }
+ 
+ /// Native GetSingleLineStringWriter without the pool. A pooled writer is
+ /// cleared before reuse, so a fresh writer is equivalent.
+ function new_single_line_string_writer() -> SingleLineStringWriter throws never {
+-    SingleLineStringWriter { output: [], last_written: b"" }
++    SingleLineStringWriter { output: b"", last_written: b"" }
+ }
+ 
+ implement EmitTextWriter for SingleLineStringWriter {
+@@ -360,12 +364,12 @@ implement EmitTextWriter for SingleLineStringWriter {
+     }
+ 
+     function clear(self) -> void throws never {
+-        self.output = [];
++        self.output = b"";
+         self.last_written = b"";
+     }
+ 
+     function text(self) -> uint8array throws never {
+-        root.bytes.pack(self.output)
++        self.output.slice(0, self.output.length())
+     }
+ 
+     function get_text_pos(self) -> int throws never {
 diff --git a/ns_runtime_profiling/measurements.baml b/ns_runtime_profiling/measurements.baml
 index bba1418..cd2098c 100644
 --- a/ns_runtime_profiling/measurements.baml
@@ -40310,7 +41465,7 @@ index 3ccc67b..80b8ce4 100644
          _ => root.ast.Kind.Identifier,
      }
 diff --git a/ns_scanner/trivia.baml b/ns_scanner/trivia.baml
-index 7b651f3..1488a5d 100644
+index 7b651f3..017b625 100644
 --- a/ns_scanner/trivia.baml
 +++ b/ns_scanner/trivia.baml
 @@ -103,15 +103,9 @@ function skip_comment(source: uint8array, pos: int, stop: int) -> int throws nev
@@ -40331,6 +41486,62 @@ index 7b651f3..1488a5d 100644
  }
  
  function skip_trivia_marker(
+@@ -153,12 +147,9 @@ function skip_trivia(
+         return pos;
+     }
+     let stop = if (end == -1) { source.length() } else { end };
+-    let opts = options
+-        ?? SkipTriviaOptions {
+-            stop_after_line_break: false,
+-            stop_at_comments: false,
+-            in_jsdoc: false,
+-        };
++    let stop_after_line_break = options != null && options.stop_after_line_break;
++    let stop_at_comments = options != null && options.stop_at_comments;
++    let in_jsdoc = options != null && options.in_jsdoc;
+     let can_consume_star = false;
+     while (pos < stop) {
+         let rune = root.text.decode_rune(source, pos, stop);
+@@ -166,17 +157,17 @@ function skip_trivia(
+         match (ch) {
+             13 | 10 => {
+                 pos = after_line_break(source, pos, stop);
+-                if (opts.stop_after_line_break) {
++                if (stop_after_line_break) {
+                     return pos;
+                 }
+-                can_consume_star = opts.in_jsdoc;
++                can_consume_star = in_jsdoc;
+             },
+             _ if whitespace(ch) || line_break(ch) => {
+                 pos += rune.width;
+             },
+             _ => {
+                 let next =
+-                    skip_trivia_marker(source, pos, stop, can_consume_star, opts.stop_at_comments);
++                    skip_trivia_marker(source, pos, stop, can_consume_star, stop_at_comments);
+                 if (next == pos) {
+                     break;
+                 }
+@@ -214,6 +205,18 @@ function append_comment_range(
+     });
+ }
+ 
++// Whether comment_ranges can find any. It says so too often where that is easier.
++function may_have_comments(source: uint8array, pos: int, trailing: bool) -> bool throws never {
++    if (pos == 0) { return true; }
++    while (pos < source.length()) {
++        let byte = source[pos];
++        if (byte == 47 || byte >= 128) { return true; }
++        if (byte != 32 && (byte < 9 || byte > 13) || trailing && (byte == 10 || byte == 13)) { return false; }
++        pos += 1;
++    }
++    false
++}
++
+ function comment_ranges(
+     source: uint8array,
+     pos: int,
 diff --git a/ns_text/case.baml b/ns_text/case.baml
 index cd10ee4..1c8a7b0 100644
 --- a/ns_text/case.baml
@@ -40435,7 +41646,7 @@ index d1e1d8a..4949078 100644
      name
  }
 diff --git a/ns_transformers/commonjs_module_source.baml b/ns_transformers/commonjs_module_source.baml
-index 77db19c..05ad3af 100644
+index 77db19c..3712f3d 100644
 --- a/ns_transformers/commonjs_module_source.baml
 +++ b/ns_transformers/commonjs_module_source.baml
 @@ -25,7 +25,7 @@ function commonjs_append_export_initializers(emit: TypeScriptEraseContext,
@@ -40447,6 +41658,14 @@ index 77db19c..05ad3af 100644
                      root.printer.EF_NO_COMMENTS | root.printer.EF_NO_SOURCE_MAP;
              }
              let left = commonjs_access(emit, exports, key, element = name.kind == root.ast.Kind.StringLiteral);
+@@ -87,7 +87,6 @@ function commonjs_transform_source(emit: TypeScriptEraseContext, source: root.as
+     references: root.binder.ReferenceResolver?, helpers: root.printer.EmitHelperContext,
+     library: CommonJSModuleHelperLibrary) -> root.ast.Node {
+     if (source.kind != root.ast.Kind.SourceFile) { baml.sys.panic("CommonJS transform requires SourceFile"); }
+-    typescript_parameter_prime_facts(source);
+     let tx = commonjs_module_transformer(emit, options, file_module_kind, references, helpers, library);
+     let result = commonjs_visit_required(tx, source);
+     if (tx.env.variable_scopes.length() != 0 || tx.env.lexical_scopes.length() != 0) { baml.sys.panic("CommonJS transform left an unbalanced environment"); }
 diff --git a/ns_transformers/declaration_classes.baml b/ns_transformers/declaration_classes.baml
 index a06a163..055cd4f 100644
 --- a/ns_transformers/declaration_classes.baml
@@ -40673,6 +41892,18 @@ index 6265ca2..2b3d678 100644
      es_async_visit_node(context, assignment) ?? baml.sys.panic("Initialized variable assignment removed")
  }
  function es_async_colliding_declarations(context: ESEmitContext, list: root.ast.Node, receiver: bool) -> root.ast.Node? {
+diff --git a/ns_transformers/es_async_state.baml b/ns_transformers/es_async_state.baml
+index 361ff32..2ab25dd 100644
+--- a/ns_transformers/es_async_state.baml
++++ b/ns_transformers/es_async_state.baml
+@@ -101,7 +101,6 @@ function es_async_children(frame: ESChildFrame, node: root.ast.Node, visitor: ES
+ function es_async_source(input: root.ast.Node, emit: TypeScriptEraseContext,
+     options: root.options.CompilerOptions) -> root.ast.Node {
+     if (input.kind != root.ast.Kind.SourceFile) { baml.sys.panic("Async source entry requires SourceFile"); }
+-    typescript_parameter_prime_facts(input);
+     let context = es_emit_context(emit); context.es_async = es_async_state(options);
+     let result = es_transform_visit(context, input, ESTransformStage.AsyncFunctions);
+     if (context.variable_scopes.length() != 0 || context.lexical_scopes.length() != 0) {
 diff --git a/ns_transformers/es_class_fields_auto_accessors.baml b/ns_transformers/es_class_fields_auto_accessors.baml
 index 521ca89..a192df8 100644
 --- a/ns_transformers/es_class_fields_auto_accessors.baml
@@ -40735,6 +41966,18 @@ index 503a0ce..ce931f3 100644
      if (text_source != null && text_source.kind == root.ast.Kind.Identifier) {
          es_private_environment(state).class_name = text_source;
      } else if (root.scanner.identifier_text(assigned.text(), root.scanner.character_tables(), false)) {
+diff --git a/ns_transformers/es_class_fields_complete.baml b/ns_transformers/es_class_fields_complete.baml
+index 309c1c5..3e2c0f6 100644
+--- a/ns_transformers/es_class_fields_complete.baml
++++ b/ns_transformers/es_class_fields_complete.baml
+@@ -124,7 +124,6 @@ function es_class_fields_source(input: root.ast.Node, emit: TypeScriptEraseConte
+     options: root.options.CompilerOptions, metadata: ESClassFieldsMetadata? = null) -> root.ast.Node {
+     if (input.kind != root.ast.Kind.SourceFile) { baml.sys.panic("Class-fields transformer requires SourceFile"); }
+     if (!es_stage_factory_enabled(ESTransformStage.ClassFields, options)) { return input; }
+-    typescript_parameter_prime_facts(input);
+     let context = es_emit_context(emit); context.es_class_metadata = metadata;
+     context.es_class_fields = es_class_fields_state(context, options, input);
+     let result = es_transform_visit(context, input, ESTransformStage.ClassFields);
 diff --git a/ns_transformers/es_class_fields_constructor_properties.baml b/ns_transformers/es_class_fields_constructor_properties.baml
 index 1714462..7a2fd73 100644
 --- a/ns_transformers/es_class_fields_constructor_properties.baml
@@ -41016,6 +42259,53 @@ index 3f960e2..66df655 100644
      }
      updated
  }
+diff --git a/ns_transformers/es_logical_assignment.baml b/ns_transformers/es_logical_assignment.baml
+index da05952..8912df1 100644
+--- a/ns_transformers/es_logical_assignment.baml
++++ b/ns_transformers/es_logical_assignment.baml
+@@ -75,7 +75,6 @@ function es_logical_assignment_finish(context: ESEmitContext, frame: ESChildFram
+ 
+ function es_logical_assignment_source(input: root.ast.Node, emit: TypeScriptEraseContext) -> root.ast.Node {
+     if (input.kind != root.ast.Kind.SourceFile) { baml.sys.panic("Logical-assignment source entry requires SourceFile"); }
+-    typescript_parameter_prime_facts(input);
+     let context = es_emit_context(emit);
+     let result = es_transform_visit(context, input, ESTransformStage.LogicalAssignments);
+     if (context.variable_scopes.length() != 0 || context.lexical_scopes.length() != 0) {
+diff --git a/ns_transformers/es_module_calls.baml b/ns_transformers/es_module_calls.baml
+index fceda3b..d08d964 100644
+--- a/ns_transformers/es_module_calls.baml
++++ b/ns_transformers/es_module_calls.baml
+@@ -5,7 +5,7 @@ function es_module_visit_call(tx: ESModuleTransformer, node: root.ast.Node, call
+             || root.ast.is_in_js_file(node) && root.ast.is_require_call(node, false))) {
+         return es_module_visit_import_or_require(tx, node, call);
+     }
+-    es_module_visit_each_child(tx, node)
++    if (es_module_rewrites_within(tx, node)) { es_module_visit_each_child(tx, node) } else { node }
+ }
+ function es_module_visit_import_or_require(tx: ESModuleTransformer, node: root.ast.Node, call: root.ast.CallExpression) -> root.ast.Node {
+     let arguments = call.arguments;
+diff --git a/ns_transformers/es_module_state.baml b/ns_transformers/es_module_state.baml
+index cb01df4..29c1104 100644
+--- a/ns_transformers/es_module_state.baml
++++ b/ns_transformers/es_module_state.baml
+@@ -32,9 +32,16 @@ function es_module_visit(tx: ESModuleTransformer, node: root.ast.Node?) -> root.
+             match (data) { root.ast.ExportDeclaration => data, _ => baml.sys.panic("Export declaration has no payload") }),
+         root.ast.Kind.CallExpression => es_module_visit_call(tx, node,
+             match (data) { root.ast.CallExpression => data, _ => baml.sys.panic("Call expression has no payload") }),
+-        _ => es_module_visit_each_child(tx, node),
++        _ => if (es_module_rewrites_within(tx, node)) { es_module_visit_each_child(tx, node) } else { node },
+     }
+ }
++// Below the statements of the module, only calls that load another module can change.
++function es_module_rewrites_within(tx: ESModuleTransformer, node: root.ast.Node) -> bool {
++    if (tx.shared.options.rewrite_relative_import_extensions != 2) { return false; }
++    let source = tx.shared.source;
++    source == null || root.ast.is_in_js_file(source.node)
++        || (root.ast.subtree_facts(node) & root.ast.subtree_bit(root.ast.SubtreeFlag.ContainsDynamicImport)) != 0
++}
+ function es_module_visit_node(tx: ESModuleTransformer, node: root.ast.Node?) -> root.ast.Node? {
+     es_finish_visit_node(tx.shared.env.emit, node, es_module_visit(tx, node))
+ }
 diff --git a/ns_transformers/es_named_evaluation.baml b/ns_transformers/es_named_evaluation.baml
 index b37b71b..3e9edc1 100644
 --- a/ns_transformers/es_named_evaluation.baml
@@ -41029,6 +42319,78 @@ index b37b71b..3e9edc1 100644
      let updated = context.emit.update(node, root.ast.ClassLike { modifiers: data.modifiers, name: data.name,
          type_parameters: null, heritage: data.heritage, members: root.ast.NodeList { start: root.ast.require_node_list(data.members).start,
              end: root.ast.require_node_list(data.members).end, missing: false, nodes: [block].concat(root.ast.node_list_nodes(data.members)) } });
+diff --git a/ns_transformers/es_nullish_coalescing.baml b/ns_transformers/es_nullish_coalescing.baml
+index b2d058c..6a3b18e 100644
+--- a/ns_transformers/es_nullish_coalescing.baml
++++ b/ns_transformers/es_nullish_coalescing.baml
+@@ -72,7 +72,6 @@ function es_nullish_coalescing_finish(context: ESEmitContext, frame: ESChildFram
+ 
+ function es_nullish_coalescing_source(input: root.ast.Node, emit: TypeScriptEraseContext) -> root.ast.Node {
+     if (input.kind != root.ast.Kind.SourceFile) { baml.sys.panic("Nullish source entry requires SourceFile"); }
+-    typescript_parameter_prime_facts(input);
+     let context = es_emit_context(emit);
+     let result = es_transform_visit(context, input, ESTransformStage.NullishCoalescing);
+     if (context.variable_scopes.length() != 0 || context.lexical_scopes.length() != 0) {
+diff --git a/ns_transformers/es_object_rest_spread_visit.baml b/ns_transformers/es_object_rest_spread_visit.baml
+index ec8c16a..1dde567 100644
+--- a/ns_transformers/es_object_rest_spread_visit.baml
++++ b/ns_transformers/es_object_rest_spread_visit.baml
+@@ -171,7 +171,6 @@ function es_object_rest_spread_finish_node(context: ESEmitContext, frame: ESChil
+ function es_object_rest_spread_source(input: root.ast.Node, emit: TypeScriptEraseContext,
+     options: root.options.CompilerOptions) -> root.ast.Node {
+     if (input.kind != root.ast.Kind.SourceFile) { baml.sys.panic("Object-rest transformer requires SourceFile"); }
+-    typescript_parameter_prime_facts(input);
+     let context = es_emit_context(emit); context.es_object_rest_spread = es_object_rest_spread_state(options);
+     let result = es_transform_visit(context, input, ESTransformStage.ObjectRestSpread);
+     let state = context.es_object_rest_spread ?? baml.sys.panic("Missing object-rest transformer");
+diff --git a/ns_transformers/es_optional_catch_dispatch.baml b/ns_transformers/es_optional_catch_dispatch.baml
+index f182cf6..cb14a89 100644
+--- a/ns_transformers/es_optional_catch_dispatch.baml
++++ b/ns_transformers/es_optional_catch_dispatch.baml
+@@ -207,7 +207,6 @@ function es_optional_catch_source(input: root.ast.Node, emit: TypeScriptEraseCon
+         root.ast.SourceFile => {},
+         _ => baml.sys.panic("Optional-catch source entry requires SourceFile"),
+     };
+-    typescript_parameter_prime_facts(input);
+     let context = es_emit_context(emit);
+     let result = es_transform_visit(context, input, ESTransformStage.OptionalCatch);
+     if (context.variable_scopes.length() != 0 || context.lexical_scopes.length() != 0) {
+diff --git a/ns_transformers/es_optional_chain.baml b/ns_transformers/es_optional_chain.baml
+index cbbb15a..e9965b3 100644
+--- a/ns_transformers/es_optional_chain.baml
++++ b/ns_transformers/es_optional_chain.baml
+@@ -198,7 +198,6 @@ function es_optional_chain_finish(context: ESEmitContext, frame: ESChildFrame) -
+ }
+ function es_optional_chain_source(input: root.ast.Node, emit: TypeScriptEraseContext) -> root.ast.Node {
+     if (input.kind != root.ast.Kind.SourceFile) { baml.sys.panic("Optional-chain entry requires SourceFile"); }
+-    typescript_parameter_prime_facts(input);
+     let context = es_emit_context(emit);
+     let result = es_transform_visit(context, input, ESTransformStage.OptionalChains);
+     if (context.variable_scopes.length() != 0 || context.lexical_scopes.length() != 0) {
+diff --git a/ns_transformers/es_selected_chain.baml b/ns_transformers/es_selected_chain.baml
+index 36ebed5..55d7e39 100644
+--- a/ns_transformers/es_selected_chain.baml
++++ b/ns_transformers/es_selected_chain.baml
+@@ -68,7 +68,6 @@ function es_transform_source(input: root.ast.Node, emit: TypeScriptEraseContext,
+         es_class_fields_metadata(context).references = ESClassFieldsEmitReferences { resolver: references };
+     }
+     for (let stage in stages) {
+-        typescript_parameter_prime_facts(result);
+         es_initialize_stage(context, stage, options, result);
+         result = es_transform_visit(context, result, stage);
+         if (context.variable_scopes.length() != 0 || context.lexical_scopes.length() != 0) {
+diff --git a/ns_transformers/es_tagged_template_visit.baml b/ns_transformers/es_tagged_template_visit.baml
+index e5db57f..9cee6c3 100644
+--- a/ns_transformers/es_tagged_template_visit.baml
++++ b/ns_transformers/es_tagged_template_visit.baml
+@@ -100,7 +100,6 @@ function es_tagged_template_finish(context: ESEmitContext, frame: ESChildFrame)
+ }
+ function es_tagged_template_source(input: root.ast.Node, emit: TypeScriptEraseContext) -> root.ast.Node {
+     if (input.kind != root.ast.Kind.SourceFile) { baml.sys.panic("Tagged-template source entry requires SourceFile"); }
+-    typescript_parameter_prime_facts(input);
+     let context = es_emit_context(emit); context.es_tagged_template = es_tagged_template_state();
+     let result = es_transform_visit(context, input, ESTransformStage.TaggedTemplateLiftRestriction);
+     if (context.variable_scopes.length() != 0 || context.lexical_scopes.length() != 0) {
 diff --git a/ns_transformers/es_using_hoist.baml b/ns_transformers/es_using_hoist.baml
 index 522e4ec..b25d3e1 100644
 --- a/ns_transformers/es_using_hoist.baml
@@ -41055,6 +42417,30 @@ index 522e4ec..b25d3e1 100644
          ) & ~(root.printer.EF_LOCAL_NAME | root.printer.EF_EXPORT_NAME);
      } else { target = es_using_binding_pattern(context, name); }
      let assignment = context.emit.create_assignment(target, initializer); es_using_ranges(context, assignment, node); assignment
+diff --git a/ns_transformers/es_using_state.baml b/ns_transformers/es_using_state.baml
+index e4d7486..a7642e1 100644
+--- a/ns_transformers/es_using_state.baml
++++ b/ns_transformers/es_using_state.baml
+@@ -67,7 +67,6 @@ function es_using_statement_slot(node: root.ast.Node, env: root.ast.Node,
+ }
+ function es_using_source(input: root.ast.Node, emit: TypeScriptEraseContext) -> root.ast.Node {
+     if (input.kind != root.ast.Kind.SourceFile) { baml.sys.panic("Using source entry requires SourceFile"); }
+-    typescript_parameter_prime_facts(input);
+     let context = es_emit_context(emit); context.es_using = es_using_state(emit);
+     let result = es_transform_visit(context, input, ESTransformStage.UsingDeclarations);
+     if (context.variable_scopes.length() != 0 || context.lexical_scopes.length() != 0) {
+diff --git a/ns_transformers/es_using_visit.baml b/ns_transformers/es_using_visit.baml
+index 22f77d6..618ae25 100644
+--- a/ns_transformers/es_using_visit.baml
++++ b/ns_transformers/es_using_visit.baml
+@@ -19,7 +19,6 @@ function es_using_enter(context: ESEmitContext, frame: ESChildFrame, node: root.
+     let replacement = es_using_rewrite_loop(context, node);
+     if (replacement != null) {
+         own.action = ESUsingAction.Replace;
+-        typescript_parameter_prime_facts(replacement);
+         frame.children = [es_node_slot(replacement)];
+         return;
+     }
 diff --git a/ns_transformers/forawait_loop.baml b/ns_transformers/forawait_loop.baml
 index d2a5376..24f9b20 100644
 --- a/ns_transformers/forawait_loop.baml
@@ -41072,6 +42458,19 @@ index d2a5376..24f9b20 100644
      let statements = [value_statement, exit_statement];
      let initializer = data.initializer ?? baml.sys.panic("For-await loop has no initializer");
      let binding = forawait_binding_statement(context, initializer, temp);
+diff --git a/ns_transformers/forawait_visit.baml b/ns_transformers/forawait_visit.baml
+index 40746dc..a5ed10d 100644
+--- a/ns_transformers/forawait_visit.baml
++++ b/ns_transformers/forawait_visit.baml
+@@ -118,7 +118,7 @@ function forawait_finish_operand(context: ESEmitContext, frame: ESChildFrame, ow
+ }
+ function forawait_source(input: root.ast.Node, emit: TypeScriptEraseContext,
+     options: root.options.CompilerOptions) -> root.ast.Node {
+-    typescript_parameter_prime_facts(input); let context = es_emit_context(emit); context.forawait_state = forawait_state(options);
++    let context = es_emit_context(emit); context.forawait_state = forawait_state(options);
+     let result = es_transform_visit(context, input, ESTransformStage.ForAwait);
+     if (context.variable_scopes.length() != 0 || context.lexical_scopes.length() != 0) { baml.sys.panic("For-await left an unbalanced environment"); }
+     result
 diff --git a/ns_transformers/generated_name_factory.baml b/ns_transformers/generated_name_factory.baml
 deleted file mode 100644
 index 0715003..0000000
@@ -41193,7 +42592,7 @@ index 67f39c0..0160d1d 100644
      runtime_type_metadata_source(source, context, options, resolver = resolver)
  }
 diff --git a/ns_transformers/legacy_decorators_visit.baml b/ns_transformers/legacy_decorators_visit.baml
-index e39cf96..2bd0f73 100644
+index e39cf96..e390cba 100644
 --- a/ns_transformers/legacy_decorators_visit.baml
 +++ b/ns_transformers/legacy_decorators_visit.baml
 @@ -102,8 +102,8 @@ function legacy_decorators_enter(context: ESEmitContext, frame: ESChildFrame, no
@@ -41218,6 +42617,25 @@ index e39cf96..2bd0f73 100644
                  context.emit.add_emit_flags(
                      root.ast.node_name(result) ?? baml.sys.panic("Parameter name missing"),
                      root.printer.EF_NO_TRAILING_SOURCE_MAP,
+@@ -202,7 +202,6 @@ function legacy_decorators_finish_function(context: ESEmitContext, node: root.as
+ function legacy_decorators_source(input: root.ast.Node, emit: TypeScriptEraseContext, options: root.options.CompilerOptions,
+     references: root.binder.ReferenceResolver? = null) -> root.ast.Node {
+     let context = es_emit_context(emit); context.legacy_decorators = legacy_decorators_state(input, options, references);
+-    typescript_parameter_prime_facts(input);
+     let result = es_transform_visit(context, input, ESTransformStage.LegacyDecorators);
+     if (context.variable_scopes.length() != 0 || context.lexical_scopes.length() != 0) { baml.sys.panic("Legacy decorators left an open environment"); }
+     result
+diff --git a/ns_transformers/runtime_type_serializer_metadata.baml b/ns_transformers/runtime_type_serializer_metadata.baml
+index d695ecf..4542572 100644
+--- a/ns_transformers/runtime_type_serializer_metadata.baml
++++ b/ns_transformers/runtime_type_serializer_metadata.baml
+@@ -120,6 +120,5 @@ function runtime_type_metadata_source(input: root.ast.Node, emit: TypeScriptEras
+     context.runtime_metadata = RuntimeTypeMetadataState {
+         serializer: runtime_type_serializer(context, resolver, root.options.emit_script_target(options), root.options.strict_option_value(options, options.strict_null_checks)),
+         parent: null, lexical_scope: null, legacy: options.experimental_decorators == 2 };
+-    typescript_parameter_prime_facts(input);
+     es_transform_visit(context, input, ESTransformStage.DecoratorMetadata)
+ }
 diff --git a/ns_transformers/runtime_type_serializer_references.baml b/ns_transformers/runtime_type_serializer_references.baml
 index a7b7a65..68328ab 100644
 --- a/ns_transformers/runtime_type_serializer_references.baml
@@ -41233,10 +42651,22 @@ index a7b7a65..68328ab 100644
          result.parent = if (scope == null) { null } else { context.emit.parse_node(scope) };
          return result;
 diff --git a/ns_transformers/typescript_erase.baml b/ns_transformers/typescript_erase.baml
-index 2b6d047..bc3bac9 100644
+index 2b6d047..ceb5e9b 100644
 --- a/ns_transformers/typescript_erase.baml
 +++ b/ns_transformers/typescript_erase.baml
-@@ -157,10 +157,10 @@ function typescript_erase_ambient_statement(node: root.ast.Node) -> bool throws
+@@ -1,11 +1,3 @@
+-// TypeEraser and its emit context at fed0bf2. Runtime parameter-property
+-// lowering is a separate whole-source stage; other runtime families stay guarded.
+-class TypeScriptEraseUnsupported {
+-    kind: root.ast.Kind,
+-    start: int,
+-    end: int,
+-}
+-
+ // TypeEraser.visit's modifier cases. In/out are also binary operator tokens;
+ // their parent-sensitive decision belongs to the visitor below.
+ function typescript_erase_modifier_kind(kind: root.ast.Kind) -> bool {
+@@ -157,10 +149,10 @@ function typescript_erase_ambient_statement(node: root.ast.Node) -> bool throws
          && root.ast.has_syntactic_modifier(node, root.ast.modifier_bit(root.ast.ModifierFlag.Ambient))
  }
  
@@ -41250,7 +42680,7 @@ index 2b6d047..bc3bac9 100644
      emit_helpers: root.printer.EmitHelperContext,
      private_helpers: ESPrivateHelpers?,
      synthetic_comments: root.printer.PrinterSyntheticComments,
-@@ -172,86 +172,53 @@ class TypeScriptEraseContext {
+@@ -172,86 +164,53 @@ class TypeScriptEraseContext {
      generated_names: root.printer.GeneratedNameContext?,
      enum_values: EnumValueResolver?,
      enum_source: root.checker.CheckerEnumSourceFile?,
@@ -41351,7 +42781,7 @@ index 2b6d047..bc3bac9 100644
          result
      }
  
-@@ -265,45 +232,34 @@ class TypeScriptEraseContext {
+@@ -265,45 +224,34 @@ class TypeScriptEraseContext {
      }
  
      function most_original(self, node: root.ast.Node) -> root.ast.Node throws never {
@@ -41405,7 +42835,7 @@ index 2b6d047..bc3bac9 100644
          result
      }
  
-@@ -342,7 +298,7 @@ class TypeScriptEraseContext {
+@@ -342,7 +290,7 @@ class TypeScriptEraseContext {
          result.start = node.start;
          result.end = node.end;
          self.set_original(result, node);
@@ -41414,7 +42844,7 @@ index 2b6d047..bc3bac9 100644
          result
      }
  
-@@ -355,10 +311,6 @@ class TypeScriptEraseContext {
+@@ -355,10 +303,6 @@ class TypeScriptEraseContext {
          let lists_changed = typescript_erase_lists_changed(node.data, data);
          let result = self.factory.update(node, data, force_update || lists_changed);
          if (!root.ast.same_node(result, node)) {
@@ -41425,7 +42855,7 @@ index 2b6d047..bc3bac9 100644
              self.set_original(result, node);
          }
          result
-@@ -411,7 +363,7 @@ class TypeScriptEraseContext {
+@@ -411,7 +355,7 @@ class TypeScriptEraseContext {
          result.start = node.start;
          result.end = node.end;
          self.set_original(result, node);
@@ -41434,7 +42864,7 @@ index 2b6d047..bc3bac9 100644
          result
      }
  
-@@ -655,7 +607,7 @@ class TypeScriptEraseContext {
+@@ -655,7 +599,7 @@ class TypeScriptEraseContext {
                  });
                  let type = data.type;
                  if (type != null) {
@@ -41443,17 +42873,44 @@ index 2b6d047..bc3bac9 100644
                  }
                  result
              },
-@@ -955,7 +907,7 @@ function erase_typescript(
+@@ -942,20 +886,17 @@ class TypeScriptEraseContext {
+ class TypeScriptEraseResult {
+     node: root.ast.Node?,
+     context: TypeScriptEraseContext,
+-    unsupported: TypeScriptEraseUnsupported[],
+ }
+ 
+ function erase_typescript(
+     source: root.ast.Node,
+     verbatim_module_syntax: bool = false,
+-    ordinary_enums: bool = false,
+     namespace_options: root.options.CompilerOptions? = null,
+     namespace_references: root.binder.ReferenceResolver? = null,
+     metadata_resolver: RuntimeTypeMetadataResolver? = null,
      generated_allocator: root.printer.GeneratedNameAllocator? = null,
  ) -> TypeScriptEraseResult {
-     typescript_parameter_prime_facts(source);
+-    typescript_parameter_prime_facts(source);
 -    let context = typescript_erase_context(source, verbatim_module_syntax);
 +    let context = typescript_erase_context(verbatim_module_syntax = verbatim_module_syntax);
      if (namespace_options != null) {
          typescript_runtime_namespaces_install(context, namespace_options, namespace_references);
      }
-@@ -979,39 +931,21 @@ function erase_typescript(
-     }
+@@ -966,52 +907,24 @@ function erase_typescript(
+         metadata_resolver,
+         generated_allocator,
+     );
+-    typescript_parameter_prime_facts(source);
+-    let unsupported = typescript_erase_validate(context, source, ordinary_enums);
+-    TypeScriptEraseResult {
+-        node: if (unsupported.length() == 0) {
+-            context.visit_nullable(source)
+-        } else {
+-            null
+-        },
+-        context,
+-        unsupported,
+-    }
++    TypeScriptEraseResult { node: context.visit_nullable(source), context }
  }
  
 -function typescript_erase_context(
@@ -41497,7 +42954,7 @@ index 2b6d047..bc3bac9 100644
          runtime_source: null,
          runtime_scope: null,
          runtime_declarations: {},
-@@ -1019,12 +953,7 @@ function typescript_erase_context(
+@@ -1019,270 +932,8 @@ function typescript_erase_context(
          runtime_namespaces: null,
          runtime_parameters: false,
          runtime_preserve_const_enums: verbatim_module_syntax,
@@ -41507,9 +42964,390 @@ index 2b6d047..bc3bac9 100644
 -        type_nodes: {},
 -        comment_ranges: {},
 -        text_sources: {},
+-    }
+-}
+-
+-// Validate the complete runtime tree before erasing it. Stack order also
+-// determines the order of unsupported-node diagnostics.
+-function typescript_erase_validate(
+-    context: TypeScriptEraseContext,
+-    source: root.ast.Node,
+-    ordinary_enums: bool,
+-) -> TypeScriptEraseUnsupported[] {
+-    let validation = [
+-        TypeScriptParameterValidationFrame {
+-            node: source,
+-            parent: null,
+-        },
+-    ];
+-    let unsupported: TypeScriptEraseUnsupported[] = [];
+-    while (validation.length() > 0) {
+-        let frame = validation.pop() ?? baml.sys.panic("Missing erase validation node");
+-        let node = frame.node;
+-        let pending: root.ast.Node[] = [];
+-        if (!typescript_erase_validate_node(context, frame, ordinary_enums, pending)) {
+-            unsupported.push(TypeScriptEraseUnsupported {
+-                kind: node.kind,
+-                start: node.start,
+-                end: node.end,
+-            });
+-        }
+-        for (let child in pending) {
+-            validation.push(TypeScriptParameterValidationFrame {
+-                node: child,
+-                parent: node,
+-            });
+-        }
+-    }
+-    unsupported
+-}
+-
+-function typescript_erase_validate_node(
+-    context: TypeScriptEraseContext,
+-    frame: TypeScriptParameterValidationFrame,
+-    ordinary_enums: bool,
+-    pending: root.ast.Node[],
+-) -> bool {
+-    let node = frame.node;
+-    // Even malformed expressions inside an ambient statement are elided.
+-    if (typescript_erase_ambient_statement(node)) {
+-        return true;
+-    }
+-    if (node.kind == root.ast.Kind.IndexSignature || typescript_erase_type_kind(node.kind)) {
+-        return true;
+-    }
+-    let data = node.data;
+-    match (data) {
+-        root.ast.EnumDeclaration => {
+-            // Program.Emit grants this only after real checker admission.
+-            if (!ordinary_enums) {
+-                return false;
+-            }
+-            if (!root.ast.has_const_modifier(node)) {
+-                typescript_parameter_append(data.modifiers, pending);
+-                pending.push(data.name);
+-                typescript_parameter_append(data.members, pending);
+-            }
+-        },
+-        root.ast.EnumMember => {
+-            if (!ordinary_enums) {
+-                return false;
+-            }
+-            root.ast.append_present_nodes(pending, [data.name, data.initializer]);
+-        },
+-        root.ast.ModuleDeclaration => {
+-            return typescript_erase_namespace_supported(
+-                node,
+-                pending,
+-                context.runtime_preserve_const_enums,
+-            );
+-        },
+-        root.ast.InterfaceDeclaration | root.ast.TypeAliasDeclaration => {},
+-        root.ast.ImportDeclaration
+-        | root.ast.ImportEqualsDeclaration
+-        | root.ast.ImportClause
+-        | root.ast.ModuleBinding
+-        | root.ast.ModuleSpecifiers
+-        | root.ast.ImportExportSpecifier
+-        | root.ast.ExportDeclaration
+-        | root.ast.ExportAssignment
+-        | root.ast.ImportAttributes
+-        | root.ast.ImportAttribute => {
+-            return typescript_erase_module_supported(node, pending, context.verbatim_module_syntax);
+-        },
+-        root.ast.QualifiedName
+-        | root.ast.JsxElement
+-        | root.ast.JsxOpening
+-        | root.ast.JsxClosing
+-        | root.ast.JsxAttributes
+-        | root.ast.JsxAttribute
+-        | root.ast.JsxExpression
+-        | root.ast.JsxText => {
+-            if (data is root.ast.QualifiedName && node.kind != root.ast.Kind.JsxNamespacedName) {
+-                return typescript_erase_module_supported(
+-                    node,
+-                    pending,
+-                    context.verbatim_module_syntax,
+-                );
+-            }
+-            for (let child in jsx_erase_children(node)) {
+-                pending.push(child);
+-            }
+-        },
+-        _ => {
+-            return typescript_erase_validate_children(context, frame, pending);
+-        },
+-    };
+-    true
+-}
+-
+-function typescript_erase_validate_children(
+-    context: TypeScriptEraseContext,
+-    frame: TypeScriptParameterValidationFrame,
+-    pending: root.ast.Node[],
+-) -> bool {
+-    let node = frame.node;
+-    let data = node.data;
+-    match (data) {
+-        root.ast.ClassLike =>
+-            typescript_erase_validate_class_children(context, node, data, pending),
+-        root.ast.PropertyDeclaration => {
+-            if (
+-                typescript_erase_class_field_elided(node)
+-                    && !legacy_decorators_preserve_field(context, node)
+-            ) {
+-                return true;
+-            }
+-            root.ast.append_present_nodes(pending, [data.name, data.initializer]);
+-        },
+-        root.ast.HeritageClause => {
+-            if (data.token != root.ast.Kind.ExtendsKeyword) {
+-                return data.token == root.ast.Kind.ImplementsKeyword;
+-            }
+-            typescript_parameter_append(data.types, pending);
+-        },
+-        root.ast.ClassStaticBlock => {
+-            typescript_parameter_append(data.modifiers, pending);
+-            pending.push(data.body);
+-        },
+-        root.ast.FunctionLike => {
+-            return typescript_erase_validate_function(node, data, pending);
+-        },
+-        root.ast.Parameter => {
+-            let supported = typescript_erase_parameter_supported(node, frame.parent);
+-            if (!typescript_erase_this_parameter(node)) {
+-                root.ast.append_present_nodes(pending, [data.name, data.initializer]);
+-            }
+-            return supported;
+-        },
+-        root.ast.VariableDeclaration =>
+-            root.ast.append_present_nodes(pending, [data.name, data.initializer]),
+-        root.ast.TypedExpression => pending.push(data.expression),
+-        root.ast.Instantiation => pending.push(data.expression),
+-        root.ast.CallExpression => {
+-            pending.push(data.expression);
+-            typescript_parameter_append(data.arguments, pending);
+-        },
+-        root.ast.TaggedTemplate => {
+-            pending.push(data.tag);
+-            pending.push(data.template);
+-        },
+-        root.ast.ImportType
+-        | root.ast.BinaryExpression
+-        | root.ast.UnaryExpression
+-        | root.ast.ConditionalExpression
+-        | root.ast.AccessExpression
+-        | root.ast.CollectionLiteral
+-        | root.ast.PropertyAssignment
+-        | root.ast.ShorthandProperty
+-        | root.ast.TemplateExpression
+-        | root.ast.TemplateSpan
+-        | root.ast.MetaProperty
+-        | root.ast.YieldExpression
+-        | root.ast.BindingPattern
+-        | root.ast.BindingElement
+-        | root.ast.StatementBlock
+-        | root.ast.StatementOperand
+-        | root.ast.IfStatement
+-        | root.ast.GuardedStatement
+-        | root.ast.ForStatement
+-        | root.ast.ForInOfStatement
+-        | root.ast.LabeledStatement
+-        | root.ast.SwitchStatement
+-        | root.ast.CaseBlock
+-        | root.ast.CaseClause
+-        | root.ast.TryStatement
+-        | root.ast.CatchClause
+-        | root.ast.VariableStatement
+-        | root.ast.VariableDeclarationList
+-        | root.ast.SourceFile
+-        | root.ast.MissingDeclaration
+-        | root.ast.WrappedExpression
+-        | root.ast.Token
+-        | root.ast.Identifier
+-        | root.ast.Literal => {
+-            for (let child in node.children()) {
+-                pending.push(child);
+-            }
+-        },
+-        _ => {
+-            return false;
+-        },
+-    };
+-    true
+-}
+-
+-function typescript_erase_validate_class_children(
+-    context: TypeScriptEraseContext,
+-    node: root.ast.Node,
+-    data: root.ast.ClassLike,
+-    pending: root.ast.Node[],
+-) -> void {
+-    if (typescript_erase_class_ambient(node)) {
+-        return;
+-    }
+-    root.ast.append_present_nodes(pending, [data.name]);
+-    typescript_parameter_append(data.heritage, pending);
+-    for (let member in root.ast.node_list_nodes(data.members)) {
+-        if (
+-            member.data is root.ast.PropertyDeclaration
+-                && typescript_erase_class_field_elided(member)
+-                && !legacy_decorators_preserve_field(context, member)
+-        ) {
+-            continue;
+-        }
+-        pending.push(member);
+-    }
+-}
+-
+-function typescript_erase_validate_function(
+-    node: root.ast.Node,
+-    data: root.ast.FunctionLike,
+-    pending: root.ast.Node[],
+-) -> bool {
+-    if (typescript_erase_class_member_kind(node.kind)) {
+-        if (typescript_erase_class_member_elided(node, data)) {
+-            return true;
+-        }
+-    } else {
+-        if (!typescript_erase_function_supported(node, data)) {
+-            return false;
+-        }
+-        if (typescript_erase_function_elided(node, data)) {
+-            return true;
+-        }
      }
+-    typescript_parameter_append(data.modifiers, pending);
+-    root.ast.append_present_nodes(pending, [data.name]);
+-    typescript_parameter_append(root.ast.require_node_list(data.parameters), pending);
+-    root.ast.append_present_nodes(pending, [data.body]);
+-    true
  }
  
+ // Matches SourceFile.copyFrom rather than copying binder/checker caches.
+diff --git a/ns_transformers/typescript_erase_functions.baml b/ns_transformers/typescript_erase_functions.baml
+index fa37dd8..68e900a 100644
+--- a/ns_transformers/typescript_erase_functions.baml
++++ b/ns_transformers/typescript_erase_functions.baml
+@@ -27,17 +27,6 @@ function typescript_erase_function_elided(
+         )
+ }
+ 
+-function typescript_erase_function_supported(
+-    node: root.ast.Node,
+-    data: root.ast.FunctionLike,
+-) -> bool {
+-    // Native visits modifiers and parameters even on grammar-invalid functions.
+-    // Their own visitors decide which nodes are erased or retained.
+-    node.kind == root.ast.Kind.FunctionDeclaration
+-        || node.kind == root.ast.Kind.FunctionExpression
+-        || node.kind == root.ast.Kind.ArrowFunction
+-}
+-
+ function typescript_erase_parameters(
+     context: TypeScriptEraseContext,
+     list: root.ast.NodeList?,
+@@ -136,17 +125,6 @@ function typescript_parameter_property(node: root.ast.Node, parent: root.ast.Nod
+     false
+ }
+ 
+-function typescript_erase_parameter_supported(node: root.ast.Node, parent: root.ast.Node?) -> bool {
+-    let data = node.data;
+-    match (data) {
+-        // TypeEraser accepts every ParameterDeclaration, including grammar
+-        // errors. Its constructor-parent check selects retained modifiers;
+-        // RuntimeSyntax separately selects identifier property assignments.
+-        root.ast.Parameter => node.kind == root.ast.Kind.Parameter,
+-        _ => false,
+-    }
+-}
+-
+ function typescript_parameter_extract_modifiers(list: root.ast.NodeList?) -> root.ast.NodeList? {
+     if (list == null) { return null; }
+     let nodes: root.ast.Node[] = [];
+diff --git a/ns_transformers/typescript_erase_modules.baml b/ns_transformers/typescript_erase_modules.baml
+index 724c78c..3a83877 100644
+--- a/ns_transformers/typescript_erase_modules.baml
++++ b/ns_transformers/typescript_erase_modules.baml
+@@ -54,30 +54,6 @@ function typescript_erase_specifiers_elided(data: root.ast.ModuleSpecifiers, ver
+     true
+ }
+ 
+-function typescript_erase_module_supported(node: root.ast.Node, pending: root.ast.Node[], verbatim: bool) -> bool {
+-    if (!typescript_erase_module_kind(node.kind)) { return false; }
+-    if (typescript_erase_module_ambient(node) || typescript_erase_module_elided(node, verbatim)) { return true; }
+-    let data = node.data;
+-    match (data) {
+-        // Native never visits module specifier/attributes on this path.
+-        root.ast.ImportDeclaration => root.ast.append_present_nodes(pending, [data.clause]),
+-        root.ast.ImportEqualsDeclaration => {
+-            typescript_parameter_append(data.modifiers, pending);
+-            pending.push(data.name); pending.push(data.reference);
+-        },
+-        root.ast.ImportClause => root.ast.append_present_nodes(pending, [data.bindings]),
+-        root.ast.ImportExportSpecifier => {}, // The native cases return the node without visiting names.
+-        root.ast.ExportDeclaration =>
+-            root.ast.append_present_nodes(pending, [data.clause, data.specifier, data.attributes]),
+-        root.ast.ExportAssignment => {
+-            typescript_parameter_append(data.modifiers, pending);
+-            pending.push(data.expression);
+-        },
+-        _ => { for (let child in node.children()) { pending.push(child); } },
+-    };
+-    true
+-}
+-
+ function typescript_erase_module(context: TypeScriptEraseContext, node: root.ast.Node) -> root.ast.Node? {
+     if (typescript_erase_module_ambient(node)) { return context.elide(node); }
+     let data = node.data;
+diff --git a/ns_transformers/typescript_runtime_context.baml b/ns_transformers/typescript_runtime_context.baml
+index 91c36ef..dc39255 100644
+--- a/ns_transformers/typescript_runtime_context.baml
++++ b/ns_transformers/typescript_runtime_context.baml
+@@ -348,7 +348,6 @@ function typescript_parameter_frame(context: TypeScriptEraseContext,
+ 
+ function typescript_parameter_walk(context: TypeScriptEraseContext,
+     source: root.ast.Node) -> root.ast.Node? {
+-    typescript_parameter_prime_facts(source);
+     typescript_parameter_walk_frame(context, typescript_parameter_frame(context, source, null))
+ }
+ 
+@@ -440,35 +439,3 @@ function typescript_parameter_walk_frame(context: TypeScriptEraseContext,
+     null
+ }
+ 
+-class TypeScriptParameterFactFrame {
+-    node: root.ast.Node,
+-    finish: bool,
+-}
+-
+-// Populate the existing AST fact cache bottom-up. compute_subtree_facts then
+-// consumes cached non-leaf children and cannot recurse through class/try depth.
+-// This is the same native lazy cache, with no transform-owned fact side table.
+-function typescript_parameter_prime_facts(source: root.ast.Node) -> void {
+-    let pending = [TypeScriptParameterFactFrame { node: source, finish: false }];
+-    while (pending.length() > 0) {
+-        let frame = pending.pop() ?? baml.sys.panic("Missing subtree fact frame");
+-        let node = frame.node;
+-        let cached_kind = root.ast.has_cached_subtree_facts(node);
+-        if (cached_kind && node.cached_subtree_facts != null) { continue; }
+-        // Erased type syntax has a native constant fact result and no fact
+-        // dependencies. Uncached expression wrappers, however, must be crossed.
+-        if (root.ast.is_type_syntax_node(node) || frame.finish) {
+-            if (cached_kind) { node.cached_subtree_facts = root.ast.compute_subtree_facts(node); }
+-            continue;
+-        }
+-        if (cached_kind) { pending.push(TypeScriptParameterFactFrame { node, finish: true }); }
+-        for (let child in node.children()) {
+-            pending.push(TypeScriptParameterFactFrame { node: child, finish: false });
+-        }
+-    }
+-}
+-
+-class TypeScriptParameterValidationFrame {
+-    node: root.ast.Node,
+-    parent: root.ast.Node?,
+-}
 diff --git a/ns_transformers/typescript_runtime_enums.baml b/ns_transformers/typescript_runtime_enums.baml
 index 341f7e0..2e9cbca 100644
 --- a/ns_transformers/typescript_runtime_enums.baml
@@ -41534,8 +43372,34 @@ index 341f7e0..2e9cbca 100644
              let parameter = context.create(root.ast.Kind.Parameter, root.ast.Parameter {
                  modifiers: null, rest: null, name: parameter_name, question: null, type: null, initializer: null });
              let state = TypeScriptRuntimeEnumState { statements, argument, parameter, saved_enum: context.runtime_enum };
+diff --git a/ns_transformers/typescript_runtime_namespaces.baml b/ns_transformers/typescript_runtime_namespaces.baml
+index 244f375..30e71f3 100644
+--- a/ns_transformers/typescript_runtime_namespaces.baml
++++ b/ns_transformers/typescript_runtime_namespaces.baml
+@@ -73,13 +73,6 @@ function typescript_erase_namespace_children(node: root.ast.Node) -> root.ast.No
+     }
+ }
+ 
+-function typescript_erase_namespace_supported(node: root.ast.Node,
+-    pending: root.ast.Node[], preserve_const: bool) -> bool throws never {
+-    if (typescript_erase_namespace_elided(node, preserve_const)) { return true; }
+-    for (let child in typescript_erase_namespace_children(node)) { pending.push(child); }
+-    true
+-}
+-
+ function typescript_erase_namespace(context: TypeScriptEraseContext,
+     node: root.ast.Node) -> root.ast.Node {
+     if (!context.runtime_parameters
+@@ -130,7 +123,6 @@ function typescript_runtime_namespace_visit(context: TypeScriptEraseContext,
+     if (node == null) { return null; }
+     let saved = context.continuation;
+     context.continuation = null;
+-    typescript_parameter_prime_facts(node);
+     let parent = if (saved == null) { null } else { saved.node };
+     let frame = typescript_parameter_frame(context, node, parent);
+     let result = context.single_result(typescript_parameter_walk_frame(context, frame));
 diff --git a/ns_transformers/typescript_runtime_namespaces_exports.baml b/ns_transformers/typescript_runtime_namespaces_exports.baml
-index 65fab1b..6751cf0 100644
+index 65fab1b..f6d84cd 100644
 --- a/ns_transformers/typescript_runtime_namespaces_exports.baml
 +++ b/ns_transformers/typescript_runtime_namespaces_exports.baml
 @@ -13,7 +13,7 @@ function typescript_runtime_namespace_expression_identifier(context: TypeScriptE
@@ -41556,6 +43420,14 @@ index 65fab1b..6751cf0 100644
      if (!typescript_runtime_namespace_exported(context, node)) {
          let declaration = context.create(root.ast.Kind.VariableDeclaration, root.ast.VariableDeclaration {
              name: data.name, exclamation: null, type: null, initializer: reference });
+@@ -131,7 +131,6 @@ function typescript_runtime_namespace_visit_child(context: TypeScriptEraseContex
+     parent: root.ast.Node, node: root.ast.Node) -> root.ast.Node? {
+     let saved = context.continuation;
+     context.continuation = null;
+-    typescript_parameter_prime_facts(node);
+     let frame = typescript_parameter_frame(context, node, parent);
+     // The shared walk accepts the already-created root frame so the Native
+     // parent identity is retained for identifier reference classification.
 diff --git a/ns_transformers/typescript_runtime_namespaces_factory.baml b/ns_transformers/typescript_runtime_namespaces_factory.baml
 index e51ed4e..9fd8144 100644
 --- a/ns_transformers/typescript_runtime_namespaces_factory.baml
@@ -41624,6 +43496,26 @@ index 22d6ba2..c6aa106 100644
      let parameter = context.create(root.ast.Kind.Parameter, root.ast.Parameter {
          modifiers: null, rest: null, name, question: null, type: null, initializer: null });
      let state = TypeScriptRuntimeEnumState { statements, argument, parameter, saved_enum: context.runtime_enum };
+diff --git a/ns_transformers/typescript_runtime_parameters.baml b/ns_transformers/typescript_runtime_parameters.baml
+index 088b564..d58e5d1 100644
+--- a/ns_transformers/typescript_runtime_parameters.baml
++++ b/ns_transformers/typescript_runtime_parameters.baml
+@@ -1,15 +1,10 @@
+ // fed0bf2 RuntimeSyntax class/constructor cases. Program.Emit alone selects
+ // this stage after TypeEraser. Raw parameter printing remains guarded.
+ function lower_typescript_parameter_properties(result: TypeScriptEraseResult) -> void {
+-    if (result.unsupported.length() > 0 || result.node == null) { return; }
+     let context = result.context;
+-    // Reuse the emit's private factory, already above the full original tree,
+-    // so new IDs cannot collide with erasure nodes or retained original chains.
+     context.runtime_parameters = true;
+     result.node = context.visit_nullable(result.node ?? baml.sys.panic("Missing runtime source"));
+     context.runtime_parameters = false;
+-    let node = result.node;
+-    if (node != null) { typescript_parameter_prime_facts(node); }
+ }
+ 
+ function typescript_runtime_parameter_properties(constructor: root.ast.Node?) -> root.ast.Node[] {
 diff --git a/ns_watch_host/backend.baml b/ns_watch_host/backend.baml
 index da20d34..bea8fa3 100644
 --- a/ns_watch_host/backend.baml

@@ -196,6 +196,7 @@ NATIVE = {
     "scanner.whole_number": "float_from_int",
     "scanner.whole_part": "float_to_int",
     "bytes.join": "join_bytes",
+    "bytes.extend": "extend_bytes",
     "path.compare_bytes": "compare_bytes",
     "checker.same_type_lists": "same_type_lists",
     "ast.kind_value": "kind_number",
@@ -1582,7 +1583,7 @@ class Lower:
 
         else:
             raise ValueError("invalid write")
-        val = self.make(right, target.ty)
+        val = self.fresh_bytes(self.make(right, target.ty), left[2] if left[0] == "field" else left[1])
         if op != "=":
             val = self.arithmetic(self.make(left), val, op[:-1])
         self.flow.pop(repr(left), None)
