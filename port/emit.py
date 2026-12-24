@@ -173,6 +173,10 @@ NATIVE = {
     "ast.taken": "taken",
     "compiler.prebuilt_files": "prebuilt_files",
     "compiler.memory_position": "memory_position",
+    "ast.jsdoc_admission": "jsdoc_admission",
+    "binder.own_symbol_number": "own_number",
+    "binder.own_node_number": "own_number",
+    "compiler.as_name": "as_name",
     "compiler.own_memory": "own_memory",
     "compiler.processor_count": "processor_count",
     "compiler.start_workers": "start_workers",
@@ -188,7 +192,7 @@ NATIVE = {
         f"compiler.{name}": name
         for name in (
             "post_file posted_file start_file_workers take_file take_any_file next_file finish_file"
-            " end_worker finished_file wait_for_files parsed_file end_file_workers has_threads"
+            " end_worker finished_file wait_for_files loaded_file end_file_workers has_threads"
         ).split()
     },
     "checker.push_key_word": "push_key_word",

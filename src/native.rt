@@ -53,7 +53,23 @@ unsafe fn c_string(at: *const u8) -> &'static [u8] {
     }
 }
 
+// The folder with the library files that are part of this program.
+static LIBRARY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+// Such a file is not read from disk again, nor looked for there.
+fn own_library_file(path: Bytes) -> Option<Bytes> {
+    let folder = LIBRARY.get()?;
+    let name = path::base_file_name(path);
+    if !path.as_slice().starts_with(folder.as_bytes()) || path.length() != (folder.len() + 1) as i64 + name.length() {
+        return None;
+    }
+    Some(prebuilt_files().lookup(name)?.get().text)
+}
+
 pub fn is_file(path: Bytes) -> bool {
+    if own_library_file(path).is_some() {
+        return true;
+    }
     at(path, 0, |p| unsafe { ts_kind(p, std::ptr::null_mut()) }) == 1
 }
 pub fn is_directory(path: Bytes) -> bool {
@@ -61,6 +77,9 @@ pub fn is_directory(path: Bytes) -> bool {
 }
 
 pub fn read(path: Bytes) -> Option<Bytes> {
+    if let Some(text) = own_library_file(path) {
+        return Some(text);
+    }
     let mut size = 0usize;
     let fd = at(path, -1, |p| unsafe { ts_open(p, &mut size) });
     if fd < 0 {
@@ -343,7 +362,13 @@ pub fn command(args: &[String]) -> i64 {
         words.push(text_of(arg));
     }
     let current = std::env::current_dir().unwrap().to_string_lossy().to_string();
-    let library = std::env::var("TS_RATTLE_LIB_DIR").unwrap_or_else(|_| format!("{}/lib", home()));
     let bundled = std::env::var("TS_RATTLE_BUNDLED_LIBRARIES").map_or(true, |value| value != "0");
+    let library = std::env::var("TS_RATTLE_LIB_DIR").unwrap_or_else(|_| {
+        let own = format!("{}/lib", home());
+        if bundled {
+            LIBRARY.set(own.clone()).unwrap();
+        }
+        own
+    });
     cli::command_direct(text_of(&current), text_of(&library), words, bundled)
 }

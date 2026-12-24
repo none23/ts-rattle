@@ -76,6 +76,9 @@ pub struct Root {
     elsewhere: usize,
     // The last key that a map with an index did not have.
     pub missed: Missed,
+    // Where the part of the heap starts that only this process has. What a worker made before
+    // may already be with the first process.
+    own_start: usize,
     // Storage that collections have outgrown, in chains by size in words.
     spare: [u32; SPARE],
     // What is left of the last larger one.
@@ -170,13 +173,19 @@ pub fn release<T>(slot: u32, count: usize) {
     if words >= SPARE {
         return outgrow((slot as usize) << 3, words << 3);
     }
-    if words != 0 && align_of::<T>() <= 8 && !shared() && slot < (LOCALS >> 3) as u32 {
+    if words != 0 && align_of::<T>() <= 8 && !shared() && can_reuse((slot as usize) << 3) {
         unsafe {
             let chain = &raw mut (*root()).spare[words];
             *(((slot as usize) << 3) as *mut u32) = *chain;
             *chain = slot;
         }
     }
+}
+
+// Not for local objects either, which come after the heap.
+#[inline(always)]
+fn can_reuse(at: usize) -> bool {
+    unsafe { at >= (*root()).own_start && at < *(root() as *const usize) }
 }
 
 // Room in large storage that a collection has outgrown. `storage` takes some from its start.
@@ -190,7 +199,7 @@ pub struct Outgrown {
 #[inline(never)]
 pub fn outgrow(at: usize, size: usize) {
     let left = unsafe { &mut (*root()).outgrown };
-    if !shared() && at < LOCALS && size & !7 > left.size {
+    if !shared() && can_reuse(at) && size & !7 > left.size {
         *left = Outgrown { at, size: size & !7 };
     }
 }
@@ -256,6 +265,11 @@ pub fn prebuilt_files() -> Map<Bytes, Id<crate::compiler::PrebuiltFile>> {
         }
         (*files).unwrap()
     }
+}
+
+// Other processes have other objects in other places. The sessions of a server count.
+pub fn own_number<T>(object: Id<T>) -> Option<i64> {
+    if SERVER { None } else { Some(object.slot() as i64) }
 }
 
 pub fn memory_position() -> i64 {
@@ -334,6 +348,7 @@ pub fn move_heap(to: usize) {
     unsafe {
         let root = &mut *root();
         root.top.store(to, Ordering::Relaxed);
+        root.own_start = to;
         if root.helper != Helper::Running {
             root.filled = to;
             root.ready.store(to, Ordering::Relaxed);
