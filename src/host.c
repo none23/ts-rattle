@@ -289,6 +289,40 @@ void ts_exec(char *const args[], const char *self) {
     execvp(args[0], args);
 }
 
+static int ts_read_text(const char *path, char *text, size_t size) {
+    int file = open(path, O_RDONLY | O_CLOEXEC);
+    if (file < 0) return -1;
+    ssize_t count = read(file, text, size - 1);
+    close(file);
+    text[count > 0 ? count : 0] = 0;
+    return count > 0 ? 0 : -1;
+}
+
+// Some machines have cores that are much slower than others, and Linux runs a process on any of
+// them. Stay on the fast ones while they have room for this many more, and also what starts from
+// here. When the machine is busy, all others are of use too.
+void ts_prefer_fast_cores(int count) {
+    static cpu_set_t all, fast;
+    static int found = -1;
+    char text[1024];
+    if (found < 0) {
+        found = 0;
+        // Such as 0-7,16-23
+        if (ts_read_text("/sys/devices/cpu_core/cpus", text, sizeof text) || sched_getaffinity(0, sizeof all, &all)) return;
+        for (char *at = text; *at >= '0' && *at <= '9'; at += *at == ',') {
+            long first = strtol(at, &at, 10), last = *at == '-' ? strtol(at + 1, &at, 10) : first;
+            for (; first <= last; first++) CPU_SET(first, &fast);
+        }
+        CPU_AND(&fast, &fast, &all);
+        if (!CPU_EQUAL(&fast, &all)) found = CPU_COUNT(&fast);
+    }
+    // Such as 0.20 0.18 0.12 1/800, with how many run now, and this one is one of them.
+    char *running;
+    if (!found || ts_read_text("/proc/loadavg", text, sizeof text) || !(running = strchr(text, '/'))) return;
+    while (running > text && running[-1] != ' ') running--;
+    sched_setaffinity(0, sizeof all, atoi(running) - 1 + count <= found ? &fast : &all);
+}
+
 // Continue in copies of this process too, and return the number of each: 0 in the first one,
 // or -1 if it stays alone. A copy writes its results to a room of its own, and the first process
 // sees them there. A page that the first process changes is its own from then on. A channel goes
@@ -306,6 +340,7 @@ int ts_start_workers(size_t at, size_t size, int count, int *channels) {
             break;
         }
     }
+    ts_prefer_fast_cores(count);
     // This process still has to start those before number + left.
     for (int left = ready + 1 == count ? count : 1; left > 1;) {
         int theirs = number ? left / 2 : count > 4 ? left - 1 : 1, parent = getpid(), pid = fork();

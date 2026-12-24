@@ -31723,10 +31723,10 @@ index c10eb17..c0634c6 100644
          }
 diff --git a/ns_compiler/parse_ahead.baml b/ns_compiler/parse_ahead.baml
 new file mode 100644
-index 0000000..4e5100e
+index 0000000..d0bf36f
 --- /dev/null
 +++ b/ns_compiler/parse_ahead.baml
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,190 @@
 +// Loading with several processes. This one still resolves all imports, and posts each file as
 +// soon as something needs it. Workers parse and bind them. A worker starts as a copy of this
 +// process, and what it makes is there in this one too. As in Go's parallel loader, files come
@@ -31773,7 +31773,11 @@ index 0000000..4e5100e
 +function has_threads() -> bool throws never { false }
 +
 +function parse_ahead(options: ProgramConfig) -> ParseAhead? throws never {
-+    let count = if (processor_count() < 4) { processor_count() } else { 4 };
++    let processors = processor_count();
++    // More would take processor time from this process, which has the most to do.
++    let count = processors / 4 + 2;
++    if (count < 4) { count = 4; } else if (count > 8) { count = 8; }
++    if (count > processors) { count = processors; }
 +    if (
 +        count < 2 || has_threads()
 +            || options.config.parsed_config.compiler_options.single_threaded == 2
@@ -32068,10 +32072,10 @@ index eccf083..e113fa1 100644
          return baml.sys.panic("SourceFile node is missing");
 diff --git a/ns_compiler/program_workers.baml b/ns_compiler/program_workers.baml
 new file mode 100644
-index 0000000..dd2929b
+index 0000000..cb71c20
 --- /dev/null
 +++ b/ns_compiler/program_workers.baml
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,462 @@
 +// Several processes check and emit one program. Each has a checker of its own for its files. A
 +// worker starts as a copy of the first process, so it has the bound program, and nothing that it
 +// changes is visible to another one. It does the tasks that the first process posts, one after
@@ -32082,6 +32086,8 @@ index 0000000..dd2929b
 +    owners: int[],
 +    // Whether they have that task already.
 +    emitting: bool,
++    // What the first process emitted before it waited for the others.
++    emitted: EmittedPart?,
 +}
 +
 +const TASK_CHECK = 1;
@@ -32149,7 +32155,7 @@ index 0000000..dd2929b
 +) -> ProgramWorkers? {
 +    let number = start_workers(count);
 +    if (number == null) { return null; }
-+    let workers = ProgramWorkers { count, owners, emitting: task == TASK_EMIT };
++    let workers = ProgramWorkers { count, owners, emitting: task == TASK_EMIT, emitted: null };
 +    while (number != 0) {
 +        if (task == TASK_CHECK) {
 +            let part = checked_part(state, characters, owners, number);
@@ -32187,6 +32193,7 @@ index 0000000..dd2929b
 +    if (options.no_emit != 2 && options.no_emit_on_error != 2) { post_emit(workers); }
 +    else if (options.no_emit == 2 && !root.options.emit_declarations(options)) { post_no_more_tasks(); }
 +    let parts = [checked_part(state, characters, owners, 0)];
++    if (workers.emitting) { workers.emitted = emitted_part(state, characters, emission, owners, 0); }
 +    let counts: CheckerCounts[] = [];
 +    for (let i = 1; i < count; i += 1) {
 +        let part = handed_over<CheckedPart>(i) ?? checked_part(state, characters, owners, i);
@@ -32238,7 +32245,7 @@ index 0000000..dd2929b
 +    let workers = state.workers ?? emit_workers(state, characters, emission);
 +    if (workers == null) { return null; }
 +    if (!workers.emitting) { post_emit(workers); } else { post_no_more_tasks(); }
-+    let parts = [emitted_part(state, characters, emission, workers.owners, 0)];
++    let parts = [workers.emitted ?? emitted_part(state, characters, emission, workers.owners, 0)];
 +    let counts: CheckerCounts[] = [];
 +    let failed: int[] = [];
 +    for (let i = 1; i < workers.count; i += 1) {
