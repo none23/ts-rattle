@@ -168,6 +168,9 @@ NATIVE = {
         ).split()
     },
     "checker.empty_member_list": "list_of_none",
+    "checker.numbers_to": "numbers_to",
+    "checker.same_numbers": "same_numbers",
+    "checker.numbers_at": "numbers_at",
     "checker.empty_type_list": "list_of_none",
     "checker.type_list_prefix": "list_prefix",
     "ast.taken": "taken",
@@ -199,7 +202,6 @@ NATIVE = {
     "checker.cache_key_text": "cache_key_text",
     "checker.hash_types": "hash_types",
     "checker.hash_types_and_last": "hash_types_and_last",
-    "checker.hash_declarations": "hash_declarations",
     "checker.rising_positions": "rising_positions",
     "checker.number_key": "number_key",
     "scanner.plain_integer": "plain_integer",
@@ -238,7 +240,7 @@ LINES = {
     "checker.Relation": "results settled",
     "checker.SignatureInstantiator": "instantiations",
     "checker.PropertyKeyTypes": "types",
-    "checker.CheckerMemos": "member_orders property_names modules indexed_accesses contextual_properties "
+    "checker.CheckerMemos": "property_names modules indexed_accesses contextual_properties "
     "contextual_elements unrelated",
     "checker.Checker": "instantiated_signatures discriminated_contextual_types source_file_checks "
     "module_symbol_links declared_type_parameters declared_class_interface_types declared_type_aliases "

@@ -38,6 +38,10 @@ pub fn bind_file(
     let b = binder::create_binder(file_node, context, tables);
     early_bind!(b, Some(file_node));
     binder::bind_deferred_expando_assignments(b);
+    // It visits functions first.
+    ast::sort_by_position(data.get().expando_assignments);
+    ast::sort_by_position(data.get().exported_names);
+    ast::sort_by_position(data.get().assigned_names);
     put!(data, symbol_count, b.get().symbol_count);
     ()
 }
@@ -126,8 +130,7 @@ pub fn bind_rest(b: Id<binder::Binder>, node: Option<Id<ast::Node>>) -> () {
 // What bind_worker does for a token.
 pub fn bind_token(b: Id<binder::Binder>, node: Id<ast::Node>) -> () {
     if (node.get().kind == ast::Kind::Identifier) {
-        put!(node, flow_node, b.get().current_flow);
-        binder::check_contextual_identifier(b, node);
+        binder::bind_identifier(b, node);
     } else if (((node.get().kind == ast::Kind::ThisKeyword) || (node.get().kind == ast::Kind::SuperKeyword))
         || (node.get().kind == ast::Kind::PrivateIdentifier))
     {
@@ -164,6 +167,14 @@ pub fn has_only_children(kind: ast::Kind) -> bool {
         false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
     ];
     TABLE[kind as usize]
+}
+
+pub fn bind_identifier(b: Id<binder::Binder>, node: Id<ast::Node>) -> () {
+    put!(node, flow_node, b.get().current_flow);
+    binder::check_contextual_identifier(b, node);
+    if ((!b.get().file.get().is_declaration_file) && (ast::get_assignment_target(node)).is_some()) {
+        b.get().file.get().assigned_names.push(node);
+    }
 }
 
 pub fn note_exported_name(b: Id<binder::Binder>, node: Id<ast::Node>) -> () {
@@ -238,10 +249,7 @@ pub fn bind_call_expression(b: Id<binder::Binder>, node: Id<ast::Node>) -> () {
 // Run the native pre-order work before descending into a node.
 pub fn bind_worker(b: Id<binder::Binder>, node: Id<ast::Node>) -> () {
     match node.get().kind {
-        _case1 if (_case1 == ast::Kind::Identifier) => {
-            put!(node, flow_node, b.get().current_flow);
-            binder::check_contextual_identifier(b, node);
-        }
+        _case1 if (_case1 == ast::Kind::Identifier) => binder::bind_identifier(b, node),
         _case1 if (_case1 == ast::Kind::ThisKeyword) || (_case1 == ast::Kind::SuperKeyword) => {
             if (node.get().kind == ast::Kind::ThisKeyword) {
                 put!(b, seen_this_keyword, true);
@@ -382,6 +390,9 @@ pub fn bind_worker(b: Id<binder::Binder>, node: Id<ast::Node>) -> () {
         {
             if (node.get().kind == ast::Kind::ExportSpecifier) {
                 binder::note_exported_name(b, node);
+                if (!b.get().file.get().is_declaration_file) {
+                    b.get().file.get().assigned_names.push(node);
+                }
             };
             binder::declare_in_container(b, node, 2097152i64, 2097152i64);
         }

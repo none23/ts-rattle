@@ -34,6 +34,8 @@ pub struct MemberShape {
     pub modifiers: i64,
     pub mapped: Option<List<Id<checker::MemberShape>>>,
     pub discriminants: Option<List<i64>>,
+    pub with_this: Option<List<i64>>,
+    pub by_declaration: Option<List<i64>>,
     pub last_match: Option<Id<checker::MemberMatch>>,
     pub matches: Option<Map<i64, Id<checker::MemberMatch>>>,
 }
@@ -547,6 +549,8 @@ pub fn new_member_shape(
         modifiers: 0i64,
         mapped: None,
         discriminants: None,
+        with_this: None,
+        by_declaration: None,
         last_match: None,
         matches: None,
     })
@@ -617,48 +621,46 @@ pub fn checker_derived_member_shape(
     }
     let own = early_checker_member_shape!(checker, source);
     let own_positions = checker::member_positions(own);
-    let symbols = own.get().symbols.slice_to_push(0i64, own.get().symbols.length());
-    let origins: List<i64> = list_to_push::<i64>();
-    let places: List<i64> = list_to_push::<i64>();
-    {
-        let mut i = 0i64;
-        origins.expect(symbols.length());
-        places.expect(symbols.length());
-        while (i < symbols.length()) {
-            {
-                origins.push((1i64).checked_neg().unwrap());
-                places.push(i);
-            };
-            i = (i).checked_add(1i64).unwrap();
-        }
-    }
+    let own_count = own.get().symbols.length();
+    let symbols = own.get().symbols.slice_to_push(0i64, own_count);
+    let origins = checker::same_numbers((1i64).checked_neg().unwrap(), own_count);
+    let places = checker::numbers_to(own_count);
     {
         let mut i = 0i64;
         while (i < shapes.length()) {
             {
                 let inherited = shapes.item(i).get().symbols;
-                {
-                    let mut j = 0i64;
-                    while (j < inherited.length()) {
-                        {
-                            let symbol = inherited.item(j);
-                            if (((own_positions.lookup(symbol.get().name)).is_none()
-                                && (!checker::checker_static_private_member(symbol)))
-                                && (!checker::earlier_base_has_member(shapes, i, symbol.get().name)))
-                            {
-                                symbols.push(symbol);
-                                origins.push(i);
-                                places.push(j);
-                            }
-                        };
-                        j = (j).checked_add(1i64).unwrap();
+                let positions = if (shapes.length() == 1i64) {
+                    checker::members_by_declaration(checker, shapes.item(i))
+                } else {
+                    checker::numbers_to(inherited.length())
+                };
+                symbols.expect(inherited.length());
+                origins.expect(inherited.length());
+                places.expect(inherited.length());
+                for j in positions.walk() {
+                    let symbol = inherited.item(j);
+                    if (((own_positions.lookup(symbol.get().name)).is_none()
+                        && (!checker::checker_static_private_member(symbol)))
+                        && (!checker::earlier_base_has_member(shapes, i, symbol.get().name)))
+                    {
+                        symbols.push(symbol);
+                        origins.push(i);
+                        places.push(j);
                     }
                 }
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    let order = checker::checker_member_order(checker, symbols, source.get().container);
+    let order = if ((shapes.length() == 1i64)
+        && checker::checker_only_first_contained(symbols, own_count, source.get().container))
+    {
+        let _: Option<()> = { None };
+        None
+    } else {
+        checker::checker_member_order(checker, symbols, source.get().container)
+    };
     let shape = checker::new_member_shape(
         checker::checker_symbols_at(symbols, order),
         Some(shapes),
@@ -669,15 +671,94 @@ pub fn checker_derived_member_shape(
     shape
 }
 
+pub fn members_by_declaration(checker: Id<checker::Checker>, shape: Id<checker::MemberShape>) -> List<i64> {
+    let known = shape.get().by_declaration;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let order = match checker::checker_member_order(checker, shape.get().symbols, None) {
+        Some(_value1) => _value1,
+        None => checker::numbers_to(shape.get().symbols.length()),
+    };
+    put!(shape, by_declaration, Some(order));
+    order
+}
+
+// Whether the class or interface contains that many of the first symbols and no others.
+pub fn checker_only_first_contained(
+    symbols: List<Id<ast::Symbol>>,
+    count: i64,
+    container: Option<Id<ast::Symbol>>,
+) -> bool {
+    if (!checker::checker_orders_own_members(container)) {
+        return false;
+    };
+    let owner = match container {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(537432559, "checker.checker_only_first_contained"),
+            text!(537432566, "Members have no container"),
+        ),
+    };
+    {
+        let mut i = 0i64;
+        while (i < symbols.length()) {
+            {
+                if (checker::checker_structured_declaration_contained_by(symbols.item(i), owner) != (i < count)) {
+                    return false;
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    true
+}
+
+pub fn members_with_this(shape: Id<checker::MemberShape>) -> List<i64> {
+    let known = shape.get().with_this;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let result: List<i64> = list_to_push::<i64>();
+    {
+        let mut i = 0i64;
+        while (i < shape.get().symbols.length()) {
+            {
+                if (!checker::checker_structured_symbol_is_thisless(shape.get().symbols.item(i))) {
+                    result.push(i);
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    put!(shape, with_this, Some(result));
+    result
+}
+
 pub fn ordered_positions(values: List<i64>, order: Option<List<i64>>) -> List<i64> {
     if (order).is_none() {
-        return values;
-    };
-    let result: List<i64> = crate::list_for::<i64>((order).unwrap().length());
-    for position in (order).unwrap().walk() {
-        result.push(values.item(position));
+        values
+    } else {
+        checker::numbers_at(values, (order).unwrap())
     }
-    result
+}
+
+// These are written in Rattle. The numbers from 0 up to the count:
+#[inline(always)]
+pub fn numbers_to(count: i64) -> List<i64> {
+    crate::numbers_to(count)
+}
+
+// The same number that many times:
+#[inline(always)]
+pub fn same_numbers(value: i64, count: i64) -> List<i64> {
+    crate::same_numbers(value, count)
+}
+
+// The values at some positions, -1 for each position below 0:
+#[inline(always)]
+pub fn numbers_at(values: List<i64>, positions: List<i64>) -> List<i64> {
+    crate::numbers_at(values, positions)
 }
 
 pub fn checker_has_base_shapes(
@@ -800,20 +881,10 @@ pub fn match_inherited(
     path: List<i64>,
 ) -> Id<checker::MemberMatch> {
     let missing: List<i64> = list_to_push::<i64>();
-    let positions: List<i64> = list_to_push::<i64>();
     let replaced: List<i64> = list_to_push::<i64>();
     let count = shape.get().symbols.length();
-    positions.expect(count);
-    if (path.length() == 0i64) {
-        {
-            let mut i = 0i64;
-            while (i < count) {
-                {
-                    positions.push(i);
-                };
-                i = (i).checked_add(1i64).unwrap();
-            }
-        }
+    let positions = if (path.length() == 0i64) {
+        checker::numbers_to(count)
     } else {
         let base = match other.get().bases {
             Some(_value1) => _value1,
@@ -821,40 +892,51 @@ pub fn match_inherited(
         }
         .item(path.item(0i64));
         let first = checker::member_match(shape, base);
-        let inherited = checker::inherited_positions(other, path.item(0i64), base.get().symbols.length());
+        let positions = checker::numbers_at(
+            checker::inherited_positions(other, path.item(0i64), base.get().symbols.length()),
+            first.get().positions,
+        );
         let mut next = 0i64;
+        let mut replaced_there = match first.get().replaced.at(0i64) {
+            Some(_value2) => _value2,
+            None => count,
+        };
         {
             let mut i = 0i64;
             while (i < count) {
                 {
-                    let replaced_there =
-                        ((next < first.get().replaced.length()) && (first.get().replaced.item(next) == i));
-                    if replaced_there {
-                        next = (next).checked_add(1i64).unwrap();
-                    };
-                    let mut position = if (first.get().positions.item(i) < 0i64) {
-                        (1i64).checked_neg().unwrap()
-                    } else {
-                        inherited.item(first.get().positions.item(i))
-                    };
-                    if ((position < 0i64) || replaced_there) {
-                        replaced.push(i);
-                    };
-                    if (position < 0i64) {
-                        let symbol = shape.get().symbols.item(i);
-                        position = match checker::member_positions(other).lookup(symbol.get().name) {
-                            Some(_value2) => _value2,
-                            None => (1i64).checked_neg().unwrap(),
+                    if ((positions.item(i) >= 0i64) && (i != replaced_there)) {
+                        {
+                            i = (i).checked_add(1i64).unwrap();
+                            continue;
                         };
-                        if ((position < 0i64) && (!checker::checker_static_private_member(symbol))) {
+                    };
+                    replaced.push(i);
+                    if (i == replaced_there) {
+                        next = (next).checked_add(1i64).unwrap();
+                        replaced_there = match first.get().replaced.at(next) {
+                            Some(_value3) => _value3,
+                            None => count,
+                        };
+                    };
+                    if (positions.item(i) < 0i64) {
+                        let symbol = shape.get().symbols.item(i);
+                        positions.replace(
+                            i,
+                            match checker::member_positions(other).lookup(symbol.get().name) {
+                                Some(_value4) => _value4,
+                                None => (1i64).checked_neg().unwrap(),
+                            },
+                        );
+                        if ((positions.item(i) < 0i64) && (!checker::checker_static_private_member(symbol))) {
                             missing.push(i);
                         }
-                    };
-                    positions.push(position);
+                    }
                 };
                 i = (i).checked_add(1i64).unwrap();
             }
         }
+        positions
     };
     alloc(checker::MemberMatch {
         other,
@@ -893,16 +975,7 @@ pub fn path_to_base(shape: Id<checker::MemberShape>, base: Id<checker::MemberSha
 // Where a shape has each of the members of one of its bases, or -1 if they do not come from
 // there.
 pub fn inherited_positions(shape: Id<checker::MemberShape>, base: i64, count: i64) -> List<i64> {
-    let positions: List<i64> = crate::list_for::<i64>(count);
-    {
-        let mut i = 0i64;
-        while (i < count) {
-            {
-                positions.push((1i64).checked_neg().unwrap());
-            };
-            i = (i).checked_add(1i64).unwrap();
-        }
-    }
+    let positions = checker::same_numbers((1i64).checked_neg().unwrap(), count);
     let origins = match shape.get().origins {
         Some(_value1) => _value1,
         None => no_items::<i64>(),
