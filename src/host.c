@@ -17,6 +17,8 @@
 #include <limits.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -289,18 +291,20 @@ void ts_exec(char *const args[], const char *self) {
 
 // Continue in a copy of this process too. Returns 0 there. The copy writes its results to the
 // memory at this place, and the first process sees them there. A page that the first process
-// changes is its own from then on. The pipe ends with the copy.
+// changes is its own from then on. The channel goes both ways, and ends with the copy.
 int ts_start_worker(size_t at, size_t size, int *channel) {
     int ends[2], memory = memfd_create("ts-rattle", MFD_CLOEXEC);
     if (memory < 0) return -1;
     if (ftruncate(memory, size)
         || mmap((void *)at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_NORESERVE | MAP_FIXED, memory, 0)
             != (void *)at
-        || pipe2(ends, O_CLOEXEC)) {
+        || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) {
         close(memory);
         return -1;
     }
-    int pid = fork();
+    int first = getpid(), pid = fork();
+    // It ends with the first process, whatever happens to that one.
+    if (!pid && (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != first)) _exit(1);
     if (!pid
         && mmap((void *)at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE | MAP_FIXED, memory, 0)
             != (void *)at) _exit(1);
@@ -320,11 +324,26 @@ int ts_start_worker(size_t at, size_t size, int *channel) {
     return pid;
 }
 
-// Whether the other end of a worker's pipe is gone.
+// Whether the other end of a worker's channel is gone.
 int ts_ended(int channel) {
     struct pollfd end = { .fd = channel };
     return poll(&end, 1, 0) > 0;
 }
+
+unsigned ts_process(void) { return getpid(); }
+
+// Whether a process has ended, even if nobody has asked for its result yet.
+int ts_process_ended(unsigned pid) {
+    int process = syscall(SYS_pidfd_open, pid, 0);
+    if (process < 0) return errno == ESRCH;
+    struct pollfd end = { .fd = process, .events = POLLIN };
+    int ended = poll(&end, 1, 0) > 0;
+    close(process);
+    return ended;
+}
+
+// The other end reads no more after this, even if a later copy of this process has it too.
+void ts_end_writes(int channel) { shutdown(channel, SHUT_WR); }
 
 // Memory that is the same for this process and its later copies. It starts with what is there.
 int ts_share(size_t at, size_t used, size_t size) {

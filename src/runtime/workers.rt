@@ -10,12 +10,15 @@ unsafe extern "C" {
     fn ts_start_worker(at: usize, size: usize, channel: *mut i32) -> i32;
     fn ts_end_worker() -> !;
     fn ts_ended(channel: i32) -> i32;
+    fn ts_process() -> u32;
+    fn ts_process_ended(process: u32) -> i32;
     fn ts_share(at: usize, used: usize, size: usize) -> i32;
     fn ts_sleep(word: *const AtomicU32, value: u32, most: i32);
     fn ts_wake(word: *const AtomicU32);
     fn ts_read(fd: i32, to: *mut u8, size: usize) -> isize;
     fn ts_print(fd: i32, data: *const u8, size: usize) -> i32;
     fn ts_close(fd: i32);
+    fn ts_end_writes(channel: i32);
 }
 
 // These follow the heap, before the stack for local objects.
@@ -31,13 +34,15 @@ struct Room {
     at: usize,
     end: usize,
     channel: i32,
+    // Where the process goes on with what is its own.
+    rest: usize,
 }
 
 #[derive(Drop)]
 struct Workers {
     // Where this process puts its results, if it is a worker.
     own: Option<Room>,
-    // The pipes of the others by their number, from 1. -1 for one that didn't start.
+    // The channels to the others by their number, from 1. -1 for one that didn't start or failed.
     channels: Vec<i32>,
 }
 static WORKERS: Mutex<Workers> = Mutex::new(Workers {
@@ -49,6 +54,17 @@ pub fn processor_count() -> i64 {
     std::thread::available_parallelism().map_or(1, |count| count.get() as i64)
 }
 
+// What the system calls this process, once it shares anything with others.
+static PROCESS: AtomicU32 = AtomicU32::new(u32::MAX);
+#[inline(always)]
+pub fn process() -> u32 {
+    PROCESS.load(Ordering::Relaxed)
+}
+#[cold]
+pub fn has_ended(process: u32) -> bool {
+    unsafe { ts_process_ended(process) != 0 }
+}
+
 // The number of this process, which is 0 in the first one.
 fn start(count: usize, at: usize, size: usize) -> Option<usize> {
     // A copy has none of the other threads. The room has to be free, with some to grow.
@@ -58,12 +74,14 @@ fn start(count: usize, at: usize, size: usize) -> Option<usize> {
     let size = size / (count - 1) & !4095;
     let mut channels = Vec::new();
     skip_ready();
+    PROCESS.store(unsafe { ts_process() }, Ordering::Relaxed);
     for number in 1..count {
         let at = at + (number - 1) * size;
         let mut channel = -1;
         let started = unsafe { ts_start_worker(at, size, &mut channel) };
         if started == 0 {
-            WORKERS.lock().unwrap().own = Some(Room { at, end: at + size, channel });
+            PROCESS.store(unsafe { ts_process() }, Ordering::Relaxed);
+            WORKERS.lock().unwrap().own = Some(Room { at, end: at + size, channel, rest: 0 });
             without_helper(Helper::None);
             return Some(number);
         }
@@ -84,29 +102,62 @@ pub fn start_workers(count: i64) -> Option<i64> {
     start(count as usize, RESULTS, RESULTS_SIZE).map(|number| number as i64)
 }
 
-pub fn use_own_room() {
-    move_heap(own_room().at);
-}
-
-pub fn finish_worker<T>(result: Id<T>) {
-    let room = own_room();
-    if heap_end() <= room.end {
-        let handle = result.slot().to_le_bytes();
-        unsafe { ts_print(room.channel, handle.as_ptr(), handle.len()) };
+pub fn post_task(task: i64) {
+    let task = task as u8;
+    for &channel in WORKERS.lock().unwrap().channels.iter().filter(|&&channel| channel >= 0) {
+        // One that has failed gives no answer either.
+        unsafe { ts_print(channel, &task, 1) };
     }
-    unsafe { ts_end_worker() }
 }
 
-pub fn finished_worker<T>(number: i64) -> Option<Id<T>> {
-    let channel = WORKERS.lock().unwrap().channels[number as usize - 1];
+pub fn post_no_more_tasks() {
+    for &channel in WORKERS.lock().unwrap().channels.iter().filter(|&&channel| channel >= 0) {
+        unsafe { ts_end_writes(channel) };
+    }
+}
+
+pub fn next_task() -> i64 {
+    let mut task = 0u8;
+    if unsafe { ts_read(own_room().channel, &mut task, 1) } != 1 {
+        end_worker();
+    }
+    task as i64
+}
+
+pub fn use_own_room() {
+    let room = own_room();
+    WORKERS.lock().unwrap().own = Some(Room { rest: heap_end(), ..room });
+    move_heap(room.at);
+}
+
+// The result is a handle of an object or a list in the room.
+pub fn hand_over<T: Copy>(result: T) {
+    assert!(size_of::<T>() == 4);
+    let room = own_room();
+    if heap_end() > room.end {
+        end_worker();
+    }
+    unsafe { ts_print(room.channel, &result as *const T as *const u8, 4) };
+    // The next one starts on a new page. The first process may already have its own copy of the
+    // last one of this result.
+    WORKERS.lock().unwrap().own = Some(Room { at: heap_end() + 4095 & !4095, ..room });
+    move_heap(room.rest);
+}
+
+pub fn handed_over<T: Copy>(worker: i64) -> Option<T> {
+    assert!(size_of::<T>() == 4);
+    let channel = WORKERS.lock().unwrap().channels[worker as usize - 1];
     if channel < 0 {
         return None;
     }
     let mut handle = [0u8; 4];
-    // A pipe hands over so few bytes at once. It ends without them if the worker failed.
-    let size = unsafe { ts_read(channel, handle.as_mut_ptr(), handle.len()) };
+    // So few bytes come at once. The channel ends without them if the worker failed.
+    if unsafe { ts_read(channel, handle.as_mut_ptr(), handle.len()) } == 4 {
+        return Some(unsafe { std::mem::transmute_copy(&handle) });
+    }
     unsafe { ts_close(channel) };
-    if size == 4 { Some(Id::from_slot(u32::from_le_bytes(handle))) } else { None }
+    WORKERS.lock().unwrap().channels[worker as usize - 1] = -1;
+    None
 }
 
 pub fn copied_bytes(value: Bytes) -> Bytes {

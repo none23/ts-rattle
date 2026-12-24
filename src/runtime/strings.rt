@@ -1381,12 +1381,14 @@ pub fn identifier(value: ast::Identifier) -> Id<ast::Identifier> {
 
 // The table of all names has the hash of each and its handle. A search needs no lock: a place
 // gets its handle once, after the hash, and a larger table replaces the old one when it is ready.
-// This and the table are among the names, so that processes can share it all.
+// This and the table are among the names, so that processes can share it all. Each step of an
+// addition leaves them in order, so another process can go on if one ends in the middle.
 struct Names {
     // The address of the table, and the logarithm of its size in the highest byte.
     table: AtomicU64,
     used: u32,
-    adding: AtomicBool,
+    // The process that adds one, or 0.
+    adding: AtomicU32,
     top: usize,
 }
 
@@ -1441,10 +1443,14 @@ fn add_name(from: usize, len: usize) -> Bytes {
     let hash = hash_name(from, len);
     let names = unsafe { &mut *names() };
     let mut tries = 0;
-    while names.adding.swap(true, Ordering::Acquire) {
+    let process = process();
+    while let Err(other) = names.adding.compare_exchange(0, process, Ordering::Acquire, Ordering::Relaxed) {
         tries += 1;
         if tries % 64 == 0 {
             std::thread::yield_now();
+        }
+        if tries % 65536 == 0 && has_ended(other) {
+            _ = names.adding.compare_exchange(other, 0, Ordering::Relaxed, Ordering::Relaxed);
         }
         std::hint::spin_loop();
     }
@@ -1467,7 +1473,7 @@ fn add_name(from: usize, len: usize) -> Bytes {
         }
         name
     });
-    names.adding.store(false, Ordering::Release);
+    names.adding.store(0, Ordering::Release);
     name
 }
 

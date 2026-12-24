@@ -126,17 +126,38 @@ pub fn cli_CommandProgram_incremental(
     }
 }
 
+pub fn cli_CommandProgram_emission(
+    self_: Id<cli::CommandProgram>,
+    trace: Id<cli::CommandTrace>,
+) -> Option<Id<compiler::ProgramEmission>> {
+    if ((trace.get().testing).is_some()
+        || (compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(self_.get().state)
+            .get()
+            .run_external_code
+            == 2i64))
+    {
+        return None;
+    };
+    Some(alloc(compiler::ProgramEmission {
+        program: cli::cli_CommandProgram_view(self_),
+        writer: pack(alloc(cli::CommandProgramWriter {
+            system: trace.get().system,
+        })),
+    }))
+}
+
 pub fn cli_CommandProgram_emit(
     self_: Id<cli::CommandProgram>,
     trace: Id<cli::CommandTrace>,
     measured: Id<runtime_profiling::CompilationMeasure>,
     incremental: Option<Id<incremental::Program>>,
+    emission: Option<Id<compiler::ProgramEmission>>,
     diagnostics: List<Id<diagnostics::Diagnostic>>,
 ) -> Id<incremental::ProgramEmitResult> {
     let emitted = if (incremental).is_some() {
         cli::command_emit_incremental((incremental).unwrap(), trace.get().system, measured)
     } else {
-        cli::cli_CommandProgram_emit_ordinary(self_, trace.get().system, measured, diagnostics)
+        cli::cli_CommandProgram_emit_ordinary(self_, trace.get().system, measured, emission, diagnostics)
     };
     let testing = trace.get().testing;
     if (testing).is_some() {
@@ -156,6 +177,7 @@ pub fn cli_CommandProgram_emit_ordinary(
     self_: Id<cli::CommandProgram>,
     system: Variant,
     measured: Id<runtime_profiling::CompilationMeasure>,
+    emission: Option<Id<compiler::ProgramEmission>>,
     diagnostics: List<Id<diagnostics::Diagnostic>>,
 ) -> Id<incremental::ProgramEmitResult> {
     let options = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(self_.get().state);
@@ -168,19 +190,29 @@ pub fn cli_CommandProgram_emit_ordinary(
     if (((options.get().no_emit == 2i64) || (options.get().no_emit_on_error != 2i64))
         || (compiler::effect_diagnostics_for_exit_code(options, diagnostics).length() == 0i64))
     {
-        emitted = compiler::compiler_incremental_base_emit(
-            cli::cli_CommandProgram_view(self_),
-            None,
-            0i64,
-            false,
-            None,
-            None,
-        );
-        incremental::write_program_outputs(
-            emitted,
-            pack(crate::locals().hold(cli::CommandProgramWriter { system })),
-            None,
-        );
+        let together = if ((emission).is_none() || (options.get().no_emit == 2i64)) {
+            let _: Option<()> = { None };
+            None
+        } else {
+            compiler::emitted_by_workers(self_.get().state, self_.get().characters, (emission).unwrap())
+        };
+        if (together).is_some() {
+            emitted = (together).unwrap();
+        } else {
+            emitted = compiler::compiler_incremental_base_emit(
+                cli::cli_CommandProgram_view(self_),
+                None,
+                0i64,
+                false,
+                None,
+                None,
+            );
+            incremental::write_program_outputs(
+                emitted,
+                pack(crate::locals().hold(cli::CommandProgramWriter { system })),
+                None,
+            );
+        }
     };
     runtime_profiling::runtime_profiling_CompilationPhase_end(phase);
     emitted
@@ -380,13 +412,16 @@ pub fn execute_ordinary_command(
                             Some(runtime_profiling::nested_emit_timing(system))
                         );
                     };
+                    let emission = cli::cli_CommandProgram_emission(program, trace);
                     let mut diagnostics = cli::compilation_diagnostics(
                         program.get().state,
                         context.get().characters,
                         incremental,
                         Some(measured),
+                        emission,
                     );
-                    let emitted = cli::cli_CommandProgram_emit(program, trace, measured, incremental, diagnostics);
+                    let emitted =
+                        cli::cli_CommandProgram_emit(program, trace, measured, incremental, emission, diagnostics);
                     diagnostics =
                         match diagnostics::sort_and_deduplicate(Some(diagnostics.concat(emitted.get().diagnostics))) {
                             Some(_value4) => _value4,

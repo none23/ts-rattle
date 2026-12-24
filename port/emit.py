@@ -175,8 +175,11 @@ NATIVE = {
     "compiler.processor_count": "processor_count",
     "compiler.start_workers": "start_workers",
     "compiler.use_own_room": "use_own_room",
-    "compiler.finish_worker": "finish_worker",
-    "compiler.finished_worker": "finished_worker",
+    "compiler.post_task": "post_task",
+    "compiler.post_no_more_tasks": "post_no_more_tasks",
+    "compiler.next_task": "next_task",
+    "compiler.hand_over": "hand_over",
+    "compiler.handed_over": "handed_over",
     "compiler.copied_bytes": "copied_bytes",
     **{
         f"compiler.{name}": name

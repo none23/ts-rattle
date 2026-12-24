@@ -1,0 +1,730 @@
+// Ported from ns_compiler/program_workers.baml
+use crate::*;
+
+// Several processes check and emit one program. Each has a checker of its own for its files. A
+// worker starts as a copy of the first process, so it has the bound program, and nothing that it
+// changes is visible to another one. It does the tasks that the first process posts, one after
+// the other, and hands back copies of what it finds.
+#[derive(Clone, Copy)]
+pub struct ProgramWorkers {
+    pub count: i64,
+    pub owners: List<i64>,
+    pub emitting: bool,
+}
+// How a command emits its program.
+#[derive(Clone, Copy)]
+pub struct ProgramEmission {
+    pub program: Id<incremental::Program>,
+    pub writer: Variant,
+}
+#[derive(Clone, Copy)]
+pub struct CheckedPart {
+    pub places: List<i64>,
+    pub diagnostics: List<List<Id<diagnostics::Diagnostic>>>,
+    pub globals: List<Id<diagnostics::Diagnostic>>,
+    pub counts: Id<compiler::CheckerCounts>,
+}
+#[derive(Clone, Copy)]
+pub struct EmittedPart {
+    pub result: Id<incremental::ProgramEmitResult>,
+    pub counts: Id<compiler::CheckerCounts>,
+}
+// What the statistics add up over all checkers.
+#[derive(Clone, Copy)]
+pub struct CheckerCounts {
+    pub symbols: i64,
+    pub types: i64,
+    pub instantiations: i64,
+}
+// Written in Rattle.
+// How many processors this process may use.
+#[inline(always)]
+pub fn processor_count() -> i64 {
+    crate::processor_count()
+}
+
+// The number of this process: 0 where it was called, and one of 1 to count - 1 in each new
+// one. Null if it could start none.
+#[inline(always)]
+pub fn start_workers(count: i64) -> Option<i64> {
+    crate::start_workers(count)
+}
+
+// Every worker gets it.
+#[inline(always)]
+pub fn post_task(task: i64) -> () {
+    crate::post_task(task)
+}
+
+// Each worker ends when it has done its tasks.
+#[inline(always)]
+pub fn post_no_more_tasks() -> () {
+    crate::post_no_more_tasks()
+}
+
+// For a worker, which ends here if there are no more.
+#[inline(always)]
+pub fn next_task() -> i64 {
+    crate::next_task()
+}
+
+// What a worker makes from now on is for the first process, until it hands that over.
+#[inline(always)]
+pub fn use_own_room() -> () {
+    crate::use_own_room()
+}
+
+#[inline(always)]
+pub fn hand_over_70(part: Id<compiler::CheckedPart>) -> () {
+    crate::hand_over(part)
+}
+
+#[inline(always)]
+pub fn hand_over_71(part: List<Id<diagnostics::Diagnostic>>) -> () {
+    crate::hand_over(part)
+}
+
+#[inline(always)]
+pub fn hand_over_72(part: Id<compiler::EmittedPart>) -> () {
+    crate::hand_over(part)
+}
+
+// Waits for a worker. Null if it failed.
+#[inline(always)]
+pub fn handed_over_73(worker: i64) -> Option<Id<compiler::CheckedPart>> {
+    crate::handed_over(worker)
+}
+
+#[inline(always)]
+pub fn handed_over_74(worker: i64) -> Option<List<Id<diagnostics::Diagnostic>>> {
+    crate::handed_over(worker)
+}
+
+#[inline(always)]
+pub fn handed_over_75(worker: i64) -> Option<Id<compiler::EmittedPart>> {
+    crate::handed_over(worker)
+}
+
+#[inline(always)]
+pub fn copied_bytes(value: Bytes) -> Bytes {
+    crate::copied_bytes(value)
+}
+
+// Only returns in the first process. Null if it is alone.
+pub fn program_workers(
+    state: Id<compiler::ProgramFileState>,
+    characters: Id<scanner::CharacterTables>,
+    emission: Option<Id<compiler::ProgramEmission>>,
+    owners: List<i64>,
+    count: i64,
+) -> Option<Id<compiler::ProgramWorkers>> {
+    let number = compiler::start_workers(count);
+    if (number).is_none() {
+        return None;
+    };
+    let workers = alloc(compiler::ProgramWorkers {
+        count,
+        owners,
+        emitting: false,
+    });
+    while ((number).unwrap() != 0i64) {
+        {
+            let task = compiler::next_task();
+            if (task == 1i64) {
+                let part = compiler::checked_part(state, characters, owners, (number).unwrap());
+                compiler::use_own_room();
+                compiler::hand_over_70(compiler::copied_part(part));
+            } else if (task == 2i64) {
+                let part = compiler::declaration_errors(state, characters, owners, (number).unwrap());
+                compiler::use_own_room();
+                compiler::hand_over_71(compiler::copied_diagnostics(part));
+            } else {
+                let part = compiler::emitted_part(state, characters, emission, owners, (number).unwrap());
+                compiler::use_own_room();
+                compiler::hand_over_72(compiler::copied_emitted_part(part));
+            }
+        };
+    }
+    put!(state, workers, Some(workers));
+    Some(workers)
+}
+
+// The diagnostics of all files, or null where one checker does as well: it has little to do,
+// or something else needs the state that it ends with.
+pub fn checked_by_workers(
+    state: Id<compiler::ProgramFileState>,
+    characters: Id<scanner::CharacterTables>,
+    emission: Option<Id<compiler::ProgramEmission>>,
+) -> Option<List<Id<diagnostics::Diagnostic>>> {
+    let options = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(state);
+    let count = compiler::checker_count(state, emission);
+    if (count < 2i64) {
+        return None;
+    };
+    let owners = compiler::checker_associations(state, count);
+    let workers = compiler::program_workers(state, characters, emission, owners, count);
+    if (workers).is_none() {
+        return None;
+    };
+    compiler::post_task(1i64);
+    // Errors only matter to what follows if there is nothing to emit then.
+    if ((options.get().no_emit != 2i64) && (options.get().no_emit_on_error != 2i64)) {
+        compiler::post_emit((workers).unwrap());
+    } else if ((options.get().no_emit == 2i64) && (!options::emit_declarations(options))) {
+        compiler::post_no_more_tasks();
+    };
+    let _parts_frame = crate::locals();
+    let parts = _parts_frame.items([compiler::checked_part(state, characters, owners, 0i64)]);
+    let _counts_frame = crate::locals();
+    let counts: List<Id<compiler::CheckerCounts>> = _counts_frame.list::<Id<compiler::CheckerCounts>>();
+    {
+        let mut i = 1i64;
+        while (i < count) {
+            {
+                let part = match compiler::handed_over_73(i) {
+                    Some(_value1) => _value1,
+                    None => compiler::checked_part(state, characters, owners, i),
+                };
+                counts.push(part.get().counts);
+                parts.push(part);
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    put!(state, worker_counts, Some(compiler::checker_counts_sum(counts)));
+    // In the order of the files. Each part has its own in that order.
+    let result: List<Id<diagnostics::Diagnostic>> = list_to_push::<Id<diagnostics::Diagnostic>>();
+    let _next_frame = crate::locals();
+    let next: List<i64> = _next_frame.list::<i64>();
+    next.expect(parts.length());
+    for part in parts.walk() {
+        next.push(0i64);
+    }
+    {
+        let mut i = 0i64;
+        while (i < owners.length()) {
+            {
+                let part = parts.item(owners.item(i));
+                let place = next.item(owners.item(i));
+                if ((place < part.get().places.length()) && (part.get().places.item(place) == i)) {
+                    for diagnostic in part.get().diagnostics.item(place).walk() {
+                        result.push(diagnostic);
+                    }
+                    next.replace(owners.item(i), (place).checked_add(1i64).unwrap());
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    for part in parts.walk() {
+        result.expect(part.get().globals.length());
+        for diagnostic in part.get().globals.walk() {
+            result.push(diagnostic);
+        }
+    }
+    Some(result)
+}
+
+// The errors that emitting declarations would report, if there are workers.
+pub fn declaration_errors_by_workers(
+    state: Id<compiler::ProgramFileState>,
+    characters: Id<scanner::CharacterTables>,
+) -> Option<List<Id<diagnostics::Diagnostic>>> {
+    let workers = state.get().workers;
+    if (workers).is_none() {
+        return None;
+    };
+    compiler::post_task(2i64);
+    if (compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(state)
+        .get()
+        .no_emit
+        == 2i64)
+    {
+        compiler::post_no_more_tasks();
+    };
+    let mut result = compiler::declaration_errors(state, characters, (workers).unwrap().get().owners, 0i64);
+    {
+        let mut i = 1i64;
+        while (i < (workers).unwrap().get().count) {
+            {
+                result = result.concat(match compiler::handed_over_74(i) {
+                    Some(_value1) => _value1,
+                    None => compiler::declaration_errors(state, characters, (workers).unwrap().get().owners, i),
+                });
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    match diagnostics::sort_and_deduplicate(Some(result)) {
+        Some(_value2) => Some(_value2),
+        None => Some(new_list::<Id<diagnostics::Diagnostic>>()),
+    }
+}
+
+// Every process writes what it emits. Null where one does as well.
+pub fn emitted_by_workers(
+    state: Id<compiler::ProgramFileState>,
+    characters: Id<scanner::CharacterTables>,
+    emission: Id<compiler::ProgramEmission>,
+) -> Option<Id<incremental::ProgramEmitResult>> {
+    let workers = match state.get().workers {
+        Some(_value1) => Some(_value1),
+        None => compiler::emit_workers(state, characters, emission),
+    };
+    if (workers).is_none() {
+        return None;
+    };
+    compiler::post_emit((workers).unwrap());
+    let _parts_frame = crate::locals();
+    let parts = _parts_frame.items([compiler::emitted_part(
+        state,
+        characters,
+        Some(emission),
+        (workers).unwrap().get().owners,
+        0i64,
+    )]);
+    let _counts_frame = crate::locals();
+    let counts: List<Id<compiler::CheckerCounts>> = _counts_frame.list::<Id<compiler::CheckerCounts>>();
+    {
+        let mut i = 1i64;
+        while (i < (workers).unwrap().get().count) {
+            {
+                let part = match compiler::handed_over_75(i) {
+                    Some(_value2) => _value2,
+                    None => {
+                        compiler::emitted_part(state, characters, Some(emission), (workers).unwrap().get().owners, i)
+                    }
+                };
+                counts.push(part.get().counts);
+                parts.push(part);
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    put!(state, worker_counts, Some(compiler::checker_counts_sum(counts)));
+    let result = incremental::empty_program_emit_result();
+    let _names_frame = crate::locals();
+    let names: Map<Text, List<Bytes>> = _names_frame.map::<Text, List<Bytes>>();
+    for part in parts.walk() {
+        let emitted = part.get().result;
+        put!(result, outputs, result.get().outputs.concat(emitted.get().outputs));
+        put!(
+            result,
+            diagnostics,
+            result.get().diagnostics.concat(emitted.get().diagnostics)
+        );
+        put!(
+            result,
+            emit_skipped,
+            (result.get().emit_skipped || emitted.get().emit_skipped)
+        );
+        if (result.get().unsupported).is_none() {
+            put!(result, unsupported, emitted.get().unsupported);
+        };
+        for output in emitted.get().outputs.walk() {
+            let source = output.get().source_file;
+            if (source).is_none() {
+                continue;
+            };
+            let key = (source).unwrap().get().path_key.to_hex();
+            let known = names.lookup(key);
+            if (known).is_none() {
+                names.insert(key, crate::list([output.get().file_name]));
+            } else {
+                (known).unwrap().push(output.get().file_name);
+            }
+        }
+    }
+    for file in state.get().includes.get().files.get().files.walk() {
+        for name in match names.lookup(file.get().path_key.to_hex()) {
+            Some(_value3) => _value3,
+            None => no_items::<Bytes>(),
+        }
+        .walk()
+        {
+            result.get().emitted_files.push(name);
+        }
+    }
+    Some(result)
+}
+
+pub fn post_emit(workers: Id<compiler::ProgramWorkers>) -> () {
+    if workers.get().emitting {
+        return ();
+    };
+    put!(workers, emitting, true);
+    compiler::post_task(3i64);
+    compiler::post_no_more_tasks();
+    ()
+}
+
+// For a program that is emitted without a check.
+pub fn emit_workers(
+    state: Id<compiler::ProgramFileState>,
+    characters: Id<scanner::CharacterTables>,
+    emission: Id<compiler::ProgramEmission>,
+) -> Option<Id<compiler::ProgramWorkers>> {
+    let mut text = 0i64;
+    for file in state.get().includes.get().files.get().files.walk() {
+        if (!file.get().is_declaration_file) {
+            text = (text).checked_add(file.get().text.length()).unwrap();
+        }
+    }
+    if options::emit_declarations(
+        compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(state),
+    ) {
+        let mut count = compiler::checker_limit(state);
+        if ((count < 2i64) || (text < 200000i64)) {
+            return None;
+        };
+        return compiler::program_workers(
+            state,
+            characters,
+            Some(emission),
+            compiler::checker_associations(state, count),
+            count,
+        );
+    };
+    // Without declarations it doesn't matter which checker emits a file.
+    let mut count = compiler::processor_count();
+    if (count > 8i64) {
+        count = 8i64;
+    };
+    if (((compiler::checker_limit(state) < 2i64) || (count < 2i64)) || (text < 400000i64)) {
+        return None;
+    };
+    let owners: List<i64> = list_to_push::<i64>();
+    let mut done = 0i64;
+    owners.expect(state.get().includes.get().files.get().files.length());
+    for file in state.get().includes.get().files.get().files.walk() {
+        owners.push(((done).checked_mul(count).unwrap()).checked_div(text).unwrap());
+        if (!file.get().is_declaration_file) {
+            done = (done).checked_add(file.get().text.length()).unwrap();
+        }
+    }
+    compiler::program_workers(state, characters, Some(emission), owners, count)
+}
+
+// As in Go, but 1 where the program has to stay in one process.
+pub fn checker_limit(state: Id<compiler::ProgramFileState>) -> i64 {
+    let options = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(state);
+    let checkers = match options.get().checkers {
+        Some(_value1) => _value1,
+        None => Big(4i128),
+    };
+    let mut count = if ((options.get().single_threaded == 2i64) || (checkers.compare(Big(2i128)) < 0)) {
+        1i64
+    } else if (checkers.compare(Big(256i128)) > 0) {
+        256i64
+    } else {
+        ok(to_int(checkers))
+    };
+    let files = state.get().includes.get().files.get().files;
+    if (count > files.length()) {
+        count = files.length();
+    };
+    if ((count > compiler::processor_count()) || (state.get().tracing).is_some()) {
+        1i64
+    } else {
+        count
+    }
+}
+
+pub fn checker_count(state: Id<compiler::ProgramFileState>, emission: Option<Id<compiler::ProgramEmission>>) -> i64 {
+    let options = compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(state);
+    let count = compiler::checker_limit(state);
+    // Without an emission, whoever emits this wants the checker of the whole program.
+    if ((count < 2i64)
+        || ((emission).is_none() && ((options.get().no_emit != 2i64) || options::emit_declarations(options))))
+    {
+        return 1i64;
+    };
+    let mut text = 0i64;
+    for file in state.get().includes.get().files.get().files.walk() {
+        if (!compiler::compiler_ProgramFileState_skip_type_checking(state, file, false)) {
+            text = (text).checked_add(file.get().text.length()).unwrap();
+        }
+    }
+    // Starting a process and making its types costs about as much as checking this.
+    if (text < 200000i64) { 1i64 } else { count }
+}
+
+pub fn checked_part(
+    state: Id<compiler::ProgramFileState>,
+    characters: Id<scanner::CharacterTables>,
+    owners: List<i64>,
+    number: i64,
+) -> Id<compiler::CheckedPart> {
+    let places: List<i64> = list_to_push::<i64>();
+    let diagnostics: List<List<Id<diagnostics::Diagnostic>>> = list_to_push::<List<Id<diagnostics::Diagnostic>>>();
+    let files = state.get().includes.get().files.get().files;
+    {
+        let mut i = 0i64;
+        while (i < files.length()) {
+            {
+                if (owners.item(i) != number) {
+                    {
+                        i = (i).checked_add(1i64).unwrap();
+                        continue;
+                    };
+                };
+                let found = match compiler::program_semantic_diagnostics(state, files.item(i), characters, None, None) {
+                    Some(_value1) => _value1,
+                    None => new_list::<Id<diagnostics::Diagnostic>>(),
+                };
+                if (found.length() != 0i64) {
+                    places.push(i);
+                    diagnostics.push(found);
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    let globals = if (number == 0i64) {
+        new_list::<Id<diagnostics::Diagnostic>>()
+    } else {
+        match compiler::program_global_diagnostics(state, characters) {
+            Some(_value3) => _value3,
+            None => new_list::<Id<diagnostics::Diagnostic>>(),
+        }
+    };
+    alloc(compiler::CheckedPart {
+        places,
+        diagnostics,
+        globals,
+        counts: compiler::checker_counts(state),
+    })
+}
+
+pub fn declaration_errors(
+    state: Id<compiler::ProgramFileState>,
+    characters: Id<scanner::CharacterTables>,
+    owners: List<i64>,
+    number: i64,
+) -> List<Id<diagnostics::Diagnostic>> {
+    let mut result: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>();
+    let files = state.get().includes.get().files.get().files;
+    {
+        let mut i = 0i64;
+        while (i < files.length()) {
+            {
+                if (owners.item(i) == number) {
+                    result = result.concat(transformers::declaration_get_file_diagnostics(
+                        state,
+                        files.item(i),
+                        characters,
+                        None,
+                    ));
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    result
+}
+
+pub fn emitted_part(
+    state: Id<compiler::ProgramFileState>,
+    characters: Id<scanner::CharacterTables>,
+    emission: Option<Id<compiler::ProgramEmission>>,
+    owners: List<i64>,
+    number: i64,
+) -> Id<compiler::EmittedPart> {
+    let emission = match emission {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(537432691, "compiler.emitted_part"),
+            text!(537432696, "Nothing to emit with"),
+        ),
+    };
+    let files = state.get().includes.get().files.get().files;
+    let own: List<Id<ast::SourceFile>> = list_to_push::<Id<ast::SourceFile>>();
+    {
+        let mut i = 0i64;
+        while (i < files.length()) {
+            {
+                if (owners.item(i) == number) {
+                    own.push(files.item(i));
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    let result = compiler::compiler_incremental_base_emit(emission.get().program, Some(own), 0i64, false, None, None);
+    incremental::write_program_outputs(result, emission.get().writer, None);
+    alloc(compiler::EmittedPart {
+        result,
+        counts: compiler::checker_counts(state),
+    })
+}
+
+pub fn checker_counts(state: Id<compiler::ProgramFileState>) -> Id<compiler::CheckerCounts> {
+    let checker = state.get().checker;
+    if (checker).is_none() {
+        return alloc(compiler::CheckerCounts {
+            symbols: 0i64,
+            types: 0i64,
+            instantiations: 0i64,
+        });
+    };
+    alloc(compiler::CheckerCounts {
+        symbols: (checker).unwrap().get().symbols.get().symbol_count,
+        types: (checker).unwrap().get().factory.get().type_count,
+        instantiations: checker::checker_type_services((checker).unwrap())
+            .get()
+            .instantiation
+            .get()
+            .total_instantiation_count,
+    })
+}
+
+pub fn checker_counts_sum(items: List<Id<compiler::CheckerCounts>>) -> Id<compiler::CheckerCounts> {
+    let sum = alloc(compiler::CheckerCounts {
+        symbols: 0i64,
+        types: 0i64,
+        instantiations: 0i64,
+    });
+    for item in items.walk() {
+        put!(
+            sum,
+            symbols,
+            (sum.get().symbols).checked_add(item.get().symbols).unwrap()
+        );
+        put!(sum, types, (sum.get().types).checked_add(item.get().types).unwrap());
+        put!(
+            sum,
+            instantiations,
+            (sum.get().instantiations)
+                .checked_add(item.get().instantiations)
+                .unwrap()
+        );
+    }
+    sum
+}
+
+pub fn copied_counts(counts: Id<compiler::CheckerCounts>) -> Id<compiler::CheckerCounts> {
+    compiler::checker_counts_sum(crate::locals().items([counts]))
+}
+
+// Nothing asks for the source maps of a command.
+pub fn copied_emitted_part(part: Id<compiler::EmittedPart>) -> Id<compiler::EmittedPart> {
+    let result = incremental::empty_program_emit_result();
+    for output in part.get().result.get().outputs.walk() {
+        result.get().outputs.push(alloc(incremental::ProgramOutput {
+            file_name: compiler::copied_bytes(output.get().file_name),
+            text: bytes!(536871491, b"").suffix(0),
+            source_file: output.get().source_file,
+            source_map_url_pos: output.get().source_map_url_pos,
+            diagnostics: new_list::<Id<diagnostics::Diagnostic>>(),
+            skipped_dts_write: output.get().skipped_dts_write,
+            build_info: None,
+        }));
+    }
+    put!(
+        result,
+        diagnostics,
+        compiler::copied_diagnostics(part.get().result.get().diagnostics)
+    );
+    put!(result, emit_skipped, part.get().result.get().emit_skipped);
+    // The first process finds this out again.
+    if (part.get().result.get().unsupported).is_some() {
+        compiler::end_worker();
+    };
+    alloc(compiler::EmittedPart {
+        result,
+        counts: compiler::copied_counts(part.get().counts),
+    })
+}
+
+pub fn copied_part(part: Id<compiler::CheckedPart>) -> Id<compiler::CheckedPart> {
+    let places: List<i64> = list_to_push::<i64>();
+    let diagnostics: List<List<Id<diagnostics::Diagnostic>>> = list_to_push::<List<Id<diagnostics::Diagnostic>>>();
+    {
+        let mut i = 0i64;
+        while (i < part.get().places.length()) {
+            {
+                places.push(part.get().places.item(i));
+                diagnostics.push(compiler::copied_diagnostics(part.get().diagnostics.item(i)));
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    alloc(compiler::CheckedPart {
+        places,
+        diagnostics,
+        globals: compiler::copied_diagnostics(part.get().globals),
+        counts: compiler::copied_counts(part.get().counts),
+    })
+}
+
+pub fn copied_diagnostics(items: List<Id<diagnostics::Diagnostic>>) -> List<Id<diagnostics::Diagnostic>> {
+    let result: List<Id<diagnostics::Diagnostic>> = crate::list_for::<Id<diagnostics::Diagnostic>>(items.length());
+    for item in items.walk() {
+        result.push(compiler::copied_diagnostic(item));
+    }
+    result
+}
+
+// All of it but the source file, which the first process has.
+pub fn copied_diagnostic(item: Id<diagnostics::Diagnostic>) -> Id<diagnostics::Diagnostic> {
+    let message = item.get().message;
+    let arguments = item.get().arguments;
+    let chain = item.get().chain;
+    let related = item.get().related;
+    let repopulate = item.get().repopulate_info;
+    let texts: List<Bytes> = list_to_push::<Bytes>();
+    for text in match arguments {
+        Some(_value1) => _value1,
+        None => no_items::<Bytes>(),
+    }
+    .walk()
+    {
+        texts.push(compiler::copied_bytes(text));
+    }
+    alloc(diagnostics::Diagnostic {
+        file: item.get().file,
+        location: text::text_range(item.get().location.get().start, item.get().location.get().end),
+        code: item.get().code,
+        category: item.get().category,
+        source: compiler::copied_bytes(item.get().source),
+        message: if (message).is_none() {
+            None
+        } else {
+            Some(alloc(diagnostics::Message {
+                code: (message).unwrap().get().code,
+                category: (message).unwrap().get().category,
+                key: compiler::copied_bytes((message).unwrap().get().key),
+                text: compiler::copied_bytes((message).unwrap().get().text),
+                reports_unnecessary: (message).unwrap().get().reports_unnecessary,
+                elided_in_compatibility_pyramid: (message).unwrap().get().elided_in_compatibility_pyramid,
+                reports_deprecated: (message).unwrap().get().reports_deprecated,
+            }))
+        },
+        message_text: compiler::copied_bytes(item.get().message_text),
+        message_key: compiler::copied_bytes(item.get().message_key),
+        arguments: if (arguments).is_none() { None } else { Some(texts) },
+        chain: if (chain).is_none() {
+            None
+        } else {
+            Some(compiler::copied_diagnostics((chain).unwrap()))
+        },
+        related: if (related).is_none() {
+            None
+        } else {
+            Some(compiler::copied_diagnostics((related).unwrap()))
+        },
+        reports_unnecessary: item.get().reports_unnecessary,
+        reports_deprecated: item.get().reports_deprecated,
+        skipped_on_no_emit: item.get().skipped_on_no_emit,
+        repopulate_info: if (repopulate).is_none() {
+            None
+        } else {
+            Some(alloc(diagnostics::RepopulateInfo {
+                kind: (repopulate).unwrap().get().kind,
+                module_reference: compiler::copied_bytes((repopulate).unwrap().get().module_reference),
+                mode: (repopulate).unwrap().get().mode,
+                package_name: compiler::copied_bytes((repopulate).unwrap().get().package_name),
+            }))
+        },
+    })
+}

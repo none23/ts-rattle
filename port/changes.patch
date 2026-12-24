@@ -30338,10 +30338,60 @@ index 3b6ae39..ea5e9c5 100644
          }
      }
 diff --git a/ns_cli/command_line_compile.baml b/ns_cli/command_line_compile.baml
-index aa675c6..c87dca3 100644
+index aa675c6..8bfa8f6 100644
 --- a/ns_cli/command_line_compile.baml
 +++ b/ns_cli/command_line_compile.baml
-@@ -102,9 +102,17 @@ function command_load_program(
+@@ -48,17 +48,24 @@ class CommandProgram {
+         }
+     }
+ 
++    // Null for a program that only one process can emit.
++    function emission(self, trace: CommandTrace) -> root.compiler.ProgramEmission? throws never {
++        if (trace.testing != null || self.state.options().run_external_code == 2) { return null; }
++        root.compiler.ProgramEmission { program: self.view(), writer: CommandProgramWriter { system: trace.system } }
++    }
++
+     function emit(
+         self,
+         trace: CommandTrace,
+         measured: root.runtime_profiling.CompilationMeasure,
+         incremental: root.incremental.Program?,
++        emission: root.compiler.ProgramEmission?,
+         diagnostics: root.diagnostics.Diagnostic[],
+     ) -> root.incremental.ProgramEmitResult {
+         let emitted = if (incremental != null) {
+             command_emit_incremental(incremental, trace.system, measured)
+         } else {
+-            self.emit_ordinary(trace.system, measured, diagnostics)
++            self.emit_ordinary(trace.system, measured, emission, diagnostics)
+         };
+         let testing = trace.testing;
+         if (testing != null) { testing.on_emitted_files(emitted, {}); }
+@@ -71,6 +78,7 @@ class CommandProgram {
+         self,
+         system: root.build.BuildSystem,
+         measured: root.runtime_profiling.CompilationMeasure,
++        emission: root.compiler.ProgramEmission?,
+         diagnostics: root.diagnostics.Diagnostic[],
+     ) -> root.incremental.ProgramEmitResult {
+         let options = self.state.options();
+@@ -80,8 +88,13 @@ class CommandProgram {
+         let phase = root.runtime_profiling.compilation_phase(measured, 3);
+         if (options.no_emit == 2 || options.no_emit_on_error != 2
+             || root.compiler.effect_diagnostics_for_exit_code(options, diagnostics).length() == 0) {
+-            emitted = root.compiler.compiler_incremental_base_emit(self.view(), null, 0, false);
+-            root.incremental.write_program_outputs(emitted, CommandProgramWriter { system });
++            let together = if (emission == null || options.no_emit == 2) { null } else {
++                root.compiler.emitted_by_workers(self.state, self.characters, emission)
++            };
++            if (together != null) { emitted = together; } else {
++                emitted = root.compiler.compiler_incremental_base_emit(self.view(), null, 0, false);
++                root.incremental.write_program_outputs(emitted, CommandProgramWriter { system });
++            }
+         }
+         phase.end();
+         emitted
+@@ -102,9 +115,17 @@ function command_load_program(
          measured, 0,
          args = root.runtime_profiling.trace_single_argument(b"configFilePath", config.parsed_config.compiler_options.config_file_path),
      );
@@ -30360,7 +30410,7 @@ index aa675c6..c87dca3 100644
      );
      let resolution_error = loaded.resolution_error;
      if (resolution_error != null) { baml.sys.panic("Compiler resolution: " + resolution_error); }
-@@ -114,6 +122,7 @@ function command_load_program(
+@@ -114,6 +135,7 @@ function command_load_program(
      let state = root.compiler.program_file_state(
          includes, loading_host = host, resolution_data = loaded.resolution_data,
          resolution_error = resolution_error, effect_mode = root.compiler.compiler_effect_mode(command_line = true),
@@ -30368,6 +30418,18 @@ index aa675c6..c87dca3 100644
      );
      state.tracing = measured.tracing;
      root.compiler.verify_compiler_options(state, context.characters);
+@@ -158,8 +180,9 @@ function execute_ordinary_command(plan: CommandPlan, context: root.options.Confi
+     let mapper_times = system.content_mapper_timings();
+     if (mapper_times != null) { measured.times.mappers = command_mapper_times(mapper_times); }
+     if (incremental != null) { incremental.nested_emit = root.runtime_profiling.nested_emit_timing(system); }
+-    let diagnostics = compilation_diagnostics(program.state, context.characters, incremental = incremental, measure = measured);
+-    let emitted = program.emit(trace, measured, incremental, diagnostics);
++    let emission = program.emission(trace);
++    let diagnostics = compilation_diagnostics(program.state, context.characters, incremental = incremental, measure = measured, emission = emission);
++    let emitted = program.emit(trace, measured, incremental, emission, diagnostics);
+ 
+     diagnostics = root.diagnostics.sort_and_deduplicate(diagnostics.concat(emitted.diagnostics)) ?? [];
+     command_write_report(trace, program.state, emitted, context, presentation, locale, diagnostics);
 diff --git a/ns_cli/command_line_serve.baml b/ns_cli/command_line_serve.baml
 index 099c650..3bb56d1 100644
 --- a/ns_cli/command_line_serve.baml
@@ -30430,7 +30492,7 @@ index e760f01..d8b8a14 100644
 +    plan.output = root.bytes.join(output, b"");
  }
 diff --git a/ns_cli/compile.baml b/ns_cli/compile.baml
-index a0de577..4b60477 100644
+index a0de577..fa7b333 100644
 --- a/ns_cli/compile.baml
 +++ b/ns_cli/compile.baml
 @@ -41,7 +41,7 @@ function append_diagnostics(
@@ -30442,15 +30504,59 @@ index a0de577..4b60477 100644
                      diagnostic.location.start,
                  );
                  line = position.line + 1;
-@@ -335,6 +335,8 @@ function checked_program_diagnostics(state: root.compiler.ProgramFileState,
+@@ -292,6 +292,7 @@ function compilation_diagnostics(
+     state: root.compiler.ProgramFileState,
+     characters: root.scanner.CharacterTables,
+     incremental: root.incremental.Program? = null, measure: root.runtime_profiling.CompilationMeasure? = null,
++    emission: root.compiler.ProgramEmission? = null,
+ ) -> root.diagnostics.Diagnostic[] {
+     let diagnostics = state.get_config_file_parsing_diagnostics() ?? [];
+     let config_count = diagnostics.length();
+@@ -310,7 +311,7 @@ function compilation_diagnostics(
+     if (options.list_files_only == 2) { return root.diagnostics.sort_and_deduplicate(diagnostics) ?? []; }
+     diagnostics = diagnostics.concat(root.compiler.program_global_diagnostics(state, characters) ?? []);
+     if (diagnostics.length() == config_count) {
+-        diagnostics = checked_program_diagnostics(state, characters, incremental, measure, diagnostics);
++        diagnostics = checked_program_diagnostics(state, characters, incremental, measure, emission, diagnostics);
+     }
+     if ((options.no_emit == 2 || options.no_emit_on_error == 2)
+         && root.options.emit_declarations(options) && diagnostics.length() == config_count) {
+@@ -321,9 +322,10 @@ function compilation_diagnostics(
+ 
+ function checked_program_diagnostics(state: root.compiler.ProgramFileState,
+     characters: root.scanner.CharacterTables, incremental: root.incremental.Program?,
+-    measure: root.runtime_profiling.CompilationMeasure?, diagnostics: root.diagnostics.Diagnostic[]) -> root.diagnostics.Diagnostic[] {
++    measure: root.runtime_profiling.CompilationMeasure?, emission: root.compiler.ProgramEmission?,
++    diagnostics: root.diagnostics.Diagnostic[]) -> root.diagnostics.Diagnostic[] {
+     let check_phase = if (measure == null) { null } else { root.runtime_profiling.compilation_phase(measure, 2) };
+-    diagnostics = compilation_semantic_diagnostics(state, characters, incremental, diagnostics);
++    diagnostics = compilation_semantic_diagnostics(state, characters, incremental, diagnostics, emission = emission);
+     if (check_phase != null) {
+         check_phase.end();
+         if (incremental != null) { root.runtime_profiling.compilation_nested_charge(check_phase.measure, root.runtime_profiling.take_nested_emit_time(incremental.nested_emit)); }
+@@ -334,7 +336,9 @@ function checked_program_diagnostics(state: root.compiler.ProgramFileState,
+ 
  function compilation_semantic_diagnostics(state: root.compiler.ProgramFileState,
      characters: root.scanner.CharacterTables, incremental: root.incremental.Program?,
-     diagnostics: root.diagnostics.Diagnostic[]) -> root.diagnostics.Diagnostic[] {
-+    let checked = if (incremental == null) { root.compiler.checked_by_workers(state, characters) } else { null };
+-    diagnostics: root.diagnostics.Diagnostic[]) -> root.diagnostics.Diagnostic[] {
++    diagnostics: root.diagnostics.Diagnostic[], emission: root.compiler.ProgramEmission? = null) -> root.diagnostics.Diagnostic[] {
++    let checked = if (incremental == null) { root.compiler.checked_by_workers(state, characters, emission) } else { null };
 +    if (checked != null) { return diagnostics.concat(checked); }
      for (let file in state.includes.files.files) {
          diagnostics = diagnostics.concat(if (incremental == null) {
              root.compiler.program_semantic_diagnostics(state, file, characters) ?? []
+@@ -345,7 +349,10 @@ function compilation_semantic_diagnostics(state: root.compiler.ProgramFileState,
+ 
+ function compilation_declaration_diagnostics(state: root.compiler.ProgramFileState,
+     characters: root.scanner.CharacterTables, incremental: root.incremental.Program?) -> root.diagnostics.Diagnostic[] {
+-    if (incremental == null) { return root.transformers.declaration_get_diagnostics(state, null, characters); }
++    if (incremental == null) {
++        return root.compiler.declaration_errors_by_workers(state, characters)
++            ?? root.transformers.declaration_get_diagnostics(state, null, characters);
++    }
+     root.incremental.emit_program_files(incremental, request_emit_options(), declaration_errors_only = true).diagnostics
+ }
+ 
 diff --git a/ns_compiler/checker_associations.baml b/ns_compiler/checker_associations.baml
 new file mode 100644
 index 0000000..f422259
@@ -30658,202 +30764,6 @@ index 6df1ea3..3cf5376 100644
          import_helpers_specifiers: files.import_helpers_specifiers,
          jsx_runtime_specifiers: files.jsx_runtime_specifiers,
          options: state.options(), cases: state.includes.cases,
-diff --git a/ns_compiler/checker_workers.baml b/ns_compiler/checker_workers.baml
-new file mode 100644
-index 0000000..e9a45a7
---- /dev/null
-+++ b/ns_compiler/checker_workers.baml
-@@ -0,0 +1,190 @@
-+// Several checkers at once, each in a process of its own. A worker starts as a copy of this
-+// process, so it has the bound program and a new checker, and nothing that it changes is
-+// visible to another one. It hands back copies of its diagnostics.
-+class CheckedPart {
-+    // By the place of the file in the program.
-+    places: int[],
-+    diagnostics: root.diagnostics.Diagnostic[][],
-+    globals: root.diagnostics.Diagnostic[],
-+    counts: CheckerCounts,
-+}
-+
-+// What the statistics add up over all checkers.
-+class CheckerCounts {
-+    symbols: int,
-+    types: int,
-+    instantiations: int,
-+}
-+
-+// Written in Rattle.
-+// How many processors this process may use.
-+function processor_count() -> int throws never { 1 }
-+// The number of this process: 0 where it was called, and one of 1 to count - 1 in each new
-+// one. Null if it could start none.
-+function start_workers(count: int) -> int? throws never { null }
-+// Everything that a worker makes from now on is for the first process.
-+function use_own_room() -> void throws never {}
-+function finish_worker(part: CheckedPart) -> void throws never {}
-+// Waits for a worker. Null if it failed.
-+function finished_worker(number: int) -> CheckedPart? throws never { null }
-+function copied_bytes(value: uint8array) -> uint8array throws never { value }
-+
-+// The diagnostics of all files, or null where one checker does as well: it has little to do,
-+// or something else needs the state that it ends with.
-+function checked_by_workers(
-+    state: ProgramFileState,
-+    characters: root.scanner.CharacterTables,
-+) -> root.diagnostics.Diagnostic[]? {
-+    let count = checker_worker_count(state);
-+    if (count < 2) { return null; }
-+    let owners = checker_associations(state, count);
-+    let number = start_workers(count);
-+    if (number == null) { return null; }
-+    let own = checked_part(state, characters, owners, number);
-+    if (number != 0) {
-+        use_own_room();
-+        finish_worker(copied_part(own));
-+    }
-+    let parts = [own];
-+    let counts = CheckerCounts { symbols: 0, types: 0, instantiations: 0 };
-+    for (let i = 1; i < count; i += 1) {
-+        let part = finished_worker(i) ?? checked_part(state, characters, owners, i);
-+        counts.symbols += part.counts.symbols;
-+        counts.types += part.counts.types;
-+        counts.instantiations += part.counts.instantiations;
-+        parts.push(part);
-+    }
-+    state.worker_counts = counts;
-+    // In the order of the files. Each part has its own in that order.
-+    let result: root.diagnostics.Diagnostic[] = [];
-+    let next: int[] = [];
-+    for (let part in parts) { next.push(0); }
-+    for (let i = 0; i < owners.length(); i += 1) {
-+        let part = parts[owners[i]];
-+        let place = next[owners[i]];
-+        if (place < part.places.length() && part.places[place] == i) {
-+            for (let diagnostic in part.diagnostics[place]) { result.push(diagnostic); }
-+            next[owners[i]] = place + 1;
-+        }
-+    }
-+    for (let part in parts) {
-+        for (let diagnostic in part.globals) { result.push(diagnostic); }
-+    }
-+    result
-+}
-+
-+function checker_worker_count(state: ProgramFileState) -> int throws never {
-+    let options = state.options();
-+    let checkers = options.checkers ?? 4n;
-+    let count = if (options.single_threaded == 2 || checkers < 2n) { 1 } else if (checkers > 256n) { 256 } else { checkers.to_int() };
-+    let files = state.includes.files.files;
-+    if (count > files.length()) { count = files.length(); }
-+    if (
-+        count < 2 || count > processor_count() || state.tracing != null
-+            // Emit asks the checker of the whole program.
-+            || options.no_emit != 2 || root.options.emit_declarations(options)
-+    ) {
-+        return 1;
-+    }
-+    let text = 0;
-+    for (let file in files) {
-+        if (!state.skip_type_checking(file, false)) { text += file.text.length(); }
-+    }
-+    // Starting a process and making its types costs about as much as checking this.
-+    if (text < 200000) { 1 } else { count }
-+}
-+
-+function checked_part(
-+    state: ProgramFileState,
-+    characters: root.scanner.CharacterTables,
-+    owners: int[],
-+    number: int,
-+) -> CheckedPart {
-+    let places: int[] = [];
-+    let diagnostics: root.diagnostics.Diagnostic[][] = [];
-+    let files = state.includes.files.files;
-+    for (let i = 0; i < files.length(); i += 1) {
-+        if (owners[i] != number) { continue; }
-+        let found = program_semantic_diagnostics(state, files[i], characters) ?? [];
-+        if (found.length() != 0) {
-+            places.push(i);
-+            diagnostics.push(found);
-+        }
-+    }
-+    let globals = if (number == 0) { [] } else { program_global_diagnostics(state, characters) ?? [] };
-+    let checker = program_type_checker(state, characters);
-+    CheckedPart {
-+        places, diagnostics, globals,
-+        counts: CheckerCounts {
-+            symbols: checker.symbols.symbol_count,
-+            types: checker.factory.type_count,
-+            instantiations: root.checker.checker_type_services(checker).instantiation.total_instantiation_count,
-+        },
-+    }
-+}
-+
-+function copied_part(part: CheckedPart) -> CheckedPart throws never {
-+    let places: int[] = [];
-+    let diagnostics: root.diagnostics.Diagnostic[][] = [];
-+    for (let i = 0; i < part.places.length(); i += 1) {
-+        places.push(part.places[i]);
-+        diagnostics.push(copied_diagnostics(part.diagnostics[i]));
-+    }
-+    CheckedPart {
-+        places, diagnostics, globals: copied_diagnostics(part.globals),
-+        counts: CheckerCounts {
-+            symbols: part.counts.symbols,
-+            types: part.counts.types,
-+            instantiations: part.counts.instantiations,
-+        },
-+    }
-+}
-+
-+function copied_diagnostics(items: root.diagnostics.Diagnostic[]) -> root.diagnostics.Diagnostic[] throws never {
-+    let result: root.diagnostics.Diagnostic[] = [];
-+    for (let item in items) { result.push(copied_diagnostic(item)); }
-+    result
-+}
-+
-+// All of it but the source file, which the first process has.
-+function copied_diagnostic(item: root.diagnostics.Diagnostic) -> root.diagnostics.Diagnostic throws never {
-+    let message = item.message;
-+    let arguments = item.arguments;
-+    let chain = item.chain;
-+    let related = item.related;
-+    let repopulate = item.repopulate_info;
-+    let texts: uint8array[] = [];
-+    for (let text in arguments ?? []) { texts.push(copied_bytes(text)); }
-+    root.diagnostics.Diagnostic {
-+        file: item.file,
-+        location: root.text.text_range(item.location.start, item.location.end),
-+        code: item.code,
-+        category: item.category,
-+        source: copied_bytes(item.source),
-+        message: if (message == null) { null } else {
-+            root.diagnostics.Message {
-+                code: message.code, category: message.category,
-+                key: copied_bytes(message.key), text: copied_bytes(message.text),
-+                reports_unnecessary: message.reports_unnecessary,
-+                elided_in_compatibility_pyramid: message.elided_in_compatibility_pyramid,
-+                reports_deprecated: message.reports_deprecated,
-+            }
-+        },
-+        message_text: copied_bytes(item.message_text),
-+        message_key: copied_bytes(item.message_key),
-+        arguments: if (arguments == null) { null } else { texts },
-+        chain: if (chain == null) { null } else { copied_diagnostics(chain) },
-+        related: if (related == null) { null } else { copied_diagnostics(related) },
-+        reports_unnecessary: item.reports_unnecessary,
-+        reports_deprecated: item.reports_deprecated,
-+        skipped_on_no_emit: item.skipped_on_no_emit,
-+        repopulate_info: if (repopulate == null) { null } else {
-+            root.diagnostics.RepopulateInfo {
-+                kind: repopulate.kind,
-+                module_reference: copied_bytes(repopulate.module_reference),
-+                mode: repopulate.mode,
-+                package_name: copied_bytes(repopulate.package_name),
-+            }
-+        },
-+    }
-+}
 diff --git a/ns_compiler/default_host.baml b/ns_compiler/default_host.baml
 index 59d0e7e..60e37ed 100644
 --- a/ns_compiler/default_host.baml
@@ -31597,13 +31507,13 @@ index 20c363d..3ca052e 100644
              return baml.sys.panic("loaded task missing from parser");
          }
 diff --git a/ns_compiler/program_check.baml b/ns_compiler/program_check.baml
-index 698cc9c..c45b9e8 100644
+index 698cc9c..c870e05 100644
 --- a/ns_compiler/program_check.baml
 +++ b/ns_compiler/program_check.baml
 @@ -1,5 +1,5 @@
  // Program-level semantic diagnostics, following native compiler/program.go.
 -// One checker serves the whole program, matching the default compiler checker pool.
-+// One checker serves the whole program here. checked_by_workers has several, each in its own process.
++// One checker serves the whole program here. program_workers has several, each in its own process.
  
  // GetTypeChecker: checker creation binds every file first.
  function program_type_checker(
@@ -31621,19 +31531,20 @@ index 36c908a..c8377d1 100644
      for (let directive in file.comment_directives) {
          let line = root.text.compute_line_of_position(starts, directive.start);
 diff --git a/ns_compiler/program_files.baml b/ns_compiler/program_files.baml
-index 8a5d939..6c7f5a1 100644
+index 8a5d939..6bb3861 100644
 --- a/ns_compiler/program_files.baml
 +++ b/ns_compiler/program_files.baml
-@@ -21,6 +21,8 @@ class ProgramFileState {
+@@ -21,6 +21,9 @@ class ProgramFileState {
      emit_files: root.ast.SourceFile[]?,
      // The program's single compiler checker, created on first semantic query.
      checker: root.checker.Checker?,
 +    // Of the checkers that ran in other processes.
++    workers: ProgramWorkers?,
 +    worker_counts: CheckerCounts?,
      declaration_diagnostics_cache: root.transformers.DeclarationDiagnosticCacheEntry[],
  
      function get_syntactic_diagnostics(
-@@ -256,13 +258,13 @@ implement root.outputpaths.Host for ProgramFileState {
+@@ -256,13 +259,13 @@ implement root.outputpaths.Host for ProgramFileState {
  
  function program_file_state(includes: IncludeProcessor, loading_host: CompilerHost? = null,
      resolution_data: root.module.ResolutionData? = null, resolution_error: string? = null,
@@ -31649,12 +31560,12 @@ index 8a5d939..6c7f5a1 100644
          diagnostics: null,
          mapper_option_diagnostics: null,
          options_verified: false,
-@@ -271,7 +273,7 @@ function program_file_state(includes: IncludeProcessor, loading_host: CompilerHo
+@@ -271,7 +274,7 @@ function program_file_state(includes: IncludeProcessor, loading_host: CompilerHo
          common_directory: b"",
          emit_files_initialized: false,
          emit_files: null,
 -        checker: null,
-+        checker: null, worker_counts: null,
++        checker: null, workers: null, worker_counts: null,
          declaration_diagnostics_cache: [],
      };
      if (loading_host != null && resolution_data != null) {
@@ -31671,6 +31582,417 @@ index eccf083..e113fa1 100644
      let node = file.node;
      if (node == null) {
          return baml.sys.panic("SourceFile node is missing");
+diff --git a/ns_compiler/program_workers.baml b/ns_compiler/program_workers.baml
+new file mode 100644
+index 0000000..93af3d5
+--- /dev/null
++++ b/ns_compiler/program_workers.baml
+@@ -0,0 +1,405 @@
++// Several processes check and emit one program. Each has a checker of its own for its files. A
++// worker starts as a copy of the first process, so it has the bound program, and nothing that it
++// changes is visible to another one. It does the tasks that the first process posts, one after
++// the other, and hands back copies of what it finds.
++class ProgramWorkers {
++    count: int,
++    // The number of the process for each file.
++    owners: int[],
++    // Whether they have that task already.
++    emitting: bool,
++}
++
++const TASK_CHECK = 1;
++const TASK_FIND_DECLARATION_ERRORS = 2;
++const TASK_EMIT = 3;
++
++// How a command emits its program.
++class ProgramEmission {
++    program: root.incremental.Program,
++    writer: root.incremental.ProgramWriter,
++}
++
++class CheckedPart {
++    // By the place of the file in the program.
++    places: int[],
++    diagnostics: root.diagnostics.Diagnostic[][],
++    globals: root.diagnostics.Diagnostic[],
++    counts: CheckerCounts,
++}
++
++class EmittedPart {
++    // Without the texts, which are in their files by now.
++    result: root.incremental.ProgramEmitResult,
++    counts: CheckerCounts,
++}
++
++// What the statistics add up over all checkers.
++class CheckerCounts {
++    symbols: int,
++    types: int,
++    instantiations: int,
++}
++
++// Written in Rattle.
++// How many processors this process may use.
++function processor_count() -> int throws never { 1 }
++// The number of this process: 0 where it was called, and one of 1 to count - 1 in each new
++// one. Null if it could start none.
++function start_workers(count: int) -> int? throws never { null }
++// Every worker gets it.
++function post_task(task: int) -> void throws never {}
++// Each worker ends when it has done its tasks.
++function post_no_more_tasks() -> void throws never {}
++// For a worker, which ends here if there are no more.
++function next_task() -> int throws never { 0 }
++// What a worker makes from now on is for the first process, until it hands that over.
++function use_own_room() -> void throws never {}
++function hand_over<T>(part: T) -> void throws never {}
++// Waits for a worker. Null if it failed.
++function handed_over<T>(worker: int) -> T? throws never { null }
++function copied_bytes(value: uint8array) -> uint8array throws never { value }
++
++// Only returns in the first process. Null if it is alone.
++function program_workers(
++    state: ProgramFileState,
++    characters: root.scanner.CharacterTables,
++    emission: ProgramEmission?,
++    owners: int[],
++    count: int,
++) -> ProgramWorkers? {
++    let number = start_workers(count);
++    if (number == null) { return null; }
++    let workers = ProgramWorkers { count, owners, emitting: false };
++    while (number != 0) {
++        let task = next_task();
++        if (task == TASK_CHECK) {
++            let part = checked_part(state, characters, owners, number);
++            use_own_room();
++            hand_over(copied_part(part));
++        } else if (task == TASK_FIND_DECLARATION_ERRORS) {
++            let part = declaration_errors(state, characters, owners, number);
++            use_own_room();
++            hand_over(copied_diagnostics(part));
++        } else {
++            let part = emitted_part(state, characters, emission, owners, number);
++            use_own_room();
++            hand_over(copied_emitted_part(part));
++        }
++    }
++    state.workers = workers;
++    workers
++}
++
++// The diagnostics of all files, or null where one checker does as well: it has little to do,
++// or something else needs the state that it ends with.
++function checked_by_workers(
++    state: ProgramFileState,
++    characters: root.scanner.CharacterTables,
++    emission: ProgramEmission?,
++) -> root.diagnostics.Diagnostic[]? {
++    let options = state.options();
++    let count = checker_count(state, emission);
++    if (count < 2) { return null; }
++    let owners = checker_associations(state, count);
++    let workers = program_workers(state, characters, emission, owners, count);
++    if (workers == null) { return null; }
++    post_task(TASK_CHECK);
++    // Errors only matter to what follows if there is nothing to emit then.
++    if (options.no_emit != 2 && options.no_emit_on_error != 2) { post_emit(workers); }
++    else if (options.no_emit == 2 && !root.options.emit_declarations(options)) { post_no_more_tasks(); }
++    let parts = [checked_part(state, characters, owners, 0)];
++    let counts: CheckerCounts[] = [];
++    for (let i = 1; i < count; i += 1) {
++        let part = handed_over<CheckedPart>(i) ?? checked_part(state, characters, owners, i);
++        counts.push(part.counts);
++        parts.push(part);
++    }
++    state.worker_counts = checker_counts_sum(counts);
++    // In the order of the files. Each part has its own in that order.
++    let result: root.diagnostics.Diagnostic[] = [];
++    let next: int[] = [];
++    for (let part in parts) { next.push(0); }
++    for (let i = 0; i < owners.length(); i += 1) {
++        let part = parts[owners[i]];
++        let place = next[owners[i]];
++        if (place < part.places.length() && part.places[place] == i) {
++            for (let diagnostic in part.diagnostics[place]) { result.push(diagnostic); }
++            next[owners[i]] = place + 1;
++        }
++    }
++    for (let part in parts) {
++        for (let diagnostic in part.globals) { result.push(diagnostic); }
++    }
++    result
++}
++
++// The errors that emitting declarations would report, if there are workers.
++function declaration_errors_by_workers(
++    state: ProgramFileState,
++    characters: root.scanner.CharacterTables,
++) -> root.diagnostics.Diagnostic[]? {
++    let workers = state.workers;
++    if (workers == null) { return null; }
++    post_task(TASK_FIND_DECLARATION_ERRORS);
++    if (state.options().no_emit == 2) { post_no_more_tasks(); }
++    let result = declaration_errors(state, characters, workers.owners, 0);
++    for (let i = 1; i < workers.count; i += 1) {
++        result = result.concat(handed_over<root.diagnostics.Diagnostic[]>(i)
++            ?? declaration_errors(state, characters, workers.owners, i));
++    }
++    root.diagnostics.sort_and_deduplicate(result) ?? []
++}
++
++// Every process writes what it emits. Null where one does as well.
++function emitted_by_workers(
++    state: ProgramFileState,
++    characters: root.scanner.CharacterTables,
++    emission: ProgramEmission,
++) -> root.incremental.ProgramEmitResult? {
++    let workers = state.workers ?? emit_workers(state, characters, emission);
++    if (workers == null) { return null; }
++    post_emit(workers);
++    let parts = [emitted_part(state, characters, emission, workers.owners, 0)];
++    let counts: CheckerCounts[] = [];
++    for (let i = 1; i < workers.count; i += 1) {
++        let part = handed_over<EmittedPart>(i) ?? emitted_part(state, characters, emission, workers.owners, i);
++        counts.push(part.counts);
++        parts.push(part);
++    }
++    state.worker_counts = checker_counts_sum(counts);
++    let result = root.incremental.empty_program_emit_result();
++    let names: map<string, uint8array[]> = {};
++    for (let part in parts) {
++        let emitted = part.result;
++        result.outputs = result.outputs.concat(emitted.outputs);
++        result.diagnostics = result.diagnostics.concat(emitted.diagnostics);
++        result.emit_skipped = result.emit_skipped || emitted.emit_skipped;
++        if (result.unsupported == null) { result.unsupported = emitted.unsupported; }
++        for (let output in emitted.outputs) {
++            let source = output.source_file;
++            if (source == null) { continue; }
++            let key = source.path_key.to_hex();
++            let known = names.get(key);
++            if (known == null) { names[key] = [output.file_name]; } else { known.push(output.file_name); }
++        }
++    }
++    for (let file in state.includes.files.files) {
++        for (let name in names.get(file.path_key.to_hex()) ?? []) { result.emitted_files.push(name); }
++    }
++    result
++}
++
++function post_emit(workers: ProgramWorkers) -> void throws never {
++    if (workers.emitting) { return; }
++    workers.emitting = true;
++    post_task(TASK_EMIT);
++    post_no_more_tasks();
++}
++
++// For a program that is emitted without a check.
++function emit_workers(
++    state: ProgramFileState,
++    characters: root.scanner.CharacterTables,
++    emission: ProgramEmission,
++) -> ProgramWorkers? {
++    let text = 0;
++    for (let file in state.includes.files.files) {
++        if (!file.is_declaration_file) { text += file.text.length(); }
++    }
++    if (root.options.emit_declarations(state.options())) {
++        let count = checker_limit(state);
++        if (count < 2 || text < 200000) { return null; }
++        return program_workers(state, characters, emission, checker_associations(state, count), count);
++    }
++    // Without declarations it doesn't matter which checker emits a file.
++    let count = processor_count();
++    if (count > 8) { count = 8; }
++    if (checker_limit(state) < 2 || count < 2 || text < 400000) { return null; }
++    let owners: int[] = [];
++    let done = 0;
++    for (let file in state.includes.files.files) {
++        owners.push(done * count / text);
++        if (!file.is_declaration_file) { done += file.text.length(); }
++    }
++    program_workers(state, characters, emission, owners, count)
++}
++
++// As in Go, but 1 where the program has to stay in one process.
++function checker_limit(state: ProgramFileState) -> int throws never {
++    let options = state.options();
++    let checkers = options.checkers ?? 4n;
++    let count = if (options.single_threaded == 2 || checkers < 2n) { 1 } else if (checkers > 256n) { 256 } else { checkers.to_int() };
++    let files = state.includes.files.files;
++    if (count > files.length()) { count = files.length(); }
++    if (count > processor_count() || state.tracing != null) { 1 } else { count }
++}
++
++function checker_count(state: ProgramFileState, emission: ProgramEmission?) -> int throws never {
++    let options = state.options();
++    let count = checker_limit(state);
++    // Without an emission, whoever emits this wants the checker of the whole program.
++    if (count < 2 || emission == null && (options.no_emit != 2 || root.options.emit_declarations(options))) { return 1; }
++    let text = 0;
++    for (let file in state.includes.files.files) {
++        if (!state.skip_type_checking(file, false)) { text += file.text.length(); }
++    }
++    // Starting a process and making its types costs about as much as checking this.
++    if (text < 200000) { 1 } else { count }
++}
++
++function checked_part(
++    state: ProgramFileState,
++    characters: root.scanner.CharacterTables,
++    owners: int[],
++    number: int,
++) -> CheckedPart {
++    let places: int[] = [];
++    let diagnostics: root.diagnostics.Diagnostic[][] = [];
++    let files = state.includes.files.files;
++    for (let i = 0; i < files.length(); i += 1) {
++        if (owners[i] != number) { continue; }
++        let found = program_semantic_diagnostics(state, files[i], characters) ?? [];
++        if (found.length() != 0) {
++            places.push(i);
++            diagnostics.push(found);
++        }
++    }
++    let globals = if (number == 0) { [] } else { program_global_diagnostics(state, characters) ?? [] };
++    CheckedPart { places, diagnostics, globals, counts: checker_counts(state) }
++}
++
++function declaration_errors(
++    state: ProgramFileState,
++    characters: root.scanner.CharacterTables,
++    owners: int[],
++    number: int,
++) -> root.diagnostics.Diagnostic[] {
++    let result: root.diagnostics.Diagnostic[] = [];
++    let files = state.includes.files.files;
++    for (let i = 0; i < files.length(); i += 1) {
++        if (owners[i] == number) {
++            result = result.concat(root.transformers.declaration_get_file_diagnostics(state, files[i], characters));
++        }
++    }
++    result
++}
++
++function emitted_part(
++    state: ProgramFileState,
++    characters: root.scanner.CharacterTables,
++    emission: ProgramEmission?,
++    owners: int[],
++    number: int,
++) -> EmittedPart {
++    let emission = emission ?? baml.sys.panic("Nothing to emit with");
++    let files = state.includes.files.files;
++    let own: root.ast.SourceFile[] = [];
++    for (let i = 0; i < files.length(); i += 1) {
++        if (owners[i] == number) { own.push(files[i]); }
++    }
++    let result = compiler_incremental_base_emit(emission.program, own, 0, false);
++    root.incremental.write_program_outputs(result, emission.writer);
++    EmittedPart { result, counts: checker_counts(state) }
++}
++
++function checker_counts(state: ProgramFileState) -> CheckerCounts throws never {
++    let checker = state.checker;
++    if (checker == null) { return CheckerCounts { symbols: 0, types: 0, instantiations: 0 }; }
++    CheckerCounts {
++        symbols: checker.symbols.symbol_count,
++        types: checker.factory.type_count,
++        instantiations: root.checker.checker_type_services(checker).instantiation.total_instantiation_count,
++    }
++}
++
++function checker_counts_sum(items: CheckerCounts[]) -> CheckerCounts throws never {
++    let sum = CheckerCounts { symbols: 0, types: 0, instantiations: 0 };
++    for (let item in items) {
++        sum.symbols += item.symbols;
++        sum.types += item.types;
++        sum.instantiations += item.instantiations;
++    }
++    sum
++}
++
++function copied_counts(counts: CheckerCounts) -> CheckerCounts throws never { checker_counts_sum([counts]) }
++
++// Nothing asks for the source maps of a command.
++function copied_emitted_part(part: EmittedPart) -> EmittedPart throws never {
++    let result = root.incremental.empty_program_emit_result();
++    for (let output in part.result.outputs) {
++        result.outputs.push(root.incremental.ProgramOutput {
++            file_name: copied_bytes(output.file_name), text: b"", source_file: output.source_file,
++            source_map_url_pos: output.source_map_url_pos, diagnostics: [],
++            skipped_dts_write: output.skipped_dts_write, build_info: null,
++        });
++    }
++    result.diagnostics = copied_diagnostics(part.result.diagnostics);
++    result.emit_skipped = part.result.emit_skipped;
++    // The first process finds this out again.
++    if (part.result.unsupported != null) { end_worker(); }
++    EmittedPart { result, counts: copied_counts(part.counts) }
++}
++
++function copied_part(part: CheckedPart) -> CheckedPart throws never {
++    let places: int[] = [];
++    let diagnostics: root.diagnostics.Diagnostic[][] = [];
++    for (let i = 0; i < part.places.length(); i += 1) {
++        places.push(part.places[i]);
++        diagnostics.push(copied_diagnostics(part.diagnostics[i]));
++    }
++    CheckedPart {
++        places, diagnostics, globals: copied_diagnostics(part.globals),
++        counts: copied_counts(part.counts),
++    }
++}
++
++function copied_diagnostics(items: root.diagnostics.Diagnostic[]) -> root.diagnostics.Diagnostic[] throws never {
++    let result: root.diagnostics.Diagnostic[] = [];
++    for (let item in items) { result.push(copied_diagnostic(item)); }
++    result
++}
++
++// All of it but the source file, which the first process has.
++function copied_diagnostic(item: root.diagnostics.Diagnostic) -> root.diagnostics.Diagnostic throws never {
++    let message = item.message;
++    let arguments = item.arguments;
++    let chain = item.chain;
++    let related = item.related;
++    let repopulate = item.repopulate_info;
++    let texts: uint8array[] = [];
++    for (let text in arguments ?? []) { texts.push(copied_bytes(text)); }
++    root.diagnostics.Diagnostic {
++        file: item.file,
++        location: root.text.text_range(item.location.start, item.location.end),
++        code: item.code,
++        category: item.category,
++        source: copied_bytes(item.source),
++        message: if (message == null) { null } else {
++            root.diagnostics.Message {
++                code: message.code, category: message.category,
++                key: copied_bytes(message.key), text: copied_bytes(message.text),
++                reports_unnecessary: message.reports_unnecessary,
++                elided_in_compatibility_pyramid: message.elided_in_compatibility_pyramid,
++                reports_deprecated: message.reports_deprecated,
++            }
++        },
++        message_text: copied_bytes(item.message_text),
++        message_key: copied_bytes(item.message_key),
++        arguments: if (arguments == null) { null } else { texts },
++        chain: if (chain == null) { null } else { copied_diagnostics(chain) },
++        related: if (related == null) { null } else { copied_diagnostics(related) },
++        reports_unnecessary: item.reports_unnecessary,
++        reports_deprecated: item.reports_deprecated,
++        skipped_on_no_emit: item.skipped_on_no_emit,
++        repopulate_info: if (repopulate == null) { null } else {
++            root.diagnostics.RepopulateInfo {
++                kind: repopulate.kind,
++                module_reference: copied_bytes(repopulate.module_reference),
++                mode: repopulate.mode,
++                package_name: copied_bytes(repopulate.package_name),
++            }
++        },
++    }
++}
 diff --git a/ns_compiler/project_references.baml b/ns_compiler/project_references.baml
 index 8b21976..ff0f02b 100644
 --- a/ns_compiler/project_references.baml
