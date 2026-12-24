@@ -238,6 +238,8 @@ LINES = {
     "checker.CheckerTypeNormalization": "equivalent_base_types",
     "checker.TypeSimplification": "reading writing",
     "compiler.CompilerCheckerProgram": "file_metadata",
+    "printer.EmitNodes": "table",
+    "printer.NameGenerator": "node_names private_node_names auto_names",
 }
 
 # The largest of them grow with the program. For each of their entries, it loads about so many bytes.
@@ -353,7 +355,7 @@ NARROW = {
     "checker.CheckerNodeLinks", "checker.ReferenceFlowTraversal",
     "checker.InferenceInfo", "checker.CheckerInferenceWork", "checker.CheckerInferenceStep",
     "checker.TypeMapper", "checker.CheckerInferenceState", "checker.CheckerConditionalEvaluation",
-    "checker.IntersectionConstruction", "checker.InterfaceType",
+    "checker.IntersectionConstruction", "checker.InterfaceType", "printer.EmitNode",
 }
 UNSIGNED = {"flags", "check_flags", "object_flags", "id", "recursion_key", "cached_subtree_facts"}
 # Optional fields that most objects of a class never set live in a second object, which the
