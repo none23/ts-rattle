@@ -144,9 +144,9 @@ void ts_leave(void *place) {
     longjmp(place, 1);
 }
 
-// The catch and defer scopes of a thread, and its cancellation flag.
+// The catch and defer scopes of a thread, its cancellation flag and its mutex count.
 void *ts_context(void) {
-    static _Thread_local void *context[2];
+    static _Thread_local void *context[3];
     return context;
 }
 

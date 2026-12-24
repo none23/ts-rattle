@@ -79,6 +79,8 @@ pub enum Jump<A, B> {
 pub struct Context {
     scopes: *mut Scope,
     pub cancel: *const Mutex<bool>,
+    // How many of the server's mutexes the thread holds or waits for.
+    mutexes: usize,
 }
 
 unsafe extern "C" {
@@ -148,8 +150,22 @@ impl Scope {
     }
 }
 
+// The helper process owns the server's mutexes. A thread that leaves on a
+// cancellation while it holds one would block all others for good, so its
+// cancellation waits until it has unlocked them.
+pub fn before_mutex_lock() {
+    unsafe { (*context()).mutexes += 1 };
+}
+pub fn after_mutex_unlock() {
+    unsafe { (*context()).mutexes -= 1 };
+    check_cancelled();
+}
+
 pub fn cancelled() -> bool {
     unsafe {
+        if (*context()).mutexes != 0 {
+            return false;
+        }
         let flag = (*context()).cancel;
         !flag.is_null() && *(*flag).lock().unwrap()
     }

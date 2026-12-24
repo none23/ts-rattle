@@ -1,5 +1,6 @@
 """Compare public LSP responses to Go on the BAML editor fixtures."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
@@ -247,7 +248,13 @@ def lifecycle(directory):
     for mode in modes:
         lsp_lifecycle.check(directory / mode, mode, 60)
     lsp_lifecycle.check(directory / "effect", "graceful", 60, effect=True)
-    print("All 8 LSP shutdown and exit checks passed", flush=True)
+    # Shutdown cancels the jobs that an opened file started. One of them could keep a mutex.
+    with ThreadPoolExecutor(16) as pool:
+        for check in [
+            pool.submit(lsp_lifecycle.check, directory / f"busy{i}", "after-open", 60) for i in range(48)
+        ]:
+            check.result()
+    print("All 56 LSP shutdown and exit checks passed", flush=True)
 
 
 def sorted_items(value):

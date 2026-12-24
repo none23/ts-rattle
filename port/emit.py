@@ -2239,6 +2239,10 @@ class Lower:
                     self_.get().write_admission.hold(|| ());
                 }
             """)
+        if sig.key == "watch_host.Mutex.lock":
+            lines.insert(0, "before_mutex_lock();")
+        if sig.key == "watch_host.Mutex.unlock":
+            lines.append("after_mutex_unlock();")
         if sig.key in ("parser.resolve_jsdoc", "ast.eager_jsdoc"):
             # BAML can finish this code without yielding. Native threads can
             # race between the lookup and publication of a lazy comment.
