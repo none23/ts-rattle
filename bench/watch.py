@@ -68,7 +68,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name")
     parser.add_argument("compiler", type=Path)
-    parser.add_argument("--host", action="store_true", help="Use this repo's OS transport")
     parser.add_argument("--steps", type=int, default=50)
     args = parser.parse_args()
     binary = args.compiler.resolve(strict=True)
@@ -91,10 +90,7 @@ def main():
             BAML_TELEMETRY="off",
             TS_BAML_RECORDING="off",
         )
-        if args.host:
-            env["TS_RATTLE_BIN"] = str(binary)
-        exe = ROOT / "ts-rattle" if args.host else binary
-        cmd = [exe, "--watch", "--pretty", "false", "--preserveWatchOutput"]
+        cmd = [binary, "--watch", "--pretty", "false", "--preserveWatchOutput"]
         with subprocess.Popen(
             cmd, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True
         ) as process:

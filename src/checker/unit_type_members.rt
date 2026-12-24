@@ -1,0 +1,1165 @@
+// Ported from ns_checker/type_members.baml
+use crate::*;
+
+// Microsoft TypeScript, Apache-2.0; see third_party/.
+// Members of resolved structured types, from resolveObjectTypeMembers and
+// resolveAnonymousTypeMembers in checker.go at fed0bf24149fb1ed36039212648bafdafc1ea10e.
+//
+// Native instantiates every member of a type when it resolves the type. Here an
+// instantiated type keeps the members it comes from, the mapper and its resolved
+// base types, and creates a member when something first asks for it.
+#[derive(Clone, Copy)]
+pub struct TypeMembers {
+    pub table: Option<Id<ast::SymbolTable>>,
+    pub container: Option<Id<ast::Symbol>>,
+    pub properties: Option<List<Id<ast::Symbol>>>,
+    pub shape: Option<Id<checker::MemberShape>>,
+    pub source: Option<Id<checker::TypeMembers>>,
+    pub mapper: Option<Id<checker::TypeMapper>>,
+    pub mapped: Option<Id<checker::Type>>,
+    pub bases: Option<List<Id<checker::TypeMembers>>>,
+    pub created: Option<List<Option<Id<ast::Symbol>>>>,
+    pub types: Option<List<Option<Id<checker::Type>>>>,
+    pub derived_shape: Option<Id<checker::MemberShape>>,
+}
+// What the member lists of all instantiations of one type have in common.
+#[derive(Clone, Copy)]
+pub struct MemberShape {
+    pub symbols: List<Id<ast::Symbol>>,
+    pub positions: Option<Map<Bytes, i64>>,
+    pub bases: Option<List<Id<checker::MemberShape>>>,
+    pub origins: Option<List<i64>>,
+    pub places: Option<List<i64>>,
+    pub names: Option<List<Id<checker::Type>>>,
+    pub modifiers: i64,
+    pub mapped: Option<List<Id<checker::MemberShape>>>,
+    pub discriminants: Option<List<i64>>,
+    pub with_this: Option<List<i64>>,
+    pub by_declaration: Option<List<i64>>,
+    pub last_match: Option<Id<checker::MemberMatch>>,
+    pub matches: Option<Map<i64, Id<checker::MemberMatch>>>,
+}
+#[derive(Clone, Copy)]
+pub struct MemberMatch {
+    pub other: Id<checker::MemberShape>,
+    pub positions: List<i64>,
+    pub missing: List<i64>,
+    pub path: Option<List<i64>>,
+    pub replaced: List<i64>,
+    pub replaced_or_with_this: Option<List<i64>>,
+    pub plain: Option<bool>,
+}
+pub fn type_members(
+    table: Option<Id<ast::SymbolTable>>,
+    container: Option<Id<ast::Symbol>>,
+    source: Option<Id<checker::TypeMembers>>,
+    mapper: Option<Id<checker::TypeMapper>>,
+    bases: Option<List<Id<checker::TypeMembers>>>,
+) -> Id<checker::TypeMembers> {
+    alloc(checker::TypeMembers {
+        table,
+        container,
+        properties: None,
+        shape: None,
+        source,
+        mapper,
+        mapped: None,
+        bases,
+        created: None,
+        types: None,
+        derived_shape: None,
+    })
+}
+
+// The members of every type that has none.
+pub fn empty_members() -> Id<checker::TypeMembers> {
+    let members = checker::table_members(None, None);
+    put!(members, properties, Some(new_list::<Id<ast::Symbol>>()));
+    put!(
+        members,
+        shape,
+        Some(checker::new_member_shape(
+            new_list::<Id<ast::Symbol>>(),
+            None,
+            None,
+            None
+        ))
+    );
+    members
+}
+
+pub fn table_members(
+    table: Option<Id<ast::SymbolTable>>,
+    container: Option<Id<ast::Symbol>>,
+) -> Id<checker::TypeMembers> {
+    checker::type_members(table, container, None, None, None)
+}
+
+pub fn derived_members(
+    source: Id<checker::TypeMembers>,
+    mapper: Option<Id<checker::TypeMapper>>,
+    bases: Option<List<Id<checker::TypeMembers>>>,
+) -> Id<checker::TypeMembers> {
+    checker::type_members(None, source.get().container, Some(source), mapper, bases)
+}
+
+// The members of a type that maps each property of another.
+pub fn mapped_members(
+    source: Id<checker::TypeMembers>,
+    type_: Id<checker::Type>,
+    shape: Id<checker::MemberShape>,
+) -> Id<checker::TypeMembers> {
+    let members = checker::type_members(None, None, Some(source), None, None);
+    put!(members, mapped, Some(type_));
+    put!(members, shape, Some(shape));
+    members
+}
+
+pub fn checker_member(
+    checker: Id<checker::Checker>,
+    members: Option<Id<checker::TypeMembers>>,
+    name: Bytes,
+) -> Option<Id<ast::Symbol>> {
+    if (members).is_none() {
+        return None;
+    };
+    let source = (members).unwrap().get().source;
+    if (source).is_none() {
+        let table = (members).unwrap().get().table;
+        if (table).is_some() {
+            return ast::ast_SymbolTable_get((table).unwrap(), name);
+        };
+        let properties = (members).unwrap().get().properties;
+        if ((properties).is_none() || ((properties).unwrap().length() == 0i64)) {
+            return None;
+        };
+        let position =
+            match checker::member_positions(early_checker_member_shape!(checker, (members).unwrap())).lookup(name) {
+                Some(_value1) => _value1,
+                None => {
+                    return None;
+                }
+            };
+        return Some((properties).unwrap().item(position));
+    };
+    let shape = match (members).unwrap().get().shape {
+        Some(_value2) => _value2,
+        None => early_checker_member_shape!(checker, (members).unwrap()),
+    };
+    let position = match shape.get().positions {
+        Some(_value3) => _value3,
+        None => checker::member_positions(shape),
+    }
+    .lookup(name);
+    if (position).is_some() {
+        return Some(checker::checker_member_at(
+            checker,
+            (members).unwrap(),
+            (position).unwrap(),
+        ));
+    };
+    if (((members).unwrap().get().mapper).is_none() && ((members).unwrap().get().mapped).is_none()) {
+        return checker::checker_member(checker, Some((source).unwrap()), name);
+    };
+    None
+}
+
+// The member at a position of the shape.
+pub fn checker_member_at(
+    checker: Id<checker::Checker>,
+    members: Id<checker::TypeMembers>,
+    position: i64,
+) -> Id<ast::Symbol> {
+    let properties = members.get().properties;
+    if (properties).is_some() {
+        return (properties).unwrap().item(position);
+    };
+    if (members.get().source).is_none() {
+        return checker::checker_member_properties(checker, Some(members)).item(position);
+    };
+    let shape = match members.get().shape {
+        Some(_value1) => _value1,
+        None => early_checker_member_shape!(checker, members),
+    };
+    let mut created = members.get().created;
+    if (created).is_none() {
+        created = Some(checker::empty_member_list(shape.get().symbols.length()));
+        put!(members, created, created);
+    };
+    let known = (created).unwrap().item(position);
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let symbol = checker::checker_create_member(checker, members, shape, position);
+    (created).unwrap().replace(position, Some(symbol));
+    symbol
+}
+
+// Instantiate or inherit a member. The caller keeps it.
+pub fn checker_create_member(
+    checker: Id<checker::Checker>,
+    members: Id<checker::TypeMembers>,
+    shape: Id<checker::MemberShape>,
+    position: i64,
+) -> Id<ast::Symbol> {
+    if (members.get().mapped).is_some() {
+        return checker::checker_create_mapped_member(checker, members, shape, position);
+    };
+    let origins = shape.get().origins;
+    let mut place = position;
+    if (origins).is_some() {
+        place = match shape.get().places {
+            Some(_value1) => _value1,
+            None => panic_at(
+                text!(537432529, "checker.checker_create_member"),
+                text!(537432535, "Member shape has no places"),
+            ),
+        }
+        .item(position);
+        let origin = (origins).unwrap().item(position);
+        if (origin >= 0i64) {
+            let bases = match members.get().bases {
+                Some(_value2) => _value2,
+                None => panic_at(
+                    text!(537432529, "checker.checker_create_member"),
+                    text!(537432541, "Derived members have no bases"),
+                ),
+            };
+            return checker::checker_member_at(checker, bases.item(origin), place);
+        }
+    };
+    let source = match members.get().source {
+        Some(_value3) => _value3,
+        None => panic_at(
+            text!(537432529, "checker.checker_create_member"),
+            text!(537432547, "Members have no source"),
+        ),
+    };
+    let symbol = checker::checker_member_at(checker, source, place);
+    let mapper = members.get().mapper;
+    if (mapper).is_none() {
+        return symbol;
+    };
+    let result = checker::checker_SymbolInstantiator_instantiate(
+        checker::checker_type_services(checker).get().signatures.get().symbols,
+        symbol,
+        (mapper).unwrap(),
+    );
+    let type_ = match members.get().types {
+        Some(_it4) => _it4.at(position).flatten(),
+        None => None,
+    };
+    if ((type_).is_some() && (!ast::same_symbol(Some(result), Some(symbol)))) {
+        put!(
+            checker::checker_Checker_links(checker, result),
+            value_type,
+            Some((type_).unwrap())
+        );
+    };
+    result
+}
+
+// Written in Rattle: a list of that many nulls.
+#[inline(always)]
+pub fn empty_member_list(length: i64) -> List<Option<Id<ast::Symbol>>> {
+    crate::list_of_none(length)
+}
+
+#[inline(always)]
+pub fn empty_type_list(length: i64) -> List<Option<Id<checker::Type>>> {
+    crate::list_of_none(length)
+}
+
+// A member as the list and the position that create it.
+#[derive(Clone, Copy)]
+pub struct MemberPlace {
+    pub members: Id<checker::TypeMembers>,
+    pub position: i64,
+}
+pub fn checker_member_place(
+    checker: Id<checker::Checker>,
+    mut members: Id<checker::TypeMembers>,
+    mut position: i64,
+) -> checker::MemberPlace {
+    while (members.get().mapped).is_none() {
+        {
+            let source = members.get().source;
+            if (source).is_none() {
+                break;
+            };
+            let shape = match members.get().shape {
+                Some(_value1) => _value1,
+                None => early_checker_member_shape!(checker, members),
+            };
+            let origins = shape.get().origins;
+            let mut origin = (1i64).checked_neg().unwrap();
+            let mut place = position;
+            if (origins).is_some() {
+                origin = (origins).unwrap().item(position);
+                place = match shape.get().places {
+                    Some(_value2) => _value2,
+                    None => panic_at(
+                        text!(537432552, "checker.checker_member_place"),
+                        text!(537432535, "Member shape has no places"),
+                    ),
+                }
+                .item(position);
+            };
+            if (origin >= 0i64) {
+                members = match members.get().bases {
+                    Some(_value3) => _value3,
+                    None => panic_at(
+                        text!(537432552, "checker.checker_member_place"),
+                        text!(537432541, "Derived members have no bases"),
+                    ),
+                }
+                .item(origin);
+            } else if (members.get().mapper).is_none() {
+                members = (source).unwrap();
+            } else {
+                break;
+            };
+            position = place;
+        };
+    }
+    (checker::MemberPlace { members, position })
+}
+
+// Whether two places whose shapes have the same symbol hold that symbol itself. Otherwise
+// each has one of its own.
+pub fn checker_same_member(from: checker::MemberPlace, to: checker::MemberPlace, symbol: Id<ast::Symbol>) -> bool {
+    (((from.position == to.position) && (from.members == to.members))
+        || (checker::checker_shares_member(from.members, symbol) && checker::checker_shares_member(to.members, symbol)))
+}
+
+pub fn checker_shares_member(members: Id<checker::TypeMembers>, symbol: Id<ast::Symbol>) -> bool {
+    let mapper = members.get().mapper;
+    ((members.get().mapped).is_none()
+        && ((mapper).is_none()
+            || (checker::checker_TypeMapper_maps_this_only((mapper).unwrap())
+                && checker::checker_structured_symbol_is_thisless(symbol))))
+}
+
+// Whether two types are the same but for the type of `this`.
+pub fn same_members_but_this(left: Id<checker::TypeMembers>, right: Id<checker::TypeMembers>) -> bool {
+    if (left == right) {
+        return true;
+    };
+    let source = left.get().source;
+    let other = right.get().source;
+    if (((((((source).is_none() || (other).is_none()) || (!((source).unwrap() == (other).unwrap())))
+        || (left.get().mapped).is_some())
+        || (right.get().mapped).is_some())
+        || (!match match left.get().mapper {
+            Some(_it1) => Some(checker::checker_TypeMapper_maps_this_only(_it1)),
+            None => None,
+        } {
+            Some(_value2) => _value2,
+            None => true,
+        }))
+        || (!match match right.get().mapper {
+            Some(_it3) => Some(checker::checker_TypeMapper_maps_this_only(_it3)),
+            None => None,
+        } {
+            Some(_value4) => _value4,
+            None => true,
+        }))
+    {
+        return false;
+    };
+    let bases = match left.get().bases {
+        Some(_value5) => _value5,
+        None => no_items::<Id<checker::TypeMembers>>(),
+    };
+    let others = match right.get().bases {
+        Some(_value6) => _value6,
+        None => no_items::<Id<checker::TypeMembers>>(),
+    };
+    let mut same = (bases.length() == others.length());
+    {
+        let mut i = 0i64;
+        while (same && (i < bases.length())) {
+            {
+                same = checker::same_members_but_this(bases.item(i), others.item(i));
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    same
+}
+
+// The type of a member. An instantiated or mapped member needs no symbol for it.
+pub fn checker_member_type(checker: Id<checker::Checker>, place: checker::MemberPlace) -> Id<checker::Type> {
+    let members = place.members;
+    let position = place.position;
+    let mapper = members.get().mapper;
+    let source = members.get().source;
+    if ((((source).is_none() || ((mapper).is_none() && (members.get().mapped).is_none()))
+        || (members.get().properties).is_some())
+        || (match members.get().created {
+            Some(_it1) => _it1.at(position).flatten(),
+            None => None,
+        })
+        .is_some())
+    {
+        return early_get_type_of_symbol!(checker, checker::checker_member_at(checker, members, position));
+    };
+    let shape = match members.get().shape {
+        Some(_value2) => _value2,
+        None => early_checker_member_shape!(checker, members),
+    };
+    let mut types = members.get().types;
+    if (types).is_none() {
+        types = Some(checker::empty_type_list(shape.get().symbols.length()));
+        put!(members, types, types);
+    };
+    let known = (types).unwrap().item(position);
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    if (mapper).is_none() {
+        return checker::checker_mapped_member_type(checker, members, shape, (types).unwrap(), position);
+    };
+    let places = shape.get().places;
+    let symbol = checker::checker_member_at(
+        checker,
+        (source).unwrap(),
+        if (places).is_none() {
+            position
+        } else {
+            (places).unwrap().item(position)
+        },
+    );
+    if ((((symbol.get().check_flags as i64) & 1i64) != 0i64)
+        || (checker::checker_TypeMapper_maps_this_only((mapper).unwrap())
+            && checker::checker_structured_symbol_is_thisless(symbol)))
+    {
+        return early_get_type_of_symbol!(checker, checker::checker_member_at(checker, members, position));
+    };
+    let type_ = checker::checker_TypeInstantiationEngine_instantiate_with_alias(
+        checker::checker_type_services(checker).get().instantiation,
+        early_get_type_of_symbol!(checker, symbol),
+        Some((mapper).unwrap()),
+        None,
+    );
+    (types).unwrap().replace(position, Some(type_));
+    type_
+}
+
+// Every named member in checker order.
+pub fn checker_member_properties(
+    checker: Id<checker::Checker>,
+    members: Option<Id<checker::TypeMembers>>,
+) -> List<Id<ast::Symbol>> {
+    if (members).is_none() {
+        return new_list::<Id<ast::Symbol>>();
+    };
+    let known = (members).unwrap().get().properties;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let properties: List<Id<ast::Symbol>> = if ((members).unwrap().get().source).is_none() {
+        checker::checker_structured_named_members(
+            checker,
+            (members).unwrap().get().table,
+            (members).unwrap().get().container,
+        )
+    } else {
+        let shape = match (members).unwrap().get().shape {
+            Some(_value1) => _value1,
+            None => early_checker_member_shape!(checker, (members).unwrap()),
+        };
+        let created = (members).unwrap().get().created;
+        let all: List<Id<ast::Symbol>> = crate::list_for::<Id<ast::Symbol>>(shape.get().symbols.length());
+        {
+            let mut i = 0i64;
+            while (i < shape.get().symbols.length()) {
+                {
+                    let known = match created {
+                        Some(_it2) => _it2.at(i).flatten(),
+                        None => None,
+                    };
+                    all.push(match known {
+                        Some(_value3) => _value3,
+                        None => checker::checker_create_member(checker, (members).unwrap(), shape, i),
+                    });
+                };
+                i = (i).checked_add(1i64).unwrap();
+            }
+        }
+        all
+    };
+    put!((members).unwrap(), properties, Some(properties));
+    properties
+}
+
+#[inline(always)]
+pub fn checker_member_shape(
+    checker: Id<checker::Checker>,
+    members: Id<checker::TypeMembers>,
+) -> Id<checker::MemberShape> {
+    early_checker_member_shape!(checker, members)
+}
+#[inline(never)]
+pub fn checker_member_shape_rest(
+    checker: Id<checker::Checker>,
+    members: Id<checker::TypeMembers>,
+) -> Id<checker::MemberShape> {
+    let known = members.get().shape;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let source = members.get().source;
+    let shape = if (source).is_none() {
+        checker::new_member_shape(
+            checker::checker_member_properties(checker, Some(members)),
+            None,
+            None,
+            None,
+        )
+    } else if (members.get().bases).is_none() {
+        early_checker_member_shape!(checker, (source).unwrap())
+    } else {
+        checker::checker_derived_member_shape(
+            checker,
+            (source).unwrap(),
+            match members.get().bases {
+                Some(_value1) => _value1,
+                None => new_list::<Id<checker::TypeMembers>>(),
+            },
+        )
+    };
+    put!(members, shape, Some(shape));
+    shape
+}
+
+pub fn new_member_shape(
+    symbols: List<Id<ast::Symbol>>,
+    bases: Option<List<Id<checker::MemberShape>>>,
+    origins: Option<List<i64>>,
+    places: Option<List<i64>>,
+) -> Id<checker::MemberShape> {
+    alloc(checker::MemberShape {
+        symbols,
+        positions: None,
+        bases,
+        origins,
+        places,
+        names: None,
+        modifiers: 0i64,
+        mapped: None,
+        discriminants: None,
+        with_this: None,
+        by_declaration: None,
+        last_match: None,
+        matches: None,
+    })
+}
+
+// The name of a member as a type, never if it is not public. What asks for all goes in order.
+pub fn checker_member_name_type(
+    checker: Id<checker::Checker>,
+    shape: Id<checker::MemberShape>,
+    position: i64,
+) -> Id<checker::Type> {
+    let mut names = shape.get().names;
+    if ((names).is_some() && (position < (names).unwrap().length())) {
+        return (names).unwrap().item(position);
+    };
+    let type_ = checker::checker_type_of_property_name(checker, shape.get().symbols.item(position), false);
+    if (names).is_none() {
+        names = Some(new_list::<Id<checker::Type>>());
+        put!(shape, names, names);
+    };
+    if (position == (names).unwrap().length()) {
+        (names).unwrap().push(type_);
+    };
+    type_
+}
+
+pub fn member_positions(shape: Id<checker::MemberShape>) -> Map<Bytes, i64> {
+    let known = shape.get().positions;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let positions: Map<Bytes, i64> = new_map::<Bytes, i64>();
+    positions.expect(shape.get().symbols.length());
+    {
+        let mut i = 0i64;
+        while (i < shape.get().symbols.length()) {
+            {
+                positions.insert(shape.get().symbols.item(i).get().name, i);
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    put!(shape, positions, Some(positions));
+    positions
+}
+
+pub fn checker_derived_member_shape(
+    checker: Id<checker::Checker>,
+    source: Id<checker::TypeMembers>,
+    bases: List<Id<checker::TypeMembers>>,
+) -> Id<checker::MemberShape> {
+    let known = source.get().derived_shape;
+    if ((known).is_some()
+        && checker::checker_has_base_shapes(
+            checker,
+            match (known).unwrap().get().bases {
+                Some(_value1) => _value1,
+                None => new_list::<Id<checker::MemberShape>>(),
+            },
+            bases,
+        ))
+    {
+        return (known).unwrap();
+    };
+    let shapes: List<Id<checker::MemberShape>> = crate::list_for::<Id<checker::MemberShape>>(bases.length());
+    for base in bases.walk() {
+        shapes.push(early_checker_member_shape!(checker, base));
+    }
+    let own = early_checker_member_shape!(checker, source);
+    let own_positions = checker::member_positions(own);
+    let own_count = own.get().symbols.length();
+    let symbols = own.get().symbols.slice_to_push(0i64, own_count);
+    let origins = checker::same_numbers((1i64).checked_neg().unwrap(), own_count);
+    let places = checker::numbers_to(own_count);
+    {
+        let mut i = 0i64;
+        while (i < shapes.length()) {
+            {
+                let inherited = shapes.item(i).get().symbols;
+                let positions = if (shapes.length() == 1i64) {
+                    checker::members_by_declaration(checker, shapes.item(i))
+                } else {
+                    checker::numbers_to(inherited.length())
+                };
+                symbols.expect(inherited.length());
+                origins.expect(inherited.length());
+                places.expect(inherited.length());
+                for j in positions.walk() {
+                    let symbol = inherited.item(j);
+                    if (((own_positions.lookup(symbol.get().name)).is_none()
+                        && (!checker::checker_static_private_member(symbol)))
+                        && (!checker::earlier_base_has_member(shapes, i, symbol.get().name)))
+                    {
+                        symbols.push(symbol);
+                        origins.push(i);
+                        places.push(j);
+                    }
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    let order = if ((shapes.length() == 1i64)
+        && checker::checker_only_first_contained(symbols, own_count, source.get().container))
+    {
+        let _: Option<()> = { None };
+        None
+    } else {
+        checker::checker_member_order(checker, symbols, source.get().container)
+    };
+    let shape = checker::new_member_shape(
+        checker::checker_symbols_at(symbols, order),
+        Some(shapes),
+        Some(checker::ordered_positions(origins, order)),
+        Some(checker::ordered_positions(places, order)),
+    );
+    put!(source, derived_shape, Some(shape));
+    shape
+}
+
+pub fn members_by_declaration(checker: Id<checker::Checker>, shape: Id<checker::MemberShape>) -> List<i64> {
+    let known = shape.get().by_declaration;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let order = match checker::checker_member_order(checker, shape.get().symbols, None) {
+        Some(_value1) => _value1,
+        None => checker::numbers_to(shape.get().symbols.length()),
+    };
+    put!(shape, by_declaration, Some(order));
+    order
+}
+
+// Whether the class or interface contains that many of the first symbols and no others.
+pub fn checker_only_first_contained(
+    symbols: List<Id<ast::Symbol>>,
+    count: i64,
+    container: Option<Id<ast::Symbol>>,
+) -> bool {
+    if (!checker::checker_orders_own_members(container)) {
+        return false;
+    };
+    let owner = match container {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(537432558, "checker.checker_only_first_contained"),
+            text!(537432565, "Members have no container"),
+        ),
+    };
+    {
+        let mut i = 0i64;
+        while (i < symbols.length()) {
+            {
+                if (checker::checker_structured_declaration_contained_by(symbols.item(i), owner) != (i < count)) {
+                    return false;
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    true
+}
+
+pub fn members_with_this(shape: Id<checker::MemberShape>) -> List<i64> {
+    let known = shape.get().with_this;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let result: List<i64> = list_to_push::<i64>();
+    {
+        let mut i = 0i64;
+        while (i < shape.get().symbols.length()) {
+            {
+                if (!checker::checker_structured_symbol_is_thisless(shape.get().symbols.item(i))) {
+                    result.push(i);
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    put!(shape, with_this, Some(result));
+    result
+}
+
+pub fn ordered_positions(values: List<i64>, order: Option<List<i64>>) -> List<i64> {
+    if (order).is_none() {
+        values
+    } else {
+        checker::numbers_at(values, (order).unwrap())
+    }
+}
+
+// These are written in Rattle. The numbers from 0 up to the count:
+#[inline(always)]
+pub fn numbers_to(count: i64) -> List<i64> {
+    crate::numbers_to(count)
+}
+
+// The same number that many times:
+#[inline(always)]
+pub fn same_numbers(value: i64, count: i64) -> List<i64> {
+    crate::same_numbers(value, count)
+}
+
+// The values at some positions, -1 for each position below 0:
+#[inline(always)]
+pub fn numbers_at(values: List<i64>, positions: List<i64>) -> List<i64> {
+    crate::numbers_at(values, positions)
+}
+
+pub fn checker_has_base_shapes(
+    checker: Id<checker::Checker>,
+    shapes: List<Id<checker::MemberShape>>,
+    bases: List<Id<checker::TypeMembers>>,
+) -> bool {
+    if (shapes.length() != bases.length()) {
+        return false;
+    };
+    {
+        let mut i = 0i64;
+        while (i < shapes.length()) {
+            {
+                if (!(shapes.item(i) == early_checker_member_shape!(checker, bases.item(i)))) {
+                    return false;
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    true
+}
+
+pub fn earlier_base_has_member(shapes: List<Id<checker::MemberShape>>, index: i64, name: Bytes) -> bool {
+    {
+        let mut i = 0i64;
+        while (i < index) {
+            {
+                let position = checker::member_positions(shapes.item(i)).lookup(name);
+                if ((position).is_some()
+                    && (!checker::checker_static_private_member(
+                        shapes.item(i).get().symbols.item((position).unwrap()),
+                    )))
+                {
+                    return true;
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    false
+}
+
+pub fn member_match(shape: Id<checker::MemberShape>, other: Id<checker::MemberShape>) -> Id<checker::MemberMatch> {
+    let last = shape.get().last_match;
+    if ((last).is_some() && (((last).unwrap().get().other == other) || (shape.get().symbols.length() == 0i64))) {
+        return (last).unwrap();
+    };
+    let known = match shape.get().matches {
+        Some(_it1) => _it1.lookup((other.slot() as i64)),
+        None => None,
+    };
+    if (known).is_some() {
+        put!(shape, last_match, Some((known).unwrap()));
+        return (known).unwrap();
+    };
+    let path = checker::path_to_base(other, shape);
+    let match_ = if (path).is_none() {
+        checker::match_by_name(shape, other)
+    } else {
+        checker::match_inherited(shape, other, (path).unwrap())
+    };
+    let previous = shape.get().last_match;
+    if (previous).is_some() {
+        let matches = match shape.get().matches {
+            Some(_value2) => _value2,
+            None => new_map::<i64, Id<checker::MemberMatch>>(),
+        };
+        put!(shape, matches, Some(matches));
+        matches.insert(((previous).unwrap().get().other.slot() as i64), (previous).unwrap());
+        matches.insert((other.slot() as i64), match_);
+    };
+    put!(shape, last_match, Some(match_));
+    match_
+}
+
+pub fn match_by_name(shape: Id<checker::MemberShape>, other: Id<checker::MemberShape>) -> Id<checker::MemberMatch> {
+    let positions: List<i64> = crate::list_for::<i64>(shape.get().symbols.length());
+    alloc(checker::MemberMatch {
+        other,
+        positions,
+        missing: new_list::<i64>(),
+        path: None,
+        replaced: new_list::<i64>(),
+        replaced_or_with_this: None,
+        plain: None,
+    })
+}
+
+// Whether another member is missing. Two types that have little in common differ in one of
+// the first members, so the match only goes that far at first.
+pub fn match_next_missing(shape: Id<checker::MemberShape>, match_: Id<checker::MemberMatch>) -> bool {
+    let places = checker::member_positions(match_.get().other);
+    {
+        let mut i = match_.get().positions.length();
+        while (i < shape.get().symbols.length()) {
+            {
+                let symbol = shape.get().symbols.item(i);
+                let position = match places.lookup(symbol.get().name) {
+                    Some(_value1) => _value1,
+                    None => (1i64).checked_neg().unwrap(),
+                };
+                match_.get().positions.push(position);
+                if ((position < 0i64) && (!checker::checker_static_private_member(symbol))) {
+                    match_.get().missing.push(i);
+                    return true;
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    false
+}
+
+// Only asks for the names that do not have the member of the base in the other shape.
+pub fn match_inherited(
+    shape: Id<checker::MemberShape>,
+    other: Id<checker::MemberShape>,
+    path: List<i64>,
+) -> Id<checker::MemberMatch> {
+    let missing: List<i64> = list_to_push::<i64>();
+    let replaced: List<i64> = list_to_push::<i64>();
+    let count = shape.get().symbols.length();
+    let positions = if (path.length() == 0i64) {
+        checker::numbers_to(count)
+    } else {
+        let base = match other.get().bases {
+            Some(_value1) => _value1,
+            None => no_items::<Id<checker::MemberShape>>(),
+        }
+        .item(path.item(0i64));
+        let first = checker::member_match(shape, base);
+        let positions = checker::numbers_at(
+            checker::inherited_positions(other, path.item(0i64), base.get().symbols.length()),
+            first.get().positions,
+        );
+        let mut next = 0i64;
+        let mut replaced_there = match first.get().replaced.at(0i64) {
+            Some(_value2) => _value2,
+            None => count,
+        };
+        {
+            let mut i = 0i64;
+            while (i < count) {
+                {
+                    if ((positions.item(i) >= 0i64) && (i != replaced_there)) {
+                        {
+                            i = (i).checked_add(1i64).unwrap();
+                            continue;
+                        };
+                    };
+                    replaced.push(i);
+                    if (i == replaced_there) {
+                        next = (next).checked_add(1i64).unwrap();
+                        replaced_there = match first.get().replaced.at(next) {
+                            Some(_value3) => _value3,
+                            None => count,
+                        };
+                    };
+                    if (positions.item(i) < 0i64) {
+                        let symbol = shape.get().symbols.item(i);
+                        positions.replace(
+                            i,
+                            match checker::member_positions(other).lookup(symbol.get().name) {
+                                Some(_value4) => _value4,
+                                None => (1i64).checked_neg().unwrap(),
+                            },
+                        );
+                        if ((positions.item(i) < 0i64) && (!checker::checker_static_private_member(symbol))) {
+                            missing.push(i);
+                        }
+                    }
+                };
+                i = (i).checked_add(1i64).unwrap();
+            }
+        }
+        positions
+    };
+    alloc(checker::MemberMatch {
+        other,
+        positions,
+        missing,
+        path: Some(path),
+        replaced,
+        replaced_or_with_this: None,
+        plain: None,
+    })
+}
+
+pub fn path_to_base(shape: Id<checker::MemberShape>, base: Id<checker::MemberShape>) -> Option<List<i64>> {
+    if (shape == base) {
+        return Some(new_list::<i64>());
+    };
+    let bases = match shape.get().bases {
+        Some(_value1) => _value1,
+        None => no_items::<Id<checker::MemberShape>>(),
+    };
+    {
+        let mut i = 0i64;
+        while (i < bases.length()) {
+            {
+                let rest = checker::path_to_base(bases.item(i), base);
+                if (rest).is_some() {
+                    return Some(crate::list([i]).concat((rest).unwrap()));
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    None
+}
+
+// Where a shape has each of the members of one of its bases, or -1 if they do not come from
+// there.
+pub fn inherited_positions(shape: Id<checker::MemberShape>, base: i64, count: i64) -> List<i64> {
+    let positions = checker::same_numbers((1i64).checked_neg().unwrap(), count);
+    let origins = match shape.get().origins {
+        Some(_value1) => _value1,
+        None => no_items::<i64>(),
+    };
+    let places = match shape.get().places {
+        Some(_value2) => _value2,
+        None => no_items::<i64>(),
+    };
+    {
+        let mut i = 0i64;
+        while (i < origins.length()) {
+            {
+                if (origins.item(i) == base) {
+                    positions.replace(places.item(i), i);
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    positions
+}
+
+// Static private names never reach a derived class.
+pub fn checker_static_private_member(symbol: Id<ast::Symbol>) -> bool {
+    let name = symbol.get().name;
+    if (((name.length() < 2i64) || (name.byte(0i64) != 254i64)) || (name.byte(1i64) != 35i64)) {
+        return false;
+    };
+    let declaration = symbol.get().value_declaration;
+    if (declaration).is_none() {
+        return false;
+    };
+    let node = ast::node_name((declaration).unwrap());
+    (((node).is_some() && ((node).unwrap().get().kind == ast::Kind::PrivateIdentifier))
+        && checker::checker_class_static((declaration).unwrap()))
+}
+
+// Every member by name, for the few callers that copy a whole table.
+pub fn checker_member_table(
+    checker: Id<checker::Checker>,
+    members: Option<Id<checker::TypeMembers>>,
+) -> Option<Id<ast::SymbolTable>> {
+    if (members).is_none() {
+        return None;
+    };
+    let known = (members).unwrap().get().table;
+    let source = (members).unwrap().get().source;
+    if ((known).is_some() || ((source).is_none() && ((members).unwrap().get().properties).is_none())) {
+        return known;
+    };
+    let result = if ((((members).unwrap().get().mapper).is_none() && ((members).unwrap().get().mapped).is_none())
+        && (source).is_some())
+    {
+        checker::clone_symbol_table(checker::checker_member_table(checker, Some((source).unwrap())))
+    } else {
+        let _: Option<()> = { None };
+        None
+    };
+    let table = match result {
+        Some(_value1) => _value1,
+        None => ast::symbol_table(),
+    };
+    for symbol in checker::checker_member_properties(checker, Some((members).unwrap())).walk() {
+        ast::ast_SymbolTable_set(table, symbol.get().name, symbol);
+    }
+    put!((members).unwrap(), table, Some(table));
+    Some(table)
+}
+
+// Whether there are named members, without creating any.
+pub fn checker_has_properties(checker: Id<checker::Checker>, members: Option<Id<checker::TypeMembers>>) -> bool {
+    if (members).is_none() {
+        return false;
+    };
+    if ((members).unwrap().get().source).is_none() {
+        return (checker::checker_member_properties(checker, Some((members).unwrap())).length() != 0i64);
+    };
+    (early_checker_member_shape!(checker, (members).unwrap())
+        .get()
+        .symbols
+        .length()
+        != 0i64)
+}
+
+// Optional members stay optional when they are instantiated.
+pub fn checker_all_members_optional(checker: Id<checker::Checker>, members: Option<Id<checker::TypeMembers>>) -> bool {
+    if (members).is_none() {
+        return true;
+    };
+    let properties = early_checker_member_shape!(checker, (members).unwrap()).get().symbols;
+    for property in properties.walk() {
+        if (((property.get().flags as i64) & 16777216i64) == 0i64) {
+            return false;
+        }
+    }
+    true
+}
+
+// What a derived type sees of a resolved base type.
+pub fn checker_base_members(
+    checker: Id<checker::Checker>,
+    type_: Id<checker::Type>,
+) -> Option<Id<checker::TypeMembers>> {
+    if ((((type_.get().flags as i64) & 1048576i64) != 0i64) && (((type_.get().object_flags as i64) & 32i64) == 0i64)) {
+        return early_checker_resolve_structured_type_members!(checker, type_)
+            .get()
+            .members;
+    };
+    let properties = match checker::checker_get_properties_of_type(checker, type_) {
+        Some(_value1) => _value1,
+        None => new_list::<Id<ast::Symbol>>(),
+    };
+    if (properties.length() == 0i64) {
+        return None;
+    };
+    let table = ast::symbol_table();
+    for symbol in properties.walk() {
+        ast::ast_SymbolTable_set(table, symbol.get().name, symbol);
+    }
+    let members = checker::table_members(Some(table), None);
+    put!(members, properties, Some(properties));
+    Some(members)
+}
+
+// Members that something could tell apart by a unit type. Native resolves the type
+// of every required member to find out. A method, or a property whose annotation is
+// an object or a wide keyword type, is never one.
+pub fn member_discriminants(shape: Id<checker::MemberShape>) -> List<i64> {
+    let known = shape.get().discriminants;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let result: List<i64> = list_to_push::<i64>();
+    {
+        let mut i = 0i64;
+        while (i < shape.get().symbols.length()) {
+            {
+                if checker::may_have_unit_type(shape.get().symbols.item(i)) {
+                    result.push(i);
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    put!(shape, discriminants, Some(result));
+    result
+}
+
+pub fn may_have_unit_type(symbol: Id<ast::Symbol>) -> bool {
+    // The type of a transient symbol need not match its declaration.
+    if (((symbol.get().flags as i64) & 33554432i64) != 0i64) {
+        return true;
+    };
+    if (((symbol.get().flags as i64) & 8192i64) != 0i64) {
+        return false;
+    };
+    let declaration = symbol.get().value_declaration;
+    if ((declaration).is_none()
+        || (((declaration).unwrap().get().kind != ast::Kind::PropertySignature)
+            && ((declaration).unwrap().get().kind != ast::Kind::PropertyDeclaration)))
+    {
+        return true;
+    };
+    let annotation = ast::node_type((declaration).unwrap());
+    if (annotation).is_none() {
+        return true;
+    };
+    match (annotation).unwrap().get().kind {
+        _case1
+            if (_case1 == ast::Kind::StringKeyword)
+                || (_case1 == ast::Kind::NumberKeyword)
+                || (_case1 == ast::Kind::BooleanKeyword)
+                || (_case1 == ast::Kind::BigIntKeyword)
+                || (_case1 == ast::Kind::SymbolKeyword)
+                || (_case1 == ast::Kind::ObjectKeyword)
+                || (_case1 == ast::Kind::ArrayType)
+                || (_case1 == ast::Kind::TupleType)
+                || (_case1 == ast::Kind::FunctionType)
+                || (_case1 == ast::Kind::ConstructorType)
+                || (_case1 == ast::Kind::TypeLiteral)
+                || (_case1 == ast::Kind::MappedType) =>
+        {
+            false
+        }
+        _case1 => true,
+    }
+}

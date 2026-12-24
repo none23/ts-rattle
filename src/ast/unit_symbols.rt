@@ -1,204 +1,188 @@
 // Ported from ns_ast/symbols.baml
 use crate::*;
 
-// Keys encode raw bytes because internal TypeScript names begin with invalid UTF-8.
+// Keys are bytes because internal TypeScript names begin with invalid UTF-8.
 #[derive(Clone, Copy)]
 pub struct SymbolTable {
-    pub entries: Map<Text, Id<ast::Symbol>>,
+    pub entries: Map<Bytes, Id<ast::Symbol>>,
 }
 
-pub fn ast_SymbolTable_get(h: &Heap, self_: Id<ast::SymbolTable>, name: Bytes) -> Res<Option<Id<ast::Symbol>>> {
-    Ok(self_.read(h).entries.lookup(h, name.to_hex(h)))
+pub fn ast_SymbolTable_get(self_: Id<ast::SymbolTable>, name: Bytes) -> Option<Id<ast::Symbol>> {
+    self_.get().entries.lookup(name)
 }
 
-pub fn ast_SymbolTable_set(h: &Heap, self_: Id<ast::SymbolTable>, name: Bytes, symbol: Id<ast::Symbol>) -> Res<()> {
-    self_.read(h).entries.insert(h, name.to_hex(h), symbol);
-    Ok(())
+pub fn ast_SymbolTable_set(self_: Id<ast::SymbolTable>, name: Bytes, symbol: Id<ast::Symbol>) -> () {
+    self_.get().entries.insert(name, symbol);
+    ()
 }
 
-pub fn symbol_table(h: &Heap) -> Res<Id<ast::SymbolTable>> {
-    Ok(alloc(
-        h,
-        ast::SymbolTable {
-            entries: new_map::<Text, Id<ast::Symbol>>(h),
-        },
-    ))
+pub fn symbol_table() -> Id<ast::SymbolTable> {
+    alloc(ast::SymbolTable {
+        entries: new_map::<Bytes, Id<ast::Symbol>>(),
+    })
 }
 
-// Empty tokens compare by reference and retain no Checker state.
+// A Checker keeps its links on the symbol itself. When another Checker needs that
+// place, the links move here, under the identity of the symbol.
 #[derive(Clone, Copy)]
-pub struct SymbolIdentityOwner {}
-#[derive(Clone, Copy)]
-pub struct SymbolIdentityMemo {
-    pub owner: Id<ast::SymbolIdentityOwner>,
-    pub key: i64,
-    pub bucket: Text,
+pub struct SymbolIdentityOwner {
+    pub displaced: Map<i64, Id<checker::CheckerSymbolLinks>>,
 }
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Symbol {
-    pub flags: i64,
-    pub check_flags: i64,
+    pub flags: u32,
+    pub check_flags: u32,
+    pub links: Option<Id<checker::CheckerSymbolLinks>>,
+    pub value_declaration: Option<Id<ast::Node>>,
     pub name: Bytes,
     pub declarations: Option<List<Id<ast::Node>>>,
-    pub value_declaration: Option<Id<ast::Node>>,
     pub members: Option<Id<ast::SymbolTable>>,
-    pub exports: Option<Id<ast::SymbolTable>>,
     pub parent: Option<Id<ast::Symbol>>,
+    pub exports: Option<Id<ast::SymbolTable>>,
+    pub rare: Option<Id<ast::SymbolRare>>,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SymbolRare {
     pub export_symbol: Option<Id<ast::Symbol>>,
-    pub id: i64,
-    pub identity_memo: Option<Id<ast::SymbolIdentityMemo>>,
-    pub has_merge_entry: bool,
-    pub api_id: Big,
+    pub has_merge_entry: Option<bool>,
+    pub api_id: Option<Big>,
 }
 
-pub fn ast_Symbol_combined_local_and_export_flags(h: &Heap, self_: Id<ast::Symbol>) -> Res<i64> {
-    let exported = self_.read(h).export_symbol;
-    Ok((self_.read(h).flags
+pub fn ast_Symbol_combined_local_and_export_flags(self_: Id<ast::Symbol>) -> i64 {
+    let exported = self_.get().rare.and_then(|rare| rare.get().export_symbol);
+    ((self_.get().flags as i64)
         | if (exported).is_some() {
-            (exported).unwrap().read(h).flags
+            ((exported).unwrap().get().flags as i64)
         } else {
             0i64
-        }))
+        })
 }
 
-pub fn ast_Symbol_is_external_module(h: &Heap, self_: Id<ast::Symbol>) -> Res<bool> {
-    Ok(
-        (((self_.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Module)?) != 0i64)
-            && (ast::ambient_module_name(h, self_.read(h).name)?).is_some()),
-    )
+pub fn ast_Symbol_is_external_module(self_: Id<ast::Symbol>) -> bool {
+    ((((self_.get().flags as i64) & 1536i64) != 0i64) && (ast::ambient_module_name(self_.get().name)).is_some())
 }
 
-pub fn symbol(h: &Heap, flags: i64, name: Bytes) -> Res<Id<ast::Symbol>> {
-    Ok(alloc(
-        h,
-        ast::Symbol {
-            flags,
-            check_flags: 0i64,
-            name,
-            declarations: None,
-            value_declaration: None,
-            members: None,
-            exports: None,
-            parent: None,
-            export_symbol: None,
-            id: 0i64,
-            identity_memo: None,
-            has_merge_entry: false,
-            api_id: Big(0i128),
-        },
-    ))
+pub fn symbol(flags: i64, name: Bytes) -> Id<ast::Symbol> {
+    alloc(ast::Symbol {
+        flags: to_u32(flags),
+        check_flags: 0,
+        name,
+        declarations: None,
+        value_declaration: None,
+        members: None,
+        exports: None,
+        parent: None,
+        links: None,
+        rare: None,
+    })
 }
 
-pub fn symbol_members(h: &Heap, symbol: Id<ast::Symbol>) -> Res<Id<ast::SymbolTable>> {
-    let members = symbol.read(h).members;
+pub fn symbol_members(symbol: Id<ast::Symbol>) -> Id<ast::SymbolTable> {
+    let members = symbol.get().members;
     if (members).is_some() {
-        return Ok((members).unwrap());
+        return (members).unwrap();
     };
-    let created = ast::symbol_table(h)?;
-    put!(h, symbol, members, Some(created));
-    Ok(created)
+    let created = ast::symbol_table();
+    put!(symbol, members, Some(created));
+    created
 }
 
-pub fn symbol_exports(h: &Heap, symbol: Id<ast::Symbol>) -> Res<Id<ast::SymbolTable>> {
-    let exports = symbol.read(h).exports;
+pub fn symbol_exports(symbol: Id<ast::Symbol>) -> Id<ast::SymbolTable> {
+    let exports = symbol.get().exports;
     if (exports).is_some() {
-        return Ok((exports).unwrap());
+        return (exports).unwrap();
     };
-    let created = ast::symbol_table(h)?;
-    put!(h, symbol, exports, Some(created));
-    Ok(created)
+    let created = ast::symbol_table();
+    put!(symbol, exports, Some(created));
+    created
 }
 
-pub fn node_locals(h: &Heap, node: Id<ast::Node>) -> Res<Id<ast::SymbolTable>> {
-    let locals = node.read(h).locals;
+pub fn node_locals(node: Id<ast::Node>) -> Id<ast::SymbolTable> {
+    let locals = node.get().rare.and_then(|rare| rare.get().locals);
     if (locals).is_some() {
-        return Ok((locals).unwrap());
+        return (locals).unwrap();
     };
-    let created = ast::symbol_table(h)?;
-    put!(h, node, locals, Some(created));
-    Ok(created)
+    let created = ast::symbol_table();
+    put_rare!(node, locals, Some(created), ast::NodeRare);
+    created
 }
 
-pub fn escape_internal_symbol_name(h: &Heap, name: Bytes) -> Res<Bytes> {
-    if ((name.length(h) > 0i64) && (name.byte(h, 0i64) == 254i64)) {
-        return Ok(h.bytes(b"__").concat(h, name.slice(h, 1i64, name.length(h))));
+pub fn escape_internal_symbol_name(name: Bytes) -> Bytes {
+    if ((name.length() > 0i64) && (name.byte(0i64) == 254i64)) {
+        return bytes!(536882856, b"__").concat(name.slice(1i64, name.length()));
     };
-    Ok(name)
+    name
 }
 
-pub fn escape_all_internal_symbol_names(h: &Heap, name: Bytes) -> Res<Bytes> {
-    let mut result = h.bytes(b"");
+pub fn escape_symbol_name(name: Bytes) -> Bytes {
+    if ((name.length() > 0i64) && (name.byte(0i64) == 254i64)) {
+        return bytes!(536882856, b"__").concat(name.slice(1i64, name.length()));
+    };
+    if (((name.length() >= 2i64) && (name.byte(0i64) == 95i64)) && (name.byte(1i64) == 95i64)) {
+        return bytes!(536882859, b"_").concat(name);
+    };
+    name
+}
+
+pub fn ambient_module_name(name: Bytes) -> Option<Bytes> {
+    let length = name.length();
+    if (((length > 0i64) && (name.byte(0i64) == 34i64)) && (name.byte((length).checked_sub(1i64).unwrap()) == 34i64)) {
+        return Some(name.slice(1i64, (length).checked_sub(1i64).unwrap()));
+    };
+    if (((length < 2i64) || (name.byte(0i64) != 254i64)) || (name.byte(1i64) != 34i64)) {
+        return None;
+    };
+    let marker = bytes!(536882862, b"\"pattern@");
+    let mut pos = (length).checked_sub(marker.length()).unwrap();
+    while (pos >= 3i64) {
+        {
+            if same_range(name, pos, (pos).checked_add(marker.length()).unwrap(), marker) {
+                return Some(name.slice(2i64, pos));
+            };
+            pos = (pos).checked_sub(1i64).unwrap();
+        };
+    }
+    None
+}
+
+pub fn same_symbol(left: Option<Id<ast::Symbol>>, right: Option<Id<ast::Symbol>>) -> bool {
+    (left == right)
+}
+
+pub fn same_node(left: Option<Id<ast::Node>>, right: Option<Id<ast::Node>>) -> bool {
+    (left == right)
+}
+
+pub fn declaration_of_kind(symbol: Id<ast::Symbol>, kind: ast::Kind) -> Option<Id<ast::Node>> {
+    for node in match symbol.get().declarations {
+        Some(_value1) => _value1,
+        None => no_items::<Id<ast::Node>>(),
+    }
+    .walk()
+    {
+        if (node.get().kind == kind) {
+            return Some(node);
+        }
+    }
+    None
+}
+
+pub fn escape_all_internal_symbol_names(name: Bytes) -> Bytes {
+    let mut result = bytes!(536871491, b"").suffix(0);
     let mut start = 0i64;
     {
         let mut i = 0i64;
-        while (i < name.length(h)) {
+        while (i < name.length()) {
             {
-                if (name.byte(h, i) == 254i64) {
-                    result = result.concat(h, name.slice(h, start, i)).concat(h, h.bytes(b"__"));
+                if (name.byte(i) == 254i64) {
+                    result = result.concat(name.slice(start, i)).concat(bytes!(536882856, b"__"));
                     start = (i).checked_add(1i64).unwrap();
                 }
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    Ok(result.concat(h, name.slice(h, start, name.length(h))))
-}
-
-pub fn escape_symbol_name(h: &Heap, name: Bytes) -> Res<Bytes> {
-    if ((name.length(h) > 0i64) && (name.byte(h, 0i64) == 254i64)) {
-        return Ok(h.bytes(b"__").concat(h, name.slice(h, 1i64, name.length(h))));
-    };
-    if (((name.length(h) >= 2i64) && (name.byte(h, 0i64) == 95i64)) && (name.byte(h, 1i64) == 95i64)) {
-        return Ok(h.bytes(b"_").concat(h, name));
-    };
-    Ok(name)
-}
-
-pub fn ambient_module_name(h: &Heap, name: Bytes) -> Res<Option<Bytes>> {
-    let length = name.length(h);
-    if (((length > 0i64) && (name.byte(h, 0i64) == 34i64))
-        && (name.byte(h, (length).checked_sub(1i64).unwrap()) == 34i64))
-    {
-        return Ok(Some(name.slice(h, 1i64, (length).checked_sub(1i64).unwrap())));
-    };
-    if (((length < 2i64) || (name.byte(h, 0i64) != 254i64)) || (name.byte(h, 1i64) != 34i64)) {
-        return Ok(None);
-    };
-    let marker = h.bytes(b"\"pattern@");
-    let mut pos = (length).checked_sub(marker.length(h)).unwrap();
-    while (pos >= 3i64) {
-        {
-            if same_bytes(
-                h,
-                name.slice(h, pos, (pos).checked_add(marker.length(h)).unwrap()),
-                marker,
-            ) {
-                return Ok(Some(name.slice(h, 2i64, pos)));
-            };
-            pos = (pos).checked_sub(1i64).unwrap();
-        };
-    }
-    Ok(None)
-}
-
-pub fn same_symbol(h: &Heap, left: Option<Id<ast::Symbol>>, right: Option<Id<ast::Symbol>>) -> Res<bool> {
-    Ok((left == right))
-}
-
-pub fn same_node(h: &Heap, left: Option<Id<ast::Node>>, right: Option<Id<ast::Node>>) -> Res<bool> {
-    Ok((left == right))
-}
-
-pub fn declaration_of_kind(h: &Heap, symbol: Id<ast::Symbol>, kind: ast::Kind) -> Res<Option<Id<ast::Node>>> {
-    for node in match symbol.read(h).declarations {
-        Some(_value1) => _value1,
-        None => new_list::<Id<ast::Node>>(h),
-    }
-    .walk(h)
-    {
-        if (node.read(h).kind == kind) {
-            return Ok(Some(node));
-        }
-    }
-    Ok(None)
+    result.concat(name.slice(start, name.length()))
 }

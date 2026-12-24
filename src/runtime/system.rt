@@ -18,42 +18,15 @@ impl Tick {
     }
 }
 
-impl Heap {
-    pub fn cancelled(&self) -> bool {
-        match &self.cancel {
-            Some(flag) => *flag.lock().unwrap(),
-            None => false,
-        }
-    }
-    // The VM masks cancellation during a defer block. A worker still needs
-    // to publish an acquired checker lease and run its registered cleanup.
-    pub fn deferred(&self) -> Option<Heap> {
-        if let (Storage::Shared(pools), Some(_)) = (&self.inner, &self.cancel) {
-            Some(Heap {
-                inner: Storage::Shared(pools.clone()),
-                cancel: None,
-            })
-        } else {
-            None
-        }
-    }
-    pub fn after_defer<T: Drop>(&self, result: Res<T>) -> Res<T> {
-        if result.is_ok() && self.cancelled() {
-            Err(self.error(Reason::Cancelled, "cancelled"))
-        } else {
-            result
-        }
-    }
-    fn io_error(&self, e: std::io::Error) -> Fault {
-        self.error(Reason::Io, &e.to_string())
-    }
+fn io_error(e: std::io::Error) -> Fault {
+    error(Reason::Io, &e.to_string())
 }
 
-pub fn sleep(h: &Heap, ns: Big) -> Res<()> {
+pub fn sleep(ns: Big) -> Res<()> {
     let mut left = ns.0;
     loop {
-        if h.cancelled() {
-            return Err(h.error(Reason::Cancelled, "cancelled"));
+        if cancelled() {
+            return Err(error(Reason::Cancelled, "cancelled"));
         }
         if left <= 0 {
             return Ok(());
@@ -69,64 +42,85 @@ pub struct Gate {
     available: Mutex<i64>,
     wake: Condvar,
 }
-#[derive(Clone, Copy, PartialEq)]
-pub struct Permit(usize);
+#[derive(Clone, Copy)]
+pub struct Permit(&'static Gate);
 
-pub struct PermitGuard(Arc<Gate>);
-
-impl Permit {
-    pub fn enter(self, h: &Heap) -> PermitGuard {
-        let gate = h.permits().access().get(self.0).unwrap().clone();
-        let mut count = gate.available.lock().unwrap();
-        while *count == 0 {
-            count = gate.wake.wait(count).unwrap();
-        }
-        *count -= 1;
-        drop(count);
-        PermitGuard(gate)
+impl PartialEq for Permit {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
     }
 }
 
-impl Drop for PermitGuard {
-    fn drop(&mut self) {
+impl Permit {
+    pub fn acquire(self) {
+        let mut count = self.0.available.lock().unwrap();
+        while *count == 0 {
+            count = self.0.wake.wait(count).unwrap();
+        }
+        *count -= 1;
+    }
+    pub fn release(self) {
         *self.0.available.lock().unwrap() += 1;
         self.0.wake.notify_one();
     }
+    // Leave the section on an error too.
+    pub fn hold<T, F: FnOnce() -> T + Drop>(self, f: F) -> T {
+        let mut finish = || self.release();
+        let mut scope = Scope::deferred(&mut finish);
+        self.acquire();
+        scope.enter();
+        let result = f();
+        scope.finish();
+        result
+    }
 }
 
-pub fn semaphore(h: &Heap, capacity: i64) -> Res<Permit> {
+pub fn semaphore(capacity: i64) -> Res<Permit> {
     if capacity <= 0 {
-        return Err(h.error(Reason::InvalidArgument, "invalid semaphore capacity"));
+        return Err(error(Reason::InvalidArgument, "invalid semaphore capacity"));
     }
-    let mut items = h.permits().access();
-    let id = items.len();
-    items.push(Arc::new(Gate {
+    Ok(Permit(Box::leak(Box::new(Gate {
         available: Mutex::new(capacity),
         wake: Condvar::new(),
-    }));
-    Ok(Permit(id))
+    }))))
+}
+
+// Without other threads it never holds up anybody. A worker's file then has the same as all
+// others, and no memory of that process.
+pub fn jsdoc_admission() -> Permit {
+    static ONLY: Gate = Gate {
+        available: Mutex::new(1),
+        wake: Condvar::new(),
+    };
+    if SERVER { semaphore(1).unwrap() } else { Permit(&ONLY) }
 }
 
 #[derive(Drop)]
 struct ResultSlot<T> {
     value: Mutex<Option<Res<T>>>,
     ready: Condvar,
-    cancel: Arc<Mutex<bool>>,
+    cancel: Mutex<bool>,
 }
 
-#[derive(Drop)]
-pub struct Task<T>(Arc<ResultSlot<T>>);
-pub type Job<T> = Id<Task<T>>;
+#[derive(Clone, Copy)]
+pub struct Job<T: 'static>(&'static ResultSlot<T>);
 
-impl<T: Copy> Id<Task<T>>
-where
-    Task<T>: Stored,
-{
-    fn slot(self, h: &Heap) -> Arc<ResultSlot<T>> {
-        self.in_pool(&self.storage(h).access()).0.clone()
+impl<T> PartialEq for Job<T> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
     }
-    pub fn wait(self, h: &Heap) -> Res<T> {
-        let slot = self.slot(h);
+}
+
+impl<T: Copy> Job<T> {
+    fn new(value: Option<Res<T>>) -> Self {
+        Self(Box::leak(Box::new(ResultSlot {
+            value: Mutex::new(value),
+            ready: Condvar::new(),
+            cancel: Mutex::new(false),
+        })))
+    }
+    fn result(self) -> Res<T> {
+        let slot = self.0;
         let mut value = slot.value.lock().unwrap();
         loop {
             if let Some(result) = *value {
@@ -134,9 +128,9 @@ where
             }
             // A cancelled loader must get back to its defer block to cancel
             // and join the rest of the group, even while this job is blocked.
-            value = if h.cancel.is_some() {
-                if h.cancelled() {
-                    return Err(h.error(Reason::Cancelled, "cancelled"));
+            value = if unsafe { !(*context()).cancel.is_null() } {
+                if cancelled() {
+                    return Err(error(Reason::Cancelled, "cancelled"));
                 }
                 slot.ready.wait_timeout(value, Duration::from_millis(10)).unwrap().0
             } else {
@@ -144,79 +138,48 @@ where
             };
         }
     }
-    pub fn is_settled(self, h: &Heap) -> bool {
-        self.slot(h).value.lock().unwrap().is_some()
+    pub fn wait(self) -> T {
+        ok(self.result())
     }
-    pub fn cancel(self, h: &Heap) {
-        *self.slot(h).cancel.lock().unwrap() = true;
+    pub fn is_settled(self) -> bool {
+        self.0.value.lock().unwrap().is_some()
+    }
+    pub fn cancel(self) {
+        *self.0.cancel.lock().unwrap() = true;
     }
 }
 
-pub fn spawn<T: Copy + Send + 'static, F: FnOnce(&Heap) -> Res<T> + Drop + Send + 'static>(
-    h: &Heap,
-    limit: Option<Permit>,
-    f: F,
-) -> Job<T>
-where
-    Task<T>: Stored,
-{
-    let slot = Arc::new(ResultSlot {
-        value: Mutex::new(None),
-        ready: Condvar::new(),
-        cancel: Arc::new(Mutex::new(false)),
-    });
-    let handle = alloc(h, Task(slot.clone()));
+pub fn spawn<T: Copy + Send + 'static, F: FnOnce() -> T + Drop + Send + 'static>(limit: Option<Permit>, f: F) -> Job<T> {
     // The source awaits each admission before doing further work. Keep those
     // sections on the caller thread. Independent service jobs can block on I/O.
-    if let Some(token) = limit {
-        let guard = token.enter(h);
-        let result = f(h);
-        drop(guard);
-        *slot.value.lock().unwrap() = Some(result);
-    } else if let Storage::Shared(pools) = &h.inner {
-        let worker = Heap {
-            inner: Storage::Shared(pools.clone()),
-            cancel: Some(slot.cancel.clone()),
-        };
-        thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
-            .spawn(move || {
-                let result = f(&worker);
-                *slot.value.lock().unwrap() = Some(result);
-                slot.ready.notify_all();
-            })
-            .unwrap();
-    } else {
-        let result = f(h);
-        *slot.value.lock().unwrap() = Some(result);
+    if let Some(permit) = limit {
+        return Job::new(Some(protect(|| permit.hold(f))));
     }
-    handle
+    if !shared() {
+        return Job::new(Some(protect(f)));
+    }
+    let job = Job::new(None);
+    thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            unsafe { (*context()).cancel = &raw const job.0.cancel };
+            let result = protect(f);
+            *job.0.value.lock().unwrap() = Some(result);
+            job.0.ready.notify_all();
+        })
+        .unwrap();
+    job
 }
 
-pub fn settle_all<T: Copy>(h: &Heap, jobs: List<Job<T>>) -> Job<()>
-where
-    Task<T>: Stored,
-    Vec<Job<T>>: Stored,
-{
-    for job in jobs.walk(h) {
-        let _ = job.wait(h);
+pub fn settle_all<T: Copy>(jobs: List<Job<T>>) -> Job<()> {
+    for job in jobs.walk() {
+        let _ = job.result();
     }
-    alloc(
-        h,
-        Task(Arc::new(ResultSlot {
-            value: Mutex::new(Some(Ok(()))),
-            ready: Condvar::new(),
-            cancel: Arc::new(Mutex::new(false)),
-        })),
-    )
+    Job::new(Some(Ok(())))
 }
 
-pub fn await_one<T: Copy>(h: &Heap, jobs: List<Job<T>>)
-where
-    Task<T>: Stored,
-    Vec<Job<T>>: Stored,
-{
-    while jobs.length(h) != 0 && !jobs.walk(h).any(|job| job.is_settled(h)) && !h.cancelled() {
+pub fn await_one<T: Copy>(jobs: List<Job<T>>) {
+    while jobs.length() != 0 && !jobs.walk().any(|job| job.is_settled()) && !cancelled() {
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -229,79 +192,75 @@ pub struct DirItem {
     pub is_symlink: bool,
 }
 
-pub fn fs_exists(h: &Heap, name: Text) -> Res<bool> {
-    Ok(std::fs::metadata(name.string(h)).is_ok())
+pub fn fs_exists(name: Text) -> Res<bool> {
+    Ok(std::fs::metadata(name.string()).is_ok())
 }
 
-pub fn fs_read(h: &Heap, name: Text) -> Res<Text> {
-    let s = std::fs::read_to_string(name.string(h)).map_err(|e| h.io_error(e))?;
-    Ok(h.text(&s))
+pub fn fs_read(name: Text) -> Res<Text> {
+    let s = std::fs::read_to_string(name.string()).map_err(|e| io_error(e))?;
+    Ok(text_of(&s))
 }
 
-pub fn fs_read_dir(h: &Heap, name: Text) -> Res<List<DirItem>> {
-    let mut entries = Vec::new();
-    for item in std::fs::read_dir(name.string(h)).map_err(|e| h.io_error(e))? {
-        let entry = item.map_err(|e| h.io_error(e))?;
-        let kind = entry.file_type().map_err(|e| h.io_error(e))?;
+pub fn fs_read_dir(name: Text) -> Res<List<DirItem>> {
+    let entries = new_list();
+    for item in std::fs::read_dir(name.string()).map_err(|e| io_error(e))? {
+        let entry = item.map_err(|e| io_error(e))?;
+        let kind = entry.file_type().map_err(|e| io_error(e))?;
         entries.push(DirItem {
-            name: h.text(&entry.file_name().to_string_lossy()),
+            name: text_of(&entry.file_name().to_string_lossy()),
             is_file: kind.is_file(),
             is_dir: kind.is_dir(),
             is_symlink: kind.is_symlink(),
         });
     }
-    Ok(list(h, entries))
+    Ok(entries)
 }
 
 #[derive(Clone, Copy)]
-pub struct FileId(usize);
-pub fn fs_open(h: &Heap, path: Text, mode: Text) -> Res<FileId> {
-    let file = match mode.string(h).as_str() {
-        "r" => File::open(path.string(h)),
-        "w" => File::create(path.string(h)),
-        _ => return Err(h.error(Reason::InvalidArgument, "unknown open mode")),
+pub struct FileId(&'static Mutex<Option<File>>);
+pub fn fs_open(path: Text, mode: Text) -> Res<FileId> {
+    let file = match mode.as_str() {
+        "r" => File::open(path.string()),
+        "w" => File::create(path.string()),
+        _ => return Err(error(Reason::InvalidArgument, "unknown open mode")),
     };
-    Ok(FileId::attach(h, file.map_err(|e| h.io_error(e))?))
+    Ok(FileId::attach(file.map_err(|e| io_error(e))?))
 }
 
 impl FileId {
-    fn attach(h: &Heap, file: File) -> Self {
-        let mut files = h.files().access();
-        let index = files.len();
-        files.push(Arc::new(Mutex::new(Some(file))));
-        Self(index)
+    pub fn attach(file: File) -> Self {
+        Self(Box::leak(Box::new(Mutex::new(Some(file)))))
     }
-    fn access<T, F: FnOnce(&mut File) -> Res<T> + Drop>(self, h: &Heap, f: F) -> Res<T> {
-        let file = h.files().access().get(self.0).unwrap().clone();
-        let mut locked = file.lock().unwrap();
+    fn access<T, F: FnOnce(&mut File) -> Res<T> + Drop>(self, f: F) -> Res<T> {
+        let mut locked = self.0.lock().unwrap();
         match &mut *locked {
             Some(open) => f(open),
-            None => Err(h.error(Reason::Io, "closed file")),
+            None => Err(error(Reason::Io, "closed file")),
         }
     }
-    pub fn bytes(self, h: &Heap) -> Res<Bytes> {
-        self.access(h, |f| {
+    pub fn bytes(self) -> Res<Bytes> {
+        self.access(|f| {
             let mut data = Vec::new();
-            f.read_to_end(&mut data).map_err(|e| h.io_error(e))?;
-            Ok(h.buffer(data))
+            f.read_to_end(&mut data).map_err(|e| io_error(e))?;
+            Ok(buffer(&data))
         })
     }
     // Both FIFO clients ask for the remainder of a length-prefixed frame.
     // Coalesce short pipe reads here so they do not each retain a frame-sized
     // buffer in the compiler's arena. EOF remains distinct from an empty read.
-    pub fn read(self, h: &Heap, n: i64) -> Res<Option<Bytes>> {
-        self.access(h, |f| {
+    pub fn read(self, n: i64) -> Res<Option<Bytes>> {
+        self.access(|f| {
             let mut data = vec![0; n.max(0).min(8 * 1024 * 1024) as usize];
             let mut used = 0;
             while used < data.len() {
-                if h.cancel.is_some() {
+                if unsafe { !(*context()).cancel.is_null() } {
                     while unsafe { ts_wait_input(f.as_raw_fd()) } == 0 {
-                        if h.cancelled() {
-                            return Err(h.error(Reason::Cancelled, "cancelled"));
+                        if cancelled() {
+                            return Err(error(Reason::Cancelled, "cancelled"));
                         }
                     }
                 }
-                let count = f.read(data.get_mut(used..).unwrap()).map_err(|e| h.io_error(e))?;
+                let count = f.read(data.get_mut(used..).unwrap()).map_err(|e| io_error(e))?;
                 if count == 0 {
                     break;
                 }
@@ -311,29 +270,28 @@ impl FileId {
                 return Ok(None);
             }
             data.truncate(used);
-            Ok(Some(h.buffer(data)))
+            Ok(Some(buffer(&data)))
         })
     }
-    pub fn write(self, h: &Heap, bytes: Bytes) -> Res<()> {
-        let data = bytes.with(h, |data| data.to_vec());
-        self.access(h, |f| f.write_all(&data).map_err(|e| h.io_error(e)))
+    pub fn write(self, bytes: Bytes) -> Res<()> {
+        self.access(|f| f.write_all(bytes.as_slice()).map_err(|e| io_error(e)))
     }
-    pub fn flush(self, h: &Heap) -> Res<()> {
-        self.access(h, |f| f.flush().map_err(|e| h.io_error(e)))
+    pub fn flush(self) -> Res<()> {
+        self.access(|f| f.flush().map_err(|e| io_error(e)))
     }
-    pub fn close(self, h: &Heap) -> Res<()> {
-        h.files().access().get(self.0).unwrap().lock().unwrap().take();
+    pub fn close(self) -> Res<()> {
+        self.0.lock().unwrap().take();
         Ok(())
     }
-    pub fn lines(self, _h: &Heap) -> Self {
+    pub fn lines(self) -> Self {
         self
     }
-    pub fn next(self, h: &Heap) -> Res<Variant> {
-        self.access(h, |file| {
+    pub fn next(self) -> Res<Variant> {
+        self.access(|file| {
             let mut line = Vec::new();
             let mut b = [0u8];
             loop {
-                let count = file.read(&mut b).map_err(|e| h.io_error(e))?;
+                let count = file.read(&mut b).map_err(|e| io_error(e))?;
                 if count == 0 && line.is_empty() {
                     return Ok(pack(EndOfInput));
                 }
@@ -342,7 +300,7 @@ impl FileId {
                 }
                 line.push(b[0]);
             }
-            Ok(pack(h.text(&String::from_utf8_lossy(&line))))
+            Ok(pack(text_of(&String::from_utf8_lossy(&line))))
         })
     }
 }
@@ -362,10 +320,10 @@ pub struct ProcessStatus {
 pub struct EndOfInput;
 impl Pack for EndOfInput {
     const KIND: u32 = 100006;
-    fn bits(self) -> u64 {
-        0
+    fn variant(self) -> Variant {
+        tagged(Self::KIND, 0)
     }
-    fn from_bits(_v: u64) -> Self {
+    fn from_variant(_value: Variant) -> Self {
         EndOfInput
     }
 }
@@ -376,14 +334,14 @@ unsafe extern "C" {
     fn ts_child_finish(pid: i32, kill: i32) -> i32;
 }
 
-pub fn subprocess(h: &Heap, driver: Text, args: List<Text>, input: Text, output: Text) -> Res<ProcessId> {
-    let mut words = vec![driver.string(h)];
-    for arg in args.walk(h) {
-        words.push(arg.string(h));
+pub fn subprocess(driver: Text, args: List<Text>, input: Text, output: Text) -> Res<ProcessId> {
+    let mut words = vec![driver.string()];
+    for arg in args.walk() {
+        words.push(arg.string());
     }
     for word in &mut words {
         if word.contains('\0') {
-            return Err(h.error(Reason::InvalidArgument, "nul in child argument"));
+            return Err(error(Reason::InvalidArgument, "nul in child argument"));
         }
         word.push('\0');
     }
@@ -397,20 +355,20 @@ pub fn subprocess(h: &Heap, driver: Text, args: List<Text>, input: Text, output:
     // File takes ownership of each of the two descriptors exactly once.
     let pid = unsafe { ts_child_start(argv.as_ptr(), pipes.as_mut_ptr()) };
     if pid <= 0 {
-        return Err(h.error(Reason::Io, "could not start child process"));
+        return Err(error(Reason::Io, "could not start child process"));
     }
     let writer = unsafe { File::from_raw_fd(pipes[0]) };
     let reader = unsafe { File::from_raw_fd(pipes[1]) };
-    let pipe = h.text("pipe");
+    let pipe = text_of("pipe");
     Ok(ProcessId {
         pid,
         stdin: if input == pipe {
-            Some(FileId::attach(h, writer))
+            Some(FileId::attach(writer))
         } else {
             None
         },
         stdout: if output == pipe {
-            Some(FileId::attach(h, reader))
+            Some(FileId::attach(reader))
         } else {
             None
         },
@@ -418,25 +376,25 @@ pub fn subprocess(h: &Heap, driver: Text, args: List<Text>, input: Text, output:
 }
 
 impl ProcessId {
-    pub fn wait(self, h: &Heap) -> Res<ProcessStatus> {
+    pub fn wait(self) -> Res<ProcessStatus> {
         let code = unsafe { ts_child_finish(self.pid, 0) };
         if code < 0 {
-            return Err(h.error(Reason::Io, "mapper wait failed"));
+            return Err(error(Reason::Io, "mapper wait failed"));
         }
         Ok(ProcessStatus { exit_code: code as i64 })
     }
-    pub fn kill(self, h: &Heap) -> Res<()> {
+    pub fn kill(self) -> Res<()> {
         if unsafe { ts_child_finish(self.pid, 1) } < 0 {
-            return Err(h.error(Reason::Io, "mapper kill failed"));
+            return Err(error(Reason::Io, "mapper kill failed"));
         }
         Ok(())
     }
-    pub fn close(self, h: &Heap) -> Res<()> {
+    pub fn close(self) -> Res<()> {
         if let Some(file) = self.stdin {
-            file.close(h)?;
+            file.close()?;
         }
         if let Some(file) = self.stdout {
-            file.close(h)?;
+            file.close()?;
         }
         Ok(())
     }

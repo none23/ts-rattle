@@ -1,0 +1,385 @@
+// Processes that share the work of one command. A worker starts as a copy of the first process:
+// it has all objects at the same addresses, and only its own copies of them change. What it
+// makes in its own room is there for the first process too, which only needs the handle.
+use super::*;
+use crate::ast;
+use std::mem::offset_of;
+use std::lang::rust::sync::Mutex;
+
+unsafe extern "C" {
+    fn ts_start_workers(at: usize, size: usize, count: i32, channels: *mut i32, free: usize, end: usize) -> i32;
+    fn ts_end_worker() -> !;
+    fn ts_ended(channel: i32) -> i32;
+    fn ts_process() -> u32;
+    fn ts_process_ended(process: u32) -> i32;
+    fn ts_share(at: usize, used: usize, size: usize) -> i32;
+    fn ts_sleep(word: *const AtomicU32, value: u32, most: i32);
+    fn ts_wake(word: *const AtomicU32);
+    fn ts_read(fd: i32, to: *mut u8, size: usize) -> isize;
+    fn ts_print(fd: i32, data: *const u8, size: usize) -> i32;
+    fn ts_close(fd: i32);
+    fn ts_end_writes(channel: i32);
+}
+
+// These follow the heap, before the stack for local objects.
+const PARSED: usize = BASE + (16 << 30);
+const PARSED_SIZE: usize = 6 << 30;
+const RESULTS: usize = PARSED + PARSED_SIZE;
+const RESULTS_SIZE: usize = 2 << 30;
+const BOARD: usize = RESULTS + RESULTS_SIZE;
+const TAKEN: usize = BOARD + BOARD_SIZE;
+const TAKEN_SIZE: usize = 1 << 20;
+
+#[derive(Clone, Copy, Drop)]
+struct Room {
+    // Where the next result goes.
+    at: usize,
+    end: usize,
+    channel: i32,
+    // Where the process goes on with what is its own.
+    rest: usize,
+}
+
+#[derive(Drop)]
+struct Workers {
+    // Where this process puts its results, if it is a worker.
+    own: Option<Room>,
+    // The channels to the others by their number, from 1. -1 for one that didn't start or failed.
+    channels: Vec<i32>,
+}
+static WORKERS: Mutex<Workers> = Mutex::new(Workers {
+    own: None,
+    channels: Vec::new(),
+});
+
+pub fn processor_count() -> i64 {
+    std::thread::available_parallelism().map_or(1, |count| count.get() as i64)
+}
+
+// What the system calls this process, once it shares anything with others.
+static PROCESS: AtomicU32 = AtomicU32::new(u32::MAX);
+#[inline(always)]
+pub fn process() -> u32 {
+    PROCESS.load(Ordering::Relaxed)
+}
+#[cold]
+pub fn has_ended(process: u32) -> bool {
+    unsafe { ts_process_ended(process) != 0 }
+}
+
+// The number of this process, which is 0 in the first one.
+fn start(count: usize, at: usize, size: usize) -> Option<usize> {
+    // A copy has none of the other threads. The room has to be free, with some to grow.
+    if shared() || heap_end() > PARSED - (4 << 30) {
+        return None;
+    }
+    let size = size / (count - 1) & !4095;
+    let mut channels = vec![-1; count - 1];
+    let free = start_page();
+    let number = unsafe { ts_start_workers(at, size, count as i32, channels.as_mut_ptr(), free, PARSED) };
+    if number < 0 {
+        return None;
+    }
+    PROCESS.store(unsafe { ts_process() }, Ordering::Relaxed);
+    let number = number as usize;
+    if number == 0 {
+        WORKERS.lock().unwrap().channels = channels;
+        return Some(0);
+    }
+    let at = at + (number - 1) * size;
+    WORKERS.lock().unwrap().own = Some(Room { at, end: at + size, channel: channels[number - 1], rest: 0 });
+    // A helper of its own is only worth it on a processor of its own.
+    without_helper(if 2 * count > processor_count() as usize { Helper::Never } else { Helper::None });
+    Some(number)
+}
+
+fn own_room() -> Room {
+    WORKERS.lock().unwrap().own.unwrap()
+}
+
+pub fn start_workers(count: i64) -> Option<i64> {
+    if unsafe { ts_share(TAKEN, 0, TAKEN_SIZE) } == 0 {
+        return None;
+    }
+    start(count as usize, RESULTS, RESULTS_SIZE).map(|number| number as i64)
+}
+
+pub fn post_task(task: i64) {
+    let task = task as u8;
+    for &channel in WORKERS.lock().unwrap().channels.iter().filter(|&&channel| channel >= 0) {
+        // One that has failed gives no answer either.
+        unsafe { ts_print(channel, &task, 1) };
+    }
+}
+
+pub fn post_no_more_tasks() {
+    for &channel in WORKERS.lock().unwrap().channels.iter().filter(|&&channel| channel >= 0) {
+        unsafe { ts_end_writes(channel) };
+    }
+}
+
+pub fn next_task() -> Option<i64> {
+    let mut task = 0u8;
+    if unsafe { ts_read(own_room().channel, &mut task, 1) } != 1 {
+        return None;
+    }
+    Some(task as i64)
+}
+
+pub fn take(number: i64) -> bool {
+    assert!((number as usize) < TAKEN_SIZE);
+    !unsafe { &*((TAKEN + number as usize) as *const AtomicBool) }.swap(true, Ordering::Relaxed)
+}
+
+pub fn is_taken(number: i64) -> bool {
+    assert!((number as usize) < TAKEN_SIZE);
+    unsafe { &*((TAKEN + number as usize) as *const AtomicBool) }.load(Ordering::Relaxed)
+}
+
+pub fn use_own_room() {
+    let room = own_room();
+    WORKERS.lock().unwrap().own = Some(Room { rest: heap_end(), ..room });
+    move_heap(room.at);
+}
+
+// The result is a handle of an object or a list in the room.
+pub fn hand_over<T: Copy>(result: T) {
+    assert!(size_of::<T>() == 4);
+    let room = own_room();
+    if heap_end() > room.end {
+        end_worker();
+    }
+    unsafe { ts_print(room.channel, &result as *const T as *const u8, 4) };
+    // The next one starts on a new page. The first process may already have its own copy of the
+    // last one of this result.
+    WORKERS.lock().unwrap().own = Some(Room { at: heap_end() + 4095 & !4095, ..room });
+    move_heap(room.rest);
+}
+
+pub fn handed_over<T: Copy>(worker: i64) -> Option<T> {
+    assert!(size_of::<T>() == 4);
+    let channel = WORKERS.lock().unwrap().channels[worker as usize - 1];
+    if channel < 0 {
+        return None;
+    }
+    let mut handle = [0u8; 4];
+    // So few bytes come at once. The channel ends without them if the worker failed.
+    if unsafe { ts_read(channel, handle.as_mut_ptr(), handle.len()) } == 4 {
+        return Some(unsafe { std::mem::transmute_copy(&handle) });
+    }
+    unsafe { ts_close(channel) };
+    WORKERS.lock().unwrap().channels[worker as usize - 1] = -1;
+    None
+}
+
+pub fn copied_bytes(value: Bytes) -> Bytes {
+    buffer(value.as_slice())
+}
+
+// Files to parse, in the order in which the first process found them.
+#[repr(C)]
+struct Board {
+    // Goes up with each change, for whoever sleeps until one.
+    changes: AtomicU32,
+    sleeping: AtomicU32,
+    count: AtomicU32,
+    // Somebody has taken all files before this one.
+    next: AtomicU32,
+    // How many of them workers have finished, and how many of those the first process has seen.
+    finished: AtomicU32,
+    seen: AtomicU32,
+    // How much memory the parsed files take.
+    used: AtomicUsize,
+    closed: AtomicBool,
+    // The last one only ends the order.
+    files: [PostedFile; MOST + 1],
+}
+const MOST: usize = 1 << 16;
+const BOARD_SIZE: usize = size_of::<Board>() + 4095 & !4095;
+const _: () = assert!(TAKEN + TAKEN_SIZE <= LOCALS);
+
+#[repr(C)]
+struct PostedFile {
+    // Its handle once it is finished, or 0 if the first process has to do it after all.
+    file: AtomicU32,
+    // Names, because all processes have the same.
+    name: AtomicU32,
+    path_key: AtomicU32,
+    jsx: AtomicBool,
+    force: AtomicBool,
+    taken: AtomicBool,
+    // This belongs to the place in the order in which files were finished: the number of the
+    // file that came there, plus one.
+    finished: AtomicU32,
+}
+
+#[inline(always)]
+fn board() -> &'static Board {
+    unsafe { &*(BOARD as *const Board) }
+}
+
+impl Board {
+    fn file(&self, number: i64) -> &PostedFile {
+        &self.files[number as usize]
+    }
+    fn change(&self) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        if self.sleeping.load(Ordering::SeqCst) != 0 {
+            unsafe { ts_wake(&self.changes) };
+        }
+    }
+    fn finish(&self, number: i64) {
+        let place = self.finished.fetch_add(1, Ordering::AcqRel);
+        self.file(place as i64).finished.store(number as u32 + 1, Ordering::Release);
+    }
+    // Sleep unless something has changed since then.
+    fn sleep(&self, seen: u32) {
+        self.sleeping.fetch_add(1, Ordering::SeqCst);
+        unsafe { ts_sleep(&self.changes, seen, 50) };
+        self.sleeping.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+// The number of the file, or none if the board is full.
+pub fn post_file(options: Id<ast::SourceFileParseOptions>) -> Option<i64> {
+    let board = board();
+    let number = board.count.load(Ordering::Relaxed);
+    if number as usize == MOST {
+        return None;
+    }
+    let (options, file) = (options.get(), board.file(number as i64));
+    file.name.store(name_handle(options.file_name), Ordering::Relaxed);
+    file.path_key.store(name_handle(options.path_key), Ordering::Relaxed);
+    file.jsx.store(options.module_options.get().jsx, Ordering::Relaxed);
+    file.force.store(options.module_options.get().force, Ordering::Relaxed);
+    board.count.store(number + 1, Ordering::Release);
+    board.change();
+    Some(number as i64)
+}
+
+pub fn posted_file(number: i64) -> Id<ast::SourceFileParseOptions> {
+    let file = board().file(number);
+    alloc(ast::SourceFileParseOptions {
+        file_name: name_at(file.name.load(Ordering::Relaxed)),
+        path_key: name_at(file.path_key.load(Ordering::Relaxed)),
+        module_options: alloc(ast::ExternalModuleIndicatorOptions {
+            jsx: file.jsx.load(Ordering::Relaxed),
+            force: file.force.load(Ordering::Relaxed),
+        }),
+    })
+}
+
+// Whether this process is one of the workers.
+pub fn start_file_workers(count: i64) -> bool {
+    let used = offset_of!(Board, files) + board().count.load(Ordering::Relaxed) as usize * size_of::<PostedFile>();
+    if shared() || !share_names() || unsafe { ts_share(BOARD, used, BOARD_SIZE) } == 0 {
+        return false;
+    }
+    let worker = start(count as usize, PARSED, PARSED_SIZE).unwrap_or(0) != 0;
+    if worker {
+        // It needs few pages, and all processors have work.
+        without_helper(Helper::Never);
+        use_own_room();
+    }
+    worker
+}
+
+// Whether nobody had it yet.
+pub fn take_file(number: i64) -> bool {
+    !board().file(number).taken.swap(true, Ordering::AcqRel)
+}
+
+pub fn take_any_file() -> Option<i64> {
+    let board = board();
+    loop {
+        let number = board.next.load(Ordering::Acquire);
+        if number >= board.count.load(Ordering::Acquire) {
+            return None;
+        }
+        let first = board.next.compare_exchange(number, number + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+        if first && take_file(number as i64) {
+            return Some(number as i64);
+        }
+    }
+}
+
+// For a worker. None once the first process needs no more files.
+pub fn next_file() -> Option<i64> {
+    let board = board();
+    loop {
+        let seen = board.changes.load(Ordering::SeqCst);
+        if board.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let number = take_any_file();
+        if number.is_some() {
+            return number;
+        }
+        board.sleep(seen);
+    }
+}
+
+// The next file starts on a new page. The first process may already have its own copy of the
+// last one of this file.
+pub fn finish_file(number: i64, file: Option<Id<crate::compiler::LoadedFile>>) {
+    let (board, room) = (board(), own_room());
+    let end = heap_end() + 4095 & !4095;
+    let place = board.file(number);
+    if let Some(file) = file && end <= room.end {
+        place.file.store(file.slot(), Ordering::Relaxed);
+    }
+    board.used.fetch_add(end - room.at, Ordering::Relaxed);
+    board.finish(number);
+    board.change();
+    // There has to be room for one more, however large.
+    if end + (256 << 20) > room.end {
+        end_worker();
+    }
+    WORKERS.lock().unwrap().own = Some(Room { at: end, ..room });
+    move_heap(end);
+}
+
+pub fn end_worker() {
+    unsafe { ts_end_worker() }
+}
+
+// For the first process: the next one that a worker has finished.
+pub fn finished_file() -> Option<i64> {
+    let board = board();
+    let place = board.seen.load(Ordering::Relaxed);
+    let number = board.file(place as i64).finished.load(Ordering::Acquire);
+    if number == 0 {
+        return None;
+    }
+    board.seen.store(place + 1, Ordering::Relaxed);
+    Some(number as i64 - 1)
+}
+
+// Sleep until there may be a finished file. False if a worker has ended, which only happens
+// before all are finished if it failed or has no more room.
+pub fn wait_for_files() -> bool {
+    let board = board();
+    let changes = board.changes.load(Ordering::SeqCst);
+    if board.file(board.seen.load(Ordering::Relaxed) as i64).finished.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    board.sleep(changes);
+    board.changes.load(Ordering::SeqCst) != changes
+        || !WORKERS.lock().unwrap().channels.iter().any(|&channel| channel >= 0 && unsafe { ts_ended(channel) } != 0)
+}
+
+pub fn loaded_file(number: i64) -> Option<Id<crate::compiler::LoadedFile>> {
+    let file = board().file(number).file.load(Ordering::Relaxed);
+    if file == 0 { None } else { Some(Id::from_slot(file)) }
+}
+
+pub fn end_file_workers() {
+    let board = board();
+    board.closed.store(true, Ordering::Release);
+    board.change();
+    unsafe { (*root()).elsewhere = board.used.load(Ordering::Relaxed) };
+}
+
+pub fn has_threads() -> bool {
+    shared()
+}

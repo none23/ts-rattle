@@ -3,7 +3,6 @@ use crate::*;
 
 // Complete ProvideSignatureHelp/GetSignatureHelpItems request policy.
 pub fn signature_help(
-    h: &Heap,
     owner: Id<api::Session>,
     program: Id<api::Program>,
     file: Id<ast::SourceFile>,
@@ -14,27 +13,32 @@ pub fn signature_help(
     cancellation: Option<Variant>,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
     snapshot_host: Option<Variant>,
-) -> Res<Option<Variant>> {
-    for projection in ast::projected_positions(h, file, position, 2i64)?.walk(h) {
-        if (projection.read(h).fidelity > 1i64) {
+) -> Option<Variant> {
+    for projection in ast::projected_positions(file, position, 2i64).walk() {
+        if (projection.get().fidelity > 1i64) {
             continue;
         };
-        let query_slot = compiler::program_checker_slot(h)?;
+        let query_slot = compiler::program_checker_slot();
         {
-            let _scope1 = (|| -> Res<Jump<Option<Variant>, ()>> {
+            let mut _scope1_finish = || -> () {
+                {
+                    compiler::compiler_ProgramCheckerSlot_release(query_slot);
+                };
+            };
+            let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+            _scope1_node.enter();
+            let _scope1 = (|| -> Jump<Option<Variant>, ()> {
                 let checker = api::api_Program_acquire_checker(
-                    h,
                     program,
                     owner,
                     query_slot,
                     checker_request,
-                    Some(projection.read(h).file),
-                )?;
+                    Some(projection.get().file),
+                );
                 let state = lsp_services::signature_help_state(
-                    h,
                     owner,
                     program,
-                    projection.read(h).file,
+                    projection.get().file,
                     encoding,
                     preferences,
                     context,
@@ -42,456 +46,388 @@ pub fn signature_help(
                     Some(checker),
                     checker_request,
                     snapshot_host,
-                )?;
-                let result = lsp_services::signature_help_at_position(h, state, projection.read(h).position)?;
-                Ok(Jump::Next(if (result).is_some() {
-                    return Ok(Jump::Return(Some((result).unwrap())));
-                }))
+                );
+                let result = lsp_services::signature_help_at_position(state, projection.get().position);
+                Jump::Next(if (result).is_some() {
+                    return Jump::Return(Some((result).unwrap()));
+                })
             })();
-            {
-                let _cleanup = h.deferred();
-                let h = _cleanup.as_ref().unwrap_or(h);
-                compiler::compiler_ProgramCheckerSlot_release(h, query_slot)?;
-            };
-            match h.after_defer(_scope1) {
-                Ok(Jump::Next(v)) => v,
-                Ok(Jump::Return(v)) => return Ok(v),
-                Ok(Jump::Break) => break,
-                Ok(Jump::Continue) => continue,
-                Err(e) => return Err(e),
+            _scope1_node.finish();
+            match _scope1 {
+                Jump::Next(v) => v,
+                Jump::Return(v) => return v,
+                Jump::Break => break,
+                Jump::Continue => continue,
             }
         }
     }
-    Ok(None)
+    None
 }
 
-pub fn signature_help_trigger_reason(h: &Heap, context: Option<Id<options::OptionObject>>) -> Res<i64> {
+pub fn signature_help_trigger_reason(context: Option<Id<options::OptionObject>>) -> i64 {
     if (context).is_none() {
-        return Ok(0i64);
+        return 0i64;
     };
-    let kind = api::integer(
-        h,
-        options::options_OptionObject_value(h, (context).unwrap(), h.bytes(b"triggerKind"))?,
-    )?;
+    let kind = api::integer(options::options_OptionObject_value(
+        (context).unwrap(),
+        bytes!(537399189, b"triggerKind").suffix(0),
+    ));
     let retrigger = equivalent(
-        h,
-        options::options_OptionObject_value(h, (context).unwrap(), h.bytes(b"isRetrigger"))?,
+        options::options_OptionObject_value((context).unwrap(), bytes!(537399193, b"isRetrigger").suffix(0)),
         Some(pack(true)),
     );
     if (kind == 2i64) {
-        if (options::options_OptionObject_value(h, (context).unwrap(), h.bytes(b"triggerCharacter"))?).is_none() {
-            return Ok(1i64);
+        if (options::options_OptionObject_value((context).unwrap(), bytes!(536872172, b"triggerCharacter").suffix(0)))
+            .is_none()
+        {
+            return 1i64;
         };
-        return Ok(if retrigger { 3i64 } else { 2i64 });
+        return if retrigger { 3i64 } else { 2i64 };
     };
     if (kind == 3i64) {
-        return Ok(if retrigger { 3i64 } else { 2i64 });
+        return if retrigger { 3i64 } else { 2i64 };
     };
-    Ok(1i64)
+    1i64
 }
 
 pub fn signature_help_in_string(
-    h: &Heap,
     state: Id<lsp_services::SignatureHelpState>,
     node: Id<ast::Node>,
     position: i64,
-) -> Res<bool> {
+) -> bool {
     if (!ast::kind_in(
-        h,
-        node.read(h).kind,
-        crate::list(
-            h,
-            vec![
-                ast::Kind::StringLiteral,
-                ast::Kind::NoSubstitutionTemplateLiteral,
-                ast::Kind::TemplateHead,
-                ast::Kind::TemplateMiddle,
-                ast::Kind::TemplateTail,
-            ],
-        ),
-    )?) {
-        return Ok(false);
+        node.get().kind,
+        crate::list([
+            ast::Kind::StringLiteral,
+            ast::Kind::NoSubstitutionTemplateLiteral,
+            ast::Kind::TemplateHead,
+            ast::Kind::TemplateMiddle,
+            ast::Kind::TemplateTail,
+        ]),
+    )) {
+        return false;
     };
-    let start = scanner::token_pos_of_node(
-        h,
-        node,
-        state.read(h).file,
-        state.read(h).navigation.read(h).characters,
-        false,
-    )?;
-    if ((start < position) && (position < node.read(h).end)) {
-        return Ok(true);
+    let start = scanner::token_pos_of_node(node, state.get().file, state.get().navigation.get().characters, false);
+    if ((start < position) && (position < (node.get().end as i64))) {
+        return true;
     };
-    let data = node.read(h).data;
+    let data = node.get().data.variant();
     let unterminated = match data {
         _case1 if is::<Id<ast::Literal>>(_case1) => {
-            (((unpack::<Id<ast::Literal>>(data).read(h).token_flags
-                | unpack::<Id<ast::Literal>>(data).read(h).template_flags)
-                & scanner::bit(h, scanner::Flag::Unterminated)?)
+            (((unpack::<Id<ast::Literal>>(data).get().token_flags
+                | unpack::<Id<ast::Literal>>(data).get().template_flags)
+                & 4i64)
                 != 0i64)
         }
         _case1 => false,
     };
-    Ok(((position == node.read(h).end) && unterminated))
+    ((position == (node.get().end as i64)) && unterminated)
 }
 
-pub fn signature_help_at_position(
-    h: &Heap,
-    state: Id<lsp_services::SignatureHelpState>,
-    position: i64,
-) -> Res<Option<Variant>> {
-    let starting = ast_navigation::find_preceding_token(h, state.read(h).file, position, state.read(h).navigation)?;
+pub fn signature_help_at_position(state: Id<lsp_services::SignatureHelpState>, position: i64) -> Option<Variant> {
+    let starting = ast_navigation::find_preceding_token(state.get().file, position, state.get().navigation);
     if (starting).is_none() {
-        return Ok(None);
+        return None;
     };
-    let reason = lsp_services::signature_help_trigger_reason(h, state.read(h).context)?;
+    let reason = lsp_services::signature_help_trigger_reason(state.get().context);
     let syntactic = (reason == 2i64);
     if (syntactic
-        && (lsp_services::signature_help_in_string(h, state, (starting).unwrap(), position)?
-            || lsp_services::hover_in_comment(
-                h,
-                state.read(h).file,
-                position,
-                (starting).unwrap(),
-                state.read(h).navigation,
-            )?))
+        && (lsp_services::signature_help_in_string(state, (starting).unwrap(), position)
+            || lsp_services::hover_in_comment(state.get().file, position, (starting).unwrap(), state.get().navigation)))
     {
-        return Ok(None);
+        return None;
     };
     let info = lsp_services::signature_help_containing_argument(
-        h,
-        alloc(
-            h,
-            lsp_services::SignatureHelpNavigation {
-                file: state.read(h).file,
-                checker: state.read(h).checker,
-                navigation: state.read(h).navigation,
-            },
-        ),
+        crate::locals().hold(lsp_services::SignatureHelpNavigation {
+            file: state.get().file,
+            checker: state.get().checker,
+            navigation: state.get().navigation,
+        }),
         (starting).unwrap(),
         position,
         (reason == 1i64),
-    )?;
-    if ((info).is_none() || lsp_services::signature_help_canceled(h, state)?) {
-        return Ok(None);
+    );
+    if ((info).is_none() || lsp_services::signature_help_canceled(state)) {
+        return None;
     };
-    let candidate =
-        lsp_services::signature_help_candidate_info(h, state, (info).unwrap(), (starting).unwrap(), syntactic)?;
-    if lsp_services::signature_help_canceled(h, state)? {
-        return Ok(None);
+    let candidate = lsp_services::signature_help_candidate_info(state, (info).unwrap(), (starting).unwrap(), syntactic);
+    if lsp_services::signature_help_canceled(state) {
+        return None;
     };
     if (candidate).is_none() {
-        if ((state.read(h).file.read(h).script_kind == 1i64) || (state.read(h).file.read(h).script_kind == 2i64)) {
-            return lsp_services::signature_help_js_fallback(h, state, (info).unwrap());
+        if ((state.get().file.get().script_kind == 1i64) || (state.get().file.get().script_kind == 2i64)) {
+            return lsp_services::signature_help_js_fallback(state, (info).unwrap());
         };
-        return Ok(None);
+        return None;
     };
-    if ((candidate).unwrap().read(h).type_).is_some() {
+    if ((candidate).unwrap().get().type_).is_some() {
         return lsp_services::signature_help_type_items(
-            h,
             state,
-            match (candidate).unwrap().read(h).type_ {
+            match (candidate).unwrap().get().type_ {
                 Some(_value1) => _value1,
-                None => {
-                    return Err(h.panic_at(
-                        "lsp_services.signature_help_at_position",
-                        h.text("Type-help symbol disappeared"),
-                    ));
-                }
+                None => panic_at(
+                    text!(537399197, "lsp_services.signature_help_at_position"),
+                    text!(537399204, "Type-help symbol disappeared"),
+                ),
             },
             (info).unwrap(),
         );
     };
     lsp_services::signature_help_create_items(
-        h,
         state,
-        (candidate).unwrap().read(h).candidates,
-        (candidate).unwrap().read(h).resolved,
+        (candidate).unwrap().get().candidates,
+        (candidate).unwrap().get().resolved,
         (info).unwrap(),
         syntactic,
     )
 }
 
 pub fn signature_help_type_items(
-    h: &Heap,
     state: Id<lsp_services::SignatureHelpState>,
     symbol: Id<ast::Symbol>,
     info: Id<lsp_services::SignatureArgumentInfo>,
-) -> Res<Option<Variant>> {
+) -> Option<Variant> {
     put!(
-        h,
         state,
         builder,
-        Some(lsp_services::hover_classified_builder(h, state.read(h).checker)?)
+        Some(lsp_services::hover_classified_builder(state.get().checker))
     );
-    let types = checker::checker_local_type_parameters(h, state.read(h).checker, symbol)?;
+    let types = checker::checker_local_type_parameters(state.get().checker, symbol);
     if (types).is_none() {
-        return Ok(None);
+        return None;
     };
-    let parameters: List<Option<Variant>> = new_list::<Option<Variant>>(h);
-    let mut text = checker::checker_symbol_to_string(h, state.read(h).checker, symbol)?;
-    if ((types).unwrap().length(h) != 0i64) {
-        text = text.concat(h, h.bytes(b"<"));
+    let parameters: List<Option<Variant>> = list_to_push::<Option<Variant>>();
+    let mut text = checker::checker_symbol_to_string(state.get().checker, symbol);
+    if ((types).unwrap().length() != 0i64) {
+        text = text.concat(bytes!(536905303, b"<"));
     };
     {
         let mut i = 0i64;
-        while (i < (types).unwrap().length(h)) {
+        while (i < (types).unwrap().length()) {
             {
                 let parameter = lsp_services::signature_help_type_parameter(
-                    h,
                     state,
-                    (types).unwrap().item(h, i),
-                    lsp_services::signature_help_enclosing(h, info)?,
-                )?;
-                parameters.push(h, Some(pack(parameter.read(h).info)));
-                if (i != 0i64) {
-                    text = text.concat(h, h.bytes(b", "));
-                };
-                text = text.concat(
-                    h,
-                    api::text(
-                        h,
-                        options::options_OptionObject_value(h, parameter.read(h).info, h.bytes(b"label"))?,
-                    )?,
+                    (types).unwrap().item(i),
+                    lsp_services::signature_help_enclosing(info),
                 );
+                parameters.push(Some(pack(parameter.get().info)));
+                if (i != 0i64) {
+                    text = text.concat(bytes!(536895199, b", "));
+                };
+                text = text.concat(api::text(options::options_OptionObject_value(
+                    parameter.get().info,
+                    bytes!(536872202, b"label").suffix(0),
+                )));
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    if ((types).unwrap().length(h) != 0i64) {
-        text = text.concat(h, h.bytes(b">"));
+    if ((types).unwrap().length() != 0i64) {
+        text = text.concat(bytes!(536905311, b">"));
     };
-    let item = api::record(h)?;
-    options::options_OptionObject_set(h, item, h.bytes(b"label"), Some(pack(text)))?;
-    options::options_OptionObject_set(h, item, h.bytes(b"parameters"), Some(pack(api::array(h, parameters)?)))?;
-    let result = api::record(h)?;
+    let item = api::record();
+    options::options_OptionObject_set(item, bytes!(536872202, b"label").suffix(0), Some(pack(text)));
     options::options_OptionObject_set(
-        h,
+        item,
+        bytes!(536878671, b"parameters").suffix(0),
+        Some(pack(api::array(parameters))),
+    );
+    let result = api::record();
+    options::options_OptionObject_set(
         result,
-        h.bytes(b"signatures"),
-        Some(pack(api::array(h, crate::list(h, vec![Some(pack(item))]))?)),
-    )?;
-    options::options_OptionObject_set(h, result, h.bytes(b"activeSignature"), Some(pack(alloc(h, Big(0i128)))))?;
-    if ((types).unwrap().length(h) != 0i64) {
-        if state.read(h).per_signature {
+        bytes!(537399210, b"signatures").suffix(0),
+        Some(pack(api::array(crate::list([Some(pack(item))])))),
+    );
+    options::options_OptionObject_set(
+        result,
+        bytes!(537399214, b"activeSignature").suffix(0),
+        Some(pack(alloc(Big(0i128)))),
+    );
+    if ((types).unwrap().length() != 0i64) {
+        if state.get().per_signature {
             options::options_OptionObject_set(
-                h,
                 item,
-                h.bytes(b"activeParameter"),
-                Some(pack(alloc(
-                    h,
-                    lsp_services::signature_help_uint32(h, info.read(h).index)?,
-                ))),
-            )?;
+                bytes!(537399218, b"activeParameter").suffix(0),
+                Some(pack(alloc(lsp_services::signature_help_uint32(info.get().index)))),
+            );
         } else {
             options::options_OptionObject_set(
-                h,
                 result,
-                h.bytes(b"activeParameter"),
-                Some(pack(alloc(
-                    h,
-                    lsp_services::signature_help_uint32(h, info.read(h).index)?,
-                ))),
-            )?;
+                bytes!(537399218, b"activeParameter").suffix(0),
+                Some(pack(alloc(lsp_services::signature_help_uint32(info.get().index)))),
+            );
         }
     };
-    Ok(Some(pack(result)))
+    Some(pack(result))
 }
 
 pub fn signature_help_file_state(
-    h: &Heap,
     state: Id<lsp_services::SignatureHelpState>,
     file: Id<ast::SourceFile>,
-) -> Res<Id<lsp_services::SignatureHelpState>> {
-    Ok(alloc(
-        h,
-        lsp_services::SignatureHelpState {
-            owner: state.read(h).owner,
-            program: state.read(h).program,
-            file,
-            checker: state.read(h).checker,
-            navigation: state.read(h).navigation,
-            encoding: state.read(h).encoding,
-            preferences: state.read(h).preferences,
-            context: state.read(h).context,
-            cancellation: state.read(h).cancellation,
-            location_mapper: state.read(h).location_mapper,
-            builder: state.read(h).builder,
-            doc_format: state.read(h).doc_format,
-            markdown: state.read(h).markdown,
-            visual_studio: state.read(h).visual_studio,
-            per_signature: state.read(h).per_signature,
-            null_active: state.read(h).null_active,
-        },
-    ))
+) -> Id<lsp_services::SignatureHelpState> {
+    alloc(lsp_services::SignatureHelpState {
+        owner: state.get().owner,
+        program: state.get().program,
+        file,
+        checker: state.get().checker,
+        navigation: state.get().navigation,
+        encoding: state.get().encoding,
+        preferences: state.get().preferences,
+        context: state.get().context,
+        cancellation: state.get().cancellation,
+        location_mapper: state.get().location_mapper,
+        builder: state.get().builder,
+        doc_format: state.get().doc_format,
+        markdown: state.get().markdown,
+        visual_studio: state.get().visual_studio,
+        per_signature: state.get().per_signature,
+        null_active: state.get().null_active,
+    })
 }
 
 pub fn signature_help_js_fallback(
-    h: &Heap,
     state: Id<lsp_services::SignatureHelpState>,
     info: Id<lsp_services::SignatureArgumentInfo>,
-) -> Res<Option<Variant>> {
-    if (info.read(h).invocation.read(h).kind == 3i64) {
-        return Ok(None);
+) -> Option<Variant> {
+    if (info.get().invocation.get().kind == 3i64) {
+        return None;
     };
-    let expression = lsp_services::signature_help_expression(h, info)?;
-    if (expression.read(h).kind != ast::Kind::PropertyAccessExpression) {
-        return Ok(None);
+    let expression = lsp_services::signature_help_expression(info);
+    if (expression.get().kind != ast::Kind::PropertyAccessExpression) {
+        return None;
     };
-    let name = ast::node_name(h, expression)?;
-    if ((name).is_none() || (ast::ast_Node_text(h, (name).unwrap())?.length(h) == 0i64)) {
-        return Ok(None);
+    let name = ast::node_name(expression);
+    if ((name).is_none() || (early_ast_Node_text!((name).unwrap()).length() == 0i64)) {
+        return None;
     };
     for file in state
-        .read(h)
+        .get()
         .program
-        .read(h)
+        .get()
         .state
-        .read(h)
+        .get()
         .includes
-        .read(h)
+        .get()
         .files
-        .read(h)
+        .get()
         .files
-        .walk(h)
+        .walk()
     {
-        let result = lsp_services::signature_help_js_file_fallback(h, state, info, file, (name).unwrap())?;
+        let result = lsp_services::signature_help_js_file_fallback(state, info, file, (name).unwrap());
         if (result).is_some() {
-            return Ok(Some((result).unwrap()));
+            return Some((result).unwrap());
         }
     }
-    Ok(None)
+    None
 }
 
 pub fn signature_help_js_file_fallback(
-    h: &Heap,
     state: Id<lsp_services::SignatureHelpState>,
     info: Id<lsp_services::SignatureArgumentInfo>,
     file: Id<ast::SourceFile>,
     name: Id<ast::Node>,
-) -> Res<Option<Variant>> {
-    let stack = crate::list(
-        h,
-        vec![match file.read(h).node {
-            Some(_value1) => _value1,
-            None => {
-                return Err(h.panic_at(
-                    "lsp_services.signature_help_js_file_fallback",
-                    h.text("Signature fallback file has no root"),
-                ));
-            }
-        }],
-    );
-    while (stack.length(h) != 0i64) {
+) -> Option<Variant> {
+    let _stack_frame = crate::locals();
+    let stack = _stack_frame.items([match file.get().node {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(537399222, "lsp_services.signature_help_js_file_fallback"),
+            text!(537399230, "Signature fallback file has no root"),
+        ),
+    }]);
+    while (stack.length() != 0i64) {
         {
-            let node = match stack.pop(h) {
+            let node = match stack.pop() {
                 Some(_value2) => _value2,
-                None => {
-                    return Err(h.panic_at(
-                        "lsp_services.signature_help_js_file_fallback",
-                        h.text("Signature fallback stack disappeared"),
-                    ));
-                }
+                None => panic_at(
+                    text!(537399222, "lsp_services.signature_help_js_file_fallback"),
+                    text!(537399237, "Signature fallback stack disappeared"),
+                ),
             };
             if (same_bytes(
-                h,
-                lsp_services::signature_help_declaration_name(h, node)?,
-                ast::ast_Node_text(h, name)?,
-            ) && (node.read(h).symbol).is_some())
+                lsp_services::signature_help_declaration_name(node),
+                early_ast_Node_text!(name),
+            ) && (node.get().symbol).is_some())
             {
                 let type_ = checker::checker_hover_type_of_symbol_at_location(
-                    h,
-                    state.read(h).checker,
-                    match node.read(h).symbol {
+                    state.get().checker,
+                    match node.get().symbol {
                         Some(_value3) => _value3,
-                        None => {
-                            return Err(h.panic_at(
-                                "lsp_services.signature_help_js_file_fallback",
-                                h.text("Named declaration lost its symbol"),
-                            ));
-                        }
+                        None => panic_at(
+                            text!(537399222, "lsp_services.signature_help_js_file_fallback"),
+                            text!(537399244, "Named declaration lost its symbol"),
+                        ),
                     },
                     Some(node),
-                )?;
+                );
                 let signatures = match checker::checker_get_signatures_of_type(
-                    h,
-                    state.read(h).checker,
+                    state.get().checker,
                     type_,
                     checker::SignatureKind::Call,
-                )? {
+                ) {
                     Some(_value4) => _value4,
-                    None => new_list::<Id<checker::Signature>>(h),
+                    None => new_list::<Id<checker::Signature>>(),
                 };
-                if (signatures.length(h) != 0i64) {
+                if (signatures.length() != 0i64) {
                     let result = lsp_services::signature_help_create_items(
-                        h,
-                        lsp_services::signature_help_file_state(h, state, file)?,
+                        lsp_services::signature_help_file_state(state, file),
                         signatures,
-                        Some(signatures.item(h, 0i64)),
+                        Some(signatures.item(0i64)),
                         info,
                         true,
-                    )?;
+                    );
                     if (result).is_some() {
-                        return Ok(Some((result).unwrap()));
+                        return Some((result).unwrap());
                     }
                 }
             };
-            let children = ast::ast_Node_children(h, node)?;
+            let children = ast::ast_Node_children(node);
             {
-                let mut i = (children.length(h)).checked_sub(1i64).unwrap();
+                let mut i = (children.length()).checked_sub(1i64).unwrap();
                 while (i >= 0i64) {
                     {
-                        stack.push(h, children.item(h, i));
+                        stack.push(children.item(i));
                     };
                     i = (i).checked_sub(1i64).unwrap();
                 }
             }
         };
     }
-    Ok(None)
+    None
 }
 
-pub fn signature_help_declaration_name(h: &Heap, node: Id<ast::Node>) -> Res<Bytes> {
-    let name = ast::non_assigned_declaration_name(h, node)?;
+pub fn signature_help_declaration_name(node: Id<ast::Node>) -> Bytes {
+    let name = ast::non_assigned_declaration_name(node);
     if (name).is_none() {
-        return Ok(h.bytes(b""));
+        return bytes!(536871491, b"");
     };
-    if ((name).unwrap().read(h).kind == ast::Kind::ComputedPropertyName) {
-        let expression = ast::node_expression(h, (name).unwrap())?;
+    if ((name).unwrap().get().kind == ast::Kind::ComputedPropertyName) {
+        let expression = ast::node_expression((name).unwrap());
         if (expression).is_none() {
-            return Ok(h.bytes(b""));
+            return bytes!(536871491, b"");
         };
-        if ast::string_or_numeric(h, (expression).unwrap())? {
-            return ast::ast_Node_text(h, (expression).unwrap());
+        if ast::string_or_numeric((expression).unwrap()) {
+            return early_ast_Node_text!((expression).unwrap());
         };
-        if ((expression).unwrap().read(h).kind == ast::Kind::PropertyAccessExpression) {
-            return ast::ast_Node_text(
-                h,
-                match ast::node_name(h, (expression).unwrap())? {
-                    Some(_value1) => _value1,
-                    None => {
-                        return Err(h.panic_at(
-                            "lsp_services.signature_help_declaration_name",
-                            h.text("Computed property access has no name"),
-                        ));
-                    }
-                },
-            );
+        if ((expression).unwrap().get().kind == ast::Kind::PropertyAccessExpression) {
+            return early_ast_Node_text!(match ast::node_name((expression).unwrap()) {
+                Some(_value1) => _value1,
+                None => panic_at(
+                    text!(537399251, "lsp_services.signature_help_declaration_name"),
+                    text!(537399259, "Computed property access has no name")
+                ),
+            });
         }
     } else if ast::kind_in(
-        h,
-        (name).unwrap().read(h).kind,
-        crate::list(
-            h,
-            vec![
-                ast::Kind::Identifier,
-                ast::Kind::PrivateIdentifier,
-                ast::Kind::StringLiteral,
-                ast::Kind::NumericLiteral,
-            ],
-        ),
-    )? {
-        return ast::ast_Node_text(h, (name).unwrap());
+        (name).unwrap().get().kind,
+        crate::list([
+            ast::Kind::Identifier,
+            ast::Kind::PrivateIdentifier,
+            ast::Kind::StringLiteral,
+            ast::Kind::NumericLiteral,
+        ]),
+    ) {
+        return early_ast_Node_text!((name).unwrap());
     };
-    return Ok(h.bytes(b""));
+    return bytes!(536871491, b"");
 }

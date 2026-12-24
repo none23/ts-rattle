@@ -13,7 +13,7 @@ import tempfile
 from prepare import ROOT, WORK
 
 
-def compile_project(work, cli, flags, **env):
+def compile_project(work, cli, flags):
     output = work / "dist"
     if output.exists():
         raise ValueError("The fixture must start with an empty output directory")
@@ -33,7 +33,7 @@ def compile_project(work, cli, flags, **env):
             *flags,
         ],
         cwd=work,
-        env=dict(os.environ, GOMAXPROCS="1", BAML_TELEMETRY="off", TS_BAML_RECORDING="off", **env),
+        env=dict(os.environ, GOMAXPROCS="1", BAML_TELEMETRY="off", TS_BAML_RECORDING="off"),
         capture_output=True,
         timeout=1200,
     )
@@ -50,13 +50,8 @@ def compile_project(work, cli, flags, **env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "target/ts-rattle")
-    transport = parser.add_mutually_exclusive_group()
-    transport.add_argument("--native", action="store_true", help="Invoke a standalone CLI directly")
-    transport.add_argument("--shared", action="store_true", help="Use the synchronized batch control")
     args = parser.parse_args()
-    binary = str(args.compiler.resolve(strict=True))
-    cli = binary if args.native else ROOT / "ts-rattle"
-    env = {} if args.native else {"TS_RATTLE_BIN": binary}
+    binary = args.compiler.resolve(strict=True)
     modes = {
         "js": ["--rootDir", "src"],
         "declarations": ["--declaration", "--declarationMap"],
@@ -71,8 +66,7 @@ def main():
                 raise ValueError(f"Unexpected reference result for {mode}: {expected}")
             if mode == "declarations" and (status != 1 or codes != ["TS7056"] * 5 + ["TS5011"]):
                 raise ValueError(f"Unexpected reference diagnostics: {expected}")
-            extra = ["--watch", "false"] if args.shared else []
-            actual, outputs = compile_project(work, cli, flags + extra, **env)
+            actual, outputs = compile_project(work, binary, flags)
             if actual != expected:
                 raise ValueError(f"{mode}: expected {expected}, got {actual}")
             if outputs != files:

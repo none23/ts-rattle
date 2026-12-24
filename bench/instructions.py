@@ -31,7 +31,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name")
     parser.add_argument("compiler", type=Path)
-    parser.add_argument("--transport", choices=("native", "host", "shared"), default="native")
     parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
@@ -41,12 +40,9 @@ def main():
     exe = args.compiler.resolve(strict=True)
     with exe.open("rb") as program:
         digest = file_digest(program, "sha256").hexdigest()
-    meta = dict(
-        name=args.name, sha256=digest, cpu=args.cpu, page_bytes=use_base_pages(), transport=args.transport
-    )
+    meta = dict(name=args.name, sha256=digest, cpu=args.cpu, page_bytes=use_base_pages())
     with tempfile.TemporaryDirectory() as tmp:
-        # For hosted builds, put perf behind the Python transport. Both paths
-        # use the same argument list and input verification as a timed run.
+        # The same argument list and input verification as a timed run.
         wrapper = Path(tmp).resolve() / "compiler"
         path = wrapper.with_suffix(".jsonl")
         command = shlex.join([
@@ -58,7 +54,7 @@ def main():
         modes = ["frontend", "check"]
         for n in range(args.rounds):
             for mode in modes:
-                row = sample(wrapper, mode, args.transport)
+                row = sample(wrapper, mode)
                 result = dict(meta, round=n, mode=mode, files=row["files"], fingerprint=row["fingerprint"])
                 print(json.dumps(dict(result, **counters(path))), flush=True)
                 path.unlink()

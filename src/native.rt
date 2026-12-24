@@ -1,0 +1,374 @@
+// The host of a batch command. It reads and writes files in this process.
+// Watch, editor and API sessions use the Python host and its transport.
+use crate::watch_host::{Entry, Reply, Request, Transport};
+use crate::*;
+use std::fs::File;
+use std::os::fd::FromRawFd;
+
+unsafe extern "C" {
+    fn ts_kind(path: *const u8, modified: *mut i64) -> i32;
+    fn ts_open(path: *const u8, size: *mut usize) -> i32;
+    fn ts_read(fd: i32, to: *mut u8, size: usize) -> isize;
+    fn ts_close(fd: i32);
+    fn ts_list(path: *const u8, size: *mut usize) -> *mut u8;
+    fn ts_free(data: *mut u8);
+    fn ts_real_path(path: *const u8, to: *mut u8) -> isize;
+    fn ts_write(path: *const u8, data: *const u8, size: usize, append: i32) -> i32;
+    fn ts_remove(path: *const u8) -> i32;
+    fn ts_set_modified(path: *const u8, seconds: i64, nanoseconds: i64) -> i32;
+    fn ts_print(fd: i32, data: *const u8, size: usize) -> i32;
+    fn ts_environment(name: *const u8) -> *const u8;
+    fn ts_reason(code: i32) -> *const u8;
+    fn ts_columns() -> i32;
+    fn ts_is_terminal() -> i32;
+    fn ts_clock(now: *mut i64, label: *mut u8) -> usize;
+    fn ts_exec(args: *const *const u8, this: *const u8);
+    fn ts_leave_helper();
+    fn ts_prefer_fast_cores(count: i32);
+    fn ts_child_start(args: *const *const u8, pipes: *mut i32) -> i32;
+}
+
+const LONGEST: usize = 4096;
+// Go counts time from year one.
+const EPOCH: i128 = 62135596800 * 1000000000;
+
+// Run a system call on a path. A path that the system can't express fails.
+fn at<T: Copy, F: FnOnce(*const u8) -> T + Drop>(path: Bytes, fail: T, call: F) -> T {
+    let s = path.as_slice();
+    if s.len() >= LONGEST || s.contains(&0) {
+        return fail;
+    }
+    let mut name = [0u8; LONGEST];
+    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), name.as_mut_ptr(), s.len()) };
+    call(name.as_ptr())
+}
+
+unsafe fn c_string(at: *const u8) -> &'static [u8] {
+    unsafe {
+        let mut len = 0;
+        while *at.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(at, len)
+    }
+}
+
+// The folder with the library files that are part of this program.
+static LIBRARY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+// Such a file is not read from disk again, nor looked for there.
+fn own_library_file(path: Bytes) -> Option<Bytes> {
+    let folder = LIBRARY.get()?;
+    let name = path::base_file_name(path);
+    if !path.as_slice().starts_with(folder.as_bytes()) || path.length() != (folder.len() + 1) as i64 + name.length() {
+        return None;
+    }
+    Some(prebuilt_files().lookup(name)?.get().text)
+}
+
+pub fn is_file(path: Bytes) -> bool {
+    if own_library_file(path).is_some() {
+        return true;
+    }
+    at(path, 0, |p| unsafe { ts_kind(p, std::ptr::null_mut()) }) == 1
+}
+pub fn is_directory(path: Bytes) -> bool {
+    at(path, 0, |p| unsafe { ts_kind(p, std::ptr::null_mut()) }) == 2
+}
+
+pub fn read(path: Bytes) -> Option<Bytes> {
+    if let Some(text) = own_library_file(path) {
+        return Some(text);
+    }
+    let mut size = 0usize;
+    let fd = at(path, -1, |p| unsafe { ts_open(p, &mut size) });
+    if fd < 0 {
+        return None;
+    }
+    let library = prebuilt_files().lookup(path::base_file_name(path));
+    let start = heap_end();
+    let text = unread(size, |to, room| unsafe { ts_read(fd, to, room) });
+    unsafe { ts_close(fd) };
+    // The program came with its library files. Use the room of another copy for lists.
+    if let (Some(known), Some(copy)) = (library, text) {
+        let known = known.get().text;
+        if same_bytes(known, copy) {
+            outgrow(start, heap_end() - start);
+            return Some(known);
+        }
+    }
+    text
+}
+
+pub fn entries(path: Bytes) -> List<Id<Entry>> {
+    let out = new_list();
+    let mut size = 0usize;
+    let data = at(path, std::ptr::null_mut(), |p| unsafe { ts_list(p, &mut size) });
+    if data.is_null() {
+        return out;
+    }
+    // Each entry has its flags in one byte and then its name.
+    let mut names: Vec<(&[u8], u8)> = Vec::new();
+    let mut start = 0;
+    while start < size {
+        let name = unsafe { c_string(data.add(start + 1)) };
+        names.push((name, unsafe { *data.add(start) }));
+        start += name.len() + 2;
+    }
+    names.sort_unstable();
+    for (name, flags) in names {
+        out.push(alloc(Entry {
+            name: buffer(name).to_hex(),
+            file: flags & 1 != 0,
+            directory: flags & 2 != 0,
+            symlink: flags & 4 != 0,
+        }));
+    }
+    unsafe { ts_free(data) };
+    out
+}
+
+pub fn real_path(path: Bytes) -> Bytes {
+    let mut target = [0u8; LONGEST];
+    let len = at(path, -1, |p| unsafe { ts_real_path(p, target.as_mut_ptr()) });
+    if len < 0 {
+        return path;
+    }
+    buffer(unsafe { std::slice::from_raw_parts(target.as_ptr(), len as usize) })
+}
+
+fn failure(op: &str, path: Bytes, code: i32) -> Option<Bytes> {
+    if code == 0 {
+        return None;
+    }
+    let mut text = Vec::new();
+    text.extend_from_slice(op.as_bytes());
+    text.push(b' ');
+    text.extend_from_slice(path.as_slice());
+    text.extend_from_slice(b": ");
+    for c in unsafe { c_string(ts_reason(code)) } {
+        text.push(c.to_ascii_lowercase());
+    }
+    Some(buffer(&text))
+}
+
+const INVALID: i32 = 22;
+
+fn write_to(op: &str, path: Bytes, text: Bytes) -> Option<Bytes> {
+    let s = text.as_slice();
+    let append = (op == "append") as i32;
+    let code = at(path, INVALID, |p| unsafe { ts_write(p, s.as_ptr(), s.len(), append) });
+    failure(op, path, code)
+}
+pub fn write(path: Bytes, text: Bytes) -> Option<Bytes> {
+    write_to("write", path, text)
+}
+
+pub fn print(text: Bytes) {
+    let s = text.as_slice();
+    if unsafe { ts_print(1, s.as_ptr(), s.len()) } != 0 {
+        std::process::exit(1);
+    }
+}
+
+fn set_modified(path: Bytes, time: i128) -> Option<Bytes> {
+    let ns = time - EPOCH;
+    // A time of zero keeps the file's own.
+    let (seconds, rest) = if time == 0 {
+        (0, -1)
+    } else {
+        (ns.div_euclid(1000000000) as i64, ns.rem_euclid(1000000000) as i64)
+    };
+    let code = at(path, INVALID, |p| unsafe { ts_set_modified(p, seconds, rest) });
+    failure("set_mtime", path, code)
+}
+
+// Requests that a batch command makes only a few times keep the transport's
+// form. None passes one on to the Python host.
+pub fn call(value: Id<Request>) -> Option<Id<Reply>> {
+    let request = value.get();
+    let empty = text_of("");
+    let mut clock = [0i64; 3];
+    let mut label = [0u8; 32];
+    let label_size = unsafe { ts_clock(clock.as_mut_ptr(), label.as_mut_ptr()) };
+    let mut reply = Reply {
+        error: None,
+        data: empty,
+        present: false,
+        value: 0,
+        flag: false,
+        is_file: false,
+        is_dir: false,
+        now: display(Big(clock[0] as i128 * 1000000000 + clock[1] as i128 + EPOCH)),
+        monotonic: display(clock[2]),
+        sequence: text_of("0"),
+        cancelled: false,
+        events: new_list(),
+        entries: new_list(),
+    };
+    let path = ok(from_hex(request.path));
+    let data = || ok(from_hex(request.data));
+    let mut failed = None;
+    match request.op.as_str() {
+        "stat" => {
+            let mut modified = [0i64; 2];
+            let kind = at(path, 0, |p| unsafe { ts_kind(p, modified.as_mut_ptr()) });
+            reply.present = kind != 0;
+            reply.is_file = kind == 1;
+            reply.is_dir = kind == 2;
+            if kind != 0 {
+                reply.data = display(Big(modified[0] as i128 * 1000000000 + modified[1] as i128 + EPOCH));
+            }
+        }
+        "clock" => {
+            reply.data = buffer(unsafe { std::slice::from_raw_parts(label.as_ptr(), label_size) }).to_hex();
+        }
+        "environment" => {
+            let found = at(path, std::ptr::null(), |p| unsafe { ts_environment(p) });
+            if !found.is_null() {
+                reply.present = true;
+                reply.data = buffer(unsafe { c_string(found) }).to_hex();
+            }
+        }
+        "tty" => reply.flag = unsafe { ts_is_terminal() } != 0,
+        "columns" => reply.value = unsafe { ts_columns() } as i64,
+        "console" => print(data()),
+        "stderr" => {
+            let text = data();
+            unsafe { ts_print(2, text.as_slice().as_ptr(), text.as_slice().len()) };
+        }
+        "write" | "append" => failed = write_to(request.op.as_str(), path, data()),
+        "remove" => {
+            let code = at(path, INVALID, |p| unsafe { ts_remove(p) });
+            failed = failure("remove", path, code);
+        }
+        "set_mtime" => failed = set_modified(path, request.data.as_str().parse::<i128>().unwrap()),
+        "runtime_profile" => {
+            if request.data.as_str().contains("\"op\":\"memory\"") {
+                reply.data = buffer(b"null").to_hex();
+            } else {
+                failed = Some(buffer(b"VM profiling is unavailable in a native build."));
+            }
+        }
+        // One thread needs no locks.
+        "mutex_new" | "channel_new" => reply.value = 1,
+        "mutex_lock" | "mutex_unlock" | "mutex_free" | "channel_free" | "cancelled" | "close" => {}
+        _ => return None,
+    }
+    reply.error = failed.map(|message| message.to_text());
+    Some(alloc(reply))
+}
+
+fn executable() -> String {
+    std::fs::read_link("/proc/self/exe").unwrap().to_string_lossy().to_string()
+}
+
+// The checkout or the unpacked archive around this executable.
+fn home() -> String {
+    let exe = executable();
+    let mut end = exe.len();
+    while let Some(slash) = exe.get(..end).unwrap().rfind('/') {
+        let folder = exe.get(..slash).unwrap();
+        if std::fs::metadata(&format!("{folder}/host/serve.py")).is_ok() {
+            return folder.to_string();
+        }
+        end = slash;
+    }
+    eprintln!("ts-rattle: could not find the lib and host folders of {exe}");
+    std::process::exit(1);
+}
+
+fn python(home: &str, args: &[String]) -> Vec<String> {
+    let mut words = vec!["python3\0".to_string(), format!("{home}/host/serve.py\0")];
+    for arg in args {
+        words.push(format!("{arg}\0"));
+    }
+    words
+}
+
+fn pointers(words: &[String]) -> Vec<*const u8> {
+    let mut out: Vec<*const u8> = words.iter().map(|word| word.as_ptr()).collect();
+    out.push(std::ptr::null());
+    out
+}
+
+pub fn helper() -> Id<Transport> {
+    let words = python(&home(), &["--facts".to_string()]);
+    let mut pipes = [-1i32, -1i32];
+    if unsafe { ts_child_start(pointers(&words).as_ptr(), pipes.as_mut_ptr()) } <= 0 {
+        raise(error(Reason::Io, "could not start the host"));
+    }
+    alloc(Transport {
+        output: FileId::attach(unsafe { File::from_raw_fd(pipes[0]) }),
+        input: FileId::attach(unsafe { File::from_raw_fd(pipes[1]) }),
+    })
+}
+
+// Exit right after this.
+pub fn leave_helper() {
+    unsafe { ts_leave_helper() };
+}
+
+// Hand a session over to the Python host. It starts this program again.
+pub fn serve(args: &[String]) -> ! {
+    let words = python(&home(), args);
+    let this = format!("{}\0", executable());
+    unsafe { ts_exec(pointers(&words).as_ptr(), this.as_ptr()) };
+    eprintln!("ts-rattle: could not start python3");
+    std::process::exit(1);
+}
+
+// Continue as the build that can share its heap between threads.
+pub fn start_server(args: &[String]) -> ! {
+    let mut words = vec![format!("{}-server\0", executable())];
+    words.extend(args.iter().map(|arg| format!("{arg}\0")));
+    let this = words[0].clone();
+    unsafe { ts_exec(pointers(&words).as_ptr(), this.as_ptr()) };
+    eprintln!("ts-rattle: could not start {}", this.trim_end_matches('\0'));
+    std::process::exit(1);
+}
+
+pub fn prefer_fast_cores() {
+    unsafe { ts_prefer_fast_cores(1) }
+}
+
+// `ts-rattle --prebuild FOLDER OUTPUT` parses and binds the library files in a folder and
+// writes the heap for scripts/build to append to the program.
+pub fn prebuild(args: &[String]) -> i64 {
+    options::option_catalog(text::case_tables());
+    text::js_case_tables();
+    diagnostics::message_catalog();
+    locale::create_tables();
+    let (names, texts) = (new_list(), new_list());
+    let folder = args[1].as_str();
+    let mut files: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("lib.") && name.ends_with(".d.ts"))
+        .collect();
+    files.sort();
+    for name in files {
+        names.push(text_of(name.as_str()).to_utf8());
+        texts.push(read(text_of(format!("{folder}/{name}").as_str()).to_utf8()).unwrap());
+    }
+    compiler::prebuild_files(names, texts);
+    std::fs::write(args[2].as_str(), heap_image()).unwrap();
+    0
+}
+
+pub fn command(args: &[String]) -> i64 {
+    let words = new_list();
+    for arg in args {
+        words.push(text_of(arg));
+    }
+    let current = std::env::current_dir().unwrap().to_string_lossy().to_string();
+    let bundled = std::env::var("TS_RATTLE_BUNDLED_LIBRARIES").map_or(true, |value| value != "0");
+    let library = std::env::var("TS_RATTLE_LIB_DIR").unwrap_or_else(|_| {
+        let own = format!("{}/lib", home());
+        if bundled {
+            LIBRARY.set(own.clone()).unwrap();
+        }
+        own
+    });
+    cli::command_direct(text_of(&current), text_of(&library), words, bundled)
+}

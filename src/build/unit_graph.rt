@@ -3,92 +3,89 @@ use crate::*;
 
 // Orchestrator.createBuildTasks/setupBuildTask/GenerateGraph and graph queries.
 // Heap frames preserve Native's DFS and cycle-stack semantics on deep graphs.
-pub fn graph_task(h: &Heap, graph: Id<build::BuildGraph>, path: Bytes) -> Res<Id<build::BuildTask>> {
-    Ok(match graph.read(h).tasks.lookup(h, path.to_hex(h)) {
+pub fn graph_task(graph: Id<build::BuildGraph>, path: Bytes) -> Id<build::BuildTask> {
+    match graph.get().tasks.lookup(path.to_hex()) {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "build.graph_task",
-                h.text("No build task found for ").plus(h, path.to_hex(h)),
-            ));
-        }
-    })
+        None => panic_at(
+            text!(536887973, "build.graph_task"),
+            crate::sum([text!(536887977, "No build task found for "), path.to_hex()]),
+        ),
+    }
 }
 
 pub fn reuse_or_create_task(
-    h: &Heap,
     graph: Id<build::BuildGraph>,
     old_tasks: Option<Map<Text, Id<build::BuildTask>>>,
     config: Bytes,
     path: Bytes,
     key: Text,
-) -> Res<Id<build::BuildTask>> {
+) -> Id<build::BuildTask> {
     if (old_tasks).is_none() {
-        return build::new_task(h, config, path, true);
+        return build::new_task(config, path, true);
     };
-    let existing = (old_tasks).unwrap().lookup(h, key);
+    let existing = (old_tasks).unwrap().lookup(key);
     if (existing).is_none() {
-        return build::new_task(h, config, path, false);
+        return build::new_task(config, path, false);
     };
-    if (!(existing).unwrap().read(h).dirty) {
-        return Ok((existing).unwrap());
+    if (!(existing).unwrap().get().dirty) {
+        return (existing).unwrap();
     };
-    build::build_TaskLifecycle_close_project(h, graph.read(h).lifecycle, (existing).unwrap())?;
-    let task = build::new_task(h, config, path, false)?;
-    put!(h, task, build_info, (existing).unwrap().read(h).build_info);
-    Ok(task)
+    build::build_TaskLifecycle_close_project(graph.get().lifecycle, (existing).unwrap());
+    let task = build::new_task(config, path, false);
+    put!(task, build_info, (existing).unwrap().get().build_info);
+    task
 }
 
 pub fn create_build_tasks(
-    h: &Heap,
     graph: Id<build::BuildGraph>,
     old_tasks: Option<Map<Text, Id<build::BuildTask>>>,
     configs: List<Bytes>,
-) -> Res<()> {
-    let pending: List<Bytes> = new_list::<Bytes>(h);
+) -> () {
+    let _pending_frame = crate::locals();
+    let pending: List<Bytes> = _pending_frame.list::<Bytes>();
     {
-        let mut i = (configs.length(h)).checked_sub(1i64).unwrap();
+        let mut i = (configs.length()).checked_sub(1i64).unwrap();
         while (i >= 0i64) {
             {
-                pending.push(h, configs.item(h, i));
+                pending.push(configs.item(i));
             };
             i = (i).checked_sub(1i64).unwrap();
         }
     }
-    while (pending.length(h) != 0i64) {
+    while (pending.length() != 0i64) {
         {
-            let config = match pending.pop(h) {
+            let config = match pending.pop() {
                 Some(_value1) => _value1,
-                None => return Err(h.panic_at("build.create_build_tasks", h.text("Missing build config"))),
+                None => panic_at(
+                    text!(536887982, "build.create_build_tasks"),
+                    text!(536887987, "Missing build config"),
+                ),
             };
-            let path = path::path_key(h, config, graph.read(h).cases)?;
-            let key = path.to_hex(h);
-            let task = build::reuse_or_create_task(h, graph, old_tasks, config, path, key)?;
-            if graph.read(h).tasks.has(h, key) {
+            let path = path::path_key(config, graph.get().cases);
+            let key = path.to_hex();
+            let task = build::reuse_or_create_task(graph, old_tasks, config, path, key);
+            if graph.get().tasks.has(key) {
                 continue;
             };
-            graph.read(h).tasks.insert(h, key, task);
+            graph.get().tasks.insert(key, task);
             put!(
-                h,
                 task,
                 resolved,
-                build::build_ConfigLoader_resolve(h, graph.read(h).loader, config, path)?
+                build::build_ConfigLoader_resolve(graph.get().loader, config, path)
             );
-            put!(h, task, upstream, new_list::<Id<build::UpstreamTask>>(h));
-            let resolved = task.read(h).resolved;
+            put!(task, upstream, new_list::<Id<build::UpstreamTask>>());
+            let resolved = task.get().resolved;
             if (resolved).is_some() {
-                let references = match options::options_ParsedCommandLine_resolved_project_reference_paths(
-                    h,
-                    (resolved).unwrap(),
-                )? {
-                    Some(_value2) => _value2,
-                    None => new_list::<Bytes>(h),
-                };
+                let references =
+                    match options::options_ParsedCommandLine_resolved_project_reference_paths((resolved).unwrap()) {
+                        Some(_value2) => _value2,
+                        None => no_items::<Bytes>(),
+                    };
                 {
-                    let mut i = (references.length(h)).checked_sub(1i64).unwrap();
+                    let mut i = (references.length()).checked_sub(1i64).unwrap();
                     while (i >= 0i64) {
                         {
-                            pending.push(h, references.item(h, i));
+                            pending.push(references.item(i));
                         };
                         i = (i).checked_sub(1i64).unwrap();
                     }
@@ -96,7 +93,7 @@ pub fn create_build_tasks(
             }
         };
     }
-    Ok(())
+    ()
 }
 
 #[derive(Clone, Copy)]
@@ -110,197 +107,171 @@ pub struct GraphFrame {
     pub reference_index: i64,
 }
 pub fn graph_frame(
-    h: &Heap,
     task: Id<build::BuildTask>,
     config: Bytes,
     downstream: Option<Id<build::BuildTask>>,
     circular: bool,
     index: i64,
-) -> Res<Id<build::GraphFrame>> {
-    Ok(alloc(
-        h,
-        build::GraphFrame {
-            task,
-            config,
-            downstream,
-            circular,
-            entered: false,
-            next_reference: 0i64,
-            reference_index: index,
-        },
-    ))
-}
-
-pub fn graph_connect(
-    h: &Heap,
-    graph: Id<build::BuildGraph>,
-    frame: Id<build::GraphFrame>,
-    stack: List<Id<build::GraphFrame>>,
-) -> Res<()> {
-    let downstream = frame.read(h).downstream;
-    if ((graph.read(h).command.read(h).compiler_options.read(h).watch == 2i64) && (downstream).is_some()) {
-        frame.read(h).task.read(h).downstream.push(h, (downstream).unwrap());
-    };
-    Ok(if (stack.length(h) != 0i64) {
-        stack
-            .item(h, (stack.length(h)).checked_sub(1i64).unwrap())
-            .read(h)
-            .task
-            .read(h)
-            .upstream
-            .push(
-                h,
-                alloc(
-                    h,
-                    build::UpstreamTask {
-                        task: frame.read(h).task,
-                        reference_index: frame.read(h).reference_index,
-                    },
-                ),
-            );
+) -> Id<build::GraphFrame> {
+    alloc(build::GraphFrame {
+        task,
+        config,
+        downstream,
+        circular,
+        entered: false,
+        next_reference: 0i64,
+        reference_index: index,
     })
 }
 
-pub fn graph_cycle_path(h: &Heap, stack: List<Id<build::GraphFrame>>) -> Res<Bytes> {
+pub fn graph_connect(
+    graph: Id<build::BuildGraph>,
+    frame: Id<build::GraphFrame>,
+    stack: List<Id<build::GraphFrame>>,
+) -> () {
+    let downstream = frame.get().downstream;
+    if ((graph.get().command.get().compiler_options.get().watch == 2i64) && (downstream).is_some()) {
+        frame.get().task.get().downstream.push((downstream).unwrap());
+    };
+    if (stack.length() != 0i64) {
+        stack
+            .item((stack.length()).checked_sub(1i64).unwrap())
+            .get()
+            .task
+            .get()
+            .upstream
+            .push(alloc(build::UpstreamTask {
+                task: frame.get().task,
+                reference_index: frame.get().reference_index,
+            }));
+    }
+}
+
+pub fn graph_cycle_path(stack: List<Id<build::GraphFrame>>) -> Bytes {
     // Only the ancestors have entered the cycle stack.
-    let mut cycle = h.bytes(b"");
+    let mut cycle = bytes!(536871491, b"");
     {
         let mut i = 0i64;
-        while (i < (stack.length(h)).checked_sub(1i64).unwrap()) {
+        while (i < (stack.length()).checked_sub(1i64).unwrap()) {
             {
                 if (i != 0i64) {
-                    cycle = cycle.concat(h, h.bytes(b"\n"));
+                    cycle = cycle.concat(bytes!(536887778, b"\n"));
                 };
-                cycle = cycle.concat(h, stack.item(h, i).read(h).config);
+                cycle = cycle.concat(stack.item(i).get().config);
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    Ok(cycle)
+    cycle
 }
 
 pub fn enter_graph_frame(
-    h: &Heap,
     graph: Id<build::BuildGraph>,
     stack: List<Id<build::GraphFrame>>,
     key: Text,
     completed: Map<Text, bool>,
     analyzing: Map<Text, bool>,
-) -> Res<bool> {
-    let frame = stack.item(h, (stack.length(h)).checked_sub(1i64).unwrap());
-    if completed.has(h, key) {
-        stack.pop(h);
-        build::graph_connect(h, graph, frame, stack)?;
-        return Ok(false);
+) -> bool {
+    let frame = stack.item((stack.length()).checked_sub(1i64).unwrap());
+    if completed.has(key) {
+        stack.pop();
+        build::graph_connect(graph, frame, stack);
+        return false;
     };
-    if analyzing.has(h, key) {
-        if (!frame.read(h).circular) {
-            graph.read(h).errors.push(
-                h,
-                options::compiler_diagnostic(
-                    h,
-                    6202i64,
-                    crate::list(h, vec![pack(build::graph_cycle_path(h, stack)?)]),
-                )?,
-            );
+    if analyzing.has(key) {
+        if (!frame.get().circular) {
+            graph.get().errors.push(options::compiler_diagnostic(
+                6202i64,
+                crate::locals().items([pack(build::graph_cycle_path(stack))]),
+            ));
         };
-        stack.pop(h);
-        return Ok(false);
+        stack.pop();
+        return false;
     };
-    analyzing.insert(h, key, true);
-    put!(h, frame, entered, true);
-    Ok(true)
+    analyzing.insert(key, true);
+    put!(frame, entered, true);
+    true
 }
 
 pub fn setup_build_task(
-    h: &Heap,
     graph: Id<build::BuildGraph>,
     config: Bytes,
     completed: Map<Text, bool>,
     analyzing: Map<Text, bool>,
-) -> Res<()> {
-    let stack: List<Id<build::GraphFrame>> = crate::list(
-        h,
-        vec![build::graph_frame(
-            h,
-            build::graph_task(h, graph, path::path_key(h, config, graph.read(h).cases)?)?,
-            config,
-            None,
-            false,
-            (1i64).checked_neg().unwrap(),
-        )?],
-    );
-    while (stack.length(h) != 0i64) {
+) -> () {
+    let _stack_frame = crate::locals();
+    let stack: List<Id<build::GraphFrame>> = _stack_frame.items([build::graph_frame(
+        build::graph_task(graph, path::path_key(config, graph.get().cases)),
+        config,
+        None,
+        false,
+        (1i64).checked_neg().unwrap(),
+    )]);
+    while (stack.length() != 0i64) {
         {
-            let frame = stack.item(h, (stack.length(h)).checked_sub(1i64).unwrap());
-            let task = frame.read(h).task;
-            let key = task.read(h).path.to_hex(h);
-            if ((!frame.read(h).entered) && (!build::enter_graph_frame(h, graph, stack, key, completed, analyzing)?)) {
+            let frame = stack.item((stack.length()).checked_sub(1i64).unwrap());
+            let task = frame.get().task;
+            let key = task.get().path.to_hex();
+            if ((!frame.get().entered) && (!build::enter_graph_frame(graph, stack, key, completed, analyzing))) {
                 continue;
             };
-            let resolved = task.read(h).resolved;
-            let mut references: List<Bytes> = new_list::<Bytes>(h);
+            let resolved = task.get().resolved;
+            let mut references: List<Bytes> = new_list::<Bytes>();
             if (resolved).is_some() {
-                references = match options::options_ParsedCommandLine_resolved_project_reference_paths(
-                    h,
-                    (resolved).unwrap(),
-                )? {
-                    Some(_value1) => _value1,
-                    None => new_list::<Bytes>(h),
-                };
+                references =
+                    match options::options_ParsedCommandLine_resolved_project_reference_paths((resolved).unwrap()) {
+                        Some(_value1) => _value1,
+                        None => new_list::<Bytes>(),
+                    };
             };
-            if (frame.read(h).next_reference < references.length(h)) {
-                let index = frame.read(h).next_reference;
+            if (frame.get().next_reference < references.length()) {
+                let index = frame.get().next_reference;
                 put!(
-                    h,
                     frame,
                     next_reference,
-                    (frame.read(h).next_reference).checked_add(1i64).unwrap()
+                    (frame.get().next_reference).checked_add(1i64).unwrap()
                 );
                 let parsed = match resolved {
                     Some(_value2) => _value2,
-                    None => return Err(h.panic_at("build.setup_build_task", h.text("Missing resolved graph config"))),
+                    None => panic_at(
+                        text!(536887992, "build.setup_build_task"),
+                        text!(536887997, "Missing resolved graph config"),
+                    ),
                 };
-                let reference = match parsed.read(h).parsed_config.read(h).project_references {
+                let reference = match parsed.get().parsed_config.get().project_references {
                     Some(_value3) => _value3,
-                    None => new_list::<Id<options::ProjectReference>>(h),
+                    None => no_items::<Id<options::ProjectReference>>(),
                 }
-                .item(h, index);
-                stack.push(
-                    h,
-                    build::graph_frame(
-                        h,
-                        build::graph_task(
-                            h,
-                            graph,
-                            path::path_key(h, references.item(h, index), graph.read(h).cases)?,
-                        )?,
-                        references.item(h, index),
-                        Some(task),
-                        (frame.read(h).circular || reference.read(h).circular),
-                        index,
-                    )?,
-                );
+                .item(index);
+                stack.push(build::graph_frame(
+                    build::graph_task(graph, path::path_key(references.item(index), graph.get().cases)),
+                    references.item(index),
+                    Some(task),
+                    (frame.get().circular || reference.get().circular),
+                    index,
+                ));
                 continue;
             };
-            completed.insert(h, key, true);
-            put!(h, task, built, false);
-            put!(h, task, done, false);
-            graph.read(h).order.push(h, task);
-            stack.pop(h);
-            build::graph_connect(h, graph, frame, stack)?;
+            completed.insert(key, true);
+            put!(task, built, false);
+            put!(task, done, false);
+            graph.get().order.push(task);
+            stack.pop();
+            build::graph_connect(graph, frame, stack);
         };
     }
-    Ok(())
+    ()
 }
 
-pub fn compute_schedule_order(h: &Heap, graph: Id<build::BuildGraph>) -> Res<List<Id<build::BuildTask>>> {
-    let result: List<Id<build::BuildTask>> = new_list::<Id<build::BuildTask>>(h);
-    let depths: Map<Text, i64> = new_map::<Text, i64>(h);
-    for task in graph.read(h).order.walk(h) {
+pub fn compute_schedule_order(graph: Id<build::BuildGraph>) -> List<Id<build::BuildTask>> {
+    let result: List<Id<build::BuildTask>> = list_to_push::<Id<build::BuildTask>>();
+    let _depths_frame = crate::locals();
+    let depths: Map<Text, i64> = _depths_frame.map::<Text, i64>();
+    result.expect(graph.get().order.length());
+    for task in graph.get().order.walk() {
         let mut depth = 0i64;
-        for upstream in task.read(h).upstream.walk(h) {
-            let next = (match depths.lookup(h, upstream.read(h).task.read(h).path.to_hex(h)) {
+        for upstream in task.get().upstream.walk() {
+            let next = (match depths.lookup(upstream.get().task.get().path.to_hex()) {
                 Some(_value1) => _value1,
                 None => 0i64,
             })
@@ -310,17 +281,10 @@ pub fn compute_schedule_order(h: &Heap, graph: Id<build::BuildGraph>) -> Res<Lis
                 depth = next;
             }
         }
-        depths.insert(h, task.read(h).path.to_hex(h), depth);
-        let mut insertion = result.length(h);
+        depths.insert(task.get().path.to_hex(), depth);
+        let mut insertion = result.length();
         while ((insertion > 0i64)
-            && (match depths.lookup(
-                h,
-                result
-                    .item(h, (insertion).checked_sub(1i64).unwrap())
-                    .read(h)
-                    .path
-                    .to_hex(h),
-            ) {
+            && (match depths.lookup(result.item((insertion).checked_sub(1i64).unwrap()).get().path.to_hex()) {
                 Some(_value2) => _value2,
                 None => 0i64,
             } > depth))
@@ -329,176 +293,170 @@ pub fn compute_schedule_order(h: &Heap, graph: Id<build::BuildGraph>) -> Res<Lis
                 insertion = (insertion).checked_sub(1i64).unwrap();
             };
         }
-        result.push(h, task);
+        result.push(task);
         {
-            let mut i = (result.length(h)).checked_sub(1i64).unwrap();
+            let mut i = (result.length()).checked_sub(1i64).unwrap();
             while (i > insertion) {
                 {
-                    result.replace(h, i, result.item(h, (i).checked_sub(1i64).unwrap()));
+                    result.replace(i, result.item((i).checked_sub(1i64).unwrap()));
                 };
                 i = (i).checked_sub(1i64).unwrap();
             }
         }
-        result.replace(h, insertion, task);
+        result.replace(insertion, task);
     }
-    Ok(result)
+    result
 }
 
-pub fn generate_graph(
-    h: &Heap,
-    graph: Id<build::BuildGraph>,
-    old_tasks: Option<Map<Text, Id<build::BuildTask>>>,
-) -> Res<()> {
-    let projects = options::options_ParsedBuildCommandLine_resolved_project_paths(h, graph.read(h).command)?;
-    build::create_build_tasks(h, graph, old_tasks, projects)?;
-    let completed: Map<Text, bool> = new_map::<Text, bool>(h);
-    let analyzing: Map<Text, bool> = new_map::<Text, bool>(h);
-    for project in projects.walk(h) {
-        build::setup_build_task(h, graph, project, completed, analyzing)?;
+pub fn generate_graph(graph: Id<build::BuildGraph>, old_tasks: Option<Map<Text, Id<build::BuildTask>>>) -> () {
+    let projects = options::options_ParsedBuildCommandLine_resolved_project_paths(graph.get().command);
+    build::create_build_tasks(graph, old_tasks, projects);
+    let _completed_frame = crate::locals();
+    let completed: Map<Text, bool> = _completed_frame.map::<Text, bool>();
+    let _analyzing_frame = crate::locals();
+    let analyzing: Map<Text, bool> = _analyzing_frame.map::<Text, bool>();
+    for project in projects.walk() {
+        build::setup_build_task(graph, project, completed, analyzing);
     }
-    put!(h, graph, schedule_order, build::compute_schedule_order(h, graph)?);
+    put!(graph, schedule_order, build::compute_schedule_order(graph));
     if (old_tasks).is_some() {
-        for key in (old_tasks).unwrap().keys(h).walk(h) {
-            let old = (old_tasks).unwrap().lookup(h, key).unwrap();
-            let current = graph.read(h).tasks.lookup(h, key);
+        let _key_frame = crate::locals();
+        for key in _key_frame.keys((old_tasks).unwrap()).walk() {
+            let old = (old_tasks).unwrap().lookup(key).unwrap();
+            let current = graph.get().tasks.lookup(key);
             if ((current).is_none() || (!(old == (current).unwrap()))) {
-                build::build_TaskLifecycle_close_project(h, graph.read(h).lifecycle, old)?;
+                build::build_TaskLifecycle_close_project(graph.get().lifecycle, old);
             }
         }
     };
-    put!(h, graph, generated, true);
-    Ok(())
+    put!(graph, generated, true);
+    ()
 }
 
-pub fn regenerate_graph(h: &Heap, graph: Id<build::BuildGraph>) -> Res<()> {
-    let old = graph.read(h).tasks;
-    put!(h, graph, tasks, new_map::<Text, Id<build::BuildTask>>(h));
-    put!(h, graph, order, new_list::<Id<build::BuildTask>>(h));
-    put!(h, graph, errors, new_list::<Id<diagnostics::Diagnostic>>(h));
-    build::generate_graph(h, graph, Some(old))?;
-    Ok(())
+pub fn regenerate_graph(graph: Id<build::BuildGraph>) -> () {
+    let old = graph.get().tasks;
+    put!(graph, tasks, new_map::<Text, Id<build::BuildTask>>());
+    put!(graph, order, new_list::<Id<build::BuildTask>>());
+    put!(graph, errors, new_list::<Id<diagnostics::Diagnostic>>());
+    build::generate_graph(graph, Some(old));
+    ()
 }
 
-pub fn graph_order(h: &Heap, graph: Id<build::BuildGraph>) -> Res<List<Bytes>> {
-    let names: List<Bytes> = new_list::<Bytes>(h);
-    for task in graph.read(h).order.walk(h) {
-        names.push(h, task.read(h).config);
+pub fn graph_order(graph: Id<build::BuildGraph>) -> List<Bytes> {
+    let names: List<Bytes> = crate::list_for::<Bytes>(graph.get().order.length());
+    for task in graph.get().order.walk() {
+        names.push(task.get().config);
     }
-    Ok(names)
+    names
 }
 
-pub fn graph_schedule_order(h: &Heap, graph: Id<build::BuildGraph>) -> Res<List<Bytes>> {
-    let names: List<Bytes> = new_list::<Bytes>(h);
-    for task in graph.read(h).schedule_order.walk(h) {
-        names.push(h, task.read(h).config);
+pub fn graph_schedule_order(graph: Id<build::BuildGraph>) -> List<Bytes> {
+    let names: List<Bytes> = crate::list_for::<Bytes>(graph.get().schedule_order.length());
+    for task in graph.get().schedule_order.walk() {
+        names.push(task.get().config);
     }
-    Ok(names)
+    names
 }
 
-pub fn graph_upstream(h: &Heap, graph: Id<build::BuildGraph>, config: Bytes) -> Res<List<Bytes>> {
+pub fn graph_upstream(graph: Id<build::BuildGraph>, config: Bytes) -> List<Bytes> {
     let task = build::graph_task(
-        h,
         graph,
         path::path_key(
-            h,
-            path::to_rooted_path(h, config, graph.read(h).command.read(h).current_directory)?,
-            graph.read(h).cases,
-        )?,
-    )?;
-    let names: List<Bytes> = new_list::<Bytes>(h);
-    for upstream in task.read(h).upstream.walk(h) {
-        names.push(h, upstream.read(h).task.read(h).config);
+            path::to_rooted_path(config, graph.get().command.get().current_directory),
+            graph.get().cases,
+        ),
+    );
+    let names: List<Bytes> = crate::list_for::<Bytes>(task.get().upstream.length());
+    for upstream in task.get().upstream.walk() {
+        names.push(upstream.get().task.get().config);
     }
-    Ok(names)
+    names
 }
 
-pub fn graph_downstream(h: &Heap, graph: Id<build::BuildGraph>, config: Bytes) -> Res<List<Bytes>> {
+pub fn graph_downstream(graph: Id<build::BuildGraph>, config: Bytes) -> List<Bytes> {
     let task = build::graph_task(
-        h,
         graph,
         path::path_key(
-            h,
-            path::to_rooted_path(h, config, graph.read(h).command.read(h).current_directory)?,
-            graph.read(h).cases,
-        )?,
-    )?;
-    let names: List<Bytes> = new_list::<Bytes>(h);
-    for downstream in task.read(h).downstream.walk(h) {
-        names.push(h, downstream.read(h).config);
+            path::to_rooted_path(config, graph.get().command.get().current_directory),
+            graph.get().cases,
+        ),
+    );
+    let names: List<Bytes> = crate::list_for::<Bytes>(task.get().downstream.length());
+    for downstream in task.get().downstream.walk() {
+        names.push(downstream.get().config);
     }
-    Ok(names)
+    names
 }
 
-pub fn build_order_for(h: &Heap, graph: Id<build::BuildGraph>, project: Bytes) -> Res<Id<build::BuildOrder>> {
-    if (project.length(h) == 0i64) {
-        return Ok(alloc(
-            h,
-            build::BuildOrder {
-                tasks: graph.read(h).order,
-                found: true,
-            },
-        ));
+pub fn build_order_for(graph: Id<build::BuildGraph>, project: Bytes) -> Id<build::BuildOrder> {
+    if (project.length() == 0i64) {
+        return alloc(build::BuildOrder {
+            tasks: graph.get().order,
+            found: true,
+        });
     };
-    let config = options::resolve_project_reference_path(
-        h,
-        path::to_rooted_path(h, project, graph.read(h).command.read(h).current_directory)?,
-    )?;
+    let config = options::resolve_project_reference_path(path::to_rooted_path(
+        project,
+        graph.get().command.get().current_directory,
+    ));
     let target = graph
-        .read(h)
+        .get()
         .tasks
-        .lookup(h, path::path_key(h, config, graph.read(h).cases)?.to_hex(h));
+        .lookup(path::path_key(config, graph.get().cases).to_hex());
     if (target).is_none() {
-        return Ok(alloc(
-            h,
-            build::BuildOrder {
-                tasks: new_list::<Id<build::BuildTask>>(h),
-                found: false,
-            },
-        ));
+        return alloc(build::BuildOrder {
+            tasks: new_list::<Id<build::BuildTask>>(),
+            found: false,
+        });
     };
-    let projects: Map<Text, bool> = new_map::<Text, bool>(h);
-    let pending: List<Id<build::BuildTask>> = crate::list(h, vec![(target).unwrap()]);
-    while (pending.length(h) != 0i64) {
+    let _projects_frame = crate::locals();
+    let projects: Map<Text, bool> = _projects_frame.map::<Text, bool>();
+    let _pending_frame = crate::locals();
+    let pending: List<Id<build::BuildTask>> = _pending_frame.items([(target).unwrap()]);
+    while (pending.length() != 0i64) {
         {
-            let task = match pending.pop(h) {
+            let task = match pending.pop() {
                 Some(_value1) => _value1,
-                None => return Err(h.panic_at("build.build_order_for", h.text("Missing selected build task"))),
+                None => panic_at(
+                    text!(536888003, "build.build_order_for"),
+                    text!(536888008, "Missing selected build task"),
+                ),
             };
-            let key = task.read(h).path.to_hex(h);
-            if projects.has(h, key) {
+            let key = task.get().path.to_hex();
+            if projects.has(key) {
                 continue;
             };
-            projects.insert(h, key, true);
-            for upstream in task.read(h).upstream.walk(h) {
-                pending.push(h, upstream.read(h).task);
+            projects.insert(key, true);
+            pending.expect(task.get().upstream.length());
+            for upstream in task.get().upstream.walk() {
+                pending.push(upstream.get().task);
             }
         };
     }
-    let tasks: List<Id<build::BuildTask>> = new_list::<Id<build::BuildTask>>(h);
-    for task in graph.read(h).order.walk(h) {
-        if projects.has(h, task.read(h).path.to_hex(h)) {
-            tasks.push(h, task);
+    let tasks: List<Id<build::BuildTask>> = list_to_push::<Id<build::BuildTask>>();
+    for task in graph.get().order.walk() {
+        if projects.has(task.get().path.to_hex()) {
+            tasks.push(task);
         }
     }
-    Ok(alloc(h, build::BuildOrder { tasks, found: true }))
+    alloc(build::BuildOrder { tasks, found: true })
 }
 
 pub fn execute_tasks(
-    h: &Heap,
     graph: Id<build::BuildGraph>,
     order: List<Id<build::BuildTask>>,
-    executor: Variant,
-) -> Res<()> {
+    executor: Id<build::BuildTaskExecutor>,
+) -> () {
     let mut workers = Big(4i128);
-    if (graph.read(h).command.read(h).compiler_options.read(h).single_threaded == 2i64) {
+    if (graph.get().command.get().compiler_options.get().single_threaded == 2i64) {
         workers = Big(1i128);
     } else {
-        workers = match graph.read(h).command.read(h).build_options.read(h).builders {
+        workers = match graph.get().command.get().build_options.get().builders {
             Some(_value1) => _value1,
             None => Big(4i128),
         };
     };
     // Native rangeTasks currently picks from its order argument, not scheduleOrder.
-    build::build_TaskExecutor_execute(h, executor, graph, order, order, workers)?;
-    Ok(())
+    build::build_BuildTaskExecutor_build_TaskExecutor_execute(executor, graph, order, order, workers);
+    ()
 }

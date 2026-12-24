@@ -3,569 +3,664 @@ use crate::*;
 
 // Native known/unmatched/excluded property queries, relater.go at fed0bf241.
 pub fn checker_property_relation_exclude(
-    h: &Heap,
     properties: List<Id<ast::Symbol>>,
-    excluded: Map<Text, bool>,
-) -> Res<List<Id<ast::Symbol>>> {
-    if ((excluded.length(h) == 0i64) || (properties.length(h) == 0i64)) {
-        return Ok(properties);
+    excluded: Option<Map<Bytes, bool>>,
+) -> List<Id<ast::Symbol>> {
+    if (((excluded).is_none() || ((excluded).unwrap().length() == 0i64)) || (properties.length() == 0i64)) {
+        return properties;
     };
     let mut reduced: Option<List<Id<ast::Symbol>>> = None;
     {
         let mut i = 0i64;
-        while (i < properties.length(h)) {
+        while (i < properties.length()) {
             {
-                let property = properties.item(h, i);
-                if (excluded.lookup(h, property.read(h).name.to_hex(h)) == Some(true)) {
+                let property = properties.item(i);
+                if (excluded).unwrap().has(property.get().name) {
                     reduced = match reduced {
                         Some(_value1) => Some(_value1),
-                        None => Some(properties.slice(h, 0i64, i)),
+                        None => Some(properties.prefix(i)),
                     };
                 } else if (reduced).is_some() {
-                    (reduced).unwrap().push(h, property);
+                    (reduced).unwrap().push(property);
                 }
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    Ok(match reduced {
+    match reduced {
         Some(_value2) => _value2,
         None => properties,
-    })
-}
-
-pub fn checker_property_relation_static_private(h: &Heap, property: Id<ast::Symbol>) -> Res<bool> {
-    let declaration = property.read(h).value_declaration;
-    if (declaration).is_none() {
-        return Ok(false);
-    };
-    let name = ast::node_name(h, (declaration).unwrap())?;
-    return Ok(
-        ((((((((declaration).unwrap().read(h).kind == ast::Kind::PropertyDeclaration)
-            || ((declaration).unwrap().read(h).kind == ast::Kind::MethodDeclaration))
-            || ((declaration).unwrap().read(h).kind == ast::Kind::GetAccessor))
-            || ((declaration).unwrap().read(h).kind == ast::Kind::SetAccessor))
-            && (name).is_some())
-            && ((name).unwrap().read(h).kind == ast::Kind::PrivateIdentifier))
-            && checker::checker_class_static(h, (declaration).unwrap())?),
-    );
+    }
 }
 
 // collect_all=false retains the native early return after the first mismatch.
 pub fn checker_property_relation_unmatched(
-    h: &Heap,
     checker: Id<checker::Checker>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
     require_optional: bool,
     match_discriminants: bool,
     collect_all: bool,
-) -> Res<List<Id<ast::Symbol>>> {
-    let result: List<Id<ast::Symbol>> = new_list::<Id<ast::Symbol>>(h);
-    for expected in match checker::checker_get_properties_of_type(h, checker, target)? {
+) -> List<Id<ast::Symbol>> {
+    let result: List<Id<ast::Symbol>> = list_to_push::<Id<ast::Symbol>>();
+    for expected in match checker::checker_get_properties_of_type(checker, target) {
         Some(_value1) => _value1,
-        None => new_list::<Id<ast::Symbol>>(h),
+        None => no_items::<Id<ast::Symbol>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if checker::checker_property_relation_static_private(h, expected)? {
+        if checker::checker_static_private_member(expected) {
             continue;
         };
-        if ((!require_optional)
-            && (((expected.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Optional)?) != 0i64)
-                || ((expected.read(h).check_flags & ast::check_bit(h, ast::CheckFlag::Partial)?) != 0i64)))
-        {
+        if ((!require_optional) && (!checker::checker_required_member(expected))) {
             continue;
         };
-        let actual = checker::checker_get_property_of_type(h, checker, source, expected.read(h).name)?;
+        let actual = checker::checker_get_property_of_type(checker, source, expected.get().name);
         if ((actual).is_some()
             && ((!match_discriminants)
-                || checker::checker_matches_property_discriminant(h, checker, (actual).unwrap(), expected)?))
+                || checker::checker_matches_property_discriminant(checker, (actual).unwrap(), expected)))
         {
             continue;
         };
-        result.push(h, expected);
+        result.push(expected);
         if (!collect_all) {
             break;
         }
     }
-    Ok(result)
+    result
 }
 
-pub fn checker_matches_property_discriminant(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    source: Id<ast::Symbol>,
-    target: Id<ast::Symbol>,
-) -> Res<bool> {
-    let target_type = checker::get_type_of_symbol(h, checker, target)?;
-    if ((target_type.read(h).flags & checker::type_bit(h, checker::TypeFlag::Unit)?) == 0i64) {
-        return Ok(true);
-    };
-    let source_type = checker::get_type_of_symbol(h, checker, source)?;
-    let literals = alloc(
-        h,
-        checker::UnionTypeMapping {
-            unions: checker.read(h).unions,
-        },
-    );
-    Ok(
-        (((source_type.read(h).flags & checker::type_bit(h, checker::TypeFlag::Any)?) != 0i64)
-            || checker::same_type(
-                h,
-                Some(checker::checker_UnionTypeMapping_regular_type_of_literal_type(
-                    h,
-                    literals,
-                    source_type,
-                )?),
-                Some(checker::checker_UnionTypeMapping_regular_type_of_literal_type(
-                    h,
-                    literals,
-                    target_type,
-                )?),
-            )?),
-    )
+// For each member of one object type the position of the same name in another.
+#[derive(Clone, Copy)]
+pub struct MatchedMembers {
+    pub source: Id<checker::TypeMembers>,
+    pub target: Id<checker::TypeMembers>,
+    pub source_shape: Id<checker::MemberShape>,
+    pub shape: Id<checker::MemberShape>,
+    pub match_: Id<checker::MemberMatch>,
 }
-
-pub fn checker_property_relation_should_report_unmatched(
-    h: &Heap,
+// Null unless both types are objects whose named members are all there is to know.
+pub fn checker_matched_members(
     checker: Id<checker::Checker>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
-) -> Res<bool> {
-    let data = checker::checker_resolve_structured_type_members(h, checker, source)?;
-    let calls = match checker::checker_StructuredType_call_signatures(h, data)? {
-        Some(_value1) => _value1,
-        None => new_list::<Id<checker::Signature>>(h),
-    };
-    let constructors = match checker::checker_StructuredType_construct_signatures(h, data)? {
-        Some(_value2) => _value2,
-        None => new_list::<Id<checker::Signature>>(h),
-    };
-    if (((calls.length(h) != 0i64) || (constructors.length(h) != 0i64))
-        && (match data.read(h).properties {
-            Some(_value3) => _value3,
-            None => new_list::<Id<ast::Symbol>>(h),
-        }
-        .length(h)
-            == 0i64))
+) -> Option<checker::MatchedMembers> {
+    let from = early_checker_structured_reduced_apparent_type!(checker, source);
+    let to = early_checker_structured_reduced_apparent_type!(checker, target);
+    let owner = from.get().symbol;
+    if (((((from.get().flags as i64) & (to.get().flags as i64)) & 1048576i64) == 0i64)
+        || ((owner).is_some() && ((((owner).unwrap().get().flags as i64) & 512i64) != 0i64)))
     {
-        return Ok(
-            (((match checker::checker_get_signatures_of_type(h, checker, target, checker::SignatureKind::Call)? {
-                Some(_value4) => _value4,
-                None => new_list::<Id<checker::Signature>>(h),
-            }
-            .length(h)
-                != 0i64)
-                && (calls.length(h) != 0i64))
-                || ((match checker::checker_get_signatures_of_type(
-                    h,
-                    checker,
-                    target,
-                    checker::SignatureKind::Construct,
-                )? {
-                    Some(_value5) => _value5,
-                    None => new_list::<Id<checker::Signature>>(h),
-                }
-                .length(h)
-                    != 0i64)
-                    && (constructors.length(h) != 0i64))),
-        );
+        return None;
     };
-    Ok(true)
+    let expected = match early_checker_resolve_structured_type_members!(checker, to)
+        .get()
+        .members
+    {
+        Some(_value1) => _value1,
+        None => checker.get().no_members,
+    };
+    let actual = match early_checker_resolve_structured_type_members!(checker, from)
+        .get()
+        .members
+    {
+        Some(_value2) => _value2,
+        None => checker.get().no_members,
+    };
+    let shape = early_checker_member_shape!(checker, expected);
+    let source_shape = early_checker_member_shape!(checker, actual);
+    Some(
+        (checker::MatchedMembers {
+            source: actual,
+            target: expected,
+            source_shape,
+            shape,
+            match_: checker::member_match(shape, source_shape),
+        }),
+    )
 }
 
-pub fn checker_property_relation_is_excess_target(h: &Heap, type_: Id<checker::Type>) -> Res<bool> {
-    checker::excess_property_target(h, type_, true)
+// The only positions of the target where the types may have different members, if the
+// source is the same type or inherits from it. Null if it takes a look at each member.
+pub fn checker_different_members(found: checker::MatchedMembers) -> Option<List<i64>> {
+    let match_ = found.match_;
+    let path = match_.get().path;
+    if (path).is_none() {
+        return None;
+    };
+    let mut base = found.source;
+    for step in (path).unwrap().walk() {
+        base = match base.get().bases {
+            Some(_value1) => _value1,
+            None => {
+                return None;
+            }
+        }
+        .item(step);
+    }
+    if (base == found.target) {
+        return Some(match_.get().replaced);
+    };
+    if (!checker::same_members_but_this(base, found.target)) {
+        return None;
+    };
+    let known = match_.get().replaced_or_with_this;
+    if (known).is_some() {
+        return Some((known).unwrap());
+    };
+    let result = checker::merged_positions(match_.get().replaced, checker::members_with_this(found.shape));
+    put!(match_, replaced_or_with_this, Some(result));
+    Some(result)
+}
+
+// Two rising lists as one.
+pub fn merged_positions(left: List<i64>, right: List<i64>) -> List<i64> {
+    if (left.length() == 0i64) {
+        return right;
+    };
+    let result: List<i64> = crate::list_for::<i64>((left.length()).checked_add(right.length()).unwrap());
+    let mut next = 0i64;
+    result.expect(left.length());
+    for position in left.walk() {
+        while ((next < right.length()) && (right.item(next) <= position)) {
+            {
+                if (right.item(next) != position) {
+                    result.push(right.item(next));
+                };
+                next = (next).checked_add(1i64).unwrap();
+            };
+        }
+        result.push(position);
+    }
+    result.expect(right.length());
+    while (next < right.length()) {
+        {
+            result.push(right.item(next));
+            next = (next).checked_add(1i64).unwrap();
+        };
+    }
+    result
+}
+
+pub fn checker_matched_members_are_plain(found: checker::MatchedMembers) -> bool {
+    let match_ = found.match_;
+    let known = match_.get().plain;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let mut plain = true;
+    {
+        let mut i = 0i64;
+        while ((i < match_.get().positions.length()) && plain) {
+            {
+                let position = match_.get().positions.item(i);
+                plain = ((position < 0i64)
+                    || (checker::checker_plain_member(found.shape.get().symbols.item(i))
+                        && checker::checker_plain_member(found.source_shape.get().symbols.item(position))));
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    put!(match_, plain, Some(plain));
+    plain
+}
+
+// Whether the search above would find anything, from how the two member lists line up. If
+// not, they are matched to the end.
+pub fn checker_property_relation_has_unmatched(
+    checker: Id<checker::Checker>,
+    found: Option<checker::MatchedMembers>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    require_optional: bool,
+    match_discriminants: bool,
+) -> bool {
+    if (found).is_none() {
+        return (checker::checker_property_relation_unmatched(
+            checker,
+            source,
+            target,
+            require_optional,
+            match_discriminants,
+            false,
+        )
+        .length()
+            != 0i64);
+    };
+    let shape = (found).unwrap().shape;
+    let missing = (found).unwrap().match_.get().missing;
+    {
+        let mut i = 0i64;
+        while ((i < missing.length()) || checker::match_next_missing(shape, (found).unwrap().match_)) {
+            {
+                let position = missing.item(i);
+                let symbol = shape.get().symbols.item(position);
+                if ((!require_optional) && (!checker::checker_required_member(symbol))) {
+                    {
+                        i = (i).checked_add(1i64).unwrap();
+                        continue;
+                    };
+                };
+                // Object and Function members count too.
+                let augmented = checker::checker_get_property_of_type(checker, source, symbol.get().name);
+                if ((augmented).is_none()
+                    || (match_discriminants
+                        && (!checker::checker_matches_property_discriminant(
+                            checker,
+                            (augmented).unwrap(),
+                            checker::checker_member_at(checker, (found).unwrap().target, position),
+                        ))))
+                {
+                    return true;
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    if match_discriminants {
+        for position in checker::member_discriminants(shape).walk() {
+            let place = (found).unwrap().match_.get().positions.item(position);
+            if ((((place >= 0i64)
+                && (require_optional || checker::checker_required_member(shape.get().symbols.item(position))))
+                && (!checker::checker_static_private_member(shape.get().symbols.item(position))))
+                && (!checker::checker_matches_property_discriminant(
+                    checker,
+                    checker::checker_member_at(checker, (found).unwrap().source, place),
+                    checker::checker_member_at(checker, (found).unwrap().target, position),
+                )))
+            {
+                return true;
+            }
+        }
+    };
+    false
+}
+
+pub fn checker_required_member(symbol: Id<ast::Symbol>) -> bool {
+    ((((symbol.get().flags as i64) & 16777216i64) == 0i64) && (((symbol.get().check_flags as i64) & 48i64) == 0i64))
+}
+
+pub fn checker_matches_property_discriminant(
+    checker: Id<checker::Checker>,
+    source: Id<ast::Symbol>,
+    target: Id<ast::Symbol>,
+) -> bool {
+    let target_type = early_get_type_of_symbol!(checker, target);
+    if (((target_type.get().flags as i64) & 97292i64) == 0i64) {
+        return true;
+    };
+    let source_type = early_get_type_of_symbol!(checker, source);
+    let literals = (checker::UnionTypeMapping {
+        unions: checker.get().unions,
+    });
+    ((((source_type.get().flags as i64) & 1i64) != 0i64)
+        || checker::same_type(
+            Some(checker::checker_UnionTypeMapping_regular_type_of_literal_type(
+                literals,
+                source_type,
+            )),
+            Some(checker::checker_UnionTypeMapping_regular_type_of_literal_type(
+                literals,
+                target_type,
+            )),
+        ))
+}
+
+pub fn checker_property_relation_should_report_unmatched(
+    checker: Id<checker::Checker>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+) -> bool {
+    let data = early_checker_resolve_structured_type_members!(checker, source);
+    let calls = match checker::checker_StructuredType_call_signatures(data) {
+        Some(_value1) => _value1,
+        None => no_items::<Id<checker::Signature>>(),
+    };
+    let constructors = match checker::checker_StructuredType_construct_signatures(data) {
+        Some(_value2) => _value2,
+        None => no_items::<Id<checker::Signature>>(),
+    };
+    if (((calls.length() != 0i64) || (constructors.length() != 0i64))
+        && (!checker::checker_has_properties(checker, data.get().members)))
+    {
+        return (((match checker::checker_get_signatures_of_type(checker, target, checker::SignatureKind::Call) {
+            Some(_value3) => _value3,
+            None => no_items::<Id<checker::Signature>>(),
+        }
+        .length()
+            != 0i64)
+            && (calls.length() != 0i64))
+            || ((match checker::checker_get_signatures_of_type(checker, target, checker::SignatureKind::Construct) {
+                Some(_value4) => _value4,
+                None => no_items::<Id<checker::Signature>>(),
+            }
+            .length() != 0i64)
+                && (constructors.length() != 0i64)));
+    };
+    true
+}
+
+pub fn checker_property_relation_is_excess_target(type_: Id<checker::Type>) -> bool {
+    checker::excess_property_target(type_, true)
 }
 
 pub fn checker_property_relation_is_known(
-    h: &Heap,
     checker: Id<checker::Checker>,
     target: Id<checker::Type>,
     name: Bytes,
     jsx: bool,
-) -> Res<bool> {
-    if (((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64)
-        && ((((checker::checker_structured_property_of_object_type(h, checker, target, name)?).is_some()
-            || (checker::checker_property_access_index(h, checker, target, name)?).is_some())
-            || (checker::checker_union_property_late_bound_name(h, name)?
+) -> bool {
+    if ((((target.get().flags as i64) & 1048576i64) != 0i64)
+        && ((((checker::checker_structured_property_of_object_type(checker, target, name)).is_some()
+            || (checker::checker_property_access_index(checker, target, name)).is_some())
+            || (checker::checker_union_property_late_bound_name(name)
                 && (checker::find_index_info(
-                    h,
-                    checker::checker_get_index_infos_of_type(h, checker, target)?,
-                    checker.read(h).types.read(h).string_type,
-                )?)
+                    checker::checker_get_index_infos_of_type(checker, target),
+                    checker.get().types.get().string_type,
+                ))
                 .is_some()))
-            || (jsx && checker::is_hyphenated_jsx_name(h, name)?)))
+            || (jsx && checker::is_hyphenated_jsx_name(name))))
     {
-        return Ok(true);
+        return true;
     };
-    if ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::Substitution)?) != 0i64) {
+    if (((target.get().flags as i64) & 16777216i64) != 0i64) {
         return checker::checker_property_relation_is_known(
-            h,
             checker,
-            checker::excess_property_substitution_base(h, target, true)?,
+            checker::excess_property_substitution_base(target, true),
             name,
             jsx,
         );
     };
-    if (((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::UnionOrIntersection)?) == 0i64)
-        || (!checker::checker_property_relation_is_excess_target(h, target)?))
+    if ((((target.get().flags as i64) & 402653184i64) == 0i64)
+        || (!checker::checker_property_relation_is_excess_target(target)))
     {
-        return Ok(false);
+        return false;
     };
-    for member in match checker::checker_Type_types(h, target)? {
+    for member in match checker::checker_Type_types(target) {
         Some(_value1) => _value1,
-        None => new_list::<Id<checker::Type>>(h),
+        None => no_items::<Id<checker::Type>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if checker::checker_property_relation_is_known(h, checker, member, name, jsx)? {
-            return Ok(true);
+        if checker::checker_property_relation_is_known(checker, member, name, jsx) {
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 pub fn checker_property_relation_has_common(
-    h: &Heap,
     checker: Id<checker::Checker>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
     jsx: bool,
-) -> Res<bool> {
-    for property in match checker::checker_get_properties_of_type(h, checker, source)? {
+) -> bool {
+    for property in match checker::checker_get_properties_of_type(checker, source) {
         Some(_value1) => _value1,
-        None => new_list::<Id<ast::Symbol>>(h),
+        None => no_items::<Id<ast::Symbol>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if checker::checker_property_relation_is_known(h, checker, target, property.read(h).name, jsx)? {
-            return Ok(true);
+        if checker::checker_property_relation_is_known(checker, target, property.get().name, jsx) {
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 pub fn checker_property_relation_report_common(
-    h: &Heap,
     r: Id<checker::CheckerStructuredRelater>,
     original_source: Id<checker::Type>,
     original_target: Id<checker::Type>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
-) -> Res<()> {
+) -> () {
     let source_text = checker::type_to_string(
-        h,
-        r.read(h).checker,
-        if (original_source.read(h).alias).is_some() {
+        r.get().checker,
+        if (original_source.get().alias).is_some() {
             original_source
         } else {
             source
         },
-    )?;
+    );
     let target_text = checker::type_to_string(
-        h,
-        r.read(h).checker,
-        if (original_target.read(h).alias).is_some() {
+        r.get().checker,
+        if (original_target.get().alias).is_some() {
             original_target
         } else {
             target
         },
-    )?;
-    let calls =
-        match checker::checker_get_signatures_of_type(h, r.read(h).checker, source, checker::SignatureKind::Call)? {
-            Some(_value1) => _value1,
-            None => new_list::<Id<checker::Signature>>(h),
-        };
+    );
+    let calls = match checker::checker_get_signatures_of_type(r.get().checker, source, checker::SignatureKind::Call) {
+        Some(_value1) => _value1,
+        None => new_list::<Id<checker::Signature>>(),
+    };
     let constructs =
-        match checker::checker_get_signatures_of_type(h, r.read(h).checker, source, checker::SignatureKind::Construct)?
-        {
+        match checker::checker_get_signatures_of_type(r.get().checker, source, checker::SignatureKind::Construct) {
             Some(_value2) => _value2,
-            None => new_list::<Id<checker::Signature>>(h),
+            None => new_list::<Id<checker::Signature>>(),
         };
     let mut callable = false;
-    for signatures in crate::list(h, vec![calls, constructs]).walk(h) {
-        if (signatures.length(h) == 0i64) {
+    for signatures in [calls, constructs] {
+        if (signatures.length() == 0i64) {
             continue;
         };
-        let result = checker::checker_return_type_of_signature(h, r.read(h).checker, signatures.item(h, 0i64))?;
-        callable = (checker::checker_structured_related(h, r, result, target, 1i64, false, 0i64, None)? != 0i64);
+        let result = checker::checker_return_type_of_signature(r.get().checker, signatures.item(0i64));
+        callable = (checker::checker_structured_related(r, result, target, 1i64, false, 0i64, None) != 0i64);
         if callable {
             break;
         }
     }
-    r.read(h).chain.push(
-        h,
-        alloc(
-            h,
-            checker::RelationMessage {
-                code: if callable { 2560i64 } else { 2559i64 },
-                arguments: crate::list(h, vec![pack(source_text), pack(target_text)]),
-            },
-        ),
-    );
-    Ok(())
+    r.get().chain.push(alloc(checker::RelationMessage {
+        code: if callable { 2560i64 } else { 2559i64 },
+        arguments: crate::list([pack(source_text), pack(target_text)]),
+    }));
+    ()
 }
 
 pub fn checker_property_relation_subset(
-    h: &Heap,
     checker: Id<checker::Checker>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
-) -> Res<bool> {
-    if (checker::same_type(h, Some(source), Some(target))?
-        || ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Never)?) != 0i64))
-    {
-        return Ok(true);
+) -> bool {
+    if (checker::same_type(Some(source), Some(target)) || (((source.get().flags as i64) & 262144i64) != 0i64)) {
+        return true;
     };
-    if (!checker::checker_Type_is_union(h, target)?) {
-        return Ok(false);
+    if (!checker::checker_Type_is_union(target)) {
+        return false;
     };
-    if (!checker::checker_Type_is_union(h, source)?) {
-        return Ok(
-            ((((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::EnumLike)?) != 0i64)
-                && checker::same_type(
-                    h,
-                    Some(checker::checker_base_type_of_enum_like_type(h, checker, source)?),
-                    Some(target),
-                )?)
-                || checker::contains_type(
-                    h,
-                    checker.read(h).ordering,
-                    checker::checker_Type_types(h, target)?,
-                    source,
-                )?),
-        );
+    if (!checker::checker_Type_is_union(source)) {
+        return (((((source.get().flags as i64) & 98304i64) != 0i64)
+            && checker::same_type(
+                Some(checker::checker_base_type_of_enum_like_type(checker, source)),
+                Some(target),
+            ))
+            || checker::contains_type(checker::checker_Type_types(target), source));
     };
-    for member in match checker::checker_Type_types(h, source)? {
+    for member in match checker::checker_Type_types(source) {
         Some(_value1) => _value1,
-        None => new_list::<Id<checker::Type>>(h),
+        None => no_items::<Id<checker::Type>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if (!checker::contains_type(
-            h,
-            checker.read(h).ordering,
-            checker::checker_Type_types(h, target)?,
-            member,
-        )?) {
-            return Ok(false);
+        if (!checker::contains_type(checker::checker_Type_types(target), member)) {
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
 pub fn checker_property_relation_check_as_excess(
-    h: &Heap,
     property: Id<ast::Symbol>,
     container: Option<Id<ast::Symbol>>,
-) -> Res<bool> {
-    Ok(((property.read(h).value_declaration).is_some()
+) -> bool {
+    ((property.get().value_declaration).is_some()
         && checker::should_check_as_excess_property(
-            h,
             property,
             match container {
                 Some(_value1) => _value1,
-                None => {
-                    return Err(h.panic_at(
-                        "checker.checker_property_relation_check_as_excess",
-                        h.text("Object literal source has no symbol"),
-                    ));
-                }
+                None => panic_at(
+                    text!(536902562, "checker.checker_property_relation_check_as_excess"),
+                    text!(536902571, "Object literal source has no symbol"),
+                ),
             },
-        )?))
+        ))
 }
 
 pub fn checker_property_relation_has_excess(
-    h: &Heap,
     r: Id<checker::CheckerStructuredRelater>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
     report_errors: bool,
-) -> Res<bool> {
-    let jsx = ((source.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::JsxAttributes)?) != 0i64);
-    if (!checker::checker_property_relation_should_check_excess(h, r, target, jsx)?) {
-        return Ok(false);
+) -> bool {
+    let jsx = (((source.get().object_flags as i64) & 2048i64) != 0i64);
+    if (!checker::checker_property_relation_should_check_excess(r, target, jsx)) {
+        return false;
     };
     let mut reduced = target;
     let mut check_types: Option<List<Id<checker::Type>>> = None;
-    if checker::checker_Type_is_union(h, target)? {
-        reduced = match checker::checker_property_relation_matching_discriminant(h, r, source, target)? {
+    if checker::checker_Type_is_union(target) {
+        reduced = match checker::checker_property_relation_matching_discriminant(r, source, target) {
             Some(_value1) => _value1,
-            None => checker::checker_property_relation_filter_primitives(h, r.read(h).checker, target)?,
+            None => checker::checker_property_relation_filter_primitives(r.get().checker, target),
         };
-        check_types = checker::checker_Type_distributed(h, reduced)?;
+        check_types = checker::checker_Type_distributed(reduced);
     };
-    for property in match checker::checker_get_properties_of_type(h, r.read(h).checker, source)? {
+    for property in match checker::checker_get_properties_of_type(r.get().checker, source) {
         Some(_value2) => _value2,
-        None => new_list::<Id<ast::Symbol>>(h),
+        None => no_items::<Id<ast::Symbol>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if ((!checker::checker_property_relation_check_as_excess(h, property, source.read(h).symbol)?)
-            || checker::is_ignored_jsx_property(h, source, property)?)
+        if ((!checker::checker_property_relation_check_as_excess(property, source.get().symbol))
+            || checker::is_ignored_jsx_property(source, property))
         {
             continue;
         };
-        let known =
-            checker::checker_property_relation_is_known(h, r.read(h).checker, reduced, property.read(h).name, jsx)?;
-        if (known && checker::checker_property_matches_union(h, r, property, check_types, report_errors)?) {
+        let known = checker::checker_property_relation_is_known(r.get().checker, reduced, property.get().name, jsx);
+        if (known && checker::checker_property_matches_union(r, property, check_types, report_errors)) {
             continue;
         };
         if (report_errors && known) {
             checker::checker_property_relation_report_incompatible(
-                h,
                 r,
-                checker::checker_symbol_to_string(h, r.read(h).checker, property)?,
-            )?;
+                checker::checker_symbol_to_string(r.get().checker, property),
+            );
         } else if report_errors {
             let error_target = checker::checker_UnionTypeCache_filter_type(
-                h,
-                r.read(h).checker.read(h).unions.read(h).cache,
+                r.get().checker.get().unions.get().cache,
                 reduced,
-                pack(alloc(h, checker::CheckerPropertyExcessTargetTest {})),
-            )?;
-            checker::checker_excess_property_report(h, r, source, property, error_target)?;
+                pack(crate::locals().hold(checker::CheckerPropertyExcessTargetTest {})),
+            );
+            checker::checker_excess_property_report(r, source, property, error_target);
         };
-        return Ok(true);
+        return true;
     }
-    Ok(false)
+    false
 }
 
 pub fn checker_property_matches_union(
-    h: &Heap,
     r: Id<checker::CheckerStructuredRelater>,
     property: Id<ast::Symbol>,
     types: Option<List<Id<checker::Type>>>,
     report_errors: bool,
-) -> Res<bool> {
+) -> bool {
     if (types).is_none() {
-        return Ok(true);
+        return true;
     };
-    let source = checker::get_type_of_symbol(h, r.read(h).checker, property)?;
-    let target = checker::checker_property_relation_type_in_types(
-        h,
-        r.read(h).checker,
-        (types).unwrap(),
-        property.read(h).name,
-    )?;
-    Ok((checker::checker_structured_related(h, r, source, target, 3i64, report_errors, 0i64, None)? != 0i64))
+    let source = early_get_type_of_symbol!(r.get().checker, property);
+    let target =
+        checker::checker_property_relation_type_in_types(r.get().checker, (types).unwrap(), property.get().name);
+    (checker::checker_structured_related(r, source, target, 3i64, report_errors, 0i64, None) != 0i64)
 }
 
 pub fn checker_property_relation_should_check_excess(
-    h: &Heap,
     r: Id<checker::CheckerStructuredRelater>,
     target: Id<checker::Type>,
     jsx: bool,
-) -> Res<bool> {
-    if (!checker::checker_property_relation_is_excess_target(h, target)?) {
-        return Ok(false);
+) -> bool {
+    if (!checker::checker_property_relation_is_excess_target(target)) {
+        return false;
     };
     if ((!options::strict_option_value(
-        h,
-        r.read(h).checker.read(h).options,
-        r.read(h).checker.read(h).options.read(h).no_implicit_any,
-    )?) && ((target.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::JSLiteral)?) != 0i64))
+        r.get().checker.get().options,
+        r.get().checker.get().options.get().no_implicit_any,
+    )) && (((target.get().object_flags as i64) & 4096i64) != 0i64))
     {
-        return Ok(false);
+        return false;
     };
-    let global = match r.read(h).checker.read(h).global {
+    let global = match r.get().checker.get().global {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "checker.checker_property_relation_should_check_excess",
-                h.text("Checker globals are not initialized"),
-            ));
-        }
+        None => panic_at(
+            text!(536902578, "checker.checker_property_relation_should_check_excess"),
+            text!(536889164, "Checker globals are not initialized"),
+        ),
     };
-    if ((r.read(h).kind != checker::TypeRelationKind::Assignable)
-        && (r.read(h).kind != checker::TypeRelationKind::Comparable))
+    if ((r.get().kind != checker::TypeRelationKind::Assignable)
+        && (r.get().kind != checker::TypeRelationKind::Comparable))
     {
-        return Ok(true);
+        return true;
     };
-    Ok(
-        ((!checker::checker_property_relation_subset(h, r.read(h).checker, global.read(h).object_type, target)?)
-            && (jsx || (!checker::checker_structured_is_empty_object_type(h, r.read(h).checker, target)?))),
-    )
+    ((!checker::checker_property_relation_subset(r.get().checker, global.get().object_type, target))
+        && (jsx || (!checker::checker_structured_is_empty_object_type(r.get().checker, target))))
 }
 
 pub fn checker_property_relation_matching_discriminant(
-    h: &Heap,
     r: Id<checker::CheckerStructuredRelater>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
-) -> Res<Option<Id<checker::Type>>> {
-    checker::checker_find_matching_discriminant_type(
-        h,
-        r.read(h).checker,
-        source,
-        target,
-        pack(alloc(
-            h,
-            checker::CheckerSignatureRelaterTypes {
-                relater: r,
-                intersection_state: 0i64,
-            },
-        )),
-    )
+) -> Option<Id<checker::Type>> {
+    checker::checker_find_matching_discriminant_type(r.get().checker, source, target, pack(r))
 }
 
 #[derive(Clone, Copy)]
 pub struct CheckerPropertyExcessTargetTest {}
 pub fn checker_CheckerPropertyExcessTargetTest_checker_TypeTest_test_type(
-    h: &Heap,
     self_: Id<checker::CheckerPropertyExcessTargetTest>,
     type_: Id<checker::Type>,
-) -> Res<bool> {
-    checker::checker_property_relation_is_excess_target(h, type_)
+) -> bool {
+    checker::checker_property_relation_is_excess_target(type_)
 }
 
 #[derive(Clone, Copy)]
 pub struct CheckerPropertyNonPrimitiveTest {}
 pub fn checker_CheckerPropertyNonPrimitiveTest_checker_TypeTest_test_type(
-    h: &Heap,
     self_: Id<checker::CheckerPropertyNonPrimitiveTest>,
     type_: Id<checker::Type>,
-) -> Res<bool> {
-    checker::is_non_primitive_type(h, type_)
+) -> bool {
+    checker::is_non_primitive_type(type_)
 }
 
 pub fn checker_property_relation_filter_primitives(
-    h: &Heap,
     checker: Id<checker::Checker>,
     type_: Id<checker::Type>,
-) -> Res<Id<checker::Type>> {
-    if checker::maybe_type_of_kind(h, type_, checker::type_bit(h, checker::TypeFlag::NonPrimitive)?)? {
+) -> Id<checker::Type> {
+    if checker::maybe_type_of_kind(type_, 131072i64) {
         let reduced = checker::checker_UnionTypeCache_filter_type(
-            h,
-            checker.read(h).unions.read(h).cache,
+            checker.get().unions.get().cache,
             type_,
-            pack(alloc(h, checker::CheckerPropertyNonPrimitiveTest {})),
-        )?;
-        if ((reduced.read(h).flags & checker::type_bit(h, checker::TypeFlag::Never)?) == 0i64) {
-            return Ok(reduced);
+            pack(crate::locals().hold(checker::CheckerPropertyNonPrimitiveTest {})),
+        );
+        if (((reduced.get().flags as i64) & 262144i64) == 0i64) {
+            return reduced;
         }
     };
-    Ok(type_)
+    type_
 }
 
 pub fn checker_property_relation_type_in_types(
-    h: &Heap,
     checker: Id<checker::Checker>,
     types: List<Id<checker::Type>>,
     name: Bytes,
-) -> Res<Id<checker::Type>> {
-    let properties: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
-    for type_ in types.walk(h) {
-        properties.push(
-            h,
-            checker::checker_property_relation_type_in_type(h, checker, type_, name)?,
-        );
+) -> Id<checker::Type> {
+    let _properties_frame = crate::locals();
+    let properties: List<Id<checker::Type>> = _properties_frame.list::<Id<checker::Type>>();
+    properties.expect(types.length());
+    for type_ in types.walk() {
+        properties.push(checker::checker_property_relation_type_in_type(checker, type_, name));
     }
     checker::checker_UnionTypeConstructor_get_union_type(
-        h,
-        checker.read(h).unions,
+        checker.get().unions,
         Some(properties),
         checker::UnionReduction::Literal,
         None,
@@ -574,36 +669,32 @@ pub fn checker_property_relation_type_in_types(
 }
 
 pub fn checker_property_relation_type_in_type(
-    h: &Heap,
     checker: Id<checker::Checker>,
     original: Id<checker::Type>,
     name: Bytes,
-) -> Res<Id<checker::Type>> {
+) -> Id<checker::Type> {
     let type_ = checker::checker_ApparentTypes_checker_ApparentTypeResolver_apparent_type(
-        h,
-        checker::checker_type_services(h, checker)?.read(h).apparent,
+        checker::checker_type_services(checker).get().apparent,
         original,
-    )?;
+    );
     let mut property: Option<Id<ast::Symbol>> = None;
-    if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::UnionOrIntersection)?) != 0i64) {
-        property = checker::checker_union_property(h, checker, type_, name, false)?;
+    if (((type_.get().flags as i64) & 402653184i64) != 0i64) {
+        property = checker::checker_union_property(checker, type_, name, false);
     } else {
-        property = checker::checker_structured_property_of_object_type(h, checker, type_, name)?;
+        property = checker::checker_structured_property_of_object_type(checker, type_, name);
     };
     if (property).is_some() {
-        return checker::get_type_of_symbol(h, checker, (property).unwrap());
+        return early_get_type_of_symbol!(checker, (property).unwrap());
     };
-    let index = checker::checker_property_access_index(h, checker, type_, name)?;
+    let index = checker::checker_property_access_index(checker, type_, name);
     if (index).is_some() {
-        return Ok(match (index).unwrap().read(h).value_type {
+        return match (index).unwrap().get().value_type {
             Some(_value1) => _value1,
-            None => {
-                return Err(h.panic_at(
-                    "checker.checker_property_relation_type_in_type",
-                    h.text("Index signature has no value type"),
-                ));
-            }
-        });
+            None => panic_at(
+                text!(536902587, "checker.checker_property_relation_type_in_type"),
+                text!(536890374, "Index signature has no value type"),
+            ),
+        };
     };
-    Ok(checker.read(h).types.read(h).undefined_type)
+    checker.get().types.get().undefined_type
 }

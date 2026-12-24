@@ -3,55 +3,48 @@ use crate::*;
 
 // Microsoft TypeScript, Apache-2.0; see third_party/.
 // checker.go checkFunctionOrConstructorSymbol/Worker and its local helpers at fed0bf.
-pub fn checker_check_function_or_constructor_symbol(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    symbol: Id<ast::Symbol>,
-) -> Res<()> {
-    let key = checker::checker_Checker_key(h, checker, symbol)?;
-    if (checker.read(h).function_or_constructor_checked.lookup(h, key) == Some(true)) {
-        return Ok(());
+pub fn checker_check_function_or_constructor_symbol(checker: Id<checker::Checker>, symbol: Id<ast::Symbol>) -> () {
+    let key = checker::checker_Checker_key(checker, symbol);
+    if (checker.get().function_or_constructor_checked.lookup(key) == Some(true)) {
+        return ();
     };
-    checker.read(h).function_or_constructor_checked.insert(h, key, true);
-    checker::checker_check_function_or_constructor_symbol_worker(h, checker, symbol)?;
-    Ok(())
+    checker.get().function_or_constructor_checked.insert(key, true);
+    checker::checker_check_function_or_constructor_symbol_worker(checker, symbol);
+    ()
 }
 
 pub fn checker_check_function_or_constructor_symbol_worker(
-    h: &Heap,
     checker: Id<checker::Checker>,
     symbol: Id<ast::Symbol>,
-) -> Res<()> {
-    let declarations = match symbol.read(h).declarations {
+) -> () {
+    let declarations = match symbol.get().declarations {
         Some(_value1) => _value1,
-        None => new_list::<Id<ast::Node>>(h),
+        None => new_list::<Id<ast::Node>>(),
     };
-    let constructor = ((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Constructor)?) != 0i64);
-    let scan = checker::checker_function_scan_overloads(h, checker, declarations, constructor)?;
-    if (scan.read(h).body_count > 1i64) {
-        checker::checker_function_report_duplicates(h, checker, scan.read(h).functions, constructor)?;
+    let constructor = (((symbol.get().flags as i64) & 16384i64) != 0i64);
+    let scan = checker::checker_function_scan_overloads(checker, declarations, constructor);
+    if (scan.get().body_count > 1i64) {
+        checker::checker_function_report_duplicates(checker, scan.get().functions, constructor);
     };
-    if ((scan.read(h).non_ambient_class && (!constructor))
-        && ((symbol.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Function)?) != 0i64))
+    if ((scan.get().non_ambient_class && (!constructor)) && (((symbol.get().flags as i64) & 16i64) != 0i64)) {
+        checker::checker_function_report_class_merge(checker, symbol, declarations);
+    };
+    let last = scan.get().last_non_ambient;
+    if ((((last).is_some() && (ast::node_body((last).unwrap())).is_none())
+        && (!ast::has_syntactic_modifier((last).unwrap(), 64i64)))
+        && (!checker::checker_declaration_name_optional((last).unwrap())))
     {
-        checker::checker_function_report_class_merge(h, checker, symbol, declarations)?;
-    };
-    let last = scan.read(h).last_non_ambient;
-    if ((((last).is_some() && (ast::node_body(h, (last).unwrap())?).is_none())
-        && (!ast::has_syntactic_modifier(h, (last).unwrap(), ast::modifier_bit(h, ast::ModifierFlag::Abstract)?)?))
-        && (!checker::checker_declaration_name_optional(h, (last).unwrap())?))
-    {
-        checker::checker_function_implementation_expected(h, checker, (last).unwrap(), constructor)?;
+        checker::checker_function_implementation_expected(checker, (last).unwrap(), constructor);
     };
     // Only signatures without a body need overload agreement and compatibility checks.
-    if (scan.read(h).body_count == scan.read(h).functions.length(h)) {
-        return Ok(());
+    if (scan.get().body_count == scan.get().functions.length()) {
+        return ();
     };
-    let body = scan.read(h).body;
-    checker::checker_function_check_overload_agreement(h, checker, declarations, scan.read(h).functions, body)?;
-    Ok(if (body).is_some() {
-        checker::checker_function_check_overload_compatibility(h, checker, symbol, (body).unwrap())?;
-    })
+    let body = scan.get().body;
+    checker::checker_function_check_overload_agreement(checker, declarations, scan.get().functions, body);
+    if (body).is_some() {
+        checker::checker_function_check_overload_compatibility(checker, symbol, (body).unwrap());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -63,69 +56,52 @@ pub struct CheckerFunctionOverloadScan {
     pub non_ambient_class: bool,
 }
 pub fn checker_function_scan_overloads(
-    h: &Heap,
     checker: Id<checker::Checker>,
     declarations: List<Id<ast::Node>>,
     constructor: bool,
-) -> Res<Id<checker::CheckerFunctionOverloadScan>> {
-    let scan = alloc(
-        h,
-        checker::CheckerFunctionOverloadScan {
-            functions: new_list::<Id<ast::Node>>(h),
-            body_count: 0i64,
-            non_ambient_class: false,
-            body: None,
-            last_non_ambient: None,
-        },
-    );
+) -> Id<checker::CheckerFunctionOverloadScan> {
+    let scan = alloc(checker::CheckerFunctionOverloadScan {
+        functions: new_list::<Id<ast::Node>>(),
+        body_count: 0i64,
+        non_ambient_class: false,
+        body: None,
+        last_non_ambient: None,
+    });
     let mut previous: Option<Id<ast::Node>> = None;
-    for node in declarations.walk(h) {
-        let ambient = ((node.read(h).flags & ast::node_bit(h, ast::NodeFlag::Ambient)?) != 0i64);
-        let ambient_or_interface = checker::checker_function_is_ambient_or_interface(h, ambient, node.read(h).parent)?;
+    for node in declarations.walk() {
+        let ambient = (((node.get().flags as i64) & 8388608i64) != 0i64);
+        let ambient_or_interface = checker::checker_function_is_ambient_or_interface(ambient, node.get().parent);
         if ambient_or_interface {
             previous = None;
         };
-        match node.read(h).kind {
+        match node.get().kind {
             _case1
                 if (_case1 == ast::Kind::FunctionDeclaration)
                     || (_case1 == ast::Kind::MethodDeclaration)
                     || (_case1 == ast::Kind::MethodSignature)
                     || (_case1 == ast::Kind::Constructor) =>
             {
-                scan.read(h).functions.push(h, node)
+                scan.get().functions.push(node)
             }
-            _case1 if (true) && ((!ambient) && ast::is_class_like(h, Some(node))?) => {
-                put!(h, scan, non_ambient_class, true);
+            _case1 if (true) && ((!ambient) && ast::is_class_like(Some(node))) => {
+                put!(scan, non_ambient_class, true);
                 continue;
             }
             _case1 => {
                 continue;
             }
         };
-        let present = (!ast::node_is_missing(h, ast::node_body(h, node)?)?);
+        let present = (!ast::node_is_missing(ast::node_body(node)));
         if (previous).is_some() {
-            let duplicate = (present && (scan.read(h).body).is_some());
-            checker::checker_function_check_overload_gap(
-                h,
-                checker,
-                (previous).unwrap(),
-                node,
-                duplicate,
-                constructor,
-            )?;
+            let duplicate = (present && (scan.get().body).is_some());
+            checker::checker_function_check_overload_gap(checker, (previous).unwrap(), node, duplicate, constructor);
         };
         if present {
+            put!(scan, body_count, (scan.get().body_count).checked_add(1i64).unwrap());
             put!(
-                h,
-                scan,
-                body_count,
-                (scan.read(h).body_count).checked_add(1i64).unwrap()
-            );
-            put!(
-                h,
                 scan,
                 body,
-                match scan.read(h).body {
+                match scan.get().body {
                     Some(_value2) => Some(_value2),
                     None => Some(node),
                 }
@@ -133,118 +109,106 @@ pub fn checker_function_scan_overloads(
         };
         previous = Some(node);
         if (!ambient_or_interface) {
-            put!(h, scan, last_non_ambient, Some(node));
+            put!(scan, last_non_ambient, Some(node));
         }
     }
-    Ok(scan)
+    scan
 }
 
-pub fn checker_function_is_ambient_or_interface(h: &Heap, ambient: bool, parent: Option<Id<ast::Node>>) -> Res<bool> {
-    Ok(
-        ((ambient || ((parent).map(|it| it.read(h).kind) == Some(ast::Kind::InterfaceDeclaration)))
-            || ((parent).map(|it| it.read(h).kind) == Some(ast::Kind::TypeLiteral))),
-    )
+pub fn checker_function_is_ambient_or_interface(ambient: bool, parent: Option<Id<ast::Node>>) -> bool {
+    ((ambient || ((parent).map(|it| it.get().kind) == Some(ast::Kind::InterfaceDeclaration)))
+        || ((parent).map(|it| it.get().kind) == Some(ast::Kind::TypeLiteral)))
 }
 
 pub fn checker_function_check_overload_gap(
-    h: &Heap,
     checker: Id<checker::Checker>,
     previous: Id<ast::Node>,
     node: Id<ast::Node>,
     duplicate: bool,
     constructor: bool,
-) -> Res<()> {
-    Ok(
-        if ((((!duplicate) && (previous.read(h).end != node.read(h).start))
-            && ast::same_node(h, previous.read(h).parent, node.read(h).parent)?)
-            && ((previous.read(h).flags & ast::node_bit(h, ast::NodeFlag::Reparsed)?) == 0i64))
-        {
-            checker::checker_function_implementation_expected(h, checker, previous, constructor)?;
-        },
-    )
+) -> () {
+    if ((((!duplicate) && ((previous.get().end as i64) != (node.get().start as i64)))
+        && ast::same_node(previous.get().parent, node.get().parent))
+        && (((previous.get().flags as i64) & 8i64) == 0i64))
+    {
+        checker::checker_function_implementation_expected(checker, previous, constructor);
+    }
 }
 
 pub fn checker_function_check_overload_agreement(
-    h: &Heap,
     checker: Id<checker::Checker>,
     declarations: List<Id<ast::Node>>,
     functions: List<Id<ast::Node>>,
     body: Option<Id<ast::Node>>,
-) -> Res<()> {
+) -> () {
     // Only function-like declarations contribute to the masks. Diagnostics use the full symbol.
-    if (functions.length(h) < 2i64) {
-        return Ok(());
+    if (functions.length() < 2i64) {
+        return ();
     };
-    let mask = ((((ast::modifier_bit(h, ast::ModifierFlag::Export)?
-        | ast::modifier_bit(h, ast::ModifierFlag::Ambient)?)
-        | ast::modifier_bit(h, ast::ModifierFlag::Private)?)
-        | ast::modifier_bit(h, ast::ModifierFlag::Protected)?)
-        | ast::modifier_bit(h, ast::ModifierFlag::Abstract)?);
+    let mask = ((((32i64 | 128i64) | 2i64) | 4i64) | 64i64);
     let mut some_flags = 0i64;
     let mut all_flags = mask;
     let mut some_optional = false;
     let mut all_optional = true;
-    for node in functions.walk(h) {
-        let flags = checker::checker_type_declaration_effective_flags(h, node, mask)?;
+    for node in functions.walk() {
+        let flags = checker::checker_type_declaration_effective_flags(node, mask);
         some_flags = (some_flags | flags);
         all_flags = (all_flags & flags);
-        let optional = checker::checker_declaration_name_optional(h, node)?;
+        let optional = checker::checker_declaration_name_optional(node);
         some_optional = (some_optional || optional);
         all_optional = (all_optional && optional);
     }
-    checker::checker_function_overload_flag_agreement(h, checker, declarations, body, mask, some_flags, all_flags)?;
-    checker::checker_function_overload_question_agreement(h, checker, declarations, body, some_optional, all_optional)?;
-    Ok(())
+    checker::checker_function_overload_flag_agreement(checker, declarations, body, mask, some_flags, all_flags);
+    checker::checker_function_overload_question_agreement(checker, declarations, body, some_optional, all_optional);
+    ()
 }
 
 pub fn checker_function_report_duplicates(
-    h: &Heap,
     checker: Id<checker::Checker>,
     functions: List<Id<ast::Node>>,
     constructor: bool,
-) -> Res<()> {
-    for declaration in functions.walk(h) {
+) -> () {
+    for declaration in functions.walk() {
         if constructor {
-            checker::checker_Checker_error(h, checker, Some(declaration), 2392i64, Some(new_list::<Variant>(h)))?;
+            checker::checker_Checker_error(
+                checker,
+                Some(declaration),
+                2392i64,
+                Some(crate::locals().list::<Variant>()),
+            );
         } else {
             checker::checker_Checker_error(
-                h,
                 checker,
-                match ast::node_name(h, declaration)? {
+                match ast::node_name(declaration) {
                     Some(_value1) => Some(_value1),
                     None => Some(declaration),
                 },
                 2393i64,
-                Some(new_list::<Variant>(h)),
-            )?;
-        }
-    }
-    Ok(())
-}
-
-pub fn checker_function_report_class_merge(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    symbol: Id<ast::Symbol>,
-    declarations: List<Id<ast::Node>>,
-) -> Res<()> {
-    let related: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
-    for declaration in declarations.walk(h) {
-        if (declaration.read(h).kind == ast::Kind::ClassDeclaration) {
-            related.push(
-                h,
-                checker::checker_Checker_diagnostic_for_node(
-                    h,
-                    checker,
-                    Some(declaration),
-                    6506i64,
-                    Some(new_list::<Variant>(h)),
-                )?,
+                Some(crate::locals().list::<Variant>()),
             );
         }
     }
-    for declaration in declarations.walk(h) {
-        let code = match declaration.read(h).kind {
+    ()
+}
+
+pub fn checker_function_report_class_merge(
+    checker: Id<checker::Checker>,
+    symbol: Id<ast::Symbol>,
+    declarations: List<Id<ast::Node>>,
+) -> () {
+    let related: List<Id<diagnostics::Diagnostic>> = list_to_push::<Id<diagnostics::Diagnostic>>();
+    for declaration in declarations.walk() {
+        if (declaration.get().kind == ast::Kind::ClassDeclaration) {
+            related.push(checker::checker_Checker_diagnostic_for_node(
+                checker,
+                Some(declaration),
+                6506i64,
+                Some(crate::locals().list::<Variant>()),
+            ));
+        }
+    }
+    for declaration in declarations.walk() {
+        let code = match declaration.get().kind {
             _case1 if (_case1 == ast::Kind::ClassDeclaration) => 2813i64,
             _case1 if (_case1 == ast::Kind::FunctionDeclaration) => 2814i64,
             _case1 => 0i64,
@@ -253,79 +217,66 @@ pub fn checker_function_report_class_merge(
             continue;
         };
         diagnostics::diagnostics_Diagnostic_set_related(
-            h,
             checker::checker_Checker_error(
-                h,
                 checker,
-                match ast::node_name(h, declaration)? {
+                match ast::node_name(declaration) {
                     Some(_value2) => Some(_value2),
                     None => Some(declaration),
                 },
                 code,
-                Some(crate::list(h, vec![pack(symbol.read(h).name)])),
-            )?,
+                Some(crate::locals().items([pack(symbol.get().name)])),
+            ),
             Some(related),
-        )?;
+        );
     }
-    Ok(())
+    ()
 }
 
 pub fn checker_function_check_overload_compatibility(
-    h: &Heap,
     checker: Id<checker::Checker>,
     symbol: Id<ast::Symbol>,
     body: Id<ast::Node>,
-) -> Res<()> {
-    let signatures = match checker::checker_structured_signatures_of_symbol(h, checker, Some(symbol))? {
+) -> () {
+    let signatures = match checker::checker_structured_signatures_of_symbol(checker, Some(symbol)) {
         Some(_value1) => _value1,
-        None => new_list::<Id<checker::Signature>>(h),
+        None => no_items::<Id<checker::Signature>>(),
     };
-    let implementation = checker::checker_signature_from_declaration(h, checker, body)?;
-    for signature in signatures.walk(h) {
-        if (!checker::checker_function_is_implementation_compatible_with_overload(
-            h,
-            checker,
-            implementation,
-            signature,
-        )?) {
+    let implementation = checker::checker_signature_from_declaration(checker, body);
+    for signature in signatures.walk() {
+        if (!checker::checker_function_is_implementation_compatible_with_overload(checker, implementation, signature)) {
             diagnostics::diagnostics_Diagnostic_add_related(
-                h,
                 checker::checker_Checker_error(
-                    h,
                     checker,
-                    signature.read(h).declaration,
+                    signature.get().declaration,
                     2394i64,
-                    Some(new_list::<Variant>(h)),
-                )?,
+                    Some(crate::locals().list::<Variant>()),
+                ),
                 Some(checker::checker_Checker_diagnostic_for_node(
-                    h,
                     checker,
                     Some(body),
                     2750i64,
-                    Some(new_list::<Variant>(h)),
-                )?),
-            )?;
-            return Ok(());
+                    Some(crate::locals().list::<Variant>()),
+                )),
+            );
+            return ();
         }
     }
-    Ok(())
+    ()
 }
 
 pub fn checker_function_canonical_overload(
-    h: &Heap,
     declarations: List<Id<ast::Node>>,
     implementation: Option<Id<ast::Node>>,
-) -> Res<Id<ast::Node>> {
+) -> Id<ast::Node> {
     if ((implementation).is_some()
         && ast::same_node(
-            h,
-            (implementation).unwrap().read(h).parent,
-            declarations.item(h, 0i64).read(h).parent,
-        )?)
+            (implementation).unwrap().get().parent,
+            declarations.item(0i64).get().parent,
+        ))
     {
-        return Ok((implementation).unwrap());
+        return (implementation).unwrap();
     };
-    Ok(declarations.item(h, 0i64))
+    declarations.item(0i64)
 }
 
 #[derive(Clone, Copy)]
@@ -334,260 +285,246 @@ pub struct CheckerFunctionOverloadFile {
     pub declarations: List<Id<ast::Node>>,
 }
 pub fn checker_function_overload_file(
-    h: &Heap,
     groups: List<Id<checker::CheckerFunctionOverloadFile>>,
     file: Id<ast::SourceFile>,
-) -> Res<Id<checker::CheckerFunctionOverloadFile>> {
-    for group in groups.walk(h) {
-        if ast::same_node(h, group.read(h).file.read(h).node, file.read(h).node)? {
-            return Ok(group);
+) -> Id<checker::CheckerFunctionOverloadFile> {
+    for group in groups.walk() {
+        if ast::same_node(group.get().file.get().node, file.get().node) {
+            return group;
         }
     }
-    let group = alloc(
-        h,
-        checker::CheckerFunctionOverloadFile {
-            file,
-            declarations: new_list::<Id<ast::Node>>(h),
-        },
-    );
-    groups.push(h, group);
-    Ok(group)
+    let group = alloc(checker::CheckerFunctionOverloadFile {
+        file,
+        declarations: new_list::<Id<ast::Node>>(),
+    });
+    groups.push(group);
+    group
 }
 
 pub fn checker_function_overload_flag_agreement(
-    h: &Heap,
     checker: Id<checker::Checker>,
     declarations: List<Id<ast::Node>>,
     implementation: Option<Id<ast::Node>>,
     mask: i64,
     some_flags: i64,
     all_flags: i64,
-) -> Res<()> {
+) -> () {
     if ((some_flags ^ all_flags) == 0i64) {
-        return Ok(());
+        return ();
     };
     let canonical = checker::checker_type_declaration_effective_flags(
-        h,
-        checker::checker_function_canonical_overload(h, declarations, implementation)?,
+        checker::checker_function_canonical_overload(declarations, implementation),
         mask,
-    )?;
+    );
+    let _groups_frame = crate::locals();
     let groups: List<Id<checker::CheckerFunctionOverloadFile>> =
-        new_list::<Id<checker::CheckerFunctionOverloadFile>>(h);
-    for declaration in declarations.walk(h) {
-        let group = checker::checker_function_overload_file(h, groups, checker::node_source_file(h, declaration)?)?;
-        group.read(h).declarations.push(h, declaration);
+        _groups_frame.list::<Id<checker::CheckerFunctionOverloadFile>>();
+    for declaration in declarations.walk() {
+        let group = checker::checker_function_overload_file(groups, checker::node_source_file(declaration));
+        group.get().declarations.push(declaration);
     }
     // Export and ambient flags agree within each file. Access and abstract flags agree across the symbol.
-    for group in groups.walk(h) {
+    for group in groups.walk() {
         let file_canonical = checker::checker_type_declaration_effective_flags(
-            h,
-            checker::checker_function_canonical_overload(h, group.read(h).declarations, implementation)?,
+            checker::checker_function_canonical_overload(group.get().declarations, implementation),
             mask,
-        )?;
-        for declaration in group.read(h).declarations.walk(h) {
-            let flags = checker::checker_type_declaration_effective_flags(h, declaration, mask)?;
+        );
+        for declaration in group.get().declarations.walk() {
+            let flags = checker::checker_type_declaration_effective_flags(declaration, mask);
             checker::checker_function_report_flag_deviation(
-                h,
                 checker,
                 declaration,
                 (flags ^ canonical),
                 (flags ^ file_canonical),
-            )?;
+            );
         }
     }
-    Ok(())
+    ()
 }
 
 pub fn checker_function_report_flag_deviation(
-    h: &Heap,
     checker: Id<checker::Checker>,
     declaration: Id<ast::Node>,
     deviation: i64,
     local_deviation: i64,
-) -> Res<()> {
-    let access =
-        (ast::modifier_bit(h, ast::ModifierFlag::Private)? | ast::modifier_bit(h, ast::ModifierFlag::Protected)?);
-    let name = ast::node_name(h, declaration)?;
-    Ok(
-        if ((local_deviation & ast::modifier_bit(h, ast::ModifierFlag::Export)?) != 0i64) {
-            checker::checker_Checker_error(h, checker, name, 2383i64, Some(new_list::<Variant>(h)))?;
-        } else if ((local_deviation & ast::modifier_bit(h, ast::ModifierFlag::Ambient)?) != 0i64) {
-            checker::checker_Checker_error(h, checker, name, 2384i64, Some(new_list::<Variant>(h)))?;
-        } else if ((deviation & access) != 0i64) {
-            checker::checker_Checker_error(
-                h,
-                checker,
-                match name {
-                    Some(_value1) => Some(_value1),
-                    None => Some(declaration),
-                },
-                2385i64,
-                Some(new_list::<Variant>(h)),
-            )?;
-        } else if ((deviation & ast::modifier_bit(h, ast::ModifierFlag::Abstract)?) != 0i64) {
-            checker::checker_Checker_error(h, checker, name, 2512i64, Some(new_list::<Variant>(h)))?;
-        },
-    )
+) -> () {
+    let access = (2i64 | 4i64);
+    let name = ast::node_name(declaration);
+    if ((local_deviation & 32i64) != 0i64) {
+        checker::checker_Checker_error(checker, name, 2383i64, Some(crate::locals().list::<Variant>()));
+    } else if ((local_deviation & 128i64) != 0i64) {
+        checker::checker_Checker_error(checker, name, 2384i64, Some(crate::locals().list::<Variant>()));
+    } else if ((deviation & access) != 0i64) {
+        checker::checker_Checker_error(
+            checker,
+            match name {
+                Some(_value1) => Some(_value1),
+                None => Some(declaration),
+            },
+            2385i64,
+            Some(crate::locals().list::<Variant>()),
+        );
+    } else if ((deviation & 64i64) != 0i64) {
+        checker::checker_Checker_error(checker, name, 2512i64, Some(crate::locals().list::<Variant>()));
+    }
 }
 
 pub fn checker_function_overload_question_agreement(
-    h: &Heap,
     checker: Id<checker::Checker>,
     declarations: List<Id<ast::Node>>,
     implementation: Option<Id<ast::Node>>,
     some: bool,
     all: bool,
-) -> Res<()> {
+) -> () {
     if (some == all) {
-        return Ok(());
+        return ();
     };
-    let canonical = checker::checker_declaration_name_optional(
-        h,
-        checker::checker_function_canonical_overload(h, declarations, implementation)?,
-    )?;
-    for declaration in declarations.walk(h) {
-        if (checker::checker_declaration_name_optional(h, declaration)? != canonical) {
+    let canonical = checker::checker_declaration_name_optional(checker::checker_function_canonical_overload(
+        declarations,
+        implementation,
+    ));
+    for declaration in declarations.walk() {
+        if (checker::checker_declaration_name_optional(declaration) != canonical) {
             checker::checker_Checker_error(
-                h,
                 checker,
-                ast::node_name(h, declaration)?,
+                ast::node_name(declaration),
                 2386i64,
-                Some(new_list::<Variant>(h)),
-            )?;
+                Some(crate::locals().list::<Variant>()),
+            );
         }
     }
-    Ok(())
+    ()
 }
 
 pub fn checker_function_overload_names_match(
-    h: &Heap,
     checker: Id<checker::Checker>,
     name: Option<Id<ast::Node>>,
     next_name: Option<Id<ast::Node>>,
-) -> Res<bool> {
+) -> bool {
     if ((name).is_none() || (next_name).is_none()) {
-        return Ok(false);
+        return false;
     };
-    if (((name).unwrap().read(h).kind == ast::Kind::PrivateIdentifier)
-        && ((next_name).unwrap().read(h).kind == ast::Kind::PrivateIdentifier))
+    if (((name).unwrap().get().kind == ast::Kind::PrivateIdentifier)
+        && ((next_name).unwrap().get().kind == ast::Kind::PrivateIdentifier))
     {
-        return Ok(same_bytes(
-            h,
-            ast::ast_Node_text(h, (name).unwrap())?,
-            ast::ast_Node_text(h, (next_name).unwrap())?,
-        ));
+        return same_bytes(
+            early_ast_Node_text!((name).unwrap()),
+            early_ast_Node_text!((next_name).unwrap()),
+        );
     };
-    if (((name).unwrap().read(h).kind == ast::Kind::ComputedPropertyName)
-        && ((next_name).unwrap().read(h).kind == ast::Kind::ComputedPropertyName))
+    if (((name).unwrap().get().kind == ast::Kind::ComputedPropertyName)
+        && ((next_name).unwrap().get().kind == ast::Kind::ComputedPropertyName))
     {
         return checker::checker_type_related_to(
-            h,
             checker,
-            checker::checker_structured_late_name_type(h, checker, (name).unwrap())?,
-            checker::checker_structured_late_name_type(h, checker, (next_name).unwrap())?,
+            checker::checker_structured_late_name_type(checker, (name).unwrap()),
+            checker::checker_structured_late_name_type(checker, (next_name).unwrap()),
             checker::TypeRelationKind::Identity,
         );
     };
-    Ok(
-        (((((name).unwrap().read(h).kind == ast::Kind::Identifier) || ast::string_or_numeric(h, (name).unwrap())?)
-            && (((next_name).unwrap().read(h).kind == ast::Kind::Identifier)
-                || ast::string_or_numeric(h, (next_name).unwrap())?))
-            && same_bytes(
-                h,
-                ast::ast_Node_text(h, (name).unwrap())?,
-                ast::ast_Node_text(h, (next_name).unwrap())?,
-            )),
-    )
+    (((((name).unwrap().get().kind == ast::Kind::Identifier) || ast::string_or_numeric((name).unwrap()))
+        && (((next_name).unwrap().get().kind == ast::Kind::Identifier)
+            || ast::string_or_numeric((next_name).unwrap())))
+        && same_bytes(
+            early_ast_Node_text!((name).unwrap()),
+            early_ast_Node_text!((next_name).unwrap()),
+        ))
 }
 
 pub fn checker_function_check_adjacent_implementation(
-    h: &Heap,
     checker: Id<checker::Checker>,
     node: Id<ast::Node>,
     name: Option<Id<ast::Node>>,
     next: Id<ast::Node>,
-) -> Res<bool> {
-    let next_name = ast::node_name(h, next)?;
+) -> bool {
+    let next_name = ast::node_name(next);
     let error_node = match next_name {
         Some(_value1) => _value1,
         None => next,
     };
-    if (!checker::checker_function_overload_names_match(h, checker, name, next_name)?) {
-        if ast::node_is_missing(h, ast::node_body(h, next)?)? {
-            return Ok(false);
+    if (!checker::checker_function_overload_names_match(checker, name, next_name)) {
+        if ast::node_is_missing(ast::node_body(next)) {
+            return false;
         };
         checker::checker_Checker_error(
-            h,
             checker,
             Some(error_node),
             2389i64,
-            Some(crate::list(
-                h,
-                vec![pack(scanner::declaration_name_to_string(h, name)?)],
-            )),
-        )?;
-        return Ok(true);
+            Some(crate::locals().items([pack(scanner::declaration_name_to_string(name))])),
+        );
+        return true;
     };
-    if ((node.read(h).kind != ast::Kind::MethodDeclaration) && (node.read(h).kind != ast::Kind::MethodSignature)) {
-        return Ok(true);
+    if ((node.get().kind != ast::Kind::MethodDeclaration) && (node.get().kind != ast::Kind::MethodSignature)) {
+        return true;
     };
-    let static_flag = ast::modifier_bit(h, ast::ModifierFlag::Static)?;
-    let is_static = ast::has_syntactic_modifier(h, node, static_flag)?;
-    if (is_static != ast::has_syntactic_modifier(h, next, static_flag)?) {
+    let static_flag = 256i64;
+    let is_static = ast::has_syntactic_modifier(node, static_flag);
+    if (is_static != ast::has_syntactic_modifier(next, static_flag)) {
         checker::checker_Checker_error(
-            h,
             checker,
             Some(error_node),
             if is_static { 2387i64 } else { 2388i64 },
-            Some(new_list::<Variant>(h)),
-        )?;
+            Some(crate::locals().list::<Variant>()),
+        );
     };
-    Ok(true)
+    true
 }
 
 pub fn checker_function_implementation_expected(
-    h: &Heap,
     checker: Id<checker::Checker>,
     node: Id<ast::Node>,
     constructor: bool,
-) -> Res<()> {
-    let name = ast::node_name(h, node)?;
-    if ((name).is_some() && ast::node_is_missing(h, Some((name).unwrap()))?) {
-        return Ok(());
+) -> () {
+    let name = ast::node_name(node);
+    if ((name).is_some() && ast::node_is_missing(Some((name).unwrap()))) {
+        return ();
     };
     let mut seen = false;
     let mut next: Option<Id<ast::Node>> = None;
-    let parent = match node.read(h).parent {
+    let parent = match node.get().parent {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "checker.checker_function_implementation_expected",
-                h.text("Function declaration has no parent"),
-            ));
-        }
+        None => panic_at(
+            text!(536894681, "checker.checker_function_implementation_expected"),
+            text!(536894689, "Function declaration has no parent"),
+        ),
     };
-    for child in ast::ast_Node_children(h, parent)?.walk(h) {
+    for child in ast::ast_Node_children(parent).walk() {
         if seen {
             next = Some(child);
             break;
         };
-        seen = ast::same_node(h, Some(child), Some(node))?;
+        seen = ast::same_node(Some(child), Some(node));
     }
-    if ((((next).is_some() && ((next).unwrap().read(h).start == node.read(h).end))
-        && ((next).unwrap().read(h).kind == node.read(h).kind))
-        && checker::checker_function_check_adjacent_implementation(h, checker, node, name, (next).unwrap())?)
+    if ((((next).is_some() && (((next).unwrap().get().start as i64) == (node.get().end as i64)))
+        && ((next).unwrap().get().kind == node.get().kind))
+        && checker::checker_function_check_adjacent_implementation(checker, node, name, (next).unwrap()))
     {
-        return Ok(());
+        return ();
     };
     let error_node = match name {
         Some(_value2) => _value2,
         None => node,
     };
-    Ok(if constructor {
-        checker::checker_Checker_error(h, checker, Some(error_node), 2390i64, Some(new_list::<Variant>(h)))?;
-    } else if ast::has_syntactic_modifier(h, node, ast::modifier_bit(h, ast::ModifierFlag::Abstract)?)? {
-        checker::checker_Checker_error(h, checker, Some(error_node), 2516i64, Some(new_list::<Variant>(h)))?;
+    if constructor {
+        checker::checker_Checker_error(
+            checker,
+            Some(error_node),
+            2390i64,
+            Some(crate::locals().list::<Variant>()),
+        );
+    } else if ast::has_syntactic_modifier(node, 64i64) {
+        checker::checker_Checker_error(
+            checker,
+            Some(error_node),
+            2516i64,
+            Some(crate::locals().list::<Variant>()),
+        );
     } else {
-        checker::checker_Checker_error(h, checker, Some(error_node), 2391i64, Some(new_list::<Variant>(h)))?;
-    })
+        checker::checker_Checker_error(
+            checker,
+            Some(error_node),
+            2391i64,
+            Some(crate::locals().list::<Variant>()),
+        );
+    }
 }

@@ -10,8 +10,9 @@ pub struct InferenceContext {
     pub signature: Option<Id<checker::Signature>>,
     pub flags: i64,
     pub compare_types: Variant,
-    pub mapper: Option<Id<checker::TypeMapper>>,
+    pub fixing_mapper: Option<Id<checker::TypeMapper>>,
     pub non_fixing_mapper: Option<Id<checker::TypeMapper>>,
+    pub outer_mapper: Option<Id<checker::TypeMapper>>,
     pub return_mapper: Option<Id<checker::TypeMapper>>,
     pub outer_return_mapper: Option<Id<checker::TypeMapper>>,
     pub inferred_type_parameters: Option<List<Id<checker::Type>>>,
@@ -23,98 +24,129 @@ pub struct CheckerInferenceMapping {
     pub context: Id<checker::InferenceContext>,
     pub fixing: bool,
 }
+pub fn checker_inference_mapping(
+    checker: Id<checker::Checker>,
+    context: Id<checker::InferenceContext>,
+    fixing: bool,
+) -> Id<checker::TypeMapper> {
+    crate::type_mapper(checker::FunctionTypeMapper {
+        callback: pack(alloc(checker::CheckerInferenceMapping {
+            checker,
+            context,
+            fixing,
+        })),
+    })
+}
+
+// Maps each parameter to its inferred type, which it fixes.
+pub fn checker_fixing_mapper(
+    checker: Id<checker::Checker>,
+    context: Id<checker::InferenceContext>,
+) -> Id<checker::TypeMapper> {
+    let known = context.get().fixing_mapper;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let mapper = checker::checker_inference_mapping(checker, context, true);
+    put!(context, fixing_mapper, Some(mapper));
+    mapper
+}
+
+// Maps each parameter to what its inferences give so far.
+pub fn checker_non_fixing_mapper(
+    checker: Id<checker::Checker>,
+    context: Id<checker::InferenceContext>,
+) -> Id<checker::TypeMapper> {
+    let known = context.get().non_fixing_mapper;
+    if (known).is_some() {
+        return (known).unwrap();
+    };
+    let mut mapper = checker::checker_inference_mapping(checker, context, false);
+    let outer = context.get().outer_mapper;
+    if (outer).is_some() {
+        mapper = checker::combine_type_mappers(
+            pack(checker::checker_type_services(checker).get().instantiation),
+            Some(mapper),
+            (outer).unwrap(),
+        );
+    };
+    put!(context, non_fixing_mapper, Some(mapper));
+    mapper
+}
+
 pub fn checker_CheckerInferenceMapping_checker_TypeMappingFunction_map_type(
-    h: &Heap,
     self_: Id<checker::CheckerInferenceMapping>,
     type_: Id<checker::Type>,
-) -> Res<Id<checker::Type>> {
+) -> Id<checker::Type> {
     {
         let mut index = 0i64;
-        while (index < self_.read(h).context.read(h).inferences.length(h)) {
+        while (index < self_.get().context.get().inferences.length()) {
             {
-                let info = self_.read(h).context.read(h).inferences.item(h, index);
-                if checker::same_type(h, Some(type_), Some(info.read(h).type_parameter))? {
-                    if (self_.read(h).fixing && (!info.read(h).is_fixed)) {
-                        checker::checker_infer_from_intra_expression_sites(
-                            h,
-                            self_.read(h).checker,
-                            self_.read(h).context,
-                        )?;
-                        checker::clear_cached_inferences(h, Some(self_.read(h).context.read(h).inferences))?;
-                        put!(h, info, is_fixed, true);
+                let info = self_.get().context.get().inferences.item(index);
+                if checker::same_type(Some(type_), Some(info.get().type_parameter)) {
+                    if (self_.get().fixing && (!info.get().is_fixed)) {
+                        checker::checker_infer_from_intra_expression_sites(self_.get().checker, self_.get().context);
+                        checker::clear_cached_inferences(Some(self_.get().context.get().inferences));
+                        put!(info, is_fixed, true);
                     };
-                    return checker::checker_inferred_type(h, self_.read(h).checker, self_.read(h).context, index);
+                    return checker::checker_inferred_type(self_.get().checker, self_.get().context, index);
                 }
             };
             index = (index).checked_add(1i64).unwrap();
         }
     }
-    Ok(type_)
+    type_
 }
 
 // Match Go range's original site count and clear only after the whole pass.
 pub fn checker_infer_from_intra_expression_sites(
-    h: &Heap,
     checker: Id<checker::Checker>,
     context: Id<checker::InferenceContext>,
-) -> Res<()> {
-    let sites = match context.read(h).intra_expression_inference_sites {
+) -> () {
+    let sites = match context.get().intra_expression_inference_sites {
         Some(_value1) => _value1,
-        None => new_list::<Id<checker::CheckerIntraExpressionInferenceSite>>(h),
+        None => no_items::<Id<checker::CheckerIntraExpressionInferenceSite>>(),
     };
-    let count = sites.length(h);
+    let count = sites.length();
     {
         let mut index = 0i64;
         while (index < count) {
             {
-                let site = sites.item(h, index);
-                let contextual = if (site.read(h).node.read(h).kind == ast::Kind::MethodDeclaration) {
-                    checker::checker_contextual_object_literal_element(
-                        h,
-                        checker,
-                        site.read(h).node,
-                        checker::context_bit(h, checker::ContextFlag::NoConstraints)?,
-                    )?
+                let site = sites.item(index);
+                let contextual = if (site.get().node.get().kind == ast::Kind::MethodDeclaration) {
+                    checker::checker_contextual_object_literal_element(checker, site.get().node, 2i64)
                 } else {
-                    checker::checker_get_contextual_type(
-                        h,
-                        checker,
-                        site.read(h).node,
-                        checker::context_bit(h, checker::ContextFlag::NoConstraints)?,
-                    )?
+                    checker::checker_get_contextual_type(checker, site.get().node, 2i64)
                 };
                 if (contextual).is_some() {
                     checker::checker_infer_types(
-                        h,
                         checker,
-                        context.read(h).inferences,
-                        site.read(h).type_,
+                        context.get().inferences,
+                        site.get().type_,
                         (contextual).unwrap(),
-                        checker::inference_priority_value(h, checker::InferencePriority::None)?,
+                        0i64,
                         false,
-                    )?;
+                    );
                 }
             };
             index = (index).checked_add(1i64).unwrap();
         }
     }
-    put!(h, context, intra_expression_inference_sites, None);
-    Ok(())
+    put!(context, intra_expression_inference_sites, None);
+    ()
 }
 
 pub fn checker_inference_context(
-    h: &Heap,
     checker: Id<checker::Checker>,
     signature: Id<checker::Signature>,
     flags: i64,
     compare_types: Option<Variant>,
-) -> Res<Id<checker::InferenceContext>> {
+) -> Id<checker::InferenceContext> {
     checker::checker_new_inference_context(
-        h,
         checker,
-        match signature.read(h).type_parameters {
+        match signature.get().type_parameters {
             Some(_value1) => _value1,
-            None => new_list::<Id<checker::Type>>(h),
+            None => new_list::<Id<checker::Type>>(),
         },
         Some(signature),
         flags,
@@ -123,145 +155,129 @@ pub fn checker_inference_context(
 }
 
 pub fn checker_clone_inference_context(
-    h: &Heap,
     checker: Id<checker::Checker>,
     context: Option<Id<checker::InferenceContext>>,
     extra_flags: i64,
-) -> Res<Option<Id<checker::InferenceContext>>> {
+) -> Option<Id<checker::InferenceContext>> {
     if (context).is_none() {
-        return Ok(None);
+        return None;
     };
-    let inferences: List<Id<checker::InferenceInfo>> = new_list::<Id<checker::InferenceInfo>>(h);
-    for info in (context).unwrap().read(h).inferences.walk(h) {
-        inferences.push(h, checker::clone_inference_info(h, info)?);
+    let inferences: List<Id<checker::InferenceInfo>> = list_to_push::<Id<checker::InferenceInfo>>();
+    for info in (context).unwrap().get().inferences.walk() {
+        inferences.push(checker::clone_inference_info(info));
     }
-    Ok(Some(checker::checker_new_inference_context_worker(
-        h,
+    Some(checker::checker_new_inference_context_worker(
         checker,
         inferences,
-        (context).unwrap().read(h).signature,
-        ((context).unwrap().read(h).flags | extra_flags),
-        (context).unwrap().read(h).compare_types,
-    )?))
+        (context).unwrap().get().signature,
+        ((context).unwrap().get().flags | extra_flags),
+        (context).unwrap().get().compare_types,
+    ))
 }
 
 pub fn checker_clone_inferred_part_of_context(
-    h: &Heap,
     checker: Id<checker::Checker>,
     context: Id<checker::InferenceContext>,
-) -> Res<Option<Id<checker::InferenceContext>>> {
-    let inferences: List<Id<checker::InferenceInfo>> = new_list::<Id<checker::InferenceInfo>>(h);
-    for info in context.read(h).inferences.walk(h) {
-        if checker::has_inference_candidates(h, info)? {
-            inferences.push(h, checker::clone_inference_info(h, info)?);
+) -> Option<Id<checker::InferenceContext>> {
+    let inferences: List<Id<checker::InferenceInfo>> = list_to_push::<Id<checker::InferenceInfo>>();
+    for info in context.get().inferences.walk() {
+        if checker::has_inference_candidates(info) {
+            inferences.push(checker::clone_inference_info(info));
         }
     }
-    if (inferences.length(h) == 0i64) {
-        return Ok(None);
+    if (inferences.length() == 0i64) {
+        return None;
     };
-    Ok(Some(checker::checker_new_inference_context_worker(
-        h,
+    Some(checker::checker_new_inference_context_worker(
         checker,
         inferences,
-        context.read(h).signature,
-        context.read(h).flags,
-        context.read(h).compare_types,
-    )?))
+        context.get().signature,
+        context.get().flags,
+        context.get().compare_types,
+    ))
 }
 
 pub fn checker_inference_backreference_mapper(
-    h: &Heap,
     checker: Id<checker::Checker>,
     context: Id<checker::InferenceContext>,
     index: i64,
-) -> Res<Id<checker::TypeMapper>> {
-    let sources: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
+) -> Id<checker::TypeMapper> {
+    let sources: List<Id<checker::Type>> = list_to_push::<Id<checker::Type>>();
     {
         let mut offset = index;
-        while (offset < context.read(h).inferences.length(h)) {
+        while (offset < context.get().inferences.length()) {
             {
-                sources.push(h, context.read(h).inferences.item(h, offset).read(h).type_parameter);
+                sources.push(context.get().inferences.item(offset).get().type_parameter);
             };
             offset = (offset).checked_add(1i64).unwrap();
         }
     }
     // The native implementation uses unknown, despite its historical comment.
-    Ok(alloc(
-        h,
-        checker::TypeMapper {
-            data: pack(alloc(
-                h,
-                checker::ArrayToSingleTypeMapper {
-                    sources,
-                    target: checker.read(h).types.read(h).unknown_type,
-                },
-            )),
-        },
-    ))
+    crate::type_mapper(checker::ArrayToSingleTypeMapper {
+        sources,
+        target: checker.get().types.get().unknown_type,
+    })
 }
 
 pub fn checker_inferred_type(
-    h: &Heap,
     checker: Id<checker::Checker>,
     context: Id<checker::InferenceContext>,
     index: i64,
-) -> Res<Id<checker::Type>> {
-    checker::checker_get_inferred_type(h, checker, context, index)
+) -> Id<checker::Type> {
+    checker::checker_get_inferred_type(checker, context, index)
 }
 
 pub fn checker_inferred_types(
-    h: &Heap,
     checker: Id<checker::Checker>,
     context: Id<checker::InferenceContext>,
-) -> Res<List<Id<checker::Type>>> {
-    let result: List<Id<checker::Type>> = new_list::<Id<checker::Type>>(h);
+) -> List<Id<checker::Type>> {
+    let result: List<Id<checker::Type>> = list_to_push::<Id<checker::Type>>();
     {
         let mut index = 0i64;
-        while (index < context.read(h).inferences.length(h)) {
+        while (index < context.get().inferences.length()) {
             {
-                result.push(h, checker::checker_inferred_type(h, checker, context, index)?);
+                result.push(checker::checker_inferred_type(checker, context, index));
             };
             index = (index).checked_add(1i64).unwrap();
         }
     }
-    Ok(result)
+    result
 }
 
-pub fn checker_inference_top_level(h: &Heap, type_: Id<checker::Type>, parameter: Id<checker::Type>) -> Res<bool> {
-    let pending = crate::list(h, vec![type_]);
-    while (pending.length(h) > 0i64) {
+pub fn checker_inference_top_level(type_: Id<checker::Type>, parameter: Id<checker::Type>) -> bool {
+    let _pending_frame = crate::locals();
+    let pending = _pending_frame.items([type_]);
+    while (pending.length() > 0i64) {
         {
-            let current = pending.item(h, (pending.length(h)).checked_sub(1i64).unwrap());
-            pending.pop(h);
-            if checker::same_type(h, Some(current), Some(parameter))? {
-                return Ok(true);
+            let current = pending.item((pending.length()).checked_sub(1i64).unwrap());
+            pending.pop();
+            if checker::same_type(Some(current), Some(parameter)) {
+                return true;
             };
-            if checker::checker_Type_is_union(h, current)? {
-                for member in match checker::checker_Type_types(h, current)? {
+            if checker::checker_Type_is_union(current) {
+                for member in match checker::checker_Type_types(current) {
                     Some(_value1) => _value1,
-                    None => new_list::<Id<checker::Type>>(h),
+                    None => no_items::<Id<checker::Type>>(),
                 }
-                .walk(h)
+                .walk()
                 {
-                    pending.push(h, member);
+                    pending.push(member);
                 }
             }
         };
     }
-    Ok(false)
+    false
 }
 
 pub fn checker_generic_parameter_constraint(
-    h: &Heap,
     checker: Id<checker::Checker>,
     parameter: Id<checker::Type>,
-) -> Res<Option<Id<checker::Type>>> {
+) -> Option<Id<checker::Type>> {
     if (!checker::checker_BaseConstraintTypes_has_non_circular_constraint(
-        h,
-        checker::checker_type_services(h, checker)?.read(h).base,
+        checker::checker_type_services(checker).get().base,
         parameter,
-    )?) {
-        return Ok(None);
+    )) {
+        return None;
     };
-    checker::checker_constraint_from_parameter(h, checker, parameter)
+    checker::checker_constraint_from_parameter(checker, parameter)
 }

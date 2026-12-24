@@ -1,325 +1,1103 @@
 use crate::*;
 use std::cmp::Ordering;
-use std::hash::Hash;
-use std::lang::rust::collections::HashMap;
+use std::simd::prelude::*;
 
-pub type List<T> = Id<Vec<T>>;
-pub fn list<T>(h: &Heap, items: Vec<T>) -> List<T>
-where
-    Vec<T>: Stored,
-{
-    alloc(h, items)
+// The header keeps its address for the life of the list. Its items move when
+// it grows. In a shared session a reader on another thread may finish with the old ones.
+// Many lists have one item. If it is as small as a handle, its place is in the header.
+#[repr(C)]
+pub struct Array<T> {
+    data: u32,
+    len: u32,
+    item: u32,
+    cap: u32,
+    marker: std::marker::PhantomData<fn() -> T>,
+}
+impl<T> Copy for Array<T> {}
+impl<T> Clone for Array<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+pub type List<T> = Id<Array<T>>;
+
+#[inline(always)]
+pub fn row<T>(data: u32) -> *mut T {
+    std::ptr::null_mut::<u64>().wrapping_add(data as usize) as *mut T
 }
 
-pub fn new_list<T>(h: &Heap) -> List<T>
-where
-    Vec<T>: Stored,
-{
-    list(h, Vec::new())
+#[inline(always)]
+fn header<T>(data: u32, len: u32, cap: u32) -> List<T> {
+    alloc(array(data, len, cap))
+}
+#[inline(always)]
+fn array<T>(data: u32, len: u32, cap: u32) -> Array<T> {
+    Array { data, len, item: 0, cap, marker: std::marker::PhantomData }
+}
+
+// The item of a header, as a place for the items of its list.
+#[inline(always)]
+fn own_item(header: u32) -> u32 {
+    header + 1
+}
+
+// The header of a list whose items follow it.
+#[inline(always)]
+pub fn list_at<T>(at: usize, len: usize, cap: usize) -> List<T> {
+    unsafe { *(at as *mut Array<T>) = array(((at + 16) >> 3) as u32, len as u32, cap as u32) };
+    Id::from_address(at)
+}
+
+#[inline(always)]
+pub fn new_list<T>() -> List<T> {
+    header(0, 0, 0)
+}
+
+// A list that something is about to push to has room for a few items after its header.
+#[inline(always)]
+pub fn list_to_push<T>() -> List<T> {
+    let cap = if size_of::<T>() > 8 { 2 } else { 4 };
+    if align_of::<T>() > 8 {
+        return new_list();
+    }
+    list_at(reserve(16 + rounded(size_of::<T>() * cap)), 0, cap)
+}
+
+#[inline(always)]
+pub fn list_prefix<T: Copy>(items: List<T>, count: i64) -> List<T> {
+    items.prefix(count)
+}
+
+// A list with room for that many items after its header.
+#[inline(always)]
+pub fn list_for<T>(count: i64) -> List<T> {
+    let count = count as usize;
+    if count == 0 || align_of::<T>() > 8 {
+        return new_list();
+    }
+    if count == 1 && size_of::<T>() == 4 {
+        let head = reserve(16);
+        unsafe { *(head as *mut Array<T>) = array(own_item((head >> 3) as u32), 0, 1) };
+        return Id::from_address(head);
+    }
+    list_at(reserve(16 + rounded(size_of::<T>() * count)), 0, count)
+}
+
+// New pages and recycled storage differ, so this clears the items itself. A null handle is zero.
+pub fn list_of_none<T: Copy>(length: i64) -> List<Option<Id<T>>> {
+    let count = length as usize;
+    let head = reserve(16 + ((count * 4 + 7) & !7));
+    unsafe { std::ptr::write_bytes((head + 16) as *mut u32, 0, count) };
+    list_at(head, count, count)
+}
+
+#[inline(always)]
+fn list_of_numbers(count: usize, number: impl Fn(usize) -> i64 + Copy) -> List<i64> {
+    let head = reserve(16 + 8 * count);
+    for i in 0..count {
+        unsafe { *((head + 16) as *mut i64).add(i) = number(i) };
+    }
+    list_at(head, count, count)
+}
+pub fn numbers_to(count: i64) -> List<i64> {
+    list_of_numbers(count as usize, |i| i as i64)
+}
+pub fn same_numbers(value: i64, count: i64) -> List<i64> {
+    list_of_numbers(count as usize, |_| value)
+}
+pub fn numbers_at(values: List<i64>, positions: List<i64>) -> List<i64> {
+    let (values, positions) = (values.items(), positions.items());
+    list_of_numbers(positions.len(), |i| if positions[i] < 0 { -1 } else { values[positions[i] as usize] })
+}
+
+// For readers only: every list that isn't there is this one.
+#[inline(always)]
+pub fn no_items<T>() -> List<T> {
+    Id::from_address(unsafe { &raw const (*root()).no_items } as usize)
+}
+
+#[inline(always)]
+pub fn list<T: Copy, const N: usize>(items: [T; N]) -> List<T> {
+    let size = size_of::<[T; N]>();
+    // The items follow the header where their alignment allows it.
+    let (head, at) = if align_of::<T>() > 8 {
+        (reserve(16), room::<T>(N))
+    } else if N == 1 && size_of::<T>() == 4 {
+        let head = reserve(16);
+        (head, (own_item((head >> 3) as u32) as usize) << 3)
+    } else {
+        let head = reserve(16 + ((size + 7) & !7));
+        (head, head + 16)
+    };
+    unsafe {
+        *(head as *mut Array<T>) = array((at >> 3) as u32, N as u32, N as u32);
+        *(at as *mut [T; N]) = items;
+    }
+    Id::from_address(head)
+}
+
+pub fn list_of<T: Copy>(items: &[T]) -> List<T> {
+    if items.is_empty() {
+        return new_list();
+    }
+    if items.len() == 1 {
+        return list([items[0]]);
+    }
+    if align_of::<T>() > 8 {
+        let at = room::<T>(items.len());
+        unsafe { std::ptr::copy_nonoverlapping(items.as_ptr(), at as *mut T, items.len()) };
+        return header((at >> 3) as u32, items.len() as u32, items.len() as u32);
+    }
+    let head = reserve(16 + rounded(size_of::<T>() * items.len()));
+    unsafe { std::ptr::copy_nonoverlapping(items.as_ptr(), (head + 16) as *mut T, items.len()) };
+    list_at(head, items.len(), items.len())
+}
+
+// The items of a list that nothing uses after this.
+pub fn taken<T: Copy>(items: List<T>) -> List<T> {
+    let head = items.get();
+    if head.data >= (LOCALS >> 3) as u32 || head.len <= 1 {
+        return list_of(items.items());
+    }
+    header(head.data, head.len, head.cap)
 }
 
 pub fn bounds(start: i64, end: i64, size: usize) -> (usize, usize) {
-    let n = i64::try_from(size).unwrap();
-    let a = (if start < 0 { n + start } else { start }).max(0).min(n);
-    let b = (if end < 0 { n + end } else { end }).max(a).min(n);
+    let n = size as i64;
+    let a = (if start < 0 { n.wrapping_add(start) } else { start }).max(0).min(n);
+    let b = (if end < 0 { n.wrapping_add(end) } else { end }).max(a).min(n);
     (a as usize, b as usize)
 }
 
-// Negative positions count from the end. A position before the first item
-// stays out of range even after adding the length.
-#[inline(always)]
-fn position(i: i64, len: usize) -> Option<usize> {
-    let n = if i < 0 { i + i64::try_from(len).unwrap() } else { i };
-    usize::try_from(n).ok()
+#[cold]
+#[inline(never)]
+fn out_of_range() -> ! {
+    raise(error(Reason::Error, "list index out of range"))
 }
 
-#[derive(Drop)]
-pub struct Walk<'a, T> {
-    h: &'a Heap,
+#[derive(Clone, Copy)]
+pub struct Walk<T> {
     items: List<T>,
-    index: i64,
+    index: u32,
 }
-impl<'a, T: Copy> Iterator for Walk<'a, T>
-where
-    Vec<T>: Stored,
-{
+impl<T: Copy> Iterator for Walk<T> {
     type Item = T;
+    #[inline(always)]
     fn next(&mut self) -> Option<T> {
-        let item = self.items.at(self.h, self.index)?;
-        self.index = self.index.checked_add(1).unwrap();
+        let head = self.items.get();
+        if self.index >= head.len {
+            return None;
+        }
+        let item = unsafe { *row::<T>(head.data).add(self.index as usize) };
+        self.index += 1;
         Some(item)
     }
 }
 
-impl<T: Copy> Id<Vec<T>>
-where
-    Vec<T>: Stored,
-{
-    pub fn walk(self, h: &Heap) -> Walk<'_, T> {
-        Walk {
-            h,
-            items: self,
-            index: 0,
+impl<T: Copy> Id<Array<T>> {
+    #[inline(always)]
+    pub fn walk(self) -> Walk<T> {
+        Walk { items: self, index: 0 }
+    }
+    #[inline(always)]
+    pub fn length(self) -> i64 {
+        self.get().len as i64
+    }
+    // Valid until the list changes. Runtime helpers finish with it first.
+    #[inline(always)]
+    pub fn items<'a>(self) -> &'a [T]
+    where
+        T: 'a,
+    {
+        let len = self.get().len as usize;
+        if len == 0 {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(row::<T>(self.get().data), len) }
+    }
+    #[inline(always)]
+    pub fn item(self, i: i64) -> T {
+        let head = self.get();
+        let index = i.cast_unsigned();
+        let index = if index < head.len as u64 { index } else { self.from_end(i) };
+        unsafe { *row::<T>(head.data).add(index as usize) }
+    }
+    #[inline(always)]
+    pub fn at(self, i: i64) -> Option<T> {
+        let head = self.get();
+        let index = i.cast_unsigned();
+        if index < head.len as u64 {
+            return Some(unsafe { *row::<T>(head.data).add(index as usize) });
+        }
+        if i >= -(head.len as i64) && i < 0 { Some(self.item(i)) } else { None }
+    }
+    // Negative positions count from the end.
+    #[cold]
+    #[inline(never)]
+    fn from_end(self, i: i64) -> u64 {
+        let index = i.wrapping_add(self.get().len as i64);
+        if i >= 0 || index < 0 {
+            out_of_range();
+        }
+        index.cast_unsigned()
+    }
+
+    #[inline(never)]
+    fn grow(self, needed: u32) {
+        let head = self.ptr();
+        unsafe {
+            let old = *head;
+            if old.cap == 0 && needed == 1 && size_of::<T>() == 4 {
+                (*head).data = own_item(self.slot());
+                (*head).cap = 1;
+                return;
+            }
+            let inside = old.data == own_item(self.slot());
+            let first = if size_of::<T>() > 32 { 2 } else { 4 };
+            let cap = needed.max(old.cap.checked_mul(2).unwrap()).max(first);
+            if !inside && extend::<T>(old.data, old.cap as usize, cap as usize) {
+                (*head).cap = cap;
+                return;
+            }
+            let at = storage::<T>(cap as usize);
+            if old.len != 0 {
+                std::ptr::copy_nonoverlapping(row::<T>(old.data), at as *mut T, old.len as usize);
+            }
+            if !inside {
+                release::<T>(old.data, old.cap as usize);
+            }
+            (*head).data = (at >> 3) as u32;
+            (*head).cap = cap;
         }
     }
-
+    // Room for that many more items.
     #[inline(always)]
-    pub fn length(self, h: &Heap) -> i64 {
-        i64::try_from(self.in_pool(&self.storage(h).access()).len()).unwrap()
+    pub fn expect(self, more: i64) {
+        let head = self.get();
+        if head.len as i64 + more > head.cap as i64 {
+            let change = change();
+            self.grow(head.len + more as u32);
+            change.done();
+        }
     }
-
     #[inline(always)]
-    pub fn item(self, h: &Heap, i: i64) -> T {
-        self.at(h, i).unwrap()
+    pub fn push(self, item: T) {
+        let change = change();
+        let head = self.ptr();
+        unsafe {
+            let len = (*head).len;
+            if len == (*head).cap {
+                self.grow(len + 1);
+            }
+            *row::<T>((*head).data).add(len as usize) = item;
+            (*head).len = len + 1;
+        }
+        change.done();
     }
-
     #[inline(always)]
-    pub fn at(self, h: &Heap, i: i64) -> Option<T> {
-        let data = self.storage(h).access();
-        let row = self.in_pool(&data);
-        row.get(position(i, row.len())?).copied()
+    pub fn pop(self) -> Option<T> {
+        let change = change();
+        let head = self.ptr();
+        let item = unsafe {
+            let len = (*head).len;
+            if len == 0 {
+                None
+            } else {
+                (*head).len = len - 1;
+                Some(*row::<T>((*head).data).add(len as usize - 1))
+            }
+        };
+        change.done();
+        item
     }
-
-    pub fn push(self, h: &Heap, item: T) {
-        self.in_pool_mut(&mut self.storage(h).access()).push(item);
+    pub fn clear(self) {
+        unsafe { (*self.ptr()).len = 0 };
     }
-    pub fn pop(self, h: &Heap) -> Option<T> {
-        self.in_pool_mut(&mut self.storage(h).access()).pop()
+    pub fn remove_at(self, i: i64) -> T {
+        let change = change();
+        let len = self.get().len as usize;
+        if i < 0 || i as usize >= len {
+            change.done();
+            out_of_range();
+        }
+        let index = i as usize;
+        let item = unsafe {
+            let at = row::<T>(self.get().data).add(index);
+            let item = *at;
+            std::ptr::copy(at.add(1), at, len - index - 1);
+            (*self.ptr()).len = len as u32 - 1;
+            item
+        };
+        change.done();
+        item
     }
-    pub fn clear(self, h: &Heap) {
-        self.in_pool_mut(&mut self.storage(h).access()).clear();
+    #[inline(always)]
+    pub fn replace(self, i: i64, item: T) {
+        let head = self.get();
+        let index = i.cast_unsigned();
+        let index = if index < head.len as u64 { index } else { self.from_end(i) };
+        unsafe { *row::<T>(head.data).add(index as usize) = item };
     }
-    pub fn remove_at(self, h: &Heap, i: i64) -> T {
-        let mut data = self.storage(h).access();
-        let row = self.in_pool_mut(&mut data);
-        let index = usize::try_from(i).unwrap();
-        assert!(index < row.len());
-        row.remove(index)
+    pub fn concat(self, other: Self) -> Self {
+        let (left, right) = (self.items(), other.items());
+        let len = left.len() + right.len();
+        if len == 0 {
+            return new_list();
+        }
+        let at = room::<T>(len);
+        unsafe {
+            std::ptr::copy_nonoverlapping(left.as_ptr(), at as *mut T, left.len());
+            std::ptr::copy_nonoverlapping(right.as_ptr(), (at as *mut T).add(left.len()), right.len());
+        }
+        header((at >> 3) as u32, len as u32, len as u32)
     }
-    pub fn replace(self, h: &Heap, i: i64, item: T) {
-        let mut data = self.storage(h).access();
-        let row = self.in_pool_mut(&mut data);
-        let index = position(i, row.len()).unwrap();
-        *row.get_mut(index).unwrap() = item;
+    pub fn slice(self, start: i64, end: i64) -> Self {
+        let items = self.items();
+        let (a, b) = bounds(start, end, items.len());
+        list_of(items.get(a..b).unwrap())
     }
-    pub fn concat(self, h: &Heap, other: Self) -> Self {
-        let data = self.storage(h).access();
-        let left = self.in_pool(&data);
-        let right = other.in_pool(&data);
-        let mut items = Vec::with_capacity(left.len().checked_add(right.len()).unwrap());
-        items.extend_from_slice(left);
-        items.extend_from_slice(right);
-        drop(data);
-        list(h, items)
+    // The first items, with room for as many as there are now.
+    pub fn prefix(self, count: i64) -> Self {
+        let from = self.get();
+        let count = (count as usize).min(from.len as usize);
+        let head = reserve(16 + rounded(size_of::<T>() * from.len as usize));
+        unsafe { std::ptr::copy_nonoverlapping(row::<T>(from.data), (head + 16) as *mut T, count) };
+        list_at(head, count, from.len as usize)
     }
-
-    pub fn slice(self, h: &Heap, start: i64, end: i64) -> Self {
-        let data = self.storage(h).access();
-        let row = self.in_pool(&data);
-        let (a, b) = bounds(start, end, row.len());
-        let items = row.get(a..b).unwrap().to_vec();
-        drop(data);
-        list(h, items)
+    // Has room for a few items more.
+    pub fn slice_to_push(self, start: i64, end: i64) -> Self {
+        if align_of::<T>() > 8 {
+            return self.slice(start, end);
+        }
+        let from = self.get();
+        let (a, b) = bounds(start, end, from.len as usize);
+        let (count, cap) = (b - a, b - a + 2);
+        let head = reserve(16 + rounded(size_of::<T>() * cap));
+        unsafe { std::ptr::copy_nonoverlapping(row::<T>(from.data).add(a), (head + 16) as *mut T, count) };
+        list_at(head, count, cap)
     }
-    pub fn suffix(self, h: &Heap, start: i64) -> Self {
-        self.slice(h, start, self.length(h))
+    pub fn suffix(self, start: i64) -> Self {
+        self.slice(start, self.length())
     }
-    pub fn includes(self, h: &Heap, item: T) -> bool
+    pub fn includes(self, item: T) -> bool
     where
         T: PartialEq,
     {
-        self.in_pool(&self.storage(h).access()).contains(&item)
+        self.walk().any(|x| x == item)
     }
-    pub fn identity_index(self, h: &Heap, item: T) -> Option<i64>
+    pub fn identity_index(self, item: T) -> Option<i64>
     where
         T: PartialEq,
     {
-        self.in_pool(&self.storage(h).access())
-            .iter()
-            .position(|x| *x == item)
-            .map(|i| i as i64)
+        self.walk().position(|x| x == item).map(|i| i as i64)
     }
-    pub fn convert<U, F: Fn(T) -> U + Drop>(self, h: &Heap, f: F) -> List<U>
-    where
-        Vec<U>: Stored,
-    {
-        list(h, self.walk(h).map(f).collect())
-    }
-    pub fn map_items<U>(self, h: &Heap, f: &dyn Fn(T) -> Res<U>) -> Res<List<U>>
-    where
-        Vec<U>: Stored,
-    {
-        let mut out = Vec::with_capacity(self.length(h) as usize);
-        for item in self.walk(h) {
-            out.push(f(item)?);
+    pub fn convert<U: Copy, F: Fn(T) -> U + Drop>(self, f: F) -> List<U> {
+        let out = new_list();
+        for item in self.walk() {
+            out.push(f(item));
         }
-        Ok(list(h, out))
+        out
+    }
+    pub fn map_items<U: Copy>(self, f: &dyn Fn(T) -> U) -> List<U> {
+        let out = new_list();
+        for item in self.walk() {
+            out.push(f(item));
+        }
+        out
+    }
+    fn write_back(self, items: &[T]) {
+        unsafe { std::ptr::copy_nonoverlapping(items.as_ptr(), row::<T>(self.get().data), items.len()) };
     }
 }
 
-impl Id<Vec<Bytes>> {
-    pub fn includes_bytes(self, h: &Heap, item: Bytes) -> bool {
-        self.walk(h).any(|x| same_bytes(h, x, item))
+impl Id<Array<Bytes>> {
+    pub fn includes_bytes(self, item: Bytes) -> bool {
+        self.walk().any(|x| same_bytes(x, item))
     }
 }
 
-impl Id<Vec<Text>> {
-    pub fn join(self, h: &Heap, sep: Text) -> Text {
+impl Id<Array<Text>> {
+    pub fn join(self, sep: Text) -> Text {
         let mut out = String::new();
-        for (i, value) in self.walk(h).enumerate() {
+        for (i, value) in self.walk().enumerate() {
             if i != 0 {
-                sep.append(h, &mut out);
+                out.push_str(sep.as_str());
             }
-            value.append(h, &mut out);
+            out.push_str(value.as_str());
         }
-        h.text(&out)
+        text_of(&out)
     }
-    pub fn sort(self, h: &Heap) {
-        self.in_pool_mut(&mut self.storage(h).access())
-            .sort_by(|a, b| a.compare(h, *b).cmp(&0));
+    pub fn sort(self) {
+        let mut items = self.items().to_vec();
+        items.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        self.write_back(&items);
     }
 }
 
-impl Id<Vec<i64>> {
-    pub fn sort_by(self, h: &Heap, f: &dyn Fn(i64, i64) -> Res<Ordering>) -> Res<()> {
-        let mut err = None;
-        let mut values = self.in_pool(&self.storage(h).access()).clone();
-        values.sort_by(|a, b| match f(*a, *b) {
-            Ok(v) => v,
-            Err(e) => {
-                err = Some(e);
-                Ordering::Equal
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
+impl Id<Array<i64>> {
+    pub fn sort_by(self, f: &dyn Fn(i64, i64) -> Ordering) {
+        let mut items = self.items().to_vec();
+        items.sort_by(|a, b| f(*a, *b));
+        self.write_back(&items);
+    }
+}
+
+pub trait Key: Copy {
+    // What an entry has besides the key.
+    type Mark: Copy;
+    // The key as maps hold it, or nothing if no map can have it.
+    fn known(self) -> Option<Self>;
+    fn kept(self) -> Self;
+    // Never zero.
+    fn hashed(self) -> u32;
+    fn same_key(self, other: Self) -> bool;
+    fn mark(hash: u32) -> Self::Mark;
+    // Whether this entry can be the one for a key, without a look at the key's own memory.
+    fn may_match(mark: Self::Mark, held: Self, hash: u32, key: Self) -> bool;
+    // The hash of an entry's key, or zero for a deleted entry.
+    fn held_hash(mark: Self::Mark, held: Self) -> u32;
+    fn delete(mark: &mut Self::Mark, held: &mut Self);
+    // Equal only for the same key.
+    fn bits(self) -> u64;
+}
+
+// Numbers and texts keep their hash.
+macro_rules! marked_by_hash {
+    () => {
+        type Mark = u32;
+        #[inline(always)]
+        fn known(self) -> Option<Self> {
+            Some(self)
         }
-        *self.in_pool_mut(&mut self.storage(h).access()) = values;
-        Ok(())
+        #[inline(always)]
+        fn kept(self) -> Self {
+            self
+        }
+        #[inline(always)]
+        fn mark(hash: u32) -> u32 {
+            hash
+        }
+        #[inline(always)]
+        fn may_match(mark: u32, _held: Self, hash: u32, _key: Self) -> bool {
+            mark == hash
+        }
+        #[inline(always)]
+        fn held_hash(mark: u32, _held: Self) -> u32 {
+            mark
+        }
+        #[inline(always)]
+        fn delete(mark: &mut u32, _held: &mut Self) {
+            *mark = 0;
+        }
+    };
+}
+
+impl Key for i64 {
+    marked_by_hash!();
+    #[inline(always)]
+    fn hashed(self) -> u32 {
+        let mixed = self.cast_unsigned().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mixed >> 34) as u32 | 1
+    }
+    #[inline(always)]
+    fn same_key(self, other: Self) -> bool {
+        self == other
+    }
+    #[inline(always)]
+    fn bits(self) -> u64 {
+        self.cast_unsigned()
+    }
+}
+
+impl Key for Text {
+    marked_by_hash!();
+    #[inline(always)]
+    fn hashed(self) -> u32 {
+        self.hash()
+    }
+    #[inline(always)]
+    fn same_key(self, other: Self) -> bool {
+        self == other
+    }
+    #[inline(always)]
+    fn bits(self) -> u64 {
+        self.word()
     }
 }
 
 // Enumeration uses insertion order. A delete followed by an insert moves a key
 // to the end. A snapshot of the keys stays valid across mutations of the map.
-#[derive(Drop)]
+// Up to eight entries need no index. A larger one keeps positions, plus one,
+// in a table of a power of two that is at most half full, in one, two or four bytes each.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Entry<K: Key, V> {
+    mark: K::Mark,
+    // Most values take four bytes, so the key after them needs no padding.
+    value: V,
+    key: K,
+}
+impl<K: Key, V: Copy> Entry<K, V> {
+    #[inline(always)]
+    fn new(hash: u32, key: K, value: V) -> Self {
+        Entry { mark: K::mark(hash), value, key }
+    }
+    #[inline(always)]
+    fn may_match(&self, hash: u32, key: K) -> bool {
+        K::may_match(self.mark, self.key, hash, key)
+    }
+    #[inline(always)]
+    fn hash(&self) -> u32 {
+        K::held_hash(self.mark, self.key)
+    }
+}
+
+#[inline(always)]
+fn index_size(mask: u32) -> usize {
+    let slots = mask as usize + 1;
+    if mask < 256 {
+        slots
+    } else if mask < 1 << 16 {
+        2 * slots
+    } else {
+        4 * slots
+    }
+}
+#[inline(always)]
+unsafe fn read_index(index: u32, mask: u32, slot: u32) -> u32 {
+    unsafe {
+        if mask < 256 {
+            *row::<u8>(index).add(slot as usize) as u32
+        } else if mask < 1 << 16 {
+            *row::<u16>(index).add(slot as usize) as u32
+        } else {
+            *row::<u32>(index).add(slot as usize)
+        }
+    }
+}
+#[inline(always)]
+unsafe fn write_index(index: u32, mask: u32, slot: u32, place: u32) {
+    unsafe {
+        if mask < 256 {
+            *row::<u8>(index).add(slot as usize) = place as u8;
+        } else if mask < 1 << 16 {
+            *row::<u16>(index).add(slot as usize) = place as u16;
+        } else {
+            *row::<u32>(index).add(slot as usize) = place;
+        }
+    }
+}
+
+#[repr(C)]
 pub struct Table<K, V> {
-    index: HashMap<K, usize>,
-    items: Vec<Option<(K, V)>>,
+    entries: u32,
+    used: u32,
+    cap: u32,
+    live: u32,
+    index: u32,
+    mask: u32,
+    marker: std::marker::PhantomData<fn() -> (K, V)>,
+}
+impl<K, V> Copy for Table<K, V> {}
+impl<K, V> Clone for Table<K, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 pub type Map<K, V> = Id<Table<K, V>>;
 
-pub fn new_map<K: Copy + Eq + Hash, V>(h: &Heap) -> Map<K, V>
-where
-    Table<K, V>: Stored,
-{
-    alloc(
-        h,
-        Table {
-            index: HashMap::new(),
-            items: Vec::new(),
-        },
-    )
+#[inline(always)]
+pub fn empty_table<K: Key, V: Copy>() -> Table<K, V> {
+    Table {
+        entries: 0,
+        used: 0,
+        cap: 0,
+        live: 0,
+        index: 0,
+        mask: 0,
+        marker: std::marker::PhantomData,
+    }
 }
 
-impl<K: Copy + Eq + Hash, V: Copy> Id<Table<K, V>>
-where
-    Table<K, V>: Stored,
-{
-    pub fn length(self, h: &Heap) -> i64 {
-        i64::try_from(self.in_pool(&self.storage(h).access()).index.len()).unwrap()
+#[inline(always)]
+pub fn new_map<K: Key, V: Copy>() -> Map<K, V> {
+    alloc(empty_table())
+}
+
+// Code often looks a key up and then adds it. The place where the search ended is where it
+// goes, as long as the map has grown by nothing since. Only for sessions with one thread.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Missed {
+    key: u64,
+    table: u32,
+    used: u32,
+    slot: u32,
+}
+
+const SMALL: u32 = 8;
+
+// A small map has no index. In its place is one bit for the hash of every key, which rules
+// out most keys that aren't there.
+#[inline(always)]
+fn filter(hash: u32) -> u32 {
+    1 << (hash >> 25)
+}
+
+impl<K: Key, V: Copy> Id<Table<K, V>> {
+    #[inline(always)]
+    pub fn length(self) -> i64 {
+        self.get().live as i64
     }
-    pub fn has(self, h: &Heap, key: K) -> bool {
-        self.in_pool(&self.storage(h).access()).index.contains_key(&key)
+    #[inline(always)]
+    fn find(self, key: K, hash: u32) -> Option<*mut Entry<K, V>> {
+        let table = self.get();
+        if table.mask == 0 && table.index & filter(hash) == 0 {
+            return None;
+        }
+        self.search(key, hash)
     }
-    pub fn insert(self, h: &Heap, key: K, value: V) {
-        let mut pool = self.storage(h).access();
-        let table = self.in_pool_mut(&mut pool);
-        let pos = table.index.entry(key).or_insert(table.items.len());
-        if *pos == table.items.len() {
-            table.items.push(Some((key, value)));
+    fn search(self, key: K, hash: u32) -> Option<*mut Entry<K, V>> {
+        let table = *self.get();
+        let entries = row::<Entry<K, V>>(table.entries);
+        if table.mask == 0 {
+            // Compare all of the hashes instead of guessing where the search ends.
+            let mut found = 0u32;
+            let mut i = 0;
+            while i < table.cap {
+                let same = |i: u32| unsafe { (*entries.add(i as usize)).may_match(hash, key) } as u32;
+                found |= (same(i) | same(i + 1) << 1 | same(i + 2) << 2 | same(i + 3) << 3) << i;
+                i += 4;
+            }
+            found &= (1 << table.used) - 1;
+            while found != 0 {
+                let entry = unsafe { entries.add(found.trailing_zeros() as usize) };
+                if unsafe { (*entry).key.same_key(key) } {
+                    return Some(entry);
+                }
+                found &= found - 1;
+            }
+            return None;
+        }
+        let mut slot = (hash >> 1) & table.mask;
+        loop {
+            let place = unsafe { read_index(table.index, table.mask, slot) };
+            if place == 0 {
+                if !shared() {
+                    unsafe {
+                        (*root()).missed =
+                            Missed { key: key.bits(), table: self.slot(), used: table.used, slot };
+                    }
+                }
+                return None;
+            }
+            let entry = unsafe { entries.add(place as usize - 1) };
+            if unsafe { (*entry).may_match(hash, key) && (*entry).key.same_key(key) } {
+                return Some(entry);
+            }
+            slot = (slot + 1) & table.mask;
+        }
+    }
+    #[inline(never)]
+    fn grow(self) {
+        // Deleted entries go away here. A map that only replaces its keys
+        // stays the same size.
+        let old = self.get();
+        self.resize(if old.live * 2 >= old.cap { (old.cap * 2).max(4) } else { old.cap });
+    }
+    // Room for that many keys in all.
+    pub fn expect(self, count: i64) {
+        if count > self.get().cap as i64 {
+            let change = change();
+            self.resize((count as u32).max(4).next_power_of_two());
+            change.done();
+        }
+    }
+    fn resize(self, cap: u32) {
+        let old = *self.get();
+        let at = storage::<Entry<K, V>>(cap as usize);
+        let entries = at as *mut Entry<K, V>;
+        if cap <= SMALL && old.live == old.used {
+            // The entries and the bits for their hashes stay as they are.
+            unsafe {
+                std::ptr::copy_nonoverlapping(row(old.entries), entries, old.used as usize);
+                (*self.ptr()).entries = (at >> 3) as u32;
+                (*self.ptr()).cap = cap;
+            }
+            release::<Entry<K, V>>(old.entries, old.cap as usize);
+            return;
+        }
+        unsafe { (*root()).missed.table = 0 };
+        let mut used = 0u32;
+        for i in 0..old.used {
+            let entry = unsafe { *row::<Entry<K, V>>(old.entries).add(i as usize) };
+            if entry.hash() != 0 {
+                unsafe { *entries.add(used as usize) = entry };
+                used += 1;
+            }
+        }
+        let mut table = Table {
+            entries: (at >> 3) as u32,
+            used,
+            cap,
+            live: used,
+            index: 0,
+            mask: 0,
+            marker: std::marker::PhantomData,
+        };
+        if cap <= SMALL {
+            for i in 0..used {
+                table.index |= filter(unsafe { (*entries.add(i as usize)).hash() });
+            }
         } else {
-            *table.items.get_mut(*pos).unwrap() = Some((key, value));
+            table.mask = cap * 2 - 1;
+            let size = index_size(table.mask);
+            let index = storage::<u8>(size);
+            unsafe { std::ptr::write_bytes(index as *mut u8, 0, size) };
+            table.index = (index >> 3) as u32;
+            for i in 0..used {
+                let hash = unsafe { (*entries.add(i as usize)).hash() };
+                table.place(hash, i);
+            }
         }
+        unsafe { *self.ptr() = table };
+        old.release();
     }
-    pub fn lookup(self, h: &Heap, key: K) -> Option<V> {
-        let pool = self.storage(h).access();
-        let table = self.in_pool(&pool);
-        table.items.get(*table.index.get(&key)?).unwrap().map(|pair| pair.1)
-    }
-    pub fn delete(self, h: &Heap, key: K) -> bool {
-        let mut pool = self.storage(h).access();
-        let table = self.in_pool_mut(&mut pool);
-        if let Some(pos) = table.index.remove(&key) {
-            *table.items.get_mut(pos).unwrap() = None;
-            return true;
+    pub fn insert(self, key: K, value: V) {
+        let key = key.kept();
+        let hash = key.hashed();
+        let missed = unsafe { (*root()).missed };
+        let table = *self.get();
+        if missed.key == key.bits()
+            && missed.table == self.slot()
+            && missed.used == table.used
+            && table.used < table.cap
+            && !shared()
+        {
+            unsafe {
+                *row::<Entry<K, V>>(table.entries).add(table.used as usize) = Entry::new(hash, key, value);
+                (*self.ptr()).used = table.used + 1;
+                (*self.ptr()).live = table.live + 1;
+                write_index(table.index, table.mask, missed.slot, table.used + 1);
+            }
+            return;
         }
-        false
+        let change = change();
+        if let Some(entry) = self.find(key, hash) {
+            unsafe { (*entry).value = value };
+            change.done();
+            return;
+        }
+        if self.get().used == self.get().cap {
+            self.grow();
+        }
+        unsafe {
+            let table = self.ptr();
+            let used = (*table).used;
+            *row::<Entry<K, V>>((*table).entries).add(used as usize) = Entry::new(hash, key, value);
+            (*table).used = used + 1;
+            (*table).live += 1;
+            if (*table).mask != 0 {
+                (*table).place(hash, used);
+            } else {
+                (*table).index |= filter(hash);
+            }
+        }
+        change.done();
     }
-    pub fn keys(self, h: &Heap) -> List<K>
-    where
-        Vec<K>: Stored,
-    {
-        let pool = self.storage(h).access();
-        list(
-            h,
-            self.in_pool(&pool)
-                .items
-                .iter()
-                .filter_map(|v| v.map(|pair| pair.0))
-                .collect(),
-        )
+    pub fn has(self, key: K) -> bool {
+        self.lookup(key).is_some()
     }
-    pub fn values(self, h: &Heap) -> List<V>
-    where
-        Vec<V>: Stored,
-    {
-        let pool = self.storage(h).access();
-        list(
-            h,
-            self.in_pool(&pool)
-                .items
-                .iter()
-                .filter_map(|v| v.map(|pair| pair.1))
-                .collect(),
-        )
+    pub fn lookup(self, key: K) -> Option<V> {
+        if self.get().live == 0 {
+            return None;
+        }
+        let key = key.known()?;
+        let hash = key.hashed();
+        let change = change();
+        let value = self.find(key, hash).map(|entry| unsafe { (*entry).value });
+        change.done();
+        value
+    }
+    pub fn delete(self, key: K) -> bool {
+        if self.get().live == 0 {
+            return false;
+        }
+        let Some(key) = key.known() else { return false };
+        let hash = key.hashed();
+        let change = change();
+        let found = self.find(key, hash);
+        if let Some(entry) = found {
+            unsafe {
+                K::delete(&mut (*entry).mark, &mut (*entry).key);
+                (*self.ptr()).live -= 1;
+            }
+        }
+        change.done();
+        found.is_some()
+    }
+    pub fn clear(self) {
+        let change = change();
+        let table = self.ptr();
+        unsafe {
+            (*root()).missed.table = 0;
+            if (*table).mask != 0 {
+                // Forget the index rather than write over all of it.
+                (*table).release();
+                (*table).entries = 0;
+                (*table).cap = 0;
+                (*table).mask = 0;
+            }
+            (*table).index = 0;
+            (*table).used = 0;
+            (*table).live = 0;
+        }
+        change.done();
+    }
+    pub fn keys(self) -> List<K> {
+        self.keys_in(|count| room_for_list::<K>(count))
+    }
+    pub fn values(self) -> List<V> {
+        self.values_in(|count| room_for_list::<V>(count))
+    }
+    // The same in the place that `room` finds for the header of the list and its items.
+    #[inline(always)]
+    pub fn keys_in(self, room: impl Fn(usize) -> usize + Drop) -> List<K> {
+        self.held(room, |entry| entry.key)
+    }
+    #[inline(always)]
+    pub fn values_in(self, room: impl Fn(usize) -> usize + Drop) -> List<V> {
+        self.held(room, |entry| entry.value)
+    }
+    #[inline(always)]
+    fn held<T: Copy>(
+        self,
+        room: impl Fn(usize) -> usize + Drop,
+        part: impl Fn(&Entry<K, V>) -> T + Drop,
+    ) -> List<T> {
+        let change = change();
+        let table = *self.get();
+        let at = room(table.live as usize);
+        let mut count = 0;
+        for i in 0..table.used {
+            let entry = unsafe { &*row::<Entry<K, V>>(table.entries).add(i as usize) };
+            if entry.hash() != 0 {
+                unsafe { *((at + 16) as *mut T).add(count) = part(entry) };
+                count += 1;
+            }
+        }
+        change.done();
+        list_at(at, count, count)
     }
 }
 
-impl<T: Equivalent> Id<Vec<T>>
-where
-    Vec<T>: Stored,
-{
-    pub fn includes_value(self, h: &Heap, item: T) -> bool {
-        self.walk(h).any(|v| equivalent(h, v, item))
+// Room for the header of a list and its items.
+fn room_for_list<T>(count: usize) -> usize {
+    let size = 16 + rounded(size_of::<T>() * count);
+    if align_of::<T>() > 8 {
+        (reserve(size + 8) + 15) & !15
+    } else {
+        reserve(size)
     }
 }
 
-impl<T: Equivalent> Equivalent for Id<Vec<T>>
-where
-    Vec<T>: Stored,
-{
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {
+impl<K: Key, V> Table<K, V> {
+    fn release(&self) {
+        release::<Entry<K, V>>(self.entries, self.cap as usize);
+        if self.mask != 0 {
+            release::<u8>(self.index, index_size(self.mask));
+        }
+    }
+    #[inline(always)]
+    fn place(&self, hash: u32, position: u32) {
+        // The lowest bit of a hash is always one.
+        let mut slot = (hash >> 1) & self.mask;
+        unsafe {
+            while read_index(self.index, self.mask, slot) != 0 {
+                slot = (slot + 1) & self.mask;
+            }
+            write_index(self.index, self.mask, slot, position + 1);
+        }
+    }
+}
+
+// Results by a number that says everything about them, which nothing lists or deletes. Most
+// lookups are for a number that isn't there. One byte of each number's hash answers those from
+// memory that stays in the processor's cache. The numbers and their results are elsewhere.
+#[repr(C)]
+pub struct Cache<V> {
+    // One byte for each place, and zero for one without a key.
+    tags: u32,
+    // A number takes two words, and its result one.
+    places: u32,
+    // Groups of places, less one.
+    mask: u32,
+    used: u32,
+    // How many groups to make, instead of a few more, once it turns out to be large.
+    likely: u32,
+    marker: std::marker::PhantomData<fn() -> V>,
+}
+impl<V> Copy for Cache<V> {}
+impl<V> Clone for Cache<V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+pub type Lines<V> = Id<Cache<V>>;
+
+type Group = Simd<u8, 16>;
+
+// New pages are zero, which stands for a place without a key.
+fn new_cache<V>(groups: usize, used: u32, likely: u32) -> Cache<V> {
+    let at = (reserve(16 * groups + 56 + rounded(12 * 16 * groups)) + 63) & !63;
+    Cache {
+        tags: (at >> 3) as u32,
+        places: ((at + 16 * groups) >> 3) as u32,
+        mask: groups as u32 - 1,
+        used,
+        likely,
+        marker: std::marker::PhantomData,
+    }
+}
+
+pub fn new_lines<V: Copy>() -> Lines<V> {
+    alloc(new_cache(2, 0, 0))
+}
+
+// For a map that gets one more number for about each `share` bytes of the program.
+pub fn lines_for<V: Copy>(share: usize) -> Lines<V> {
+    let groups = (loaded() / share / 14).next_power_of_two().min(1 << 14);
+    alloc(new_cache(2, 0, groups as u32))
+}
+
+impl<V> Cache<V> {
+    #[inline(always)]
+    fn at(&self, place: usize) -> *mut u32 {
+        unsafe { row::<u32>(self.places).add(3 * place) }
+    }
+    #[inline(always)]
+    fn key(&self, place: usize) -> u64 {
+        unsafe { (self.at(place) as *const u64).read_unaligned() }
+    }
+    #[inline(always)]
+    fn home(&self, key: u64) -> (u8, usize) {
+        let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let tag = (hash >> 32) as u8;
+        (tag | (tag == 0) as u8, (hash >> 40) as usize & self.mask as usize)
+    }
+    // A number that isn't there goes here.
+    fn free(&self, key: u64) -> (usize, u8) {
+        let (tag, mut group) = self.home(key);
+        loop {
+            let tags = unsafe { *row::<Group>(self.tags).add(group) };
+            if let Some(first) = tags.simd_eq(Group::splat(0)).first_set() {
+                return (group * 16 + first, tag);
+            }
+            group = (group + 1) & self.mask as usize;
+        }
+    }
+    // The number's place, or the one where it belongs and that it isn't there.
+    #[inline(always)]
+    fn place(&self, key: u64) -> (usize, u8, bool) {
+        let (tag, mut group) = self.home(key);
+        loop {
+            let tags = unsafe { *row::<Group>(self.tags).add(group) };
+            let mut same = tags.simd_eq(Group::splat(tag)).to_bitmask() as u32;
+            while same != 0 {
+                let place = group * 16 + same.trailing_zeros() as usize;
+                if self.key(place) == key {
+                    return (place, tag, true);
+                }
+                same &= same - 1;
+            }
+            let free = tags.simd_eq(Group::splat(0)).to_bitmask() as u32;
+            if free != 0 {
+                return (group * 16 + free.trailing_zeros() as usize, tag, false);
+            }
+            group = (group + 1) & self.mask as usize;
+        }
+    }
+    #[inline(always)]
+    fn put(&self, place: usize, tag: u8, key: u64, value: u32) {
+        unsafe {
+            *row::<u8>(self.tags).add(place) = tag;
+            (self.at(place) as *mut u64).write_unaligned(key);
+            *self.at(place).add(2) = value;
+        }
+    }
+}
+
+impl<V: Copy> Id<Cache<V>> {
+    pub fn length(self) -> i64 {
+        self.get().used as i64
+    }
+    pub fn lookup(self, key: i64) -> Option<V> {
+        let change = change();
+        let table = self.get();
+        let (place, _, found) = table.place(key.cast_unsigned());
+        let value = found.then(|| unsafe { *(table.at(place).add(2) as *const V) });
+        change.done();
+        value
+    }
+    pub fn insert(self, key: i64, value: V) {
+        let change = change();
+        let key = key.cast_unsigned();
+        let (mut place, tag, found) = self.get().place(key);
+        if !found {
+            let table = *self.get();
+            let groups = table.mask as usize + 1;
+            if table.used as usize >= 14 * groups {
+                let more = if groups < 1024 { 4 * groups } else { 2 * groups };
+                self.resize(if groups < 512 { more } else { more.max(table.likely as usize) });
+                (place, _) = self.get().free(key);
+            }
+            unsafe { (*self.ptr()).used += 1 };
+        }
+        assert!(size_of::<V>() <= 4);
+        let mut word = 0;
+        unsafe { *(&raw mut word as *mut V) = value };
+        self.get().put(place, tag, key, word);
+        change.done();
+    }
+    #[inline(never)]
+    fn resize(self, groups: usize) {
+        let old = *self.get();
+        let table = new_cache::<V>(groups, old.used, old.likely);
+        for from in 0..(old.mask as usize + 1) * 16 {
+            if unsafe { *row::<u8>(old.tags).add(from) } != 0 {
+                let key = old.key(from);
+                let (place, tag) = table.free(key);
+                table.put(place, tag, key, unsafe { *old.at(from).add(2) });
+            }
+        }
+        unsafe { *self.ptr() = table };
+        outgrow((old.tags as usize) << 3, 13 * 16 * (old.mask as usize + 1));
+    }
+}
+
+impl<T: Equivalent> Id<Array<T>> {
+    pub fn includes_value(self, item: T) -> bool {
+        self.walk().any(|v| equivalent(v, item))
+    }
+}
+
+impl<T: Equivalent> Equivalent for Id<Array<T>> {
+    fn equivalent(self, other: Self, seen: &mut Compared) -> bool {
         self == other
-            || (self.length(h) == other.length(h)
-                && self.walk(h).zip(other.walk(h)).all(|(a, b)| a.equivalent(h, b, seen)))
+            || (self.length() == other.length() && self.walk().zip(other.walk()).all(|(a, b)| a.equivalent(b, seen)))
     }
 }
 
-impl<K: Copy + Eq + Hash, V: Equivalent> Equivalent for Id<Table<K, V>>
-where
-    Table<K, V>: Stored,
-{
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {
+impl<K: Key, V: Equivalent> Equivalent for Id<Table<K, V>> {
+    fn equivalent(self, other: Self, seen: &mut Compared) -> bool {
         if self == other {
             return true;
         }
-        if self.length(h) != other.length(h) {
+        if self.length() != other.length() {
             return false;
         }
-        // Snapshot before asking a nested value to compare its own tables.
-        let entries = self.in_pool(&self.storage(h).access()).items.clone();
-        for (k, v) in entries.into_iter().flatten() {
-            if !Some(v).equivalent(h, other.lookup(h, k), seen) {
+        for key in self.keys().walk() {
+            if !self.lookup(key).equivalent(other.lookup(key), seen) {
                 return false;
             }
         }

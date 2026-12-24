@@ -1,325 +1,247 @@
 // Ported from ns_lsp_services/import_edit_creation.baml
 use crate::*;
 
-pub fn import_identifier(h: &Heap, tracker: Id<lsp_change::Tracker>, text: Bytes) -> Res<Id<ast::Node>> {
+pub fn import_identifier(tracker: Id<lsp_change::Tracker>, text: Bytes) -> Id<ast::Node> {
     lsp_change::lsp_change_Tracker_create(
-        h,
         tracker,
         ast::Kind::Identifier,
-        pack(alloc(h, ast::Identifier { text })),
+        pack(crate::identifier(ast::Identifier { text })),
     )
 }
 
-pub fn import_string(h: &Heap, tracker: Id<lsp_change::Tracker>, text: Bytes, single: bool) -> Res<Id<ast::Node>> {
+pub fn import_string(tracker: Id<lsp_change::Tracker>, text: Bytes, single: bool) -> Id<ast::Node> {
     lsp_change::lsp_change_Tracker_create(
-        h,
         tracker,
         ast::Kind::StringLiteral,
-        pack(alloc(
-            h,
-            ast::Literal {
-                text,
-                token_flags: if single { 65536i64 } else { 0i64 },
-                template_flags: 0i64,
-                raw_text: h.bytes(b""),
-            },
-        )),
+        pack(alloc(ast::Literal {
+            text,
+            token_flags: if single { 65536i64 } else { 0i64 },
+            template_flags: 0i64,
+            raw_text: bytes!(536871491, b""),
+        })),
     )
 }
 
 pub fn import_make(
-    h: &Heap,
     tracker: Id<lsp_change::Tracker>,
     default_name: Option<Id<ast::Node>>,
     named: List<Id<ast::Node>>,
     module: Id<ast::Node>,
     type_only: bool,
-) -> Res<Id<ast::Node>> {
+) -> Id<ast::Node> {
     let mut bindings: Option<Id<ast::Node>> = None;
-    if (named.length(h) != 0i64) {
+    if (named.length() != 0i64) {
         bindings = Some(lsp_change::lsp_change_Tracker_create(
-            h,
             tracker,
             ast::Kind::NamedImports,
-            pack(alloc(
-                h,
-                ast::ModuleSpecifiers {
-                    elements: lsp_services::import_list(h, named)?,
-                },
-            )),
-        )?);
+            pack(alloc(ast::ModuleSpecifiers {
+                elements: lsp_services::import_list(named),
+            })),
+        ));
     };
     let mut clause: Option<Id<ast::Node>> = None;
     if ((default_name).is_some() || (bindings).is_some()) {
         clause = Some(lsp_change::lsp_change_Tracker_create(
-            h,
             tracker,
             ast::Kind::ImportClause,
-            pack(alloc(
-                h,
-                ast::ImportClause {
+            pack(alloc(ast::ImportClause {
+                phase: if type_only {
+                    ast::Kind::TypeKeyword
+                } else {
+                    ast::Kind::Unknown
+                },
+                name: default_name,
+                bindings,
+            })),
+        ));
+    };
+    lsp_change::lsp_change_Tracker_create(
+        tracker,
+        ast::Kind::ImportDeclaration,
+        pack(alloc(ast::ImportDeclaration {
+            modifiers: None,
+            clause,
+            specifier: module,
+            attributes: None,
+        })),
+    )
+}
+
+pub fn import_top_level_type_only(
+    default_import: Option<Id<lsp_services::ImportBinding>>,
+    named: List<Id<lsp_services::ImportBinding>>,
+    options: Id<options::CompilerOptions>,
+    preferences: Id<lsp_services::ImportPreferences>,
+) -> bool {
+    let mut required = ((default_import).is_none()
+        || lsp_services::import_needs_type_only((default_import).unwrap().get().add_as_type_only));
+    let mut allowed = ((default_import).is_none() || ((default_import).unwrap().get().add_as_type_only != 4i64));
+    for binding in named.walk() {
+        required = (required && lsp_services::import_needs_type_only(binding.get().add_as_type_only));
+        allowed = (allowed && (binding.get().add_as_type_only != 4i64));
+    }
+    (required || (((options.get().verbatim_module_syntax == 2i64) || preferences.get().prefer_type_only) && allowed))
+}
+
+pub fn import_binding_specifiers(
+    tracker: Id<lsp_change::Tracker>,
+    named: List<Id<lsp_services::ImportBinding>>,
+    top_level_type_only: bool,
+    preferences: Id<lsp_services::ImportPreferences>,
+) -> List<Id<ast::Node>> {
+    let specifiers: List<Id<ast::Node>> = crate::list_for::<Id<ast::Node>>(named.length());
+    for binding in named.walk() {
+        let mut property_name: Option<Id<ast::Node>> = None;
+        if (binding.get().property_name.length() != 0i64) {
+            property_name = Some(lsp_services::import_identifier(tracker, binding.get().property_name));
+        };
+        specifiers.push(lsp_change::lsp_change_Tracker_create(
+            tracker,
+            ast::Kind::ImportSpecifier,
+            pack(alloc(ast::ImportExportSpecifier {
+                is_type_only: ((!top_level_type_only)
+                    && lsp_services::import_should_use_type_only(binding.get().add_as_type_only, preferences)),
+                property_name,
+                name: lsp_services::import_identifier(tracker, binding.get().name),
+            })),
+        ));
+    }
+    specifiers
+}
+
+pub fn import_new_imports(
+    tracker: Id<lsp_change::Tracker>,
+    module: Bytes,
+    single: bool,
+    default_import: Option<Id<lsp_services::ImportBinding>>,
+    named: List<Id<lsp_services::ImportBinding>>,
+    namespace: Option<Id<lsp_services::ImportBinding>>,
+    options: Id<options::CompilerOptions>,
+    preferences: Id<lsp_services::ImportPreferences>,
+) -> List<Id<ast::Node>> {
+    let literal = lsp_services::import_string(tracker, module, single);
+    let result: List<Id<ast::Node>> = list_to_push::<Id<ast::Node>>();
+    if ((default_import).is_some() || (named.length() != 0i64)) {
+        let top_level = lsp_services::import_top_level_type_only(default_import, named, options, preferences);
+        let mut default_name: Option<Id<ast::Node>> = None;
+        if (default_import).is_some() {
+            default_name = Some(lsp_services::import_identifier(
+                tracker,
+                (default_import).unwrap().get().name,
+            ));
+        };
+        let specifiers = lsp_services::import_binding_specifiers(tracker, named, top_level, preferences);
+        result.push(lsp_services::import_make(
+            tracker,
+            default_name,
+            specifiers,
+            literal,
+            top_level,
+        ));
+    };
+    if (namespace).is_some() {
+        let type_only =
+            lsp_services::import_should_use_type_only((namespace).unwrap().get().add_as_type_only, preferences);
+        let name = lsp_services::import_identifier(tracker, (namespace).unwrap().get().name);
+        if ((namespace).unwrap().get().kind == 3i64) {
+            result.push(lsp_change::lsp_change_Tracker_create(
+                tracker,
+                ast::Kind::ImportEqualsDeclaration,
+                pack(alloc(ast::ImportEqualsDeclaration {
+                    modifiers: None,
+                    is_type_only: type_only,
+                    name,
+                    reference: lsp_change::lsp_change_Tracker_create(
+                        tracker,
+                        ast::Kind::ExternalModuleReference,
+                        pack(alloc(ast::WrappedExpression { expression: literal })),
+                    ),
+                })),
+            ));
+        } else {
+            let bindings = lsp_change::lsp_change_Tracker_create(
+                tracker,
+                ast::Kind::NamespaceImport,
+                pack(alloc(ast::ModuleBinding { modifiers: None, name })),
+            );
+            let clause = lsp_change::lsp_change_Tracker_create(
+                tracker,
+                ast::Kind::ImportClause,
+                pack(alloc(ast::ImportClause {
                     phase: if type_only {
                         ast::Kind::TypeKeyword
                     } else {
                         ast::Kind::Unknown
                     },
-                    name: default_name,
-                    bindings,
-                },
-            )),
-        )?);
-    };
-    lsp_change::lsp_change_Tracker_create(
-        h,
-        tracker,
-        ast::Kind::ImportDeclaration,
-        pack(alloc(
-            h,
-            ast::ImportDeclaration {
-                modifiers: None,
-                clause,
-                specifier: module,
-                attributes: None,
-            },
-        )),
-    )
-}
-
-pub fn import_top_level_type_only(
-    h: &Heap,
-    default_import: Option<Id<lsp_services::ImportBinding>>,
-    named: List<Id<lsp_services::ImportBinding>>,
-    options: Id<options::CompilerOptions>,
-    preferences: Id<lsp_services::ImportPreferences>,
-) -> Res<bool> {
-    let mut required = ((default_import).is_none()
-        || lsp_services::import_needs_type_only(h, (default_import).unwrap().read(h).add_as_type_only)?);
-    let mut allowed = ((default_import).is_none() || ((default_import).unwrap().read(h).add_as_type_only != 4i64));
-    for binding in named.walk(h) {
-        required = (required && lsp_services::import_needs_type_only(h, binding.read(h).add_as_type_only)?);
-        allowed = (allowed && (binding.read(h).add_as_type_only != 4i64));
-    }
-    Ok((required
-        || (((options.read(h).verbatim_module_syntax == 2i64) || preferences.read(h).prefer_type_only) && allowed)))
-}
-
-pub fn import_binding_specifiers(
-    h: &Heap,
-    tracker: Id<lsp_change::Tracker>,
-    named: List<Id<lsp_services::ImportBinding>>,
-    top_level_type_only: bool,
-    preferences: Id<lsp_services::ImportPreferences>,
-) -> Res<List<Id<ast::Node>>> {
-    let specifiers: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-    for binding in named.walk(h) {
-        let mut property_name: Option<Id<ast::Node>> = None;
-        if (binding.read(h).property_name.length(h) != 0i64) {
-            property_name = Some(lsp_services::import_identifier(
-                h,
-                tracker,
-                binding.read(h).property_name,
-            )?);
-        };
-        specifiers.push(
-            h,
-            lsp_change::lsp_change_Tracker_create(
-                h,
-                tracker,
-                ast::Kind::ImportSpecifier,
-                pack(alloc(
-                    h,
-                    ast::ImportExportSpecifier {
-                        is_type_only: ((!top_level_type_only)
-                            && lsp_services::import_should_use_type_only(
-                                h,
-                                binding.read(h).add_as_type_only,
-                                preferences,
-                            )?),
-                        property_name,
-                        name: lsp_services::import_identifier(h, tracker, binding.read(h).name)?,
-                    },
-                )),
-            )?,
-        );
-    }
-    Ok(specifiers)
-}
-
-pub fn import_new_imports(
-    h: &Heap,
-    tracker: Id<lsp_change::Tracker>,
-    module: Bytes,
-    single: bool,
-    default_import: Option<Id<lsp_services::ImportBinding>>,
-    named: List<Id<lsp_services::ImportBinding>>,
-    namespace: Option<Id<lsp_services::ImportBinding>>,
-    options: Id<options::CompilerOptions>,
-    preferences: Id<lsp_services::ImportPreferences>,
-) -> Res<List<Id<ast::Node>>> {
-    let literal = lsp_services::import_string(h, tracker, module, single)?;
-    let result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-    if ((default_import).is_some() || (named.length(h) != 0i64)) {
-        let top_level = lsp_services::import_top_level_type_only(h, default_import, named, options, preferences)?;
-        let mut default_name: Option<Id<ast::Node>> = None;
-        if (default_import).is_some() {
-            default_name = Some(lsp_services::import_identifier(
-                h,
-                tracker,
-                (default_import).unwrap().read(h).name,
-            )?);
-        };
-        let specifiers = lsp_services::import_binding_specifiers(h, tracker, named, top_level, preferences)?;
-        result.push(
-            h,
-            lsp_services::import_make(h, tracker, default_name, specifiers, literal, top_level)?,
-        );
-    };
-    if (namespace).is_some() {
-        let type_only =
-            lsp_services::import_should_use_type_only(h, (namespace).unwrap().read(h).add_as_type_only, preferences)?;
-        let name = lsp_services::import_identifier(h, tracker, (namespace).unwrap().read(h).name)?;
-        if ((namespace).unwrap().read(h).kind == 3i64) {
-            result.push(
-                h,
-                lsp_change::lsp_change_Tracker_create(
-                    h,
-                    tracker,
-                    ast::Kind::ImportEqualsDeclaration,
-                    pack(alloc(
-                        h,
-                        ast::ImportEqualsDeclaration {
-                            modifiers: None,
-                            is_type_only: type_only,
-                            name,
-                            reference: lsp_change::lsp_change_Tracker_create(
-                                h,
-                                tracker,
-                                ast::Kind::ExternalModuleReference,
-                                pack(alloc(h, ast::WrappedExpression { expression: literal })),
-                            )?,
-                        },
-                    )),
-                )?,
+                    name: None,
+                    bindings: Some(bindings),
+                })),
             );
-        } else {
-            let bindings = lsp_change::lsp_change_Tracker_create(
-                h,
+            result.push(lsp_change::lsp_change_Tracker_create(
                 tracker,
-                ast::Kind::NamespaceImport,
-                pack(alloc(h, ast::ModuleBinding { modifiers: None, name })),
-            )?;
-            let clause = lsp_change::lsp_change_Tracker_create(
-                h,
-                tracker,
-                ast::Kind::ImportClause,
-                pack(alloc(
-                    h,
-                    ast::ImportClause {
-                        phase: if type_only {
-                            ast::Kind::TypeKeyword
-                        } else {
-                            ast::Kind::Unknown
-                        },
-                        name: None,
-                        bindings: Some(bindings),
-                    },
-                )),
-            )?;
-            result.push(
-                h,
-                lsp_change::lsp_change_Tracker_create(
-                    h,
-                    tracker,
-                    ast::Kind::ImportDeclaration,
-                    pack(alloc(
-                        h,
-                        ast::ImportDeclaration {
-                            modifiers: None,
-                            clause: Some(clause),
-                            specifier: literal,
-                            attributes: None,
-                        },
-                    )),
-                )?,
-            );
+                ast::Kind::ImportDeclaration,
+                pack(alloc(ast::ImportDeclaration {
+                    modifiers: None,
+                    clause: Some(clause),
+                    specifier: literal,
+                    attributes: None,
+                })),
+            ));
         }
     };
-    if (result.length(h) == 0i64) {
-        return Err(h.panic_at(
-            "lsp_services.import_new_imports",
-            h.text("No statements to insert for new imports"),
-        ));
+    if (result.length() == 0i64) {
+        panic_at(
+            text!(537388133, "lsp_services.import_new_imports"),
+            text!(537388139, "No statements to insert for new imports"),
+        );
     };
-    Ok(result)
+    result
 }
 
 pub fn import_const_require(
-    h: &Heap,
     tracker: Id<lsp_change::Tracker>,
     name: Id<ast::Node>,
     module: Id<ast::Node>,
-) -> Res<Id<ast::Node>> {
+) -> Id<ast::Node> {
     let require = lsp_change::lsp_change_Tracker_create(
-        h,
         tracker,
         ast::Kind::CallExpression,
-        pack(alloc(
-            h,
-            ast::CallExpression {
-                expression: lsp_services::import_identifier(h, tracker, h.bytes(b"require"))?,
-                question_dot: None,
-                type_arguments: None,
-                arguments: Some(lsp_services::import_list(h, crate::list(h, vec![module]))?),
-            },
-        )),
-    )?;
+        pack(alloc(ast::CallExpression {
+            expression: lsp_services::import_identifier(tracker, bytes!(536882754, b"require").suffix(0)),
+            question_dot: None,
+            type_arguments: None,
+            arguments: Some(lsp_services::import_list(crate::list([module]))),
+        })),
+    );
     let variable = lsp_change::lsp_change_Tracker_create(
-        h,
         tracker,
         ast::Kind::VariableDeclaration,
-        pack(alloc(
-            h,
-            ast::VariableDeclaration {
-                name,
-                exclamation: None,
-                type_: None,
-                initializer: Some(require),
-            },
-        )),
-    )?;
+        pack(alloc(ast::VariableDeclaration {
+            name,
+            exclamation: None,
+            type_: None,
+            initializer: Some(require),
+        })),
+    );
     let declarations = lsp_change::lsp_change_Tracker_create(
-        h,
         tracker,
         ast::Kind::VariableDeclarationList,
-        pack(alloc(
-            h,
-            ast::VariableDeclarationList {
-                declarations: lsp_services::import_list(h, crate::list(h, vec![variable]))?,
-            },
-        )),
-    )?;
-    put!(
-        h,
-        declarations,
-        flags,
-        (declarations.read(h).flags | ast::node_bit(h, ast::NodeFlag::Const)?)
+        pack(alloc(ast::VariableDeclarationList {
+            declarations: lsp_services::import_list(crate::list([variable])),
+        })),
     );
+    put!(declarations, flags, to_u32(((declarations.get().flags as i64) | 2i64)));
     lsp_change::lsp_change_Tracker_create(
-        h,
         tracker,
         ast::Kind::VariableStatement,
-        pack(alloc(
-            h,
-            ast::VariableStatement {
-                modifiers: None,
-                declarations,
-            },
-        )),
+        pack(alloc(ast::VariableStatement {
+            modifiers: None,
+            declarations,
+        })),
     )
 }
 
 pub fn import_new_requires(
-    h: &Heap,
     tracker: Id<lsp_change::Tracker>,
     module: Bytes,
     single: bool,
@@ -327,228 +249,178 @@ pub fn import_new_requires(
     named: List<Id<lsp_services::ImportBinding>>,
     namespace: Option<Id<lsp_services::ImportBinding>>,
     options: Id<options::CompilerOptions>,
-) -> Res<List<Id<ast::Node>>> {
-    let literal = lsp_services::import_string(h, tracker, module, single)?;
-    let result: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-    if ((default_import).is_some() || (named.length(h) != 0i64)) {
-        let elements: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
+) -> List<Id<ast::Node>> {
+    let literal = lsp_services::import_string(tracker, module, single);
+    let result: List<Id<ast::Node>> = list_to_push::<Id<ast::Node>>();
+    if ((default_import).is_some() || (named.length() != 0i64)) {
+        let elements: List<Id<ast::Node>> = list_to_push::<Id<ast::Node>>();
         if (default_import).is_some() {
-            elements.push(
-                h,
-                lsp_change::lsp_change_Tracker_create(
-                    h,
-                    tracker,
-                    ast::Kind::BindingElement,
-                    pack(alloc(
-                        h,
-                        ast::BindingElement {
-                            rest: None,
-                            property_name: Some(lsp_services::import_identifier(h, tracker, h.bytes(b"default"))?),
-                            name: Some(lsp_services::import_identifier(
-                                h,
-                                tracker,
-                                (default_import).unwrap().read(h).name,
-                            )?),
-                            initializer: None,
-                        },
+            elements.push(lsp_change::lsp_change_Tracker_create(
+                tracker,
+                ast::Kind::BindingElement,
+                pack(alloc(ast::BindingElement {
+                    rest: None,
+                    property_name: Some(lsp_services::import_identifier(
+                        tracker,
+                        bytes!(536882846, b"default").suffix(0),
                     )),
-                )?,
-            );
+                    name: Some(lsp_services::import_identifier(
+                        tracker,
+                        (default_import).unwrap().get().name,
+                    )),
+                    initializer: None,
+                })),
+            ));
         };
-        for binding in named.walk(h) {
+        elements.expect(named.length());
+        for binding in named.walk() {
             let mut property_name: Option<Id<ast::Node>> = None;
-            if (binding.read(h).property_name.length(h) != 0i64) {
-                property_name = Some(lsp_services::import_identifier(
-                    h,
-                    tracker,
-                    binding.read(h).property_name,
-                )?);
+            if (binding.get().property_name.length() != 0i64) {
+                property_name = Some(lsp_services::import_identifier(tracker, binding.get().property_name));
             };
-            elements.push(
-                h,
-                lsp_change::lsp_change_Tracker_create(
-                    h,
-                    tracker,
-                    ast::Kind::BindingElement,
-                    pack(alloc(
-                        h,
-                        ast::BindingElement {
-                            rest: None,
-                            property_name,
-                            name: Some(lsp_services::import_identifier(h, tracker, binding.read(h).name)?),
-                            initializer: None,
-                        },
-                    )),
-                )?,
-            );
-        }
-        result.push(
-            h,
-            lsp_services::import_const_require(
-                h,
+            elements.push(lsp_change::lsp_change_Tracker_create(
                 tracker,
-                lsp_change::lsp_change_Tracker_create(
-                    h,
-                    tracker,
-                    ast::Kind::ObjectBindingPattern,
-                    pack(alloc(
-                        h,
-                        ast::BindingPattern {
-                            elements: lsp_services::import_list(h, elements)?,
-                        },
-                    )),
-                )?,
-                literal,
-            )?,
-        );
-    };
-    if (namespace).is_some() {
-        result.push(
-            h,
-            lsp_services::import_const_require(
-                h,
-                tracker,
-                lsp_services::import_identifier(h, tracker, (namespace).unwrap().read(h).name)?,
-                literal,
-            )?,
-        );
-    };
-    if (result.length(h) == 0i64) {
-        return Err(h.panic_at(
-            "lsp_services.import_new_requires",
-            h.text("No statements to insert for new requires"),
-        ));
-    };
-    Ok(result)
-}
-
-pub fn import_require_statement(h: &Heap, node: Id<ast::Node>) -> Res<bool> {
-    if (node.read(h).kind != ast::Kind::VariableStatement) {
-        return Ok(false);
-    };
-    let data = node.read(h).data;
-    let statement = match data {
-        _case1 if is::<Id<ast::VariableStatement>>(_case1) => unpack::<Id<ast::VariableStatement>>(data),
-        _case1 => {
-            return Err(h.panic_at(
-                "lsp_services.import_require_statement",
-                h.text("VariableStatement payload absent"),
+                ast::Kind::BindingElement,
+                pack(alloc(ast::BindingElement {
+                    rest: None,
+                    property_name,
+                    name: Some(lsp_services::import_identifier(tracker, binding.get().name)),
+                    initializer: None,
+                })),
             ));
         }
+        result.push(lsp_services::import_const_require(
+            tracker,
+            lsp_change::lsp_change_Tracker_create(
+                tracker,
+                ast::Kind::ObjectBindingPattern,
+                pack(alloc(ast::BindingPattern {
+                    elements: lsp_services::import_list(elements),
+                })),
+            ),
+            literal,
+        ));
     };
-    let list = statement.read(h).declarations.read(h).data;
+    if (namespace).is_some() {
+        result.push(lsp_services::import_const_require(
+            tracker,
+            lsp_services::import_identifier(tracker, (namespace).unwrap().get().name),
+            literal,
+        ));
+    };
+    if (result.length() == 0i64) {
+        panic_at(
+            text!(537388146, "lsp_services.import_new_requires"),
+            text!(537388152, "No statements to insert for new requires"),
+        );
+    };
+    result
+}
+
+pub fn import_require_statement(node: Id<ast::Node>) -> bool {
+    if (node.get().kind != ast::Kind::VariableStatement) {
+        return false;
+    };
+    let data = node.get().data.variant();
+    let statement = match data {
+        _case1 if is::<Id<ast::VariableStatement>>(_case1) => unpack::<Id<ast::VariableStatement>>(data),
+        _case1 => panic_at(
+            text!(537388159, "lsp_services.import_require_statement"),
+            text!(537388166, "VariableStatement payload absent"),
+        ),
+    };
+    let list = statement.get().declarations.get().data.variant();
     let declarations = match list {
         _case2 if is::<Id<ast::VariableDeclarationList>>(_case2) => {
             unpack::<Id<ast::VariableDeclarationList>>(list)
-                .read(h)
+                .get()
                 .declarations
-                .read(h)
+                .get()
                 .nodes
         }
-        _case2 => {
-            return Err(h.panic_at(
-                "lsp_services.import_require_statement",
-                h.text("VariableDeclarationList payload absent"),
-            ));
-        }
+        _case2 => panic_at(
+            text!(537388159, "lsp_services.import_require_statement"),
+            text!(537388172, "VariableDeclarationList payload absent"),
+        ),
     };
-    if (declarations.length(h) == 0i64) {
-        return Ok(false);
+    if (declarations.length() == 0i64) {
+        return false;
     };
-    for declaration in declarations.walk(h) {
-        if (!ast::variable_declaration_initialized_to_require(h, declaration, false)?) {
-            return Ok(false);
+    for declaration in declarations.walk() {
+        if (!ast::variable_declaration_initialized_to_require(declaration, false)) {
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
-pub fn import_insertion_group(
-    h: &Heap,
-    file: Id<ast::SourceFile>,
-    imports: List<Id<ast::Node>>,
-) -> Res<List<Id<ast::Node>>> {
-    let existing: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-    for node in file.read(h).statements.read(h).nodes.walk(h) {
-        if (imports.item(h, 0i64).read(h).kind == ast::Kind::VariableStatement) {
-            if lsp_services::import_require_statement(h, node)? {
-                existing.push(h, node);
+pub fn import_insertion_group(file: Id<ast::SourceFile>, imports: List<Id<ast::Node>>) -> List<Id<ast::Node>> {
+    let existing: List<Id<ast::Node>> = list_to_push::<Id<ast::Node>>();
+    for node in file.get().statements.get().nodes.walk() {
+        if (imports.item(0i64).get().kind == ast::Kind::VariableStatement) {
+            if lsp_services::import_require_statement(node) {
+                existing.push(node);
             }
-        } else if ((node.read(h).kind == ast::Kind::ImportDeclaration)
-            || (node.read(h).kind == ast::Kind::ImportEqualsDeclaration))
+        } else if ((node.get().kind == ast::Kind::ImportDeclaration)
+            || (node.get().kind == ast::Kind::ImportEqualsDeclaration))
         {
-            existing.push(h, node);
+            existing.push(node);
         }
     }
-    Ok(existing)
+    existing
 }
 
 pub fn import_insert(
-    h: &Heap,
     tracker: Id<lsp_change::Tracker>,
     file: Id<ast::SourceFile>,
     imports: List<Id<ast::Node>>,
     blank_line: bool,
     preferences: Id<lsp_services::ImportPreferences>,
     unicode: Id<lsp_services::ImportUnicode>,
-) -> Res<()> {
-    let existing = lsp_services::import_insertion_group(h, file, imports)?;
-    let detection = lsp_services::import_comparer_declarations(h, existing, preferences, unicode)?;
-    let nodes = imports.slice(h, 0i64, imports.length(h));
-    let comparer = alloc(
-        h,
-        lsp_services::ImportNodeComparer {
-            strings: detection.read(h).strings,
-            type_order: 0i64,
-            mode: 0i64,
-        },
-    );
-    lsp_services::import_sort(h, nodes, comparer, false)?;
-    if (existing.length(h) == 0i64) {
-        lsp_change::lsp_change_Tracker_insert_at_top_of_file(h, tracker, file, nodes, blank_line)?;
-        return Ok(());
+) -> () {
+    let existing = lsp_services::import_insertion_group(file, imports);
+    let detection = lsp_services::import_comparer_declarations(existing, preferences, unicode);
+    let nodes = imports.slice(0i64, imports.length());
+    let comparer = alloc(lsp_services::ImportNodeComparer {
+        strings: detection.get().strings,
+        type_order: 0i64,
+        mode: 0i64,
+    });
+    lsp_services::import_sort(nodes, comparer, false);
+    if (existing.length() == 0i64) {
+        lsp_change::lsp_change_Tracker_insert_at_top_of_file(tracker, file, nodes, blank_line);
+        return ();
     };
-    if (!detection.read(h).sorted) {
+    if (!detection.get().sorted) {
         lsp_change::lsp_change_Tracker_insert_nodes_after(
-            h,
             tracker,
             file,
-            existing.item(h, (existing.length(h)).checked_sub(1i64).unwrap()),
+            existing.item((existing.length()).checked_sub(1i64).unwrap()),
             nodes,
-        )?;
-        return Ok(());
+        );
+        return ();
     };
-    for node in nodes.walk(h) {
-        let index = lsp_services::import_insertion_index(h, existing, node, comparer)?;
+    for node in nodes.walk() {
+        let index = lsp_services::import_insertion_index(existing, node, comparer);
         if (index != 0i64) {
             lsp_change::lsp_change_Tracker_insert_node_after(
-                h,
                 tracker,
                 file,
-                existing.item(h, (index).checked_sub(1i64).unwrap()),
+                existing.item((index).checked_sub(1i64).unwrap()),
                 node,
-            )?;
+            );
             continue;
         };
         let mut leading = 0i64;
-        if ((file.read(h).statements.read(h).nodes.length(h) > 0i64)
+        if ((file.get().statements.get().nodes.length() > 0i64)
             && ast::same_node(
-                h,
-                Some(existing.item(h, 0i64)),
-                Some(file.read(h).statements.read(h).nodes.item(h, 0i64)),
-            )?)
+                Some(existing.item(0i64)),
+                Some(file.get().statements.get().nodes.item(0i64)),
+            ))
         {
             leading = 1i64;
         };
-        lsp_change::lsp_change_Tracker_insert_node_before(
-            h,
-            tracker,
-            file,
-            existing.item(h, 0i64),
-            node,
-            false,
-            leading,
-        )?;
+        lsp_change::lsp_change_Tracker_insert_node_before(tracker, file, existing.item(0i64), node, false, leading);
     }
-    Ok(())
+    ()
 }

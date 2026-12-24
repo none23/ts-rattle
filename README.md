@@ -1,6 +1,6 @@
 # ts-rattle
 
-An independent port of [Nick's refactored BAML compiler](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68) to [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). It targets TypeScript **7.1.0-dev.20261008.1**. The [experiment results](bench/RESULTS.md) compare this starting point with the BAML source before the refactor and with [Theo's Rust-derived port](https://github.com/pingdotgg/ts-rattle).
+An independent port of [Nick's refactored BAML compiler](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68) to [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). It targets TypeScript **7.1.0-dev.20261008.1**. It checks [our benchmark project](bench/RESULTS.md) faster than [Theo's Rust-derived port](https://github.com/pingdotgg/ts-rattle), and slower on Effect's own source.
 
 ## Build and run
 
@@ -17,22 +17,24 @@ scripts/build --release
 ./ts-rattle --api
 ```
 
-`scripts/build --check` stops after checking the source. `scripts/build` makes a development build. `THREADS` controls compile jobs. The release build uses `-O3 --whole-program --no-fallback`. If Rattle's first optimization attempt fails, the build stops. Individual functions can still use its baseline generator. The build raises the trait search limit to 512 because checking that worker threads can share the test program's heap traverses thousands of typed pools.
+`scripts/build --check` stops after checking the source. `scripts/build` makes a development build. `THREADS` controls compile jobs. The release build uses `-O3 --whole-program --no-fallback` and [a recorded profile](port/profile.txt). [A layout tool](third_party/README.md#build-tool) then puts the code that runs side by side. `LAYOUT=no` leaves that step out.
 
-The executable includes the scanner, parser, binder, type checker, emitters, build planner, incremental and watch code, native API, language services and Effect extensions. The [launcher](ts-rattle) and [Python host](host) provide OS services and transport. Keep them and [lib](lib) beside the compiler. No BAML runtime, Go or Rust compiler, or external TypeScript implementation runs when compiling a project.
+A release consists of two programs, `target/ts-rattle` for batch commands and `target/ts-rattle-server` for watch, `--lsp` and `--api`. They come from the same source. Only the server has code for sharing the heap between threads. The command starts the server when it needs it, so keep the two together, along with [lib](lib) and the [Python host](host). A batch command reads and writes files itself. The host provides OS services and transport to sessions.
 
-For everyday use, prefer short-lived commands. The runtime retains temporary objects until exit. In a [one-file watch test](bench/RESULTS.md#what-happens-in-watch-mode), 500 edits added 261 MiB of anonymous memory.
+The programs include the scanner, parser, binder, type checker, emitters, build planner, incremental and watch code, native API, language services and Effect extensions. No BAML runtime, Go or Rust compiler, or external TypeScript implementation runs when compiling a project.
 
-To move the build to another x86-64 Linux machine, run `scripts/package` with the same Rattle checkout. Extract `target/ts-rattle-linux-x86_64.tar.gz` and run `sha256sum -c SHA256SUMS` inside the extracted directory. The package includes the launcher, native executable, Python host, declarations and notices. It needs Python 3.12+ and AVX2 at runtime. Packaging normalizes timestamps, ownership and permissions so identical inputs on the same toolchain produce the same archive.
+For everyday use, prefer short-lived commands. Memory is reclaimed at exit. In a [one-file watch test](bench/RESULTS.md#watch-mode), 500 edits added 169 MiB of anonymous memory.
+
+To move the build to another x86-64 Linux machine, run `scripts/package` with the same Rattle checkout. Extract `target/ts-rattle-linux-x86_64.tar.gz` and run `sha256sum -c SHA256SUMS` inside the extracted directory. The package includes the launcher, both programs, Python host, declarations and notices. It needs AVX2 at runtime, and Python 3.12+ for sessions. Packaging normalizes timestamps, ownership and permissions so identical inputs on the same toolchain produce the same archive.
 
 ## How the port works
 
-- [port/sources.json](port/sources.json) pins the 1,740 BAML files selected by the original nine production entry points. Each of the 1,739 generated [source modules](src) names its origin. The remaining file defines four identity helpers. [Their callers](port/emit.py#L674) compare handles directly. The checked-in files build without the original repository.
-- [port](port) parses the BAML source, resolves calls and types, specializes generics, and generates **plain Rattle**. The original function boundaries, iterative work stacks and caches stay visible in the [checker](src/checker), [parser](src/parser) and [transformers](src/transformers). The [entry point](src/main.rt) and runtime also use plain Rattle. The first version of the port used [Rattle's Rust dialect](https://github.com/none23/ts-rattle/tree/f0178c65a63bf75e57137dc0c3b3eb3c2ddb24eb).
-- Plain Rattle leaves arithmetic and indexing obligations to the programmer. Generated integer operations check overflow explicitly, shifts mask the count, and [floating-point operations](src/runtime/floats.rt) use `MaybeNan` for JavaScript semantics. Reads and writes to [BAML lists](src/runtime/collections.rt) check positions, including negative indices. The runtime uses Rattle's Rust-compatible standard library modules for hash maps and timed condition-variable waits.
-- [src/runtime.rt](src/runtime.rt) implements the operations the BAML VM supplied. Mutable records use typed handles. Identity comparisons use the handles, while ordinary equality follows the contents. Plain batch invocations have local storage. Concurrent sessions share synchronized pools. The regexp matcher uses the BAML compiler's own state machine.
-- [JavaScript case conversion](src/text/unit_js_case.rt) uses the source compiler's Unicode tables. Each checker gets its own record. The arrays and bytes inside it are read-only and decoded once per heap, including across watch edits.
-- [src/host.c](src/host.c) handles polling and child processes. The C helper and `--unproved` link mean there is no formal safety claim. Use the experimental compiler on trusted inputs. Memory is reclaimed at process exit, and long-lived services can grow. BAML VM allocation and GC counters are unavailable.
+- [port/sources.json](port/sources.json) pins the 1,740 BAML files selected by the original nine production entry points. [port/changes.patch](port/changes.patch) holds the changes to that source that only this port has. They replace work stacks with recursion, string keys with numbers, and maps by node or type with fields, and they add caches within a run. Each generated [source module](src) names its origin. The checked-in files build without the original repository.
+- [port](port) parses the BAML source, resolves calls and types, specializes generics, and generates **plain Rattle**. [emit.py](port/emit.py) also decides how each class is stored. The [entry point](src/main.rt) and runtime use plain Rattle too.
+- Plain Rattle leaves arithmetic and indexing obligations to the programmer. Generated integer operations check overflow explicitly, shifts mask the count, and [floating-point operations](src/runtime/floats.rt) use `MaybeNan` for JavaScript semantics. Reads and writes to [BAML lists](src/runtime/collections.rt) check positions, including negative indices.
+- [src/runtime.rt](src/runtime.rt) keeps all objects in one mapping at a fixed address. A handle is the object's address divided by eight, in 32 bits. Allocation moves a pointer. [Objects that a function doesn't let out](port/local.py) go on a second stack instead. Identity comparisons use the handles, while ordinary equality follows the contents. Each identifier in the program has one name object, so most name lookups compare handles.
+- A release appends a first heap to each program. It holds the [library files](lib) already parsed and bound, and tables such as the diagnostic messages. A process maps it privately.
+- [src/host.c](src/host.c) maps the heap and calls the operating system. The C helper and `--unproved` link mean there is no formal safety claim. Use the experimental compiler on trusted inputs. BAML VM allocation and GC counters are unavailable.
 - The compatibility scope follows the source project. This covers the TypeScript 7 native API. The TypeScript 6 JavaScript API, WebAssembly and non-Linux distribution are outside that scope. The [inherited source notes](third_party/README.md) give upstream attribution.
 
 ## Verification
@@ -45,7 +47,7 @@ The [full corpus comparison](tests/results/corpus.json) selected 12,826 cases fr
 | Emit with `--noCheck` | 15,203 | 2 | 0 |
 | Inferred types and symbols | 14,215 | 0 | 990 |
 
-All three rows agreed variant by variant with the earlier Rust-dialect builds and with [the plain Rattle port of the older BAML snapshot](bench/README.md#check-the-earlier-compiler-against-microsoft). A separate rustc build of the first recorded dialect revision also matched every normal emit variant. We checked the [packed BAML compiler](bench/README.md#reproduce) on the first 300 cases, covering 364 normal emit variants, plus the two `--noCheck` differences below.
+The [first port](https://github.com/none23/ts-rattle/tree/a45ba73975d9e3a6dc3c3eb42b7088ba03de719a) of the unchanged BAML source has the same counts.
 
 ### Run the checks
 
@@ -84,13 +86,13 @@ The [recorded hashes](tests/results/corpus.json) identify the executables and ra
 
 Two cases discover missing globals during emission with checking disabled. `importSource18.ts` reports TS2318 for `AbstractModuleSource`. `importCallExpressionNoModuleKindSpecified.ts` reports TS2468 for `Promise`. The Go [test harness](https://github.com/microsoft/TypeScript/blob/fed0bf24149fb1ed36039212648bafdafc1ea10e/tsc/internal/testutil/harnessutil/harnessutil.go#L666-L693) runs two programs and wraps each diagnostic in a message about their different error counts. The BAML harness runs one program and reports each diagnostic directly.
 
-The packed BAML build, Rattle and rustc produced identical records for each case. Both count as corpus differences. [The public CLI checks](tests/cli.py) separately compare JavaScript under `--noCheck`, then diagnostics and exit status with `--noEmit`. Both paths agree with Go.
+The packed BAML build and the first port produced identical records for each case. Both count as corpus differences. [The public CLI checks](tests/cli.py) separately compare JavaScript under `--noCheck`, then diagnostics and exit status with `--noEmit`. Both paths agree with Go.
 
 ### Effect projects
 
 [The Effect comparison](tests/effect.py) runs the Rust compiler pinned by the BAML project and this port on independent copies of each fixture. It compares exit status, stdout and stderr after path and color normalization, and file changes by digest. It also checks the historical Go-generated expectations separately.
 
-Use the [Rust 7.1 checkout and release build](bench/README.md#reproduce) and run `tests/prepare.py` first. Two of the focused cases need Effect 4.0.0 in addition to the two module packs in the Rust checkout.
+Use the [Rust 7.1 checkout and release build](bench/README.md#compilers) and run `tests/prepare.py` first. Two of the focused cases need Effect 4.0.0 in addition to the two module packs in the Rust checkout.
 
 ```sh
 mkdir target/effect-exact
@@ -121,11 +123,11 @@ Another 22 pipelined requests test simultaneous acquisition, independent leases,
 
 ### Asynchronous API
 
-`python3 -B tests/writer.py` builds a temporary copy of the port with two delays in `createSnapshot`. The first gives the worker time to send its response before its parent records the worker handle. The second keeps the receipt active as the client requests diagnostics. This reproduces a scheduling window that once left the client waiting indefinitely. The release build has neither delay. Both builds use the existing [write semaphore](src/api/unit_callback_transport.rt#L77) to ensure the writer is visible before it can register its receipt.
+`python3 -B tests/writer.py` builds a temporary copy of the port with two delays in `createSnapshot`. The first gives the worker time to send its response before its parent records the worker handle. The second keeps the receipt active as the client requests diagnostics. This reproduces a scheduling window that once left the client waiting indefinitely. The release build has neither delay. Both builds use the existing [write semaphore](src/api/unit_callback_transport.rt) to ensure the writer is visible before it can register its receipt.
 
 ### Internal tests and inferred types
 
-The original BAML fixtures live in a separate build under `target/controls`. This adds a dispatcher and a test-only walker for the native type and symbol baselines. [All 325 suites](tests/results/controls.jsonl) passed on both the Rust-dialect and plain Rattle builds, covering 1,143 calls and 5,634 expected labels in order. Run the reference setup above first.
+The original BAML fixtures live in a separate build under `target/controls`. This adds a dispatcher and a test-only walker for the native type and symbol baselines. [All 318 suites](tests/results/controls.jsonl) pass, covering 1,136 calls and 5,572 expected labels in order. [A patch](tests/cases/controls.patch) adapts the fixtures to structures that the port changed, such as maps that numbers key instead of strings. It removes assertions about details that are gone, for example that numbers of nodes from different files collide. Seven more suites test only such details and are [left out by name](tests/controls.py). Run the reference setup above first.
 
 ```sh
 python3 -B tests/controls.py prepare
@@ -139,7 +141,7 @@ python3 -B tests/corpus.py target/controls/target/ts-rattle --lane types \
   --output target/types --limit 100
 ```
 
-The runner checks each ordered list of expected labels, including every required invocation. Use `--suite NAME` to select suites. For rustc, build with `target/controls/scripts/build-rust --release` and pass `--compiler target/controls/target/ts-rust` to `test`. The test setup restores a missing hover fixture and an omitted field in a printer fixture from the original working checkout. Both fixes are confined to test inputs.
+The runner checks each ordered list of expected labels, including every required invocation. Use `--suite NAME` to select suites. The test setup restores a missing hover fixture and an omitted field in a printer fixture from the original working checkout. All of these changes are confined to test inputs.
 
 The acquisition fixture releases an old snapshot while a new Program owns its file. On native threads the releasing callback can win the race against the loader. A [test-only wait](tests/cases/acquisition_order.baml) lets the loader acquire the file first. For the two-Program cases it waits for the first factory to close. All original assertions and expected labels still run. Production workers have no such wait.
 
@@ -179,4 +181,12 @@ python3 -B tests/translation.py
 git diff --exit-code -- src port/sources.json
 ```
 
-For the backend control, [scripts/build-rust](scripts/build-rust) symlinks the translated compiler modules into a separate source tree. It adapts the entry point, heap and runtime for rustc by removing Rattle-specific type and I/O annotations, selecting Rust's standard library paths and using Rust's built-in floating-point operations. Run `scripts/build-rust --release` and select it explicitly with `TS_RATTLE_BIN="$PWD/target/ts-rust" ./ts-rattle --version`. The launcher never falls back to it.
+To change the BAML source for this port, lay it out, edit it and save the difference as the patch.
+
+```sh
+python3 -B port/source.py --edit   # writes target/source
+python3 -B port/source.py --save   # writes port/changes.patch
+python3 -B port/generate.py
+```
+
+[scripts/profile](scripts/profile) records the profile again. It runs a counting build on nine npm packages. The benchmark uses none of their files.

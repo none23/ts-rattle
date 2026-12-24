@@ -2,247 +2,194 @@
 use crate::*;
 
 pub fn es_module_visit_call(
-    h: &Heap,
     tx: Id<transformers::ESModuleTransformer>,
     node: Id<ast::Node>,
     call: Id<ast::CallExpression>,
-) -> Res<Id<ast::Node>> {
-    let arguments = call.read(h).arguments;
-    if ((tx
-        .read(h)
-        .shared
-        .read(h)
-        .options
-        .read(h)
-        .rewrite_relative_import_extensions
-        == 2i64)
-        && (((ast::is_import_call(h, Some(node))? && (arguments).is_some())
-            && ((arguments).unwrap().read(h).nodes.length(h) > 0i64))
-            || (ast::is_in_js_file(h, node)? && ast::is_require_call(h, Some(node), false)?)))
+) -> Id<ast::Node> {
+    let arguments = call.get().arguments;
+    if ((tx.get().shared.get().options.get().rewrite_relative_import_extensions == 2i64)
+        && (((ast::is_import_call(Some(node)) && (arguments).is_some())
+            && ((arguments).unwrap().get().nodes.length() > 0i64))
+            || (ast::is_in_js_file(node) && ast::is_require_call(Some(node), false))))
     {
-        return transformers::es_module_visit_import_or_require(h, tx, node, call);
+        return transformers::es_module_visit_import_or_require(tx, node, call);
     };
-    transformers::es_module_visit_each_child(h, tx, node)
+    if transformers::es_module_rewrites_within(tx, node) {
+        transformers::es_module_visit_each_child(tx, node)
+    } else {
+        node
+    }
 }
 
 pub fn es_module_visit_import_or_require(
-    h: &Heap,
     tx: Id<transformers::ESModuleTransformer>,
     node: Id<ast::Node>,
     call: Id<ast::CallExpression>,
-) -> Res<Id<ast::Node>> {
-    let arguments = call.read(h).arguments;
-    if ((arguments).is_none() || ((arguments).unwrap().read(h).nodes.length(h) == 0i64)) {
-        return transformers::es_module_visit_each_child(h, tx, node);
+) -> Id<ast::Node> {
+    let arguments = call.get().arguments;
+    if ((arguments).is_none() || ((arguments).unwrap().get().nodes.length() == 0i64)) {
+        return transformers::es_module_visit_each_child(tx, node);
     };
-    let expression = transformers::es_module_visit_required(h, tx, call.read(h).expression)?;
+    let expression = transformers::es_module_visit_required(tx, call.get().expression);
     // Native passes the original first argument to rewriting/helper creation.
-    let first = (arguments).unwrap().read(h).nodes.item(h, 0i64);
-    let argument = if ast::is_string_literal_like(h, Some(first))? {
+    let first = (arguments).unwrap().get().nodes.item(0i64);
+    let argument = if ast::is_string_literal_like(Some(first)) {
         match transformers::commonjs_rewrite_module_specifier(
-            h,
-            tx.read(h).shared.read(h).env.read(h).emit,
+            tx.get().shared.get().env.get().emit,
             Some(first),
-            tx.read(h).shared.read(h).options,
-        )? {
+            tx.get().shared.get().options,
+        ) {
             Some(_value1) => _value1,
-            None => {
-                return Err(h.panic_at(
-                    "transformers.es_module_visit_import_or_require",
-                    h.text("Rewritten module specifier disappeared"),
-                ));
-            }
+            None => panic_at(
+                text!(537426383, "transformers.es_module_visit_import_or_require"),
+                text!(537426391, "Rewritten module specifier disappeared"),
+            ),
         }
     } else {
-        transformers::commonjs_rewrite_helper(h, tx.read(h).shared, first)?
+        transformers::commonjs_rewrite_helper(tx.get().shared, first)
     };
     let rest = transformers::es_module_visit_slice(
-        h,
         tx,
         (arguments)
             .unwrap()
-            .read(h)
+            .get()
             .nodes
-            .slice(h, 1i64, (arguments).unwrap().read(h).nodes.length(h)),
-    )?;
-    let list = alloc(
-        h,
-        ast::NodeList {
-            start: (arguments).unwrap().read(h).start,
-            end: (arguments).unwrap().read(h).end,
-            nodes: crate::list(h, vec![argument]).concat(h, rest),
-            missing: false,
-        },
+            .slice(1i64, (arguments).unwrap().get().nodes.length()),
     );
+    let list = alloc(ast::NodeList {
+        start: to_i32(((arguments).unwrap().get().start as i64)),
+        end: to_i32(((arguments).unwrap().get().end as i64)),
+        nodes: crate::list([argument]).concat(rest),
+        missing: false,
+    });
     transformers::transformers_TypeScriptEraseContext_update(
-        h,
-        tx.read(h).shared.read(h).env.read(h).emit,
+        tx.get().shared.get().env.get().emit,
         node,
-        pack(alloc(
-            h,
-            ast::CallExpression {
-                expression,
-                question_dot: call.read(h).question_dot,
-                type_arguments: None,
-                arguments: Some(list),
-            },
-        )),
+        pack(alloc(ast::CallExpression {
+            expression,
+            question_dot: call.get().question_dot,
+            type_arguments: None,
+            arguments: Some(list),
+        })),
         false,
     )
 }
 
-pub fn es_module_require_call(
-    h: &Heap,
-    tx: Id<transformers::ESModuleTransformer>,
-    node: Id<ast::Node>,
-) -> Res<Id<ast::Node>> {
-    let shared = tx.read(h).shared;
-    let emit = shared.read(h).env.read(h).emit;
-    let arguments: List<Id<ast::Node>> = new_list::<Id<ast::Node>>(h);
-    let name = transformers::commonjs_external_module_name_literal(h, emit, node)?;
+pub fn es_module_require_call(tx: Id<transformers::ESModuleTransformer>, node: Id<ast::Node>) -> Id<ast::Node> {
+    let shared = tx.get().shared;
+    let emit = shared.get().env.get().emit;
+    let arguments: List<Id<ast::Node>> = list_to_push::<Id<ast::Node>>();
+    let name = transformers::commonjs_external_module_name_literal(emit, node);
     if (name).is_some() {
         arguments.push(
-            h,
-            match transformers::commonjs_rewrite_module_specifier(
-                h,
-                emit,
-                Some((name).unwrap()),
-                shared.read(h).options,
-            )? {
+            match transformers::commonjs_rewrite_module_specifier(emit, Some((name).unwrap()), shared.get().options) {
                 Some(_value1) => _value1,
-                None => {
-                    return Err(h.panic_at(
-                        "transformers.es_module_require_call",
-                        h.text("Require module specifier disappeared"),
-                    ));
-                }
+                None => panic_at(
+                    text!(537426398, "transformers.es_module_require_call"),
+                    text!(537426405, "Require module specifier disappeared"),
+                ),
             },
         );
     };
-    if (options::emit_module_kind(h, shared.read(h).options)? == 200i64) {
+    if (options::emit_module_kind(shared.get().options) == 200i64) {
         return transformers::commonjs_call(
-            h,
             emit,
-            transformers::commonjs_id(h, emit, h.bytes(b"require"))?,
+            transformers::commonjs_id(emit, bytes!(536882754, b"require").suffix(0)),
             arguments,
         );
     };
-    let mut require_statements = tx.read(h).import_require_statements;
+    let mut require_statements = tx.get().import_require_statements;
     if (require_statements).is_none() {
-        let names = match emit.read(h).generated_names {
+        let names = match emit.get().generated_names {
             Some(_value2) => _value2,
-            None => {
-                return Err(h.panic_at(
-                    "transformers.es_module_require_call",
-                    h.text("unported: NodeFactory.NewUniqueNameEx requires retained generated-name owner"),
-                ));
-            }
+            None => panic_at(
+                text!(537426398, "transformers.es_module_require_call"),
+                text!(
+                    537419065,
+                    "unported: NodeFactory.NewUniqueNameEx requires retained generated-name owner"
+                ),
+            ),
         };
-        let options = printer::auto_generate_options(h, (16i64 | 32i64), h.bytes(b""), h.bytes(b""))?;
-        let create_require =
-            printer::printer_GeneratedNameContext_new_unique_name(h, names, h.bytes(b"_createRequire"), options)?;
-        let property_name = transformers::commonjs_id(h, emit, h.bytes(b"createRequire"))?;
+        let options = printer::auto_generate_options((16i64 | 32i64), bytes!(536871491, b""), bytes!(536871491, b""));
+        let create_require = printer::printer_GeneratedNameContext_new_unique_name(
+            names,
+            bytes!(537426412, b"_createRequire").suffix(0),
+            options,
+        );
+        let property_name = transformers::commonjs_id(emit, bytes!(537426416, b"createRequire").suffix(0));
         let imported = transformers::transformers_TypeScriptEraseContext_create(
-            h,
             emit,
             ast::Kind::ImportSpecifier,
-            pack(alloc(
-                h,
-                ast::ImportExportSpecifier {
-                    is_type_only: false,
-                    property_name: Some(property_name),
-                    name: create_require,
-                },
-            )),
-        )?;
+            pack(alloc(ast::ImportExportSpecifier {
+                is_type_only: false,
+                property_name: Some(property_name),
+                name: create_require,
+            })),
+        );
         let bindings = transformers::transformers_TypeScriptEraseContext_create(
-            h,
             emit,
             ast::Kind::NamedImports,
-            pack(alloc(
-                h,
-                ast::ModuleSpecifiers {
-                    elements: transformers::commonjs_list(h, crate::list(h, vec![imported]))?,
-                },
-            )),
-        )?;
+            pack(alloc(ast::ModuleSpecifiers {
+                elements: transformers::commonjs_list(crate::list([imported])),
+            })),
+        );
         let clause = transformers::transformers_TypeScriptEraseContext_create(
-            h,
             emit,
             ast::Kind::ImportClause,
-            pack(alloc(
-                h,
-                ast::ImportClause {
-                    phase: ast::Kind::Unknown,
-                    name: None,
-                    bindings: Some(bindings),
-                },
-            )),
-        )?;
-        let text = transformers::commonjs_string(h, emit, h.bytes(b"module"), 0i64)?;
+            pack(alloc(ast::ImportClause {
+                phase: ast::Kind::Unknown,
+                name: None,
+                bindings: Some(bindings),
+            })),
+        );
+        let text = transformers::commonjs_string(emit, bytes!(536879614, b"module").suffix(0), 0i64);
         let import_statement = transformers::transformers_TypeScriptEraseContext_create(
-            h,
             emit,
             ast::Kind::ImportDeclaration,
-            pack(alloc(
-                h,
-                ast::ImportDeclaration {
-                    modifiers: None,
-                    clause: Some(clause),
-                    specifier: text,
-                    attributes: None,
-                },
-            )),
-        )?;
-        transformers::transformers_TypeScriptEraseContext_add_emit_flags(h, emit, import_statement, 65536i64)?;
-        let require_name =
-            printer::printer_GeneratedNameContext_new_unique_name(h, names, h.bytes(b"__require"), options)?;
-        let called = transformers::transformers_TypeScriptEraseContext_clone_identifier(h, emit, create_require)?;
+            pack(alloc(ast::ImportDeclaration {
+                modifiers: None,
+                clause: Some(clause),
+                specifier: text,
+                attributes: None,
+            })),
+        );
+        transformers::transformers_TypeScriptEraseContext_add_emit_flags(emit, import_statement, 65536i64);
+        let require_name = printer::printer_GeneratedNameContext_new_unique_name(
+            names,
+            bytes!(537426420, b"__require").suffix(0),
+            options,
+        );
+        let called = transformers::transformers_TypeScriptEraseContext_clone_identifier(emit, create_require);
         let meta = transformers::transformers_TypeScriptEraseContext_create(
-            h,
             emit,
             ast::Kind::MetaProperty,
-            pack(alloc(
-                h,
-                ast::MetaProperty {
-                    keyword: ast::Kind::ImportKeyword,
-                    name: transformers::commonjs_id(h, emit, h.bytes(b"meta"))?,
-                },
-            )),
-        )?;
+            pack(alloc(ast::MetaProperty {
+                keyword: ast::Kind::ImportKeyword,
+                name: transformers::commonjs_id(emit, bytes!(536893485, b"meta").suffix(0)),
+            })),
+        );
         let url = transformers::commonjs_access(
-            h,
             emit,
             meta,
-            transformers::commonjs_id(h, emit, h.bytes(b"url"))?,
+            transformers::commonjs_id(emit, bytes!(537402387, b"url").suffix(0)),
             false,
-        )?;
-        let initializer = transformers::commonjs_call(h, emit, called, crate::list(h, vec![url]))?;
-        let declaration = transformers::commonjs_variable(h, emit, require_name, Some(initializer))?;
-        let require_statement = transformers::commonjs_variables(
-            h,
-            emit,
-            crate::list(h, vec![declaration]),
-            ast::node_bit(h, ast::NodeFlag::Const)?,
-        )?;
-        transformers::transformers_TypeScriptEraseContext_add_emit_flags(h, emit, require_statement, 65536i64)?;
-        require_statements = Some(alloc(
-            h,
-            transformers::ESModuleRequireStatements {
-                statements: crate::list(h, vec![import_statement, require_statement]),
-                require_helper_name: require_name,
-            },
-        ));
-        put!(h, tx, import_require_statements, require_statements);
+        );
+        let initializer = transformers::commonjs_call(emit, called, crate::list([url]));
+        let declaration = transformers::commonjs_variable(emit, require_name, Some(initializer));
+        let require_statement = transformers::commonjs_variables(emit, crate::list([declaration]), 2i64);
+        transformers::transformers_TypeScriptEraseContext_add_emit_flags(emit, require_statement, 65536i64);
+        require_statements = Some(alloc(transformers::ESModuleRequireStatements {
+            statements: crate::list([import_statement, require_statement]),
+            require_helper_name: require_name,
+        }));
+        put!(tx, import_require_statements, require_statements);
     };
     transformers::commonjs_call(
-        h,
         emit,
         transformers::transformers_TypeScriptEraseContext_clone_identifier(
-            h,
             emit,
-            (require_statements).unwrap().read(h).require_helper_name,
-        )?,
+            (require_statements).unwrap().get().require_helper_name,
+        ),
         arguments,
     )
 }

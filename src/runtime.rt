@@ -1,192 +1,438 @@
-// One compiler invocation owns the cells behind its mutable BAML objects.
-// A handle is an index. Growing a pool never moves a handle or invalidates a
-// reference, and we release the borrow before evaluating another expression.
-use crate::Pools;
-use std::cell::{RefCell, RefMut};
-use std::lang::rust::sync::{Mutex, MutexGuard};
+// The compiler's objects live in one mapping at a fixed address. A handle is
+// the object's address divided by eight, so following one is a single load.
+// Allocation bumps a pointer and nothing is freed before the process exits.
+//
+// Batch compilation uses one thread. Watch and editor sessions run in the server, a second
+// build of the program, and set `shared` in it. They allocate atomically and serialize changes
+// to a collection's shape.
+// Readers then need no lock: a grown collection publishes its new storage
+// before its new length, and x86 keeps both the stores and the loads in order.
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 mod collections;
 mod floats;
 mod json;
 mod numbers;
+mod scope;
+#[macro_use]
 mod strings;
 mod system;
+mod workers;
 pub use self::collections::*;
 pub use self::floats::*;
 pub use self::json::*;
 pub use self::numbers::*;
+pub use self::scope::*;
 pub use self::strings::*;
 pub use self::system::*;
+pub use self::workers::*;
 
-// Batch compilation never shares its heap with a worker. The same arena
-// layout can instead use mutexes for concurrent watch and editor sessions.
-pub trait Backing: Drop {
-    type Cell<T: Drop>: Drop;
-    fn new_cell<T: Drop>(value: T) -> Self::Cell<T>;
+pub const BASE: usize = 0x1_0000_0000;
+// A 32-bit handle reaches 32 GiB. The mapping reserves addresses, not memory.
+pub const SIZE: usize = 28 << 30;
+// Literals follow the root at addresses that the generator computes.
+pub const LITERALS: usize = BASE + 4096;
+
+// The other process that asks for pages (src/host.c). Zero is what a new heap has.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum Helper {
+    None = 0,
+    Running = 1,
+    // This process asks for them itself.
+    Never = 2,
 }
 
-#[derive(Drop)]
-pub struct Local;
-#[derive(Drop)]
-pub struct Shared;
+#[repr(C)]
+pub struct Root {
+    top: AtomicUsize,
+    // There are pages up to here. src/host.c has these two as `struct pages`.
+    ready: AtomicUsize,
+    lock: AtomicBool,
+    shared: bool,
+    // Where the last concatenation stopped writing, and where its room ends.
+    pub joined_end: usize,
+    pub joined_limit: usize,
+    pub context: Context,
+    pub case_tables: Option<Id<crate::text::JSCaseTables>>,
+    // Library files that the build has parsed, by name.
+    prebuilt: Option<Map<Bytes, Id<crate::compiler::PrebuiltFile>>>,
+    // A list header without items.
+    pub no_items: [u64; 2],
+    once: [AtomicU32; 5],
+    // Where the next local object goes.
+    locals: usize,
+    // Where the next object with a cache line of its own goes, and where their room ends.
+    line: usize,
+    line_end: usize,
+    // Who gets past this has to ask for more pages.
+    filled: usize,
+    helper: Helper,
+    // What this run has loaded starts here.
+    loaded_from: usize,
+    // How much of the program is in the room of workers.
+    elsewhere: usize,
+    // The last key that a map with an index did not have.
+    pub missed: Missed,
+    // Where the part of the heap starts that only this process has. What a worker made before
+    // may already be with the first process.
+    own_start: usize,
+    // Storage that collections have outgrown, in chains by size in words.
+    spare: [u32; SPARE],
+    // What is left of the last larger one.
+    pub outgrown: Outgrown,
+}
 
-impl Backing for Local {
-    type Cell<T: Drop> = RefCell<T>;
-    fn new_cell<T: Drop>(value: T) -> Self::Cell<T> {
-        RefCell::new(value)
+// A value that is made at most once per process, or comes with the program. Threads that
+// race for it may each use their own.
+pub fn once<T>(slot: usize, make: impl FnOnce() -> Id<T> + Drop) -> Id<T> {
+    let place = unsafe { &(*root()).once[slot] };
+    let known = place.load(Ordering::Acquire);
+    if known != 0 {
+        return Id::from_address((known as usize) << 3);
+    }
+    let value = make();
+    place.store(value.slot(), Ordering::Release);
+    value
+}
+
+// Set by scripts/build. The other build has no code for sharing the heap.
+pub const SERVER: bool = env!("SERVER").len() != 0;
+
+const SPARE: usize = 257;
+const _: () = assert!(size_of::<Root>() <= LITERALS - BASE);
+
+// Storage for the items of a collection. Only collections release storage, and only in a
+// session with one thread, where no reader can still be using it.
+#[inline(always)]
+pub fn storage<T>(count: usize) -> usize {
+    let words = rounded(size_of::<T>() * count) >> 3;
+    if align_of::<T>() > 8 {
+        return room::<T>(count);
+    }
+    if words < SPARE {
+        unsafe {
+            let chain = &raw mut (*root()).spare[words];
+            let first = (*chain as usize) << 3;
+            if first != 0 {
+                *chain = *(first as *const u32);
+                return first;
+            }
+        }
+    }
+    if !shared() {
+        let end = unsafe { *(root() as *const usize) } + (words << 3);
+        if end + AHEAD > unsafe { (*root()).filled } {
+            fill(end);
+        }
+    }
+    let left = unsafe { &mut (*root()).outgrown };
+    if left.size >= words << 3 {
+        let at = left.at;
+        left.at += words << 3;
+        left.size -= words << 3;
+        return at;
+    }
+    reserve(words << 3)
+}
+
+// Asking for pages in groups costs less than a fault for each. Objects don't look at this,
+// so storage stays ahead of them. The few that still get past it take the fault.
+const FILL: usize = 512 << 10;
+const AHEAD: usize = 32 << 10;
+
+// Below this a run is over before a helper is worth its start.
+const SMALL: usize = 4 << 20;
+
+#[cold]
+#[inline(never)]
+fn fill(end: usize) {
+    unsafe {
+        let root = &mut *root();
+        if root.helper == Helper::None && loaded() > SMALL && processor_count() > 1 {
+            if ts_start_helper(&raw mut root.top) != 0 {
+                root.helper = Helper::Running;
+                root.filled = usize::MAX;
+                return;
+            }
+            root.helper = Helper::Never;
+        }
+        let from = (root.filled).max((root.top.load(Ordering::Relaxed) - 4096 * 16) & !4095);
+        let to = (end + 2 * FILL - 1) & !(FILL - 1);
+        ts_fill(from, to - from);
+        root.filled = to;
+        root.ready.store(to, Ordering::Relaxed);
     }
 }
 
-impl Backing for Shared {
-    type Cell<T: Drop> = Mutex<T>;
-    fn new_cell<T: Drop>(value: T) -> Self::Cell<T> {
-        Mutex::new(value)
+#[inline(always)]
+pub fn release<T>(slot: u32, count: usize) {
+    let words = rounded(size_of::<T>() * count) >> 3;
+    if words >= SPARE {
+        return outgrow((slot as usize) << 3, words << 3);
     }
-}
-
-#[derive(Drop)]
-pub enum Storage {
-    Local(Box<Pools<Local>>),
-    Shared(Arc<Pools<Shared>>),
-}
-
-#[derive(Drop)]
-pub struct Heap {
-    pub inner: Storage,
-    pub cancel: Option<Arc<Mutex<bool>>>,
-}
-
-impl Heap {
-    pub fn new(parallel: bool) -> Self {
-        let inner = if parallel {
-            Storage::Shared(Arc::new(Pools::new()))
-        } else {
-            Storage::Local(Box::new(Pools::new()))
-        };
-        Self { inner, cancel: None }
-    }
-}
-
-#[derive(Drop)]
-pub enum Slot<'a, T> {
-    Local(&'a RefCell<T>),
-    Shared(&'a Mutex<T>),
-}
-
-#[derive(Drop)]
-pub enum Access<'a, T> {
-    Local(RefMut<'a, T>),
-    Shared(MutexGuard<'a, T>),
-}
-
-impl<'a, T> Slot<'a, T> {
-    #[inline(always)]
-    pub fn access(self) -> Access<'a, T> {
-        match self {
-            Self::Local(cell) => Access::Local(cell.borrow_mut()),
-            Self::Shared(cell) => Access::Shared(cell.lock().unwrap()),
+    if words != 0 && align_of::<T>() <= 8 && !shared() && can_reuse((slot as usize) << 3) {
+        unsafe {
+            let chain = &raw mut (*root()).spare[words];
+            *(((slot as usize) << 3) as *mut u32) = *chain;
+            *chain = slot;
         }
     }
 }
 
-impl<T> Deref for Access<'_, T> {
-    type Target = T;
-    #[inline(always)]
-    fn deref(&self) -> &T {
-        match self {
-            Self::Local(value) => value,
-            Self::Shared(value) => value,
-        }
-    }
+// Not for local objects either, which come after the heap.
+#[inline(always)]
+fn can_reuse(at: usize) -> bool {
+    unsafe { at >= (*root()).own_start && at < *(root() as *const usize) }
 }
 
-impl<T> DerefMut for Access<'_, T> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut T {
-        match self {
-            Self::Local(value) => value,
-            Self::Shared(value) => value,
-        }
-    }
-}
-
-pub type Files = Vec<Arc<Mutex<Option<std::fs::File>>>>;
-pub type Permits = Vec<Arc<Gate>>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Reason {
-    InvalidArgument,
-    ParseError,
-    Io,
-    Cancelled,
-    Exit,
-    Timeout,
-    DecodeError,
-    SerializationError,
-    UserPanic,
-    AssertionFailed,
-    Error,
-}
-
+// Room in large storage that a collection has outgrown. `storage` takes some from its start.
 #[derive(Clone, Copy)]
-pub struct Fault {
-    pub reason: Reason,
-    pub message: Text,
-    origin: Option<Text>,
+pub struct Outgrown {
+    at: usize,
+    size: usize,
 }
 
-impl Fault {
-    pub fn new(reason: Reason, message: Text) -> Self {
-        Self {
-            reason,
-            message,
-            origin: None,
+#[cold]
+#[inline(never)]
+pub fn outgrow(at: usize, size: usize) {
+    let left = unsafe { &mut (*root()).outgrown };
+    if !shared() && can_reuse(at) && size & !7 > left.size {
+        *left = Outgrown { at, size: size & !7 };
+    }
+}
+
+// Whether the newest object could take that much more room where it is.
+#[inline(always)]
+pub fn extend<T>(slot: u32, count: usize, to: usize) -> bool {
+    let end = ((slot as usize) << 3) + rounded(size_of::<T>() * count);
+    unsafe {
+        let top = root() as *mut usize;
+        if shared() || slot == 0 || *top != end {
+            return false;
+        }
+        *top = ((slot as usize) << 3) + rounded(size_of::<T>() * to);
+    }
+    true
+}
+
+#[inline(always)]
+pub fn root() -> *mut Root {
+    BASE as *mut Root
+}
+
+#[inline(always)]
+pub fn shared() -> bool {
+    SERVER && unsafe { (*root()).shared }
+}
+
+unsafe extern "C" {
+    fn ts_map(at: usize, size: usize) -> i32;
+    fn ts_literals(at: usize) -> usize;
+    fn ts_image(at: usize, names: usize) -> i32;
+    fn ts_fill(at: usize, size: usize);
+    fn ts_start_helper(top: *mut AtomicUsize) -> i32;
+}
+
+// The first write to a page of the objects that come with the program takes a copy of it, in each
+// process. A field that checkers write to many of them has a place in a table instead, for each
+// 32 bytes of the objects. All later objects start after IMAGE_LIMIT and have it themselves.
+const IMAGE_LIMIT: usize = BASE + (64 << 20);
+const ASIDE: usize = BASE + (28 << 30);
+
+#[inline(always)]
+pub fn aside_place<T, F: Copy>(object: Id<T>, field: *const F) -> *mut F {
+    assert!(size_of::<T>() >= 32 && size_of::<F>() == 4);
+    if object.slot() < (IMAGE_LIMIT >> 3) as u32 {
+        return (ASIDE - (BASE >> 3) + (object.slot() & !3) as usize) as *mut F;
+    }
+    field as *mut F
+}
+#[inline(always)]
+pub fn aside<T, F: Copy>(object: Id<T>, field: &F) -> F {
+    unsafe { *aside_place(object, field) }
+}
+macro_rules! set_aside {
+    ($id:expr, $key:ident, $value:expr) => {{
+        let target = $id;
+        let new_value = $value;
+        unsafe { *crate::aside_place(target, &raw const (*target.ptr()).$key) = new_value };
+    }};
+}
+
+pub fn start_heap() {
+    unsafe {
+        if ts_map(BASE, SIZE) != 0 || ts_map(ASIDE, (IMAGE_LIMIT - BASE) >> 3) != 0 {
+            eprintln!("ts-rattle: could not reserve the compiler heap");
+            std::process::exit(1);
+        }
+        if ts_image(BASE, strings::NAMES) != 0 {
+            (*root()).loaded_from = IMAGE_LIMIT;
+            assert!(heap_end() <= IMAGE_LIMIT);
+            (*root()).helper = Helper::None;
+            move_heap(IMAGE_LIMIT);
+            return;
+        }
+        let end = LITERALS + ts_literals(LITERALS);
+        (*root()).top.store((end + 15) & !15, Ordering::Relaxed);
+        (*root()).loaded_from = end;
+        (*root()).locals = LOCALS;
+        strings::more_names();
+    }
+}
+
+pub fn prebuilt_files() -> Map<Bytes, Id<crate::compiler::PrebuiltFile>> {
+    unsafe {
+        let files = &raw mut (*root()).prebuilt;
+        if (*files).is_none() {
+            *files = Some(new_map());
+        }
+        (*files).unwrap()
+    }
+}
+
+// Other processes have other objects in other places. The sessions of a server count.
+pub fn own_number<T>(object: Id<T>) -> Option<i64> {
+    if SERVER { None } else { Some(object.slot() as i64) }
+}
+
+// How many bytes the program takes that this run has loaded.
+pub fn loaded() -> usize {
+    unsafe { heap_end() - (*root()).loaded_from + (*root()).elsewhere }
+}
+
+// The heap as it is now, for later runs of this program to start with. It holds no address
+// from outside: programs are linked at a fixed address, and their code isn't in here.
+pub fn heap_image() -> Vec<u8> {
+    unsafe {
+        let top = ((*root()).top.load(Ordering::Relaxed) + 4095) & !4095;
+        (*root()).top.store(top, Ordering::Relaxed);
+        std::ptr::write_bytes(&raw mut (*root()).context, 0, 1);
+        // A write to a page of the image costs a copy of it.
+        (*root()).spare = [0; SPARE];
+        (*root()).outgrown = Outgrown { at: 0, size: 0 };
+        let mut image = std::slice::from_raw_parts(BASE as *const u8, top - BASE).to_vec();
+        let names = strings::name_pages();
+        image.extend_from_slice(names);
+        image.extend_from_slice(b"TSHEAP02");
+        image.extend_from_slice(&(top - BASE).to_le_bytes());
+        image.extend_from_slice(&names.len().to_le_bytes());
+        image
+    }
+}
+
+// Set this before any object is visible to a second thread.
+pub fn share_heap() {
+    unsafe { (*root()).shared = true };
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_shared(size: usize) -> usize {
+    unsafe { (*root()).top.fetch_add(size, Ordering::Relaxed) }
+}
+
+#[inline(always)]
+pub fn reserve(size: usize) -> usize {
+    if shared() {
+        return reserve_shared(size);
+    }
+    unsafe {
+        let top = root() as *mut usize;
+        let at = *top;
+        *top = at + size;
+        at
+    }
+}
+
+#[inline(always)]
+pub fn rounded(size: usize) -> usize {
+    (size + 7) & !7
+}
+
+// Continue at another place. Whatever is left of earlier ones stays unused.
+pub fn move_heap(to: usize) {
+    unsafe {
+        let root = &mut *root();
+        root.top.store(to, Ordering::Relaxed);
+        root.own_start = to;
+        if root.helper != Helper::Running {
+            root.filled = to;
+            root.ready.store(to, Ordering::Relaxed);
         }
     }
-    // A captured location may be sent to telemetry. The error text can
-    // contain source code or paths and must never stand in for a frame.
-    pub fn trace(self, h: &Heap) -> List<Text> {
-        match self.origin {
-            Some(name) => list(h, vec![name]),
-            None => new_list(h),
+    start_page();
+}
+
+// What comes next goes on a new page, which this gives. Nothing goes in between what is there.
+pub fn start_page() -> usize {
+    let page = (heap_end() + 4095) & !4095;
+    unsafe {
+        let root = &mut *root();
+        root.top.store(page, Ordering::Relaxed);
+        root.spare = [0; SPARE];
+        root.outgrown = Outgrown { at: 0, size: 0 };
+        (root.line, root.line_end) = (0, 0);
+        (root.joined_end, root.joined_limit) = (0, 0);
+    }
+    page
+}
+
+// This process is a copy of one that may have a helper. It has none.
+pub fn without_helper(helper: Helper) {
+    unsafe {
+        ((*root()).helper, (*root()).filled) = (helper, heap_end());
+        (*root()).ready.store(heap_end(), Ordering::Relaxed);
+    }
+}
+
+pub fn heap_end() -> usize {
+    unsafe { (*root()).top.load(Ordering::Relaxed) }
+}
+
+// Only 128-bit integers need more than eight bytes. Reserve room to move one
+// up rather than keep the whole heap aligned for them.
+#[inline(always)]
+pub fn room<T>(count: usize) -> usize {
+    if align_of::<T>() > 8 {
+        (reserve(size_of::<T>() * count + 8) + 15) & !15
+    } else {
+        reserve(rounded(size_of::<T>() * count))
+    }
+}
+
+// Serialize a change to the shape of a list or a map in a shared session.
+#[derive(Clone, Copy)]
+pub struct Change(bool);
+
+#[inline(always)]
+pub fn change() -> Change {
+    if shared() {
+        lock_changes();
+        return Change(true);
+    }
+    Change(false)
+}
+
+#[cold]
+#[inline(never)]
+fn lock_changes() {
+    unsafe {
+        while (*root()).lock.swap(true, Ordering::Acquire) {
+            std::hint::spin_loop();
         }
     }
-    pub fn is_panic(self) -> bool {
-        self.reason == Reason::UserPanic
-    }
 }
 
-impl Heap {
-    pub fn panic_at(&self, name: &str, message: Text) -> Fault {
-        Fault {
-            reason: Reason::UserPanic,
-            message,
-            origin: Some(self.text(name)),
+impl Change {
+    #[inline(always)]
+    pub fn done(self) {
+        if self.0 {
+            unsafe { (*root()).lock.store(false, Ordering::Release) };
         }
     }
-    pub fn error(&self, reason: Reason, message: &str) -> Fault {
-        Fault::new(reason, self.text(message))
-    }
-}
-
-pub type Res<T> = Result<T, Fault>;
-
-// A catch or cleanup scope can also transfer control to its enclosing loop.
-#[derive(Drop)]
-pub enum Jump<A, B> {
-    Return(A),
-    Next(B),
-    Break,
-    Continue,
-}
-
-pub trait Stored: Drop {
-    const TAG: u32;
-    fn pool(h: &Heap) -> Slot<'_, Vec<Self>>;
 }
 
 pub struct Id<T> {
@@ -196,160 +442,437 @@ pub struct Id<T> {
 
 impl<T> Copy for Id<T> {}
 impl<T> Clone for Id<T> {
+    #[inline(always)]
     fn clone(&self) -> Self {
         *self
     }
 }
 impl<T> PartialEq for Id<T> {
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
         self.slot == other.slot
     }
 }
 impl<T> Eq for Id<T> {}
 
-impl<T: Stored> Id<T> {
-    fn from_slot(slot: u32) -> Self {
+impl<T> Id<T> {
+    #[inline(always)]
+    pub fn from_address(address: usize) -> Self {
+        Self::from_slot((address >> 3) as u32)
+    }
+    #[inline(always)]
+    pub const fn from_slot(slot: u32) -> Self {
         Self {
-            slot: NonZeroU32::new(slot).unwrap(),
+            slot: unsafe { NonZeroU32::new_unchecked(slot) },
             marker: PhantomData,
         }
     }
     #[inline(always)]
-    pub fn index(self) -> usize {
-        self.slot.get() as usize - 1
+    pub fn slot(self) -> u32 {
+        self.slot.get()
     }
     #[inline(always)]
-    pub fn storage(self, h: &Heap) -> Slot<'_, Vec<T>> {
-        T::pool(h)
+    pub fn ptr(self) -> *mut T {
+        (std::ptr::null_mut::<u64>()).wrapping_add(self.slot.get() as usize) as *mut T
     }
     #[inline(always)]
-    pub(crate) fn in_pool(self, pool: &[T]) -> &T {
-        pool.get(self.index()).unwrap()
-    }
-    #[inline(always)]
-    pub(crate) fn in_pool_mut(self, pool: &mut [T]) -> &mut T {
-        pool.get_mut(self.index()).unwrap()
+    pub fn get<'a>(self) -> &'a T
+    where
+        T: 'a,
+    {
+        unsafe { &*self.ptr() }
     }
 }
 
-impl<T: Stored + Copy> Id<T> {
+// A reference to one of several classes in six bytes.
+#[derive(Clone, Copy)]
+pub struct Small([u16; 3]);
+impl Small {
     #[inline(always)]
-    pub fn read(self, h: &Heap) -> T {
-        *self.in_pool(&T::pool(h).access())
+    pub fn new(value: Variant) -> Self {
+        let mut small = Self([value.tag.get() as u16, 0, 0]);
+        unsafe { (&raw mut small.0[1] as *mut u32).write_unaligned(value.bits) };
+        small
+    }
+    // Reads in place: a copy of six bytes would go through the stack.
+    #[inline(always)]
+    pub fn variant(&self) -> Variant {
+        tagged(self.0[0] as u32, unsafe { (&raw const self.0[1] as *const u32).read_unaligned() })
     }
 }
 
-pub fn alloc<T: Stored>(h: &Heap, value: T) -> Id<T> {
-    let mut data = T::pool(h).access();
-    data.push(value);
-    Id::from_slot(u32::try_from(data.len()).expect("object pool exhausted"))
+// Tells the objects of a class apart. A newer one has a higher number.
+#[inline(always)]
+pub fn place_number<T>(object: Id<T>) -> i64 {
+    object.slot() as i64 - (BASE >> 3) as i64
+}
+
+// A type mapper and, after it, its data. The low bits of the state say which class that has,
+// and the others are the serial number.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TypeMapper {
+    state: u32,
+    pub spilled: Option<Id<crate::checker::SpilledInstantiations>>,
+}
+impl TypeMapper {
+    #[inline(always)]
+    pub fn serial(&self) -> i64 {
+        (self.state >> 3) as i64
+    }
+}
+#[inline(always)]
+pub fn type_mapper<T: Copy + Stored>(data: T) -> Id<TypeMapper> {
+    assert!(T::TAG <= 8 && align_of::<T>() <= 8);
+    let at = reserve(8 + rounded(size_of::<T>()));
+    unsafe {
+        *(at as *mut TypeMapper) = TypeMapper { state: T::TAG - 1, spilled: None };
+        *((at + 8) as *mut T) = data;
+    }
+    Id::from_address(at)
+}
+#[inline(always)]
+pub fn mapper_data(mapper: Id<TypeMapper>) -> Variant {
+    tagged((mapper.get().state & 7) + 1, mapper.slot() + 1)
+}
+#[inline(always)]
+pub fn set_serial(mapper: Id<TypeMapper>, serial: i64) {
+    let state = to_u32(serial << 3) | mapper.get().state & 7;
+    unsafe { (*mapper.ptr()).state = state };
+}
+
+// The object's first field, which is an object itself.
+#[inline(always)]
+pub fn first<F, T>(object: Id<T>) -> Id<F> {
+    Id::from_slot(object.slot())
+}
+
+#[inline(always)]
+pub fn alloc<T: Copy>(value: T) -> Id<T> {
+    let at = room::<T>(1);
+    unsafe { *(at as *mut T) = value };
+    Id::from_address(at)
+}
+
+// An object that takes one cache line, at the start of one. They get their room in groups.
+#[inline(always)]
+pub fn alloc_line<T: Copy>(value: T) -> Id<T> {
+    assert!(size_of::<T>() == LINE);
+    let at = if shared() {
+        (reserve(2 * LINE) + LINE - 1) & !(LINE - 1)
+    } else {
+        unsafe {
+            if (*root()).line == (*root()).line_end {
+                (*root()).line = (reserve(65 * LINE) + LINE - 1) & !(LINE - 1);
+                (*root()).line_end = (*root()).line + 64 * LINE;
+            }
+            let at = (*root()).line;
+            (*root()).line = at + LINE;
+            at
+        }
+    };
+    unsafe { *(at as *mut T) = value };
+    Id::from_address(at)
+}
+const LINE: usize = 64;
+
+// A second stack, for objects that nothing refers to once the block that makes them ends.
+// port/local.py finds them. The block's `Locals` gives their room back, and `protect` does
+// for blocks that an error leaves. Threads that share the heap have no such stack each, so
+// there these are objects like all others.
+pub const LOCALS: usize = BASE + (25 << 30);
+
+pub struct Locals {
+    start: usize,
+}
+
+#[inline(always)]
+pub fn locals() -> Locals {
+    Locals { start: unsafe { (*root()).locals } }
+}
+
+impl Drop for Locals {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let top = unsafe { &raw mut (*root()).locals };
+        if !shared() && unsafe { *top } > self.start {
+            unsafe { *top = self.start };
+        }
+    }
+}
+
+impl Locals {
+    #[inline(always)]
+    fn room<T>(&self, size: usize) -> usize {
+        if shared() || align_of::<T>() > 8 {
+            return (reserve(size + 8) + 15) & !15;
+        }
+        unsafe {
+            let at = (*root()).locals;
+            (*root()).locals = at + size;
+            at
+        }
+    }
+    // For an object whose fields come next.
+    #[inline(always)]
+    pub fn place<T: Copy>(&self) -> Id<T> {
+        Id::from_address(self.room::<T>(rounded(size_of::<T>())))
+    }
+    #[inline(always)]
+    pub fn hold<T: Copy>(&self, value: T) -> Id<T> {
+        let object = self.place();
+        init(object, value);
+        object
+    }
+    #[inline(always)]
+    pub fn list<T: Copy>(&self) -> List<T> {
+        let count = if size_of::<T>() > 8 { 2 } else { 8 };
+        let at = self.room::<T>(16 + rounded(size_of::<T>() * count));
+        collections::list_at(at, 0, count)
+    }
+    #[inline(always)]
+    pub fn list_for<T: Copy>(&self, count: i64) -> List<T> {
+        let count = count as usize;
+        collections::list_at(self.room::<T>(16 + rounded(size_of::<T>() * count)), 0, count)
+    }
+    #[inline(always)]
+    pub fn items<T: Copy, const N: usize>(&self, items: [T; N]) -> List<T> {
+        let count = N + 4;
+        let at = self.room::<T>(16 + rounded(size_of::<T>() * count));
+        unsafe { *((at + 16) as *mut [T; N]) = items };
+        collections::list_at(at, N, count)
+    }
+    // What a map holds now.
+    pub fn keys<K: Key, V: Copy>(&self, map: Map<K, V>) -> List<K> {
+        map.keys_in(|count| self.room::<K>(16 + rounded(size_of::<K>() * count)))
+    }
+    pub fn values<K: Key, V: Copy>(&self, map: Map<K, V>) -> List<V> {
+        map.values_in(|count| self.room::<V>(16 + rounded(size_of::<V>() * count)))
+    }
+    #[inline(always)]
+    pub fn map<K: Key, V: Copy>(&self) -> Map<K, V> {
+        self.hold(collections::empty_table())
+    }
+}
+
+#[inline(always)]
+pub fn init<T: Copy>(object: Id<T>, value: T) {
+    unsafe { *object.ptr() = value };
 }
 
 macro_rules! put {
-    ($h:expr, $id:expr, $key:ident, $value:expr) => {{
+    ($id:expr, $key:ident, $value:expr) => {{
         let target = $id;
         let new_value = $value;
-        target.in_pool_mut(&mut target.storage($h).access()).$key = new_value;
+        unsafe { (*target.ptr()).$key = new_value };
     }};
 }
 
-// A tag is needed only across a union or an interface boundary. Even an
-// optional variant takes two words. Only the rare Big carried by a union
-// needs a handle, so a literal never widens every AST and checker frame.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Variant {
-    pub tag: NonZeroU32,
-    bits: u64,
+// A field that most objects never set lives in a second object.
+macro_rules! put_rare {
+    ($id:expr, $key:ident, $value:expr, $rare:ty) => {{
+        let target = $id;
+        let new_value = $value;
+        if new_value.is_some() || target.get().rare.is_some() {
+            let change = change();
+            let at = unsafe { &raw mut (*target.ptr()).rare };
+            if unsafe { (*at).is_none() } {
+                unsafe { *at = Some(alloc(<$rare>::default())) };
+            }
+            unsafe { (*(*at).unwrap().ptr()).$key = new_value };
+            change.done();
+        }
+    }};
 }
 
+#[cold]
+#[inline(never)]
+fn too_wide() -> ! {
+    raise(error(Reason::Error, "an integer does not fit its field"))
+}
+#[inline(always)]
+pub fn to_i32(value: i64) -> i32 {
+    let small = value as i32;
+    if small as i64 != value {
+        too_wide();
+    }
+    small
+}
+#[inline(always)]
+pub fn to_u32(value: i64) -> u32 {
+    let small = value as u32;
+    if small as i64 != value {
+        too_wide();
+    }
+    small
+}
+
+// A tag is needed only across a union or an interface boundary. A value that
+// doesn't fit beside the tag moves to the heap.
+#[derive(Clone, Copy)]
+pub struct Variant {
+    pub tag: NonZeroU32,
+    bits: u32,
+}
+
+const fn kind(tag: u32) -> NonZeroU32 {
+    unsafe { NonZeroU32::new_unchecked(tag) }
+}
+
+pub const WIDE_INT: u32 = 100007;
+
 impl Variant {
+    // The handle of an object, apart from its kind.
+    #[inline(always)]
+    pub fn bits(self) -> u32 {
+        self.bits
+    }
     pub const NULL: Self = Self {
-        tag: NonZeroU32::MAX,
+        tag: kind(u32::MAX),
         bits: 0,
     };
 }
 
-pub trait Pack: Drop {
+// A reference to a class. The generator numbers the classes and collections.
+pub trait Stored {
+    const TAG: u32;
+}
+
+pub trait Pack: Copy {
     const KIND: u32;
-    fn bits(self) -> u64;
-    fn from_bits(bits: u64) -> Self;
+    fn variant(self) -> Variant;
+    fn from_variant(value: Variant) -> Self;
+    #[inline(always)]
+    fn matches(value: Variant) -> bool {
+        value.tag.get() == Self::KIND
+    }
+}
+
+#[inline(always)]
+pub fn tagged(tag: u32, bits: u32) -> Variant {
+    Variant { tag: kind(tag), bits }
 }
 
 impl<T: Stored> Pack for Id<T> {
     const KIND: u32 = T::TAG;
-    fn bits(self) -> u64 {
-        self.slot.get() as u64
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        tagged(T::TAG, self.slot.get())
     }
-    fn from_bits(bits: u64) -> Self {
-        Self::from_slot(u32::try_from(bits).unwrap())
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        Self::from_slot(value.bits)
     }
 }
 
 impl Pack for i64 {
     const KIND: u32 = 100001;
-    fn bits(self) -> u64 {
-        self.cast_unsigned()
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        if self >= 0 && self <= 0xffff_ffff {
+            return tagged(Self::KIND, self as u32);
+        }
+        tagged(WIDE_INT, alloc(self).slot())
     }
-    fn from_bits(bits: u64) -> Self {
-        i64::from_ne_bytes(bits.to_ne_bytes())
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        if value.tag.get() == WIDE_INT {
+            return *Id::<i64>::from_slot(value.bits).get();
+        }
+        value.bits as i64
+    }
+    #[inline(always)]
+    fn matches(value: Variant) -> bool {
+        value.tag.get() == Self::KIND || value.tag.get() == WIDE_INT
     }
 }
 
 impl Pack for bool {
     const KIND: u32 = 100002;
-    fn bits(self) -> u64 {
-        self as u64
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        tagged(Self::KIND, self as u32)
     }
-    fn from_bits(bits: u64) -> Self {
-        bits != 0
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        value.bits != 0
     }
 }
 
 impl Pack for f64 {
     const KIND: u32 = 100003;
-    fn bits(self) -> u64 {
-        self.to_bits()
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        tagged(Self::KIND, alloc(self).slot())
     }
-    fn from_bits(bits: u64) -> Self {
-        f64::from_bits(bits)
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        *Id::<f64>::from_slot(value.bits).get()
     }
+}
+
+#[inline(always)]
+pub fn enum_bits(value: Variant) -> u32 {
+    value.bits
 }
 
 #[inline(always)]
 pub fn pack<T: Pack>(value: T) -> Variant {
-    Variant {
-        tag: NonZeroU32::new(T::KIND).unwrap(),
-        bits: value.bits(),
-    }
+    value.variant()
 }
 
 #[inline(always)]
 pub fn is<T: Pack>(value: Variant) -> bool {
-    value.tag.get() == T::KIND
+    T::matches(value)
+}
+
+#[cold]
+#[inline(never)]
+fn wrong_variant() -> ! {
+    raise(Fault::new(Reason::Error, text_of("value has another type")))
 }
 
 #[inline(always)]
 pub fn unpack<T: Pack>(value: Variant) -> T {
-    assert!(is::<T>(value));
-    T::from_bits(value.bits)
+    if !is::<T>(value) {
+        wrong_variant();
+    }
+    T::from_variant(value)
+}
+
+impl PartialEq for Variant {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.tag == other.tag && (self.bits == other.bits || same_boxed(*self, *other))
+    }
+}
+
+#[inline(never)]
+fn same_boxed(a: Variant, b: Variant) -> bool {
+    match a.tag.get() {
+        <Text as Pack>::KIND => Text::from_variant(a) == Text::from_variant(b),
+        <f64 as Pack>::KIND => f64::from_variant(a) == f64::from_variant(b),
+        WIDE_INT => i64::from_variant(a) == i64::from_variant(b),
+        _ => false,
+    }
 }
 
 // Explicit identity.same in the source uses the handle. Ordinary == asks
 // for the contents of the handful of data types actually compared.
-pub type Compared = std::collections::HashSet<(u32, usize, usize)>;
+pub type Compared = std::collections::HashSet<(u32, u32, u32)>;
 
 pub trait Equivalent: Copy {
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool;
+    fn equivalent(self, other: Self, seen: &mut Compared) -> bool;
 }
 
-pub fn equivalent<T: Equivalent>(h: &Heap, a: T, b: T) -> bool {
-    a.equivalent(h, b, &mut Compared::new())
+pub fn equivalent<T: Equivalent>(a: T, b: T) -> bool {
+    a.equivalent(b, &mut Compared::new())
 }
 
 impl<T: Equivalent> Equivalent for Option<T> {
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {
+    fn equivalent(self, other: Self, seen: &mut Compared) -> bool {
         match (self, other) {
-            (Some(a), Some(b)) => a.equivalent(h, b, seen),
+            (Some(a), Some(b)) => a.equivalent(b, seen),
             (None, None) => true,
             _ => false,
         }
@@ -357,19 +880,19 @@ impl<T: Equivalent> Equivalent for Option<T> {
 }
 
 impl Equivalent for Bytes {
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {
-        same_bytes(h, self, other)
+    fn equivalent(self, other: Self, _seen: &mut Compared) -> bool {
+        same_bytes(self, other)
     }
 }
 
 impl Equivalent for Big {
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {
-        same_big(h, self, other)
+    fn equivalent(self, other: Self, _seen: &mut Compared) -> bool {
+        same_big(self, other)
     }
 }
 
 impl Equivalent for Id<Big> {
-    fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {
-        same_big(h, self.read(h), other.read(h))
+    fn equivalent(self, other: Self, _seen: &mut Compared) -> bool {
+        same_big(*self.get(), *other.get())
     }
 }

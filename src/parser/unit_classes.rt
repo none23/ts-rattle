@@ -1,14 +1,14 @@
 // Ported from ns_parser/classes.baml
 use crate::*;
 
-pub fn class_member_start(h: &Heap, p: Id<parser::Parser>) -> Res<bool> {
+pub fn class_member_start(p: Id<parser::Parser>) -> bool {
     let mut id: ast::Kind = ast::Kind::Unknown;
-    if (p.read(h).token == ast::Kind::AtToken) {
-        return Ok(true);
+    if (p.get().token == ast::Kind::AtToken) {
+        return true;
     };
-    while ast::is_modifier(h, p.read(h).token)? {
+    while ast::is_modifier(p.get().token) {
         {
-            id = p.read(h).token;
+            id = p.get().token;
             if (((((((id == ast::Kind::PublicKeyword) || (id == ast::Kind::PrivateKeyword))
                 || (id == ast::Kind::ProtectedKeyword))
                 || (id == ast::Kind::ReadonlyKeyword))
@@ -16,170 +16,470 @@ pub fn class_member_start(h: &Heap, p: Id<parser::Parser>) -> Res<bool> {
                 || (id == ast::Kind::OverrideKeyword))
                 || (id == ast::Kind::AccessorKeyword))
             {
-                return Ok(true);
+                return true;
             };
-            parser::parser_Parser_next(h, p, true)?;
+            parser::parser_Parser_next(p, true);
         };
     }
-    if (p.read(h).token == ast::Kind::AsteriskToken) {
-        return Ok(true);
+    if (p.get().token == ast::Kind::AsteriskToken) {
+        return true;
     };
-    if parser::literal_property_name(h, p)? {
-        id = p.read(h).token;
-        parser::parser_Parser_next(h, p, true)?;
+    if parser::literal_property_name(p) {
+        id = p.get().token;
+        parser::parser_Parser_next(p, true);
     };
-    if (p.read(h).token == ast::Kind::OpenBracketToken) {
-        return Ok(true);
+    if (p.get().token == ast::Kind::OpenBracketToken) {
+        return true;
     };
     if (id == ast::Kind::Unknown) {
-        return Ok(false);
+        return false;
     };
-    if (((!ast::is_keyword(h, id)?) || (id == ast::Kind::GetKeyword)) || (id == ast::Kind::SetKeyword)) {
-        return Ok(true);
+    if (((!ast::is_keyword(id)) || (id == ast::Kind::GetKeyword)) || (id == ast::Kind::SetKeyword)) {
+        return true;
     };
-    Ok(
-        (((((((p.read(h).token == ast::Kind::OpenParenToken) || (p.read(h).token == ast::Kind::LessThanToken))
-            || (p.read(h).token == ast::Kind::ExclamationToken))
-            || (p.read(h).token == ast::Kind::ColonToken))
-            || (p.read(h).token == ast::Kind::EqualsToken))
-            || (p.read(h).token == ast::Kind::QuestionToken))
-            || parser::can_semicolon(h, p)?),
-    )
+    (((((((p.get().token == ast::Kind::OpenParenToken) || (p.get().token == ast::Kind::LessThanToken))
+        || (p.get().token == ast::Kind::ExclamationToken))
+        || (p.get().token == ast::Kind::ColonToken))
+        || (p.get().token == ast::Kind::EqualsToken))
+        || (p.get().token == ast::Kind::QuestionToken))
+        || parser::can_semicolon(p))
+}
+
+pub fn check_js_class_heritage(p: Id<parser::Parser>, heritage: Option<Id<ast::NodeList>>) -> () {
+    if (heritage).is_none() {
+        return ();
+    };
+    for clause in (heritage).unwrap().get().nodes.walk() {
+        let data = clause.get().data.variant();
+        if ((!is::<Id<ast::HeritageClause>>(data))
+            || (unpack::<Id<ast::HeritageClause>>(data).get().token != ast::Kind::ExtendsKeyword))
+        {
+            continue;
+        };
+        for expr in unpack::<Id<ast::HeritageClause>>(data).get().types.get().nodes.walk() {
+            let inner = expr.get().data.variant();
+            if (is::<Id<ast::Instantiation>>(inner) && parser::check_js_node(expr)) {
+                parser::check_js_generics(p, unpack::<Id<ast::Instantiation>>(inner).get().arguments, 8011i64);
+            }
+        }
+    }
+    ()
 }
 
 pub fn class_declaration(
-    h: &Heap,
     p: Id<parser::Parser>,
     pos: i64,
     jsdoc: i64,
     mods: Option<Id<ast::NodeList>>,
     kind: ast::Kind,
-) -> Res<Id<ast::Node>> {
-    let frame = parser::parse_frame(h, parser::ParseGoal::Class)?;
-    put!(h, frame, pos, pos);
-    put!(h, frame, jsdoc, jsdoc);
-    put!(h, frame, mods, mods);
-    put!(h, frame, kind, kind);
-    let result = parser::parse_continued(h, p, frame)?;
-    Ok(match result.read(h).node {
-        Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "parser.class_declaration",
-                h.text("Required class_declaration result missing"),
-            ));
-        }
-    })
+) -> Id<ast::Node> {
+    let saved_context = p.get().context_flags;
+    let saved_await = p.get().statement_has_await;
+    parser::expected(p, ast::Kind::ClassKeyword);
+    let mut implements_clause = false;
+    if (p.get().token == ast::Kind::ImplementsKeyword) {
+        let mark = parser::parser_Parser_mark(p);
+        parser::parser_Parser_next(p, true);
+        implements_clause = scanner::is_identifier_or_keyword(p.get().token);
+        parser::parser_Parser_rewind(p, mark);
+    };
+    let mut name: Option<Id<ast::Node>> = None;
+    if (parser::binding_identifier_start(p) && (!implements_clause)) {
+        name = Some(parser::binding_identifier(p, 18016i64));
+    };
+    let generics = parser::type_parameters(p);
+    let nested = (parser::list_bit(parser::ListContext::BlockStatements)
+        | parser::list_bit(parser::ListContext::SwitchStatements));
+    if ((((p.get().parsing_contexts & parser::list_bit(parser::ListContext::SourceElements)) != 0i64)
+        && ((p.get().parsing_contexts & nested) == 0i64))
+        && parser::has_modifier(mods, ast::Kind::ExportKeyword))
+    {
+        put!(p, context_flags, (p.get().context_flags | 8192i64));
+    };
+    let heritage = parser::heritage_clauses(p, false);
+    let members = if parser::expected(p, ast::Kind::OpenBraceToken) {
+        parser::class_members(p)
+    } else {
+        alloc(ast::NodeList {
+            start: to_i32(parser::parser_Parser_node_pos(p)),
+            end: to_i32(parser::parser_Parser_node_pos(p)),
+            nodes: new_list::<Id<ast::Node>>(),
+            missing: true,
+        })
+    };
+    put!(p, context_flags, saved_context);
+    if parser::has_modifier(mods, ast::Kind::DeclareKeyword) {
+        put!(p, statement_has_await, saved_await);
+    };
+    let result = parser::with_jsdoc(
+        p,
+        parser::parser_Parser_finish(
+            p,
+            ast::ast_Factory_node(
+                p.get().factory,
+                kind,
+                pack(alloc(ast::ClassLike {
+                    modifiers: mods,
+                    name,
+                    type_parameters: generics,
+                    heritage,
+                    members: Some(members),
+                })),
+                None,
+            ),
+            pos,
+        ),
+        jsdoc,
+    );
+    if parser::check_js_node(result) {
+        parser::check_js_class_decorators(p, result, mods);
+        parser::check_js_generics(p, generics, 8004i64);
+        parser::check_js_modifiers(p, mods);
+        parser::check_js_class_heritage(p, heritage);
+    };
+    result
 }
 
-pub fn class_element(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    let frame = parser::parse_frame(h, parser::ParseGoal::ClassElement)?;
-    let result = parser::parse_continued(h, p, frame)?;
-    Ok(match result.read(h).node {
-        Some(_value1) => _value1,
-        None => return Err(h.panic_at("parser.class_element", h.text("Required class_element result missing"))),
-    })
+pub fn class_members(p: Id<parser::Parser>) -> Id<ast::NodeList> {
+    let start = parser::parser_Parser_node_pos(p);
+    let saved_lists = p.get().parsing_contexts;
+    put!(
+        p,
+        parsing_contexts,
+        (p.get().parsing_contexts | parser::list_bit(parser::ListContext::ClassMembers))
+    );
+    let nodes: List<Id<ast::Node>> = list_to_push::<Id<ast::Node>>();
+    let outer = p.get().reparse_list;
+    put!(p, reparse_list, new_list::<Id<ast::Node>>());
+    while (!parser::list_terminator(p, parser::ListContext::ClassMembers)) {
+        {
+            if (!parser::list_element(p, parser::ListContext::ClassMembers, false)) {
+                parser::list_error(p, parser::ListContext::ClassMembers);
+                if parser::in_list_context(p) {
+                    break;
+                };
+                parser::parser_Parser_next(p, true);
+                continue;
+            };
+            let member = parser::class_element(p);
+            for reparse in p.get().reparse_list.walk() {
+                match reparse.get().kind {
+                    _case1
+                        if (_case1 == ast::Kind::JSTypeAliasDeclaration)
+                            || (_case1 == ast::Kind::JSImportDeclaration) =>
+                    {
+                        outer.push(reparse)
+                    }
+                    _case1 => nodes.push(reparse),
+                };
+            }
+            put!(p, reparse_list, new_list::<Id<ast::Node>>());
+            nodes.push(member);
+        };
+    }
+    put!(p, reparse_list, outer);
+    put!(p, parsing_contexts, saved_lists);
+    let members = alloc(ast::NodeList {
+        start: to_i32(start),
+        end: to_i32(parser::parser_Parser_node_pos(p)),
+        nodes,
+        missing: false,
+    });
+    parser::expected(p, ast::Kind::CloseBraceToken);
+    members
+}
+
+pub fn class_element_followed_by(p: Id<parser::Parser>, kind: ast::Kind) -> bool {
+    let mark = parser::parser_Parser_mark(p);
+    let follows = (parser::parser_Parser_next(p, true) == kind);
+    parser::parser_Parser_rewind(p, mark);
+    follows
+}
+
+pub fn class_static_block(
+    p: Id<parser::Parser>,
+    pos: i64,
+    jsdoc: i64,
+    mods: Option<Id<ast::NodeList>>,
+) -> Id<ast::Node> {
+    parser::expected_token(p, ast::Kind::StaticKeyword);
+    let saved = p.get().context_flags;
+    put!(p, context_flags, (p.get().context_flags & (!2048i64)));
+    put!(p, context_flags, (p.get().context_flags | 8192i64));
+    let body = parser::block(p, false, 0i64);
+    put!(p, context_flags, saved);
+    parser::with_jsdoc(
+        p,
+        parser::parser_Parser_finish(
+            p,
+            ast::ast_Factory_node(
+                p.get().factory,
+                ast::Kind::ClassStaticBlockDeclaration,
+                pack(alloc(ast::ClassStaticBlock { modifiers: mods, body })),
+                None,
+            ),
+            pos,
+        ),
+        jsdoc,
+    )
+}
+
+pub fn class_element(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let jsdoc = (p.get().scanner.get().state.get().flags as i64);
+    if parser::parser_Parser_optional(p, ast::Kind::SemicolonToken) {
+        return parser::with_jsdoc(
+            p,
+            parser::parser_Parser_finish(
+                p,
+                ast::ast_Factory_node(
+                    p.get().factory,
+                    ast::Kind::SemicolonClassElement,
+                    pack(alloc(ast::Token {})),
+                    None,
+                ),
+                pos,
+            ),
+            jsdoc,
+        );
+    };
+    let mods = parser::modifiers(p, true, true, true);
+    if ((p.get().token == ast::Kind::StaticKeyword) && parser::class_element_followed_by(p, ast::Kind::OpenBraceToken))
+    {
+        return parser::class_static_block(p, pos, jsdoc, mods);
+    };
+    if parser::contextual_modifier(p, ast::Kind::GetKeyword) {
+        return parser::accessor_declaration(p, pos, jsdoc, mods, ast::Kind::GetAccessor, 0i64);
+    };
+    if parser::contextual_modifier(p, ast::Kind::SetKeyword) {
+        return parser::accessor_declaration(p, pos, jsdoc, mods, ast::Kind::SetAccessor, 0i64);
+    };
+    let mut constructor = (p.get().token == ast::Kind::ConstructorKeyword);
+    if ((p.get().token == ast::Kind::StringLiteral)
+        && same_bytes(
+            p.get().scanner.get().state.get().value,
+            bytes!(536888692, b"constructor"),
+        ))
+    {
+        constructor = parser::class_element_followed_by(p, ast::Kind::OpenParenToken);
+    };
+    if constructor {
+        parser::parser_Parser_next(p, true);
+        return parser::class_function(
+            p,
+            pos,
+            jsdoc,
+            mods,
+            ast::Kind::Constructor,
+            None,
+            None,
+            None,
+            0i64,
+            1144i64,
+        );
+    };
+    if parser::index_signature_start(p) {
+        let result = parser::index_signature(p, pos, jsdoc, mods);
+        if parser::check_js_node(result) {
+            parser::js_error(
+                p,
+                (result.get().start as i64),
+                (result.get().end as i64),
+                8017i64,
+                crate::locals().list::<Variant>(),
+            );
+            parser::check_js_illegal_decorators(p, mods);
+        };
+        return result;
+    };
+    if ((parser::literal_property_name(p) || (p.get().token == ast::Kind::AsteriskToken))
+        || (p.get().token == ast::Kind::OpenBracketToken))
+    {
+        return parser::class_property_or_method(p, pos, jsdoc, mods);
+    };
+    if (mods).is_none() {
+        panic_at(
+            text!(537402025, "parser.class_element"),
+            text!(
+                537402030,
+                "Should not have attempted to parse class member declaration."
+            ),
+        );
+    };
+    parser::parser_Parser_report(
+        p,
+        1146i64,
+        parser::parser_Parser_node_pos(p),
+        0i64,
+        crate::locals().list::<Variant>(),
+    );
+    let name = parser::parser_Parser_missing_identifier(p);
+    parser::property_declaration(p, pos, jsdoc, Some((mods).unwrap()), name, None)
+}
+
+pub fn class_property_or_method(
+    p: Id<parser::Parser>,
+    pos: i64,
+    jsdoc: i64,
+    mods: Option<Id<ast::NodeList>>,
+) -> Id<ast::Node> {
+    let saved = p.get().context_flags;
+    if ((mods).is_some() && parser::has_modifier(Some((mods).unwrap()), ast::Kind::DeclareKeyword)) {
+        for modifier in (mods).unwrap().get().nodes.walk() {
+            put!(modifier, flags, to_u32(((modifier.get().flags as i64) | 8388608i64)));
+        }
+        put!(p, context_flags, (p.get().context_flags | 8388608i64));
+    };
+    let asterisk = parser::optional_token(p, ast::Kind::AsteriskToken);
+    let name = parser::property_name(p);
+    let question = parser::optional_token(p, ast::Kind::QuestionToken);
+    let result = if (((asterisk).is_some() || (p.get().token == ast::Kind::OpenParenToken))
+        || (p.get().token == ast::Kind::LessThanToken))
+    {
+        parser::method_declaration(p, pos, jsdoc, mods, asterisk, name, question, 1144i64)
+    } else {
+        parser::property_declaration(p, pos, jsdoc, mods, name, question)
+    };
+    put!(p, context_flags, saved);
+    result
 }
 
 pub fn property_declaration(
-    h: &Heap,
     p: Id<parser::Parser>,
     pos: i64,
     jsdoc: i64,
     mods: Option<Id<ast::NodeList>>,
     name: Id<ast::Node>,
     question: Option<Id<ast::Node>>,
-) -> Res<Id<ast::Node>> {
-    let frame = parser::parse_frame(h, parser::ParseGoal::Property)?;
-    put!(h, frame, pos, pos);
-    put!(h, frame, jsdoc, jsdoc);
-    put!(h, frame, mods, mods);
-    put!(h, frame, name, Some(name));
-    put!(h, frame, question, question);
-    let result = parser::parse_continued(h, p, frame)?;
-    Ok(match result.read(h).node {
-        Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "parser.property_declaration",
-                h.text("Required property_declaration result missing"),
-            ));
-        }
-    })
+) -> Id<ast::Node> {
+    let mut postfix = question;
+    if ((postfix).is_none() && (!parser::parser_Parser_preceding_line_break(p))) {
+        postfix = parser::optional_token(p, ast::Kind::ExclamationToken);
+    };
+    let type_ = parser::type_annotation(p);
+    let saved = p.get().context_flags;
+    put!(
+        p,
+        context_flags,
+        (p.get().context_flags & (!((2048i64 | 8192i64) | 1024i64)))
+    );
+    let mut init: Option<Id<ast::Node>> = None;
+    if parser::parser_Parser_optional(p, ast::Kind::EqualsToken) {
+        init = Some(parser::assignment(p, true));
+    };
+    put!(p, context_flags, saved);
+    parser::property_semicolon(p, name, type_, init);
+    let result = parser::with_jsdoc(
+        p,
+        parser::parser_Parser_finish(
+            p,
+            ast::ast_Factory_node(
+                p.get().factory,
+                ast::Kind::PropertyDeclaration,
+                pack(alloc(ast::PropertyDeclaration {
+                    modifiers: mods,
+                    name,
+                    postfix,
+                    type_,
+                    initializer: init,
+                })),
+                None,
+            ),
+            pos,
+        ),
+        jsdoc,
+    );
+    if parser::check_js_node(result) {
+        if (((postfix).is_some() && ((postfix).unwrap().get().kind == ast::Kind::QuestionToken))
+            && ((((postfix).unwrap().get().flags as i64) & 8i64) == 0i64))
+        {
+            parser::js_error(
+                p,
+                ((postfix).unwrap().get().start as i64),
+                ((postfix).unwrap().get().end as i64),
+                8009i64,
+                crate::locals().items([pack(text!(536893875, "?"))]),
+            );
+        };
+        if ((type_).is_some() && ((((type_).unwrap().get().flags as i64) & 8i64) == 0i64)) {
+            parser::js_error(
+                p,
+                ((type_).unwrap().get().start as i64),
+                ((type_).unwrap().get().end as i64),
+                8010i64,
+                crate::locals().list::<Variant>(),
+            );
+        };
+        parser::check_js_modifiers(p, mods);
+    };
+    result
 }
 
 pub fn property_semicolon(
-    h: &Heap,
     p: Id<parser::Parser>,
     name: Id<ast::Node>,
     type_: Option<Id<ast::Node>>,
     init: Option<Id<ast::Node>>,
-) -> Res<()> {
-    if ((p.read(h).token == ast::Kind::AtToken) && (!parser::parser_Parser_preceding_line_break(h, p)?)) {
-        parser::parser_Parser_current_error(h, p, 1436i64, new_list::<Variant>(h))?;
-        return Ok(());
+) -> () {
+    if ((p.get().token == ast::Kind::AtToken) && (!parser::parser_Parser_preceding_line_break(p))) {
+        parser::parser_Parser_current_error(p, 1436i64, crate::locals().list::<Variant>());
+        return ();
     };
-    if (p.read(h).token == ast::Kind::OpenParenToken) {
-        parser::parser_Parser_current_error(h, p, 1441i64, new_list::<Variant>(h))?;
-        parser::parser_Parser_next(h, p, true)?;
-        return Ok(());
+    if (p.get().token == ast::Kind::OpenParenToken) {
+        parser::parser_Parser_current_error(p, 1441i64, crate::locals().list::<Variant>());
+        parser::parser_Parser_next(p, true);
+        return ();
     };
-    if ((type_).is_some() && (!parser::can_semicolon(h, p)?)) {
+    if ((type_).is_some() && (!parser::can_semicolon(p))) {
         if (init).is_some() {
-            parser::parser_Parser_current_error(h, p, 1005i64, crate::list(h, vec![pack(h.text(";"))]))?;
+            parser::parser_Parser_current_error(p, 1005i64, crate::locals().items([pack(text!(537402040, ";"))]));
         } else {
-            parser::parser_Parser_current_error(h, p, 1442i64, new_list::<Variant>(h))?;
+            parser::parser_Parser_current_error(p, 1442i64, crate::locals().list::<Variant>());
         };
-        return Ok(());
+        return ();
     };
-    if parser::can_semicolon(h, p)? {
-        parser::semicolon(h, p)?;
-        return Ok(());
+    if parser::can_semicolon(p) {
+        parser::semicolon(p);
+        return ();
     };
     if (init).is_some() {
-        parser::parser_Parser_current_error(h, p, 1005i64, crate::list(h, vec![pack(h.text(";"))]))?;
-        return Ok(());
+        parser::parser_Parser_current_error(p, 1005i64, crate::locals().items([pack(text!(537402040, ";"))]));
+        return ();
     };
-    parser::expression_semicolon(h, p, name)?;
-    Ok(())
+    parser::expression_semicolon(p, name);
+    ()
 }
 
-pub fn decorated_expression(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    let jsdoc = p.read(h).scanner.read(h).state.read(h).flags;
-    let mods = parser::modifiers(h, p, true, false, false)?;
-    if (p.read(h).token == ast::Kind::ClassKeyword) {
-        return parser::class_declaration(h, p, pos, jsdoc, mods, ast::Kind::ClassExpression);
+pub fn decorated_expression(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let jsdoc = (p.get().scanner.get().state.get().flags as i64);
+    let mods = parser::modifiers(p, true, false, false);
+    if (p.get().token == ast::Kind::ClassKeyword) {
+        return parser::class_declaration(p, pos, jsdoc, mods, ast::Kind::ClassExpression);
     };
     parser::parser_Parser_report(
-        h,
         p,
         1109i64,
-        parser::parser_Parser_node_pos(h, p)?,
+        parser::parser_Parser_node_pos(p),
         0i64,
-        new_list::<Variant>(h),
-    )?;
+        crate::locals().list::<Variant>(),
+    );
     if (mods).is_none() {
-        return Err(h.panic_at(
-            "parser.decorated_expression",
-            h.text("A decorated expression must have modifiers"),
-        ));
+        panic_at(
+            text!(537402043, "parser.decorated_expression"),
+            text!(537402049, "A decorated expression must have modifiers"),
+        );
     };
     parser::parser_Parser_finish(
-        h,
         p,
         ast::ast_Factory_node(
-            h,
-            p.read(h).factory,
+            p.get().factory,
             ast::Kind::MissingDeclaration,
-            pack(alloc(
-                h,
-                ast::MissingDeclaration {
-                    modifiers: (mods).unwrap(),
-                },
-            )),
+            pack(alloc(ast::MissingDeclaration {
+                modifiers: (mods).unwrap(),
+            })),
             None,
-        )?,
+        ),
         pos,
     )
 }

@@ -3,74 +3,57 @@ use crate::*;
 
 // Native printer.go408-642 and utilities.go369-581. The option also affects
 // ordinary printNode calls; it is not limited to the change-tracker writer.
-pub fn printer_source_lines(h: &Heap, file: Id<ast::SourceFile>, left: i64, right: i64) -> Res<i64> {
-    let starts = text::compute_ecma_line_starts(h, file.read(h).text)?;
-    Ok((text::compute_line_of_position(h, starts, right)?)
-        .checked_sub(text::compute_line_of_position(h, starts, left)?)
-        .unwrap())
+pub fn printer_source_lines(file: Id<ast::SourceFile>, left: i64, right: i64) -> i64 {
+    let starts = ast::line_starts(file);
+    (text::compute_line_of_position(starts, right))
+        .checked_sub(text::compute_line_of_position(starts, left))
+        .unwrap()
 }
 
-pub fn printer_skip_comments(h: &Heap, file: Id<ast::SourceFile>, position: i64, include_comments: bool) -> Res<i64> {
+pub fn printer_skip_comments(file: Id<ast::SourceFile>, position: i64, include_comments: bool) -> i64 {
     scanner::skip_trivia(
-        h,
-        file.read(h).text,
+        file.get().text,
         position,
-        Some(alloc(
-            h,
-            scanner::SkipTriviaOptions {
-                stop_after_line_break: false,
-                stop_at_comments: include_comments,
-                in_jsdoc: false,
-            },
-        )),
+        Some(crate::locals().hold(scanner::SkipTriviaOptions {
+            stop_after_line_break: false,
+            stop_at_comments: include_comments,
+            in_jsdoc: false,
+        })),
         (1i64).checked_neg().unwrap(),
     )
 }
 
-pub fn printer_effective_between(h: &Heap, file: Id<ast::SourceFile>, end: i64, start: i64) -> Res<i64> {
-    let with_comments =
-        printer::printer_source_lines(h, file, end, printer::printer_skip_comments(h, file, start, true)?)?;
-    Ok(if (with_comments == 0i64) {
-        printer::printer_source_lines(h, file, end, printer::printer_skip_comments(h, file, start, false)?)?
+pub fn printer_effective_between(file: Id<ast::SourceFile>, end: i64, start: i64) -> i64 {
+    let with_comments = printer::printer_source_lines(file, end, printer::printer_skip_comments(file, start, true));
+    if (with_comments == 0i64) {
+        printer::printer_source_lines(file, end, printer::printer_skip_comments(file, start, false))
     } else {
         with_comments
-    })
+    }
 }
 
-pub fn printer_effective_preceding(
-    h: &Heap,
-    file: Id<ast::SourceFile>,
-    position: i64,
-    stop: i64,
-    include_comments: bool,
-) -> Res<i64> {
-    let start = printer::printer_skip_comments(h, file, position, include_comments)?;
+pub fn printer_effective_preceding(file: Id<ast::SourceFile>, position: i64, stop: i64, include_comments: bool) -> i64 {
+    let start = printer::printer_skip_comments(file, position, include_comments);
     let mut previous = start;
     while (previous >= stop) {
         {
-            let byte = file.read(h).text.byte(h, previous);
-            if ((!scanner::whitespace(h, byte)?) && (!scanner::line_break(h, byte)?)) {
+            let byte = file.get().text.byte(previous);
+            if ((!scanner::whitespace(byte)) && (!scanner::line_break(byte))) {
                 break;
             };
             previous = (previous).checked_sub(1i64).unwrap();
         };
     }
-    printer::printer_source_lines(h, file, if (previous < 0i64) { stop } else { previous }, start)
+    printer::printer_source_lines(file, if (previous < 0i64) { stop } else { previous }, start)
 }
 
-pub fn printer_effective_next(
-    h: &Heap,
-    file: Id<ast::SourceFile>,
-    position: i64,
-    stop: i64,
-    include_comments: bool,
-) -> Res<i64> {
-    let next = printer::printer_skip_comments(h, file, position, include_comments)?;
-    printer::printer_source_lines(h, file, position, if (stop < next) { stop } else { next })
+pub fn printer_effective_next(file: Id<ast::SourceFile>, position: i64, stop: i64, include_comments: bool) -> i64 {
+    let next = printer::printer_skip_comments(file, position, include_comments);
+    printer::printer_source_lines(file, position, if (stop < next) { stop } else { next })
 }
 
-pub fn printer_type_element(h: &Heap, node: Id<ast::Node>) -> Res<bool> {
-    Ok(match node.read(h).kind {
+pub fn printer_type_element(node: Id<ast::Node>) -> bool {
+    match node.get().kind {
         _case1
             if (_case1 == ast::Kind::ConstructSignature)
                 || (_case1 == ast::Kind::CallSignature)
@@ -84,26 +67,40 @@ pub fn printer_type_element(h: &Heap, node: Id<ast::Node>) -> Res<bool> {
             true
         }
         _case1 => false,
-    })
+    }
 }
 
-pub fn printer_is_jsx_child(h: &Heap, kind: ast::Kind) -> Res<bool> {
-    Ok(match kind {
-        _case1
-            if (_case1 == ast::Kind::JsxText)
-                || (_case1 == ast::Kind::JsxExpression)
-                || (_case1 == ast::Kind::JsxElement)
-                || (_case1 == ast::Kind::JsxSelfClosingElement)
-                || (_case1 == ast::Kind::JsxFragment) =>
-        {
-            true
-        }
-        _case1 => false,
-    })
+#[inline(always)]
+pub fn printer_is_jsx_child(kind: ast::Kind) -> bool {
+    static TABLE: [bool; 352] = [
+        false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true,
+        false, false, true, false, false, false, false, false, true, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    ];
+    TABLE[kind as usize]
 }
 
-pub fn printer_decorator_list(h: &Heap, parent: Id<ast::Node>) -> Res<Option<Id<ast::NodeList>>> {
-    Ok(match parent.read(h).kind {
+pub fn printer_decorator_list(parent: Id<ast::Node>) -> Option<Id<ast::NodeList>> {
+    match parent.get().kind {
         _case1
             if (_case1 == ast::Kind::Parameter)
                 || (_case1 == ast::Kind::PropertyDeclaration)
@@ -113,30 +110,26 @@ pub fn printer_decorator_list(h: &Heap, parent: Id<ast::Node>) -> Res<Option<Id<
                 || (_case1 == ast::Kind::ClassExpression)
                 || (_case1 == ast::Kind::ClassDeclaration) =>
         {
-            ast::ast_Node_modifiers(h, parent)?
+            ast::ast_Node_modifiers(parent)
         }
         _case1 => None,
-    })
+    }
 }
 
-pub fn printer_parent_node_array(
-    h: &Heap,
-    parent: Id<ast::Node>,
-    node: Id<ast::Node>,
-) -> Res<Option<Id<ast::NodeList>>> {
-    let data = parent.read(h).data;
-    Ok(match parent.read(h).kind {
+pub fn printer_parent_node_array(parent: Id<ast::Node>, node: Id<ast::Node>) -> Option<Id<ast::NodeList>> {
+    let data = parent.get().data.variant();
+    match parent.get().kind {
         _case1
             if (_case1 == ast::Kind::TypeLiteral)
-                && (is::<Id<ast::TypeSequence>>(data) && printer::printer_type_element(h, node)?) =>
+                && (is::<Id<ast::TypeSequence>>(data) && printer::printer_type_element(node)) =>
         {
-            unpack::<Id<ast::TypeSequence>>(data).read(h).types
+            unpack::<Id<ast::TypeSequence>>(data).get().types
         }
         _case1
             if (_case1 == ast::Kind::InterfaceDeclaration)
-                && (is::<Id<ast::InterfaceDeclaration>>(data) && printer::printer_type_element(h, node)?) =>
+                && (is::<Id<ast::InterfaceDeclaration>>(data) && printer::printer_type_element(node)) =>
         {
-            Some(unpack::<Id<ast::InterfaceDeclaration>>(data).read(h).members)
+            Some(unpack::<Id<ast::InterfaceDeclaration>>(data).get().members)
         }
         _case1
             if ((_case1 == ast::Kind::UnionType)
@@ -144,458 +137,431 @@ pub fn printer_parent_node_array(
                 || (_case1 == ast::Kind::TupleType))
                 && is::<Id<ast::TypeSequence>>(data) =>
         {
-            unpack::<Id<ast::TypeSequence>>(data).read(h).types
+            unpack::<Id<ast::TypeSequence>>(data).get().types
         }
         _case1
             if ((_case1 == ast::Kind::ArrayLiteralExpression) || (_case1 == ast::Kind::ObjectLiteralExpression))
                 && is::<Id<ast::CollectionLiteral>>(data) =>
         {
-            unpack::<Id<ast::CollectionLiteral>>(data).read(h).elements
+            unpack::<Id<ast::CollectionLiteral>>(data).get().elements
         }
         _case1
             if ((_case1 == ast::Kind::NamedImports) || (_case1 == ast::Kind::NamedExports))
                 && is::<Id<ast::ModuleSpecifiers>>(data) =>
         {
-            Some(unpack::<Id<ast::ModuleSpecifiers>>(data).read(h).elements)
+            Some(unpack::<Id<ast::ModuleSpecifiers>>(data).get().elements)
         }
         _case1 if (_case1 == ast::Kind::JsxAttributes) && is::<Id<ast::JsxAttributes>>(data) => {
-            Some(unpack::<Id<ast::JsxAttributes>>(data).read(h).properties)
+            Some(unpack::<Id<ast::JsxAttributes>>(data).get().properties)
         }
         _case1
             if ((_case1 == ast::Kind::CallExpression) || (_case1 == ast::Kind::NewExpression))
                 && is::<Id<ast::CallExpression>>(data) =>
         {
-            if ast::is_type_node(h, node)? {
-                return Ok(unpack::<Id<ast::CallExpression>>(data).read(h).type_arguments);
+            if ast::is_type_node(node) {
+                return unpack::<Id<ast::CallExpression>>(data).get().type_arguments;
             };
             if ast::same_node(
-                h,
                 Some(node),
-                Some(unpack::<Id<ast::CallExpression>>(data).read(h).expression),
-            )? {
-                return Ok(None);
+                Some(unpack::<Id<ast::CallExpression>>(data).get().expression),
+            ) {
+                return None;
             };
-            unpack::<Id<ast::CallExpression>>(data).read(h).arguments
+            unpack::<Id<ast::CallExpression>>(data).get().arguments
         }
         _case1
             if ((_case1 == ast::Kind::JsxElement) || (_case1 == ast::Kind::JsxFragment))
-                && (is::<Id<ast::JsxElement>>(data) && printer::printer_is_jsx_child(h, node.read(h).kind)?) =>
+                && (is::<Id<ast::JsxElement>>(data) && printer::printer_is_jsx_child(node.get().kind)) =>
         {
-            Some(unpack::<Id<ast::JsxElement>>(data).read(h).children_list)
+            Some(unpack::<Id<ast::JsxElement>>(data).get().children_list)
         }
         _case1
             if ((_case1 == ast::Kind::JsxOpeningElement) || (_case1 == ast::Kind::JsxSelfClosingElement))
-                && (is::<Id<ast::JsxOpening>>(data) && ast::is_type_node(h, node)?) =>
+                && (is::<Id<ast::JsxOpening>>(data) && ast::is_type_node(node)) =>
         {
-            unpack::<Id<ast::JsxOpening>>(data).read(h).type_arguments
+            unpack::<Id<ast::JsxOpening>>(data).get().type_arguments
         }
         _case1
             if ((_case1 == ast::Kind::Block) || (_case1 == ast::Kind::ModuleBlock))
                 && is::<Id<ast::StatementBlock>>(data) =>
         {
-            Some(unpack::<Id<ast::StatementBlock>>(data).read(h).statements)
+            Some(unpack::<Id<ast::StatementBlock>>(data).get().statements)
         }
         _case1
             if ((_case1 == ast::Kind::CaseClause) || (_case1 == ast::Kind::DefaultClause))
                 && is::<Id<ast::CaseClause>>(data) =>
         {
-            Some(unpack::<Id<ast::CaseClause>>(data).read(h).statements)
+            Some(unpack::<Id<ast::CaseClause>>(data).get().statements)
         }
         _case1 if (_case1 == ast::Kind::CaseBlock) && is::<Id<ast::CaseBlock>>(data) => {
-            Some(unpack::<Id<ast::CaseBlock>>(data).read(h).clauses)
+            Some(unpack::<Id<ast::CaseBlock>>(data).get().clauses)
         }
         _case1
             if ((_case1 == ast::Kind::ClassDeclaration) || (_case1 == ast::Kind::ClassExpression))
-                && (is::<Id<ast::ClassLike>>(data) && ast::is_class_element(h, Some(node))?) =>
+                && (is::<Id<ast::ClassLike>>(data) && ast::is_class_element(Some(node))) =>
         {
-            unpack::<Id<ast::ClassLike>>(data).read(h).members
+            unpack::<Id<ast::ClassLike>>(data).get().members
         }
         _case1
             if (_case1 == ast::Kind::EnumDeclaration)
-                && (is::<Id<ast::EnumDeclaration>>(data) && (node.read(h).kind == ast::Kind::EnumMember)) =>
+                && (is::<Id<ast::EnumDeclaration>>(data) && (node.get().kind == ast::Kind::EnumMember)) =>
         {
-            Some(unpack::<Id<ast::EnumDeclaration>>(data).read(h).members)
+            Some(unpack::<Id<ast::EnumDeclaration>>(data).get().members)
         }
-        _case1
-            if (_case1 == ast::Kind::SourceFile)
-                && (is::<Id<ast::SourceFile>>(data) && ast::is_statement(h, node)?) =>
-        {
-            Some(unpack::<Id<ast::SourceFile>>(data).read(h).statements)
+        _case1 if (_case1 == ast::Kind::SourceFile) && (is::<Id<ast::SourceFile>>(data) && ast::is_statement(node)) => {
+            Some(unpack::<Id<ast::SourceFile>>(data).get().statements)
         }
         _case1 => None,
-    })
+    }
 }
 
-pub fn printer_containing_node_array(h: &Heap, node: Id<ast::Node>) -> Res<Option<Id<ast::NodeList>>> {
-    let parent = node.read(h).parent;
+pub fn printer_containing_node_array(node: Id<ast::Node>) -> Option<Id<ast::NodeList>> {
+    let parent = node.get().parent;
     if (parent).is_none() {
-        return Ok(None);
+        return None;
     };
-    let data = (parent).unwrap().read(h).data;
-    Ok(match node.read(h).kind {
-        _case1 if (_case1 == ast::Kind::TypeParameter) && ((parent).unwrap().read(h).kind == ast::Kind::InferType) => {
+    let data = (parent).unwrap().get().data.variant();
+    match node.get().kind {
+        _case1 if (_case1 == ast::Kind::TypeParameter) && ((parent).unwrap().get().kind == ast::Kind::InferType) => {
             None
         }
         _case1 if (_case1 == ast::Kind::TypeParameter) => match data {
             _case2 if is::<Id<ast::FunctionLike>>(_case2) => {
-                unpack::<Id<ast::FunctionLike>>(data).read(h).type_parameters
+                unpack::<Id<ast::FunctionLike>>(data).get().type_parameters
             }
             _case2 if is::<Id<ast::FunctionType>>(_case2) => {
-                unpack::<Id<ast::FunctionType>>(data).read(h).type_parameters
+                unpack::<Id<ast::FunctionType>>(data).get().type_parameters
             }
             _case2 if is::<Id<ast::MethodSignature>>(_case2) => {
-                unpack::<Id<ast::MethodSignature>>(data).read(h).type_parameters
+                unpack::<Id<ast::MethodSignature>>(data).get().type_parameters
             }
-            _case2 if is::<Id<ast::ClassLike>>(_case2) => unpack::<Id<ast::ClassLike>>(data).read(h).type_parameters,
+            _case2 if is::<Id<ast::ClassLike>>(_case2) => unpack::<Id<ast::ClassLike>>(data).get().type_parameters,
             _case2 if is::<Id<ast::InterfaceDeclaration>>(_case2) => {
-                unpack::<Id<ast::InterfaceDeclaration>>(data).read(h).type_parameters
+                unpack::<Id<ast::InterfaceDeclaration>>(data).get().type_parameters
             }
             _case2 if is::<Id<ast::TypeAliasDeclaration>>(_case2) => {
-                unpack::<Id<ast::TypeAliasDeclaration>>(data).read(h).type_parameters
+                unpack::<Id<ast::TypeAliasDeclaration>>(data).get().type_parameters
             }
-            _case2 => {
-                return Err(h.panic_at(
-                    "printer.printer_containing_node_array",
-                    h.text("Unexpected TypeParameter parent"),
-                ));
-            }
+            _case2 => panic_at(
+                text!(537402955, "printer.printer_containing_node_array"),
+                text!(537402962, "Unexpected TypeParameter parent"),
+            ),
         },
         _case1 if (_case1 == ast::Kind::Parameter) => match data {
-            _case3 if is::<Id<ast::FunctionLike>>(_case3) => unpack::<Id<ast::FunctionLike>>(data).read(h).parameters,
-            _case3 if is::<Id<ast::FunctionType>>(_case3) => unpack::<Id<ast::FunctionType>>(data).read(h).parameters,
+            _case3 if is::<Id<ast::FunctionLike>>(_case3) => unpack::<Id<ast::FunctionLike>>(data).get().parameters,
+            _case3 if is::<Id<ast::FunctionType>>(_case3) => unpack::<Id<ast::FunctionType>>(data).get().parameters,
             _case3 if is::<Id<ast::MethodSignature>>(_case3) => {
-                Some(unpack::<Id<ast::MethodSignature>>(data).read(h).parameters)
+                Some(unpack::<Id<ast::MethodSignature>>(data).get().parameters)
             }
-            _case3 => {
-                return Err(h.panic_at(
-                    "printer.printer_containing_node_array",
-                    h.text("Parameter parent has no function data"),
-                ));
-            }
+            _case3 => panic_at(
+                text!(537402955, "printer.printer_containing_node_array"),
+                text!(537402968, "Parameter parent has no function data"),
+            ),
         },
         _case1 if (_case1 == ast::Kind::TemplateSpan) || (_case1 == ast::Kind::TemplateLiteralTypeSpan) => match data {
             _case4 if is::<Id<ast::TemplateExpression>>(_case4) => {
-                Some(unpack::<Id<ast::TemplateExpression>>(data).read(h).spans)
+                Some(unpack::<Id<ast::TemplateExpression>>(data).get().spans)
             }
-            _case4 => {
-                return Err(h.panic_at(
-                    "printer.printer_containing_node_array",
-                    h.text("Template span parent has no spans"),
-                ));
-            }
+            _case4 => panic_at(
+                text!(537402955, "printer.printer_containing_node_array"),
+                text!(537402975, "Template span parent has no spans"),
+            ),
         },
-        _case1 if (_case1 == ast::Kind::Decorator) => printer::printer_decorator_list(h, (parent).unwrap())?,
+        _case1 if (_case1 == ast::Kind::Decorator) => printer::printer_decorator_list((parent).unwrap()),
         _case1 if (_case1 == ast::Kind::HeritageClause) => match data {
-            _case5 if is::<Id<ast::ClassLike>>(_case5) => unpack::<Id<ast::ClassLike>>(data).read(h).heritage,
+            _case5 if is::<Id<ast::ClassLike>>(_case5) => unpack::<Id<ast::ClassLike>>(data).get().heritage,
             _case5 if is::<Id<ast::InterfaceDeclaration>>(_case5) => {
-                unpack::<Id<ast::InterfaceDeclaration>>(data).read(h).heritage
+                unpack::<Id<ast::InterfaceDeclaration>>(data).get().heritage
             }
-            _case5 => {
-                return Err(h.panic_at(
-                    "printer.printer_containing_node_array",
-                    h.text("Heritage parent has no heritage"),
-                ));
-            }
+            _case5 => panic_at(
+                text!(537402955, "printer.printer_containing_node_array"),
+                text!(537402982, "Heritage parent has no heritage"),
+            ),
         },
         _case1 => {
-            let list = printer::printer_parent_node_array(h, (parent).unwrap(), node)?;
-            if ((list).is_none() && ast::is_modifier(h, node.read(h).kind)?) {
-                return ast::ast_Node_modifiers(h, (parent).unwrap());
+            let list = printer::printer_parent_node_array((parent).unwrap(), node);
+            if ((list).is_none() && ast::is_modifier(node.get().kind)) {
+                return ast::ast_Node_modifiers((parent).unwrap());
             };
             list
         }
-    })
+    }
 }
 
 pub fn printer_sibling_positions_comparable(
-    h: &Heap,
     printer: Id<printer::AstPrinter>,
     mut previous: Id<ast::Node>,
     mut next: Id<ast::Node>,
-) -> Res<bool> {
-    if (next.read(h).start < previous.read(h).end) {
-        return Ok(false);
+) -> bool {
+    if ((next.get().start as i64) < (previous.get().end as i64)) {
+        return false;
     };
-    previous = printer::printer_PrinterEmitContext_most_original(h, printer.read(h).context, previous)?;
-    next = printer::printer_PrinterEmitContext_most_original(h, printer.read(h).context, next)?;
-    if ((previous.read(h).parent).is_none() || (!ast::same_node(h, previous.read(h).parent, next.read(h).parent)?)) {
-        return Ok(false);
+    previous = printer::printer_EmitNodes_most_original(printer.get().context.get().nodes, previous);
+    next = printer::printer_EmitNodes_most_original(printer.get().context.get().nodes, next);
+    if ((previous.get().parent).is_none() || (!ast::same_node(previous.get().parent, next.get().parent))) {
+        return false;
     };
-    let list = printer::printer_containing_node_array(h, previous)?;
+    let list = printer::printer_containing_node_array(previous);
     if (list).is_none() {
-        return Ok(false);
+        return false;
     };
-    let previous_index = (list).unwrap().read(h).nodes.identity_index(h, previous);
-    Ok(((previous_index).is_some()
-        && ((list).unwrap().read(h).nodes.identity_index(h, next)
-            == Some(((previous_index).unwrap()).checked_add(1i64).unwrap()))))
+    let previous_index = (list).unwrap().get().nodes.identity_index(previous);
+    ((previous_index).is_some()
+        && ((list).unwrap().get().nodes.identity_index(next)
+            == Some(((previous_index).unwrap()).checked_add(1i64).unwrap())))
 }
 
 pub fn printer_source_between(
-    h: &Heap,
     printer: Id<printer::AstPrinter>,
     source: Id<ast::SourceFile>,
     end: i64,
     start: i64,
-) -> Res<i64> {
-    if printer.read(h).options.read(h).preserve_source_newlines {
-        return printer::printer_effective_between(h, source, end, start);
+) -> i64 {
+    if printer.get().options.get().preserve_source_newlines {
+        return printer::printer_effective_between(source, end, start);
     };
-    Ok(if printer::printer_AstPrinter_same_line(h, printer, end, start)? {
+    if printer::printer_AstPrinter_same_line(printer, end, start) {
         0i64
     } else {
         1i64
-    })
+    }
 }
 
 pub fn printer_get_lines_between_nodes(
-    h: &Heap,
     printer: Id<printer::AstPrinter>,
     mut parent: Id<ast::Node>,
     mut previous: Id<ast::Node>,
     mut next: Id<ast::Node>,
-) -> Res<i64> {
-    if printer::printer_AstPrinter_has_emit_flag(h, printer, parent, 16384i64)? {
-        return Ok(0i64);
+) -> i64 {
+    if printer::printer_AstPrinter_has_emit_flag(printer, parent, 16384i64) {
+        return 0i64;
     };
-    parent = printer::printer_layout_node(h, parent)?;
-    previous = printer::printer_layout_node(h, previous)?;
-    next = printer::printer_layout_node(h, next)?;
-    if printer::printer_function_starts_line(h, printer, next)? {
-        return Ok(1i64);
+    parent = printer::printer_layout_node(parent);
+    previous = printer::printer_layout_node(previous);
+    next = printer::printer_layout_node(next);
+    if printer::printer_function_starts_line(printer, next) {
+        return 1i64;
     };
-    let source = printer.read(h).source;
-    if ((((source).is_none() || (!printer::printer_has_source_range(h, parent)?))
-        || (!printer::printer_has_source_range(h, previous)?))
-        || (!printer::printer_has_source_range(h, next)?))
+    let source = printer.get().source;
+    if ((((source).is_none() || (!printer::printer_has_source_range(parent)))
+        || (!printer::printer_has_source_range(previous)))
+        || (!printer::printer_has_source_range(next)))
     {
-        return Ok(0i64);
+        return 0i64;
     };
-    printer::printer_source_between(h, printer, (source).unwrap(), previous.read(h).end, next.read(h).start)
-}
-
-pub fn printer_uses_source_lines(h: &Heap, printer: Id<printer::AstPrinter>, format: i64) -> Res<bool> {
-    Ok((((format & 2i64) != 0i64) || printer.read(h).options.read(h).preserve_source_newlines))
-}
-
-pub fn printer_empty_list_lines(h: &Heap, printer: Id<printer::AstPrinter>, parent: Option<Id<ast::Node>>) -> Res<i64> {
-    if (parent).is_none() {
-        return Ok(0i64);
-    };
-    let source = printer.read(h).source;
-    if (source).is_none() {
-        return Ok(1i64);
-    };
-    let start = scanner::skip_trivia(
-        h,
-        (source).unwrap().read(h).text,
-        (parent).unwrap().read(h).start,
-        None,
-        (1i64).checked_neg().unwrap(),
-    )?;
-    Ok(
-        if printer::printer_function_same_line(h, printer, start, (parent).unwrap().read(h).end, false)? {
-            0i64
-        } else {
-            1i64
-        },
+    printer::printer_source_between(
+        printer,
+        (source).unwrap(),
+        (previous.get().end as i64),
+        (next.get().start as i64),
     )
 }
 
+pub fn printer_uses_source_lines(printer: Id<printer::AstPrinter>, format: i64) -> bool {
+    (((format & 2i64) != 0i64) || printer.get().options.get().preserve_source_newlines)
+}
+
+pub fn printer_empty_list_lines(printer: Id<printer::AstPrinter>, parent: Option<Id<ast::Node>>) -> i64 {
+    if (parent).is_none() {
+        return 0i64;
+    };
+    let source = printer.get().source;
+    if (source).is_none() {
+        return 1i64;
+    };
+    let start = scanner::skip_trivia(
+        (source).unwrap().get().text,
+        ((parent).unwrap().get().start as i64),
+        None,
+        (1i64).checked_neg().unwrap(),
+    );
+    if printer::printer_function_same_line(printer, start, ((parent).unwrap().get().end as i64), false) {
+        0i64
+    } else {
+        1i64
+    }
+}
+
 pub fn printer_source_leading_lines(
-    h: &Heap,
     printer: Id<printer::AstPrinter>,
     source: Id<ast::SourceFile>,
     parent: Id<ast::Node>,
     first: Id<ast::Node>,
-) -> Res<i64> {
-    if (!printer.read(h).options.read(h).preserve_source_newlines) {
+) -> i64 {
+    if (!printer.get().options.get().preserve_source_newlines) {
         let start = scanner::skip_trivia(
-            h,
-            source.read(h).text,
-            parent.read(h).start,
+            source.get().text,
+            (parent.get().start as i64),
             None,
             (1i64).checked_neg().unwrap(),
-        )?;
-        return Ok(
-            if printer::printer_function_same_line(h, printer, start, first.read(h).start, true)? {
-                0i64
-            } else {
-                1i64
-            },
         );
+        return if printer::printer_function_same_line(printer, start, (first.get().start as i64), true) {
+            0i64
+        } else {
+            1i64
+        };
     };
-    let lines = printer::printer_effective_preceding(h, source, first.read(h).start, parent.read(h).start, true)?;
-    Ok(if (lines == 0i64) {
-        printer::printer_effective_preceding(h, source, first.read(h).start, parent.read(h).start, false)?
+    let lines =
+        printer::printer_effective_preceding(source, (first.get().start as i64), (parent.get().start as i64), true);
+    if (lines == 0i64) {
+        printer::printer_effective_preceding(source, (first.get().start as i64), (parent.get().start as i64), false)
     } else {
         lines
-    })
+    }
 }
 
 pub fn printer_get_leading_lines(
-    h: &Heap,
     printer: Id<printer::AstPrinter>,
     parent: Option<Id<ast::Node>>,
     first: Option<Id<ast::Node>>,
     format: i64,
-) -> Res<i64> {
-    if (!printer::printer_uses_source_lines(h, printer, format)?) {
-        return Ok((format & 1i64));
+) -> i64 {
+    if (!printer::printer_uses_source_lines(printer, format)) {
+        return (format & 1i64);
     };
     if ((format & 65536i64) != 0i64) {
-        return Ok(1i64);
+        return 1i64;
     };
     if (first).is_none() {
-        return printer::printer_empty_list_lines(h, printer, parent);
+        return printer::printer_empty_list_lines(printer, parent);
     };
-    if (((first).unwrap().read(h).kind == ast::Kind::JsxText)
-        || ((printer.read(h).next_list_element_pos > 0i64)
-            && ((first).unwrap().read(h).start == printer.read(h).next_list_element_pos)))
+    if (((first).unwrap().get().kind == ast::Kind::JsxText)
+        || ((printer.get().next_list_element_pos > 0i64)
+            && (((first).unwrap().get().start as i64) == printer.get().next_list_element_pos)))
     {
-        return Ok(0i64);
+        return 0i64;
     };
-    let source = printer.read(h).source;
-    if (((((source).is_some() && (parent).is_some()) && ((parent).unwrap().read(h).start >= 0i64))
-        && printer::printer_has_source_range(h, (first).unwrap())?)
-        && ((first).unwrap().read(h).parent).is_none())
+    let source = printer.get().source;
+    if (((((source).is_some() && (parent).is_some()) && (((parent).unwrap().get().start as i64) >= 0i64))
+        && printer::printer_has_source_range((first).unwrap()))
+        && ((first).unwrap().get().parent).is_none())
     {
-        return printer::printer_source_leading_lines(
-            h,
-            printer,
-            (source).unwrap(),
-            (parent).unwrap(),
-            (first).unwrap(),
-        );
+        return printer::printer_source_leading_lines(printer, (source).unwrap(), (parent).unwrap(), (first).unwrap());
     };
-    if printer::printer_function_starts_line(h, printer, (first).unwrap())? {
-        return Ok(1i64);
+    if printer::printer_function_starts_line(printer, (first).unwrap()) {
+        return 1i64;
     };
-    Ok((format & 1i64))
+    (format & 1i64)
 }
 
 pub fn printer_can_measure_separating_lines(
-    h: &Heap,
     printer: Id<printer::AstPrinter>,
     previous: Id<ast::Node>,
     next: Id<ast::Node>,
-) -> Res<bool> {
-    if printer.read(h).options.read(h).preserve_source_newlines {
-        return printer::printer_sibling_positions_comparable(h, printer, previous, next);
+) -> bool {
+    if printer.get().options.get().preserve_source_newlines {
+        return printer::printer_sibling_positions_comparable(printer, previous, next);
     };
-    let parent = printer::printer_PrinterEmitContext_most_original(h, printer.read(h).context, previous)?
-        .read(h)
+    let parent = printer::printer_EmitNodes_most_original(printer.get().context.get().nodes, previous)
+        .get()
         .parent;
-    Ok(((parent).is_some()
+    ((parent).is_some()
         && ast::same_node(
-            h,
             Some((parent).unwrap()),
-            printer::printer_PrinterEmitContext_most_original(h, printer.read(h).context, next)?
-                .read(h)
+            printer::printer_EmitNodes_most_original(printer.get().context.get().nodes, next)
+                .get()
                 .parent,
-        )?))
+        ))
 }
 
 pub fn printer_get_separating_lines(
-    h: &Heap,
     printer: Id<printer::AstPrinter>,
     previous: Option<Id<ast::Node>>,
     next: Option<Id<ast::Node>>,
     format: i64,
-) -> Res<i64> {
-    if (!printer::printer_uses_source_lines(h, printer, format)?) {
-        if ((next).is_some() && printer::printer_function_starts_line(h, printer, (next).unwrap())?) {
-            return Ok(1i64);
+) -> i64 {
+    if (!printer::printer_uses_source_lines(printer, format)) {
+        if ((next).is_some() && printer::printer_function_starts_line(printer, (next).unwrap())) {
+            return 1i64;
         };
-        return Ok((format & 1i64));
+        return (format & 1i64);
     };
-    if (((previous).is_none() || (next).is_none()) || ((next).unwrap().read(h).kind == ast::Kind::JsxText)) {
-        return Ok(0i64);
+    if (((previous).is_none() || (next).is_none()) || ((next).unwrap().get().kind == ast::Kind::JsxText)) {
+        return 0i64;
     };
-    let source = printer.read(h).source;
-    if (((source).is_some() && printer::printer_has_source_range(h, (previous).unwrap())?)
-        && printer::printer_has_source_range(h, (next).unwrap())?)
+    let source = printer.get().source;
+    if (((source).is_some() && printer::printer_has_source_range((previous).unwrap()))
+        && printer::printer_has_source_range((next).unwrap()))
     {
-        if printer::printer_can_measure_separating_lines(h, printer, (previous).unwrap(), (next).unwrap())? {
+        if printer::printer_can_measure_separating_lines(printer, (previous).unwrap(), (next).unwrap()) {
             return printer::printer_source_between(
-                h,
                 printer,
                 (source).unwrap(),
-                (previous).unwrap().read(h).end,
-                (next).unwrap().read(h).start,
+                ((previous).unwrap().get().end as i64),
+                ((next).unwrap().get().start as i64),
             );
         };
-        return Ok(if ((format & 65536i64) != 0i64) { 1i64 } else { 0i64 });
+        return if ((format & 65536i64) != 0i64) { 1i64 } else { 0i64 };
     };
-    if ((printer::printer_function_starts_line(h, printer, (previous).unwrap())?
-        || printer::printer_function_starts_line(h, printer, (next).unwrap())?)
+    if ((printer::printer_function_starts_line(printer, (previous).unwrap())
+        || printer::printer_function_starts_line(printer, (next).unwrap()))
         || ((format & 65536i64) != 0i64))
     {
-        return Ok(1i64);
+        return 1i64;
     };
-    Ok((format & 1i64))
+    (format & 1i64)
 }
 
 pub fn printer_source_closing_lines(
-    h: &Heap,
     printer: Id<printer::AstPrinter>,
     source: Id<ast::SourceFile>,
     parent: Id<ast::Node>,
     last: Id<ast::Node>,
     children_end: i64,
-) -> Res<i64> {
-    if (!printer.read(h).options.read(h).preserve_source_newlines) {
-        return Ok(
-            if printer::printer_function_same_line(h, printer, parent.read(h).end, last.read(h).end, false)? {
-                0i64
-            } else {
-                1i64
-            },
-        );
+) -> i64 {
+    if (!printer.get().options.get().preserve_source_newlines) {
+        return if printer::printer_function_same_line(
+            printer,
+            (parent.get().end as i64),
+            (last.get().end as i64),
+            false,
+        ) {
+            0i64
+        } else {
+            1i64
+        };
     };
-    let end = if (children_end > last.read(h).end) {
+    let end = if (children_end > (last.get().end as i64)) {
         children_end
     } else {
-        last.read(h).end
+        (last.get().end as i64)
     };
-    let lines = printer::printer_effective_next(h, source, end, parent.read(h).end, true)?;
-    Ok(if (lines == 0i64) {
-        printer::printer_effective_next(h, source, end, parent.read(h).end, false)?
+    let lines = printer::printer_effective_next(source, end, (parent.get().end as i64), true);
+    if (lines == 0i64) {
+        printer::printer_effective_next(source, end, (parent.get().end as i64), false)
     } else {
         lines
-    })
+    }
 }
 
 pub fn printer_get_closing_lines(
-    h: &Heap,
     printer: Id<printer::AstPrinter>,
     parent: Option<Id<ast::Node>>,
     last: Option<Id<ast::Node>>,
     format: i64,
     children_end: i64,
-) -> Res<i64> {
+) -> i64 {
     let trailing = if ((format & 131072i64) != 0i64) {
         0i64
     } else {
         (format & 1i64)
     };
-    if (!printer::printer_uses_source_lines(h, printer, format)?) {
-        return Ok(trailing);
+    if (!printer::printer_uses_source_lines(printer, format)) {
+        return trailing;
     };
     if ((format & 65536i64) != 0i64) {
-        return Ok(1i64);
+        return 1i64;
     };
     if (last).is_none() {
-        return printer::printer_empty_list_lines(h, printer, parent);
+        return printer::printer_empty_list_lines(printer, parent);
     };
-    let source = printer.read(h).source;
-    if (((((source).is_some() && (parent).is_some()) && ((parent).unwrap().read(h).start >= 0i64))
-        && printer::printer_has_source_range(h, (last).unwrap())?)
-        && (((last).unwrap().read(h).parent).is_none()
-            || ast::same_node(h, (last).unwrap().read(h).parent, Some((parent).unwrap()))?))
+    let source = printer.get().source;
+    if (((((source).is_some() && (parent).is_some()) && (((parent).unwrap().get().start as i64) >= 0i64))
+        && printer::printer_has_source_range((last).unwrap()))
+        && (((last).unwrap().get().parent).is_none()
+            || ast::same_node((last).unwrap().get().parent, Some((parent).unwrap()))))
     {
         return printer::printer_source_closing_lines(
-            h,
             printer,
             (source).unwrap(),
             (parent).unwrap(),
@@ -603,8 +569,8 @@ pub fn printer_get_closing_lines(
             children_end,
         );
     };
-    if printer::printer_function_starts_line(h, printer, (last).unwrap())? {
-        return Ok(1i64);
+    if printer::printer_function_starts_line(printer, (last).unwrap()) {
+        return 1i64;
     };
-    Ok(trailing)
+    trailing
 }

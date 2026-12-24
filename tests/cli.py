@@ -64,6 +64,12 @@ const again: <U extends keyof Labels>(name: `${U}`) => Labels[U] = label;
     yield error
 
 
+def mapped_members(compiler, d):
+    # Members that are only read have no symbols, not even in a cycle.
+    shutil.copy(ROOT / "tests/cases/mapped_members.ts", d)
+    yield invoke(compiler, d, "--strict", "--noEmit", "--pretty", "false", "mapped_members.ts", code=2)
+
+
 def removed_options(compiler, d):
     # The fixture harness rejects these directives before it can compile a
     # case. Exercise the public project parser on their original spellings.
@@ -185,7 +191,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as root:
         directory = Path(root) / "test"
-        for case in (emit, project, removed_options, import_diagnostics):
+        for case in (emit, project, mapped_members, removed_options, import_diagnostics):
             expected = check(directory, args.oracle.resolve(), case)
             got = check(directory, args.compiler.resolve(), case)
             for n, (a, b) in enumerate(zip(expected, got, strict=True)):

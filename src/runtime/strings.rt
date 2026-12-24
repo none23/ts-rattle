@@ -1,326 +1,1546 @@
 use crate::*;
-use std::lang::rust::collections::HashMap;
-use std::sync::Arc;
+use std::num::NonZeroU64;
+use std::simd::prelude::*;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
-pub struct Text(u32);
-
-#[derive(Drop)]
-pub struct Interner {
-    keys: HashMap<Arc<str>, Text>,
-    values: Vec<Arc<str>>,
+// Text never changes. Its bytes may belong to another text or buffer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Str {
+    data: usize,
+    len: u32,
+    hash: u32,
 }
 
-impl Interner {
-    pub fn new() -> Self {
-        Self {
-            keys: HashMap::new(),
-            values: Vec::new(),
+// The source keys many maps by a number or by bytes, and has to write either
+// one out as a string first. Here such a string is the number itself, or a
+// view of the bytes as hex digits. It is spelled out only when someone reads
+// it, and it equals and hashes like the same string in the heap.
+#[derive(Clone, Copy)]
+pub struct Text(NonZeroU64);
+
+// Numbers below 10^18. All of them have the same digits here and there.
+const NUMBER: u64 = 1 << 62;
+const LAST_NUMBER: i64 = 1000000000000000000 - 1;
+// The low half is the handle of a buffer that nothing else refers to.
+const DIGITS: u64 = 1 << 63;
+
+// A slice shares its parent's bytes. The first write to shared bytes copies
+// them. The generator marks literals, which nothing may write.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Buffer {
+    data: usize,
+    len: u32,
+    cap: u32,
+}
+// The other bits hold the hash of shared bytes once something has asked for it.
+const SHARED: u32 = 1 << 31;
+const LITERAL: u32 = 1 << 30;
+const FLAGS: u32 = SHARED | LITERAL;
+
+#[derive(Clone, Copy)]
+pub struct Bytes(Id<Buffer>);
+
+#[inline(always)]
+unsafe fn word(at: *const u8) -> u64 {
+    unsafe { (at as *const u64).read_unaligned() }
+}
+#[inline(always)]
+unsafe fn half(at: *const u8) -> u32 {
+    unsafe { (at as *const u32).read_unaligned() }
+}
+
+#[inline(always)]
+fn same_memory(a: usize, b: usize, len: usize) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (a as *const u8, b as *const u8);
+    unsafe {
+        if len >= 8 {
+            let last = len - 8;
+            if word(a.add(last)) != word(b.add(last)) {
+                return false;
+            }
+            let mut i = 0;
+            while i < last {
+                if word(a.add(i)) != word(b.add(i)) {
+                    return false;
+                }
+                i += 8;
+            }
+            return true;
+        }
+        if len >= 4 {
+            return half(a) == half(b) && half(a.add(len - 4)) == half(b.add(len - 4));
+        }
+        if len == 0 {
+            return true;
+        }
+        *a == *b && *a.add(len / 2) == *b.add(len / 2) && *a.add(len - 1) == *b.add(len - 1)
+    }
+}
+
+fn hash_memory(at: usize, len: usize) -> u32 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let p = at as *const u8;
+    let mut h = (len as u64).wrapping_mul(K);
+    let mut mix = |v: u64| {
+        h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+    };
+    unsafe {
+        if len >= 8 {
+            let mut i = 0;
+            while i + 8 < len {
+                mix(word(p.add(i)));
+                i += 8;
+            }
+            mix(word(p.add(len - 8)));
+        } else if len >= 4 {
+            mix((half(p) as u64) << 32 | half(p.add(len - 4)) as u64);
+        } else if len > 0 {
+            mix((*p as u64) << 16 | (*p.add(len / 2) as u64) << 8 | *p.add(len - 1) as u64);
         }
     }
-    fn intern(&mut self, s: &str) -> Text {
-        if let Some(&old) = self.keys.get(s) {
-            return old;
+    (((h >> 32) ^ h) & 0x3fff_ffff) as u32 | 1
+}
+
+// A decimal number hashes as one, however it is stored.
+fn hash_text(at: usize, len: usize) -> u32 {
+    if len > 0 && len <= 18 {
+        let digits = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        if (digits[0] != b'0' || len == 1) && digits.iter().all(u8::is_ascii_digit) {
+            return digits.iter().fold(0i64, |value, &c| value * 10 + (c - b'0') as i64).hashed();
         }
-        let id = Text(u32::try_from(self.values.len()).expect("text pool exhausted"));
-        let value = Arc::<str>::from(s);
-        self.values.push(value.clone());
-        self.keys.insert(value, id);
-        id
     }
-    fn resolve(&self, text: Text) -> &str {
-        self.values.get(text.0 as usize).unwrap()
+    hash_memory(at, len)
+}
+
+fn write_hex(from: usize, len: usize, to: usize) {
+    let (from, to) = (from as *const u8, to as *mut u8);
+    let digits = HEX.as_ptr();
+    let mut i = 0;
+    while i + 16 <= len {
+        let bytes = u8x16::from_array(unsafe { *(from.add(i) as *const [u8; 16]) });
+        let digit = |value: u8x16| {
+            let letter = value.simd_gt(u8x16::splat(9));
+            value + letter.select(u8x16::splat(b'a' - 10), u8x16::splat(b'0'))
+        };
+        let (first, second) = digit(bytes >> u8x16::splat(4)).interleave(digit(bytes & u8x16::splat(15)));
+        unsafe {
+            *(to.add(2 * i) as *mut [u8; 16]) = first.to_array();
+            *(to.add(2 * i + 16) as *mut [u8; 16]) = second.to_array();
+        }
+        i += 16;
+    }
+    while i < len {
+        unsafe {
+            let byte = *from.add(i) as usize;
+            *to.add(2 * i) = *digits.add(byte >> 4);
+            *to.add(2 * i + 1) = *digits.add(byte & 15);
+        }
+        i += 1;
     }
 }
 
-impl Heap {
-    pub fn text(&self, s: &str) -> Text {
-        self.strings().access().intern(s)
+fn number_size(n: i64) -> usize {
+    let mut size = 1;
+    let mut limit = 10i64;
+    while n >= limit && size < 18 {
+        size += 1;
+        limit *= 10;
     }
-    pub fn bytes(&self, input: &[u8]) -> Bytes {
-        self.buffer(input.to_vec())
-    }
-    pub fn buffer(&self, v: Vec<u8>) -> Bytes {
-        Bytes(alloc(self, v))
+    size
+}
+
+fn write_number(n: i64, to: usize, size: usize) {
+    let mut left = n;
+    let mut i = size;
+    while i > 0 {
+        i -= 1;
+        unsafe { *((to + i) as *mut u8) = b'0' + (left % 10) as u8 };
+        left /= 10;
     }
 }
+
+// Reserve a header and the bytes after it.
+#[inline(always)]
+fn contents(len: usize) -> (usize, usize) {
+    let at = reserve((16 + len + 7) & !7);
+    (at, at + 16)
+}
+
+#[inline(always)]
+fn copy_to(from: usize, to: usize, len: usize) {
+    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+}
+
+// Start a concatenation: copy its first part to a place with room for more.
+// A chain of them extends the bytes that the last one wrote. The second link
+// reserves room for the rest, so a chain copies each byte about twice.
+fn joined(a: usize, a_len: usize, more: usize) -> (usize, usize) {
+    let len = a_len + more;
+    if shared() {
+        let (at, data) = contents(len);
+        copy_to(a, data, a_len);
+        return (at, data);
+    }
+    unsafe {
+        let root = root();
+        let mut room = len;
+        if a_len != 0 && a + a_len == (*root).joined_end {
+            if a + len <= (*root).joined_limit {
+                (*root).joined_end = a + len;
+                return (reserve(16), a);
+            }
+            room = 2 * len;
+        }
+        let (at, data) = contents(room);
+        copy_to(a, data, a_len);
+        (*root).joined_end = data + len;
+        (*root).joined_limit = data + room;
+        (at, data)
+    }
+}
+
+// Any number of strings in one step.
+pub fn sum<const N: usize>(parts: [Text; N]) -> Text {
+    let mut more = 0;
+    for part in &parts {
+        more += part.size();
+    }
+    let first = parts[0];
+    let size = first.size();
+    let written = first.kind() == 0;
+    more -= size;
+    if written && more == 0 {
+        return first;
+    }
+    let (at, data) = if written {
+        joined(first.stored().data, size, more)
+    } else {
+        joined(0, 0, size + more)
+    };
+    let mut to = data;
+    for (i, part) in parts.iter().enumerate() {
+        if i != 0 || !written {
+            part.write(to);
+        }
+        to += part.size();
+    }
+    Text::header(at, data, size + more)
+}
+
+pub fn text_of(s: &str) -> Text {
+    let (at, data) = contents(s.len());
+    copy_to(s.as_ptr() as usize, data, s.len());
+    Text::header(at, data, s.len())
+}
+
+// Read a file of this size straight into the heap. It can be longer than its
+// size says, and then the rest follows in parts.
+pub fn unread<F: Fn(*mut u8, usize) -> isize + Drop>(size: usize, read: F) -> Option<Bytes> {
+    let mut room = size + 1;
+    let (mut at, mut data) = contents(room);
+    let mut len = 0usize;
+    loop {
+        let count = read((data + len) as *mut u8, room - len);
+        if count < 0 {
+            return None;
+        }
+        len += count as usize;
+        if count == 0 || len == size {
+            // An empty read confirms the end only where the size was wrong.
+            if count == 0 || size != 0 {
+                return Some(Bytes::header(at, data, len, len as u32));
+            }
+        }
+        if len == room {
+            room *= 2;
+            let (next, moved) = contents(room);
+            copy_to(data, moved, len);
+            (at, data) = (next, moved);
+        }
+    }
+}
+
+pub fn buffer(v: &[u8]) -> Bytes {
+    let (at, data) = contents(v.len());
+    copy_to(v.as_ptr() as usize, data, v.len());
+    Bytes::header(at, data, v.len(), v.len() as u32)
+}
+
+impl Text {
+    #[inline(always)]
+    pub fn word(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl PartialEq for Text {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        if self.0 == other.0 {
+            return true;
+        }
+        if (self.0.get() | other.0.get()) >> 62 != 0 {
+            return self.differs_in_form(*other);
+        }
+        let (a, b) = (self.stored(), other.stored());
+        a.len == b.len
+            && (a.hash == b.hash || a.hash == 0 || b.hash == 0)
+            && same_memory(a.data, b.data, a.len as usize)
+    }
+}
+impl Eq for Text {}
 
 impl Pack for Text {
     const KIND: u32 = 100005;
-    fn bits(self) -> u64 {
-        self.0 as u64
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        tagged(Self::KIND, (self.plain().0.get() & 0xffff_ffff) as u32)
     }
-    fn from_bits(bits: u64) -> Self {
-        Self(u32::try_from(bits).unwrap())
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        Self::literal(enum_bits(value))
     }
 }
 
 pub trait Show {
-    fn show(self, h: &Heap) -> Text;
+    fn show(self) -> Text;
 }
-pub fn display<T: Show>(h: &Heap, x: T) -> Text {
-    x.show(h)
+#[inline(always)]
+pub fn display<T: Show>(x: T) -> Text {
+    x.show()
 }
 
 impl Show for bool {
-    fn show(self, h: &Heap) -> Text {
-        h.text(if self { "true" } else { "false" })
+    fn show(self) -> Text {
+        text_of(if self { "true" } else { "false" })
     }
 }
 impl Show for i64 {
-    fn show(self, h: &Heap) -> Text {
-        h.text(&self.to_string())
+    #[inline(always)]
+    fn show(self) -> Text {
+        if self.cast_unsigned() <= LAST_NUMBER.cast_unsigned() {
+            return Text(unsafe { NonZeroU64::new_unchecked(NUMBER | self.cast_unsigned()) });
+        }
+        spelled_out(self)
     }
 }
+#[cold]
+#[inline(never)]
+fn spelled_out(number: i64) -> Text {
+    text_of(&number.to_string())
+}
 impl Show for i128 {
-    fn show(self, h: &Heap) -> Text {
-        h.text(&self.to_string())
+    fn show(self) -> Text {
+        if self >= 0 && self <= LAST_NUMBER as i128 {
+            return (self as i64).show();
+        }
+        text_of(&self.to_string())
     }
 }
 impl Show for f64 {
-    fn show(self, h: &Heap) -> Text {
-        h.text(&self.to_string())
+    fn show(self) -> Text {
+        text_of(&self.to_string())
     }
 }
 impl Show for Bytes {
-    fn show(self, h: &Heap) -> Text {
-        self.with(h, |s| h.text(&String::from_utf8_lossy(s)))
+    fn show(self) -> Text {
+        let s = self.as_slice();
+        if std::str::from_utf8(s).is_ok() {
+            return self.to_text();
+        }
+        text_of(&String::from_utf8_lossy(s))
     }
 }
 
 impl Text {
-    pub fn string(self, h: &Heap) -> String {
-        h.strings().access().resolve(self).to_string()
+    #[inline(always)]
+    fn header(at: usize, data: usize, len: usize) -> Text {
+        unsafe {
+            *(at as *mut Str) = Str {
+                data,
+                len: len as u32,
+                hash: 0,
+            }
+        };
+        Text::literal((at >> 3) as u32)
     }
-    pub fn append(self, h: &Heap, dest: &mut String) {
-        dest.push_str(h.strings().access().resolve(self));
+    // The generator lays the literals out and knows where each one starts.
+    #[inline(always)]
+    pub const fn literal(slot: u32) -> Text {
+        Text(unsafe { NonZeroU64::new_unchecked(slot as u64) })
     }
-    pub fn plus(self, h: &Heap, other: Text) -> Text {
-        let mut s = self.string(h);
-        other.append(h, &mut s);
-        h.text(&s)
+    // 0 for a string in the heap, 1 for a number, 2 for hex digits.
+    #[inline(always)]
+    fn kind(self) -> u64 {
+        self.0.get() >> 62
     }
-    pub fn compare(self, h: &Heap, other: Text) -> i64 {
-        let values = h.strings().access();
-        values.resolve(self).cmp(values.resolve(other)) as i64
+    #[inline(always)]
+    fn stored<'a>(self) -> &'a Str {
+        unsafe { &*(((self.0.get() & 0xffff_ffff) << 3) as *const Str) }
     }
-    pub fn length(self, h: &Heap) -> i64 {
-        h.strings().access().resolve(self).chars().count() as i64
+    #[inline(always)]
+    fn number(self) -> i64 {
+        (self.0.get() & (NUMBER - 1)).cast_signed()
     }
-    pub fn byte_length(self, h: &Heap) -> i64 {
-        h.strings().access().resolve(self).len() as i64
+    #[inline(always)]
+    fn digits(self) -> Bytes {
+        Bytes(Id::from_slot((self.0.get() & 0xffff_ffff) as u32))
     }
-    pub fn to_utf8(self, h: &Heap) -> Bytes {
-        // Release the interner before entering the byte pool. Concurrent
-        // callback readers convert bytes to text in the opposite direction.
-        let bytes = h.strings().access().resolve(self).as_bytes().to_vec();
-        h.buffer(bytes)
-    }
-    pub fn slice(self, h: &Heap, start: i64, end: i64) -> Text {
-        let (a, b) = bounds(start, end, self.length(h) as usize);
-        let s: String = self.string(h).chars().skip(a).take(b - a).collect();
-        h.text(&s)
-    }
-    pub fn suffix(self, h: &Heap, start: i64) -> Text {
-        self.slice(h, start, self.length(h))
-    }
-    pub fn starts_with(self, h: &Heap, key: Text) -> bool {
-        self.string(h).starts_with(key.string(h).as_str())
-    }
-    pub fn ends_with(self, h: &Heap, key: Text) -> bool {
-        self.string(h).ends_with(key.string(h).as_str())
-    }
-    pub fn includes(self, h: &Heap, key: Text) -> bool {
-        self.string(h).contains(key.string(h).as_str())
-    }
-    pub fn split(self, h: &Heap, sep: Text) -> List<Text> {
-        let s = self.string(h);
-        let delimiter = sep.string(h);
-        list(h, s.split(delimiter.as_str()).map(|item| h.text(item)).collect())
-    }
-    pub fn replace(self, h: &Heap, old: Text, new: Text) -> Text {
-        h.text(&self.string(h).replacen(old.string(h).as_str(), &new.string(h), 1))
-    }
-    pub fn replace_all(self, h: &Heap, old: Text, new: Text) -> Text {
-        h.text(&self.string(h).replace(old.string(h).as_str(), &new.string(h)))
-    }
-    pub fn to_lower_case(self, h: &Heap) -> Text {
-        h.text(&self.string(h).to_lowercase())
-    }
-    pub fn to_upper_case(self, h: &Heap) -> Text {
-        h.text(&self.string(h).to_uppercase())
-    }
-    pub fn repeat(self, h: &Heap, n: i64) -> Res<Text> {
-        if n < 0 {
-            return Err(h.error(Reason::InvalidArgument, "negative repetition count"));
+    // The size in bytes.
+    #[inline(always)]
+    fn size(self) -> usize {
+        match self.kind() {
+            0 => self.stored().len as usize,
+            1 => number_size(self.number()),
+            _ => 2 * self.digits().0.get().len as usize,
         }
-        Ok(h.text(&self.string(h).repeat(n as usize)))
     }
-    pub fn code_point_at(self, h: &Heap, index: i64) -> Option<i64> {
-        self.string(h)
+    fn write(self, to: usize) {
+        match self.kind() {
+            0 => copy_to(self.stored().data, to, self.stored().len as usize),
+            1 => write_number(self.number(), to, number_size(self.number())),
+            _ => write_hex(self.digits().0.get().data, self.digits().0.get().len as usize, to),
+        }
+    }
+    #[inline(always)]
+    pub fn plain(self) -> Text {
+        if self.kind() == 0 { self } else { self.spelled() }
+    }
+    #[cold]
+    #[inline(never)]
+    fn spelled(self) -> Text {
+        let size = self.size();
+        let (at, data) = contents(size);
+        self.write(data);
+        Self::header(at, data, size)
+    }
+    #[cold]
+    #[inline(never)]
+    fn differs_in_form(self, other: Text) -> bool {
+        match (self.kind(), other.kind()) {
+            (1, 1) => false,
+            (2, 2) => same_bytes(self.digits(), other.digits()),
+            _ => self.hash() == other.hash() && self.as_str() == other.as_str(),
+        }
+    }
+    // A number that needs no parsing.
+    #[inline(always)]
+    pub fn as_number(self) -> Option<i64> {
+        if self.kind() == 1 { Some(self.number()) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_str(self) -> &'static str {
+        let s = self.plain().stored();
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(s.data as *const u8, s.len as usize)) }
+    }
+    pub fn string(self) -> String {
+        self.as_str().to_string()
+    }
+    #[inline(always)]
+    pub fn hash(self) -> u32 {
+        if self.kind() == 1 {
+            return self.number().hashed();
+        }
+        if self.kind() == 0 && self.stored().hash != 0 {
+            return self.stored().hash;
+        }
+        self.compute_hash()
+    }
+    #[inline(never)]
+    fn compute_hash(self) -> u32 {
+        if self.kind() == 0 {
+            let s = self.stored();
+            let hash = hash_text(s.data, s.len as usize);
+            unsafe { (*(s as *const Str as *mut Str)).hash = hash };
+            return hash;
+        }
+        // The buffer keeps 30 bits of the hash, so everyone sees only those.
+        let s = self.digits().0.get();
+        if s.cap & !FLAGS != 0 {
+            return s.cap & !FLAGS;
+        }
+        let mut short = std::mem::MaybeUninit::<[u8; 512]>::uninit();
+        let len = s.len as usize;
+        let hash = if len <= 256 {
+            write_hex(s.data, len, &raw mut short as usize);
+            hash_text(&raw const short as usize, 2 * len)
+        } else {
+            hash_memory(self.spelled().stored().data, 2 * len)
+        };
+        unsafe { (*self.digits().0.ptr()).cap = s.cap | hash };
+        hash
+    }
+    pub fn plus(self, other: Text) -> Text {
+        sum([self, other])
+    }
+    pub fn compare(self, other: Text) -> i64 {
+        // Hex digits sort like the bytes that they stand for.
+        if self.kind() == 2 && other.kind() == 2 {
+            return self.digits().compare(other.digits());
+        }
+        self.as_str().cmp(other.as_str()) as i64
+    }
+    pub fn length(self) -> i64 {
+        self.as_str().chars().count() as i64
+    }
+    #[inline(always)]
+    pub fn byte_length(self) -> i64 {
+        self.size() as i64
+    }
+    pub fn to_utf8(self) -> Bytes {
+        let s = self.plain().stored();
+        Bytes::header(reserve(16), s.data, s.len as usize, SHARED)
+    }
+    pub fn slice(self, start: i64, end: i64) -> Text {
+        let s = self.as_str();
+        let (a, b) = bounds(start, end, self.length() as usize);
+        let text: String = s.chars().skip(a).take(b - a).collect();
+        text_of(&text)
+    }
+    pub fn suffix(self, start: i64) -> Text {
+        self.slice(start, self.length())
+    }
+    pub fn starts_with(self, key: Text) -> bool {
+        self.as_str().starts_with(key.as_str())
+    }
+    pub fn ends_with(self, key: Text) -> bool {
+        self.as_str().ends_with(key.as_str())
+    }
+    pub fn includes(self, key: Text) -> bool {
+        self.as_str().contains(key.as_str())
+    }
+    pub fn split(self, sep: Text) -> List<Text> {
+        let out = new_list();
+        for item in self.as_str().split(sep.as_str()) {
+            out.push(text_of(item));
+        }
+        out
+    }
+    pub fn replace(self, old: Text, new: Text) -> Text {
+        text_of(&self.as_str().replacen(old.as_str(), new.as_str(), 1))
+    }
+    pub fn replace_all(self, old: Text, new: Text) -> Text {
+        text_of(&self.as_str().replace(old.as_str(), new.as_str()))
+    }
+    pub fn to_lower_case(self) -> Text {
+        text_of(&self.as_str().to_lowercase())
+    }
+    pub fn to_upper_case(self) -> Text {
+        text_of(&self.as_str().to_uppercase())
+    }
+    pub fn repeat(self, n: i64) -> Res<Text> {
+        if n < 0 {
+            return Err(error(Reason::InvalidArgument, "negative repetition count"));
+        }
+        Ok(text_of(&self.as_str().repeat(n as usize)))
+    }
+    pub fn code_point_at(self, index: i64) -> Option<i64> {
+        self.as_str()
             .chars()
             .nth(usize::try_from(index).ok()?)
             .map(|c| c as i64)
     }
-    pub fn to_code_points(self, h: &Heap) -> List<i64> {
-        list(h, self.string(h).chars().map(|c| c as i64).collect())
+    pub fn to_code_points(self) -> List<i64> {
+        let out = new_list();
+        for c in self.as_str().chars() {
+            out.push(c as i64);
+        }
+        out
     }
 }
 
-pub fn from_code_points(h: &Heap, points: List<i64>) -> Res<Text> {
+pub fn from_code_points(points: List<i64>) -> Res<Text> {
     let mut s = String::new();
-    for v in points.walk(h) {
+    for v in points.walk() {
         if v < 0 || v > 0x10ffff {
-            return Err(h.error(Reason::InvalidArgument, "bad code point"));
+            return Err(error(Reason::InvalidArgument, "bad code point"));
         }
         match char::from_u32(v as u32) {
             Some(c) => s.push(c),
-            None => return Err(h.error(Reason::InvalidArgument, "surrogate code point")),
+            None => return Err(error(Reason::InvalidArgument, "surrogate code point")),
         }
     }
-    Ok(h.text(&s))
+    Ok(text_of(&s))
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Bytes(Id<Vec<u8>>);
+impl Stored for Buffer {
+    const TAG: u32 = 100008;
+}
 
 impl Pack for Bytes {
-    const KIND: u32 = <Vec<u8> as Stored>::TAG;
-    fn bits(self) -> u64 {
-        self.0.bits()
+    const KIND: u32 = Buffer::TAG;
+    #[inline(always)]
+    fn variant(self) -> Variant {
+        self.0.variant()
     }
-    fn from_bits(bits: u64) -> Self {
-        Self(Id::from_bits(bits))
+    #[inline(always)]
+    fn from_variant(value: Variant) -> Self {
+        Self(Id::from_variant(value))
     }
 }
 
-pub fn same_bytes<T: Into<Option<Bytes>>>(h: &Heap, a: T, b: T) -> bool {
+#[inline(always)]
+pub fn same_bytes<T: Into<Option<Bytes>>>(a: T, b: T) -> bool {
     match (a.into(), b.into()) {
         (Some(x), Some(y)) => {
-            x == y || {
-                let bytes = x.0.storage(h).access();
-                x.0.in_pool(&bytes) == y.0.in_pool(&bytes)
-            }
+            let (a, b) = (x.0.get(), y.0.get());
+            a.len == b.len && same_memory(a.data, b.data, a.len as usize)
         }
-        (x, y) => x == y,
+        (None, None) => true,
+        _ => false,
     }
 }
 
-#[derive(Drop)]
-pub struct Octets<'a>(Walk<'a, u8>);
-impl<'a> Iterator for Octets<'a> {
-    type Item = i64;
-    fn next(&mut self) -> Option<i64> {
-        self.0.next().map(|n| n as i64)
+// Less than, equal to or more than zero, by the first byte that differs.
+pub fn compare_bytes(a: Bytes, b: Bytes) -> i64 {
+    let (a, b) = (a.0.get(), b.0.get());
+    let (left, right) = unsafe {
+        (
+            std::slice::from_raw_parts(a.data as *const u8, a.len as usize),
+            std::slice::from_raw_parts(b.data as *const u8, b.len as usize),
+        )
+    };
+    left.cmp(right) as i64
+}
+
+// same_bytes for a slice that nothing keeps.
+pub fn same_range(text: Bytes, start: i64, end: i64, other: Bytes) -> bool {
+    let (text, other) = (text.0.get(), other.0.get());
+    let (a, b) = bounds(start, end, text.len as usize);
+    b - a == other.len as usize && same_memory(text.data + a, other.data, b - a)
+}
+
+// Two values that identify the same buffer.
+impl PartialEq for Bytes {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
     }
+}
+impl Eq for Bytes {}
+
+#[derive(Clone, Copy)]
+pub struct Octets {
+    bytes: Bytes,
+    index: u32,
+}
+impl Iterator for Octets {
+    type Item = i64;
+    #[inline(always)]
+    fn next(&mut self) -> Option<i64> {
+        let head = self.bytes.0.get();
+        if self.index >= head.len {
+            return None;
+        }
+        let byte = unsafe { *(head.data as *const u8).add(self.index as usize) };
+        self.index += 1;
+        Some(byte as i64)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wrong_byte() -> ! {
+    raise(error(Reason::Error, "byte index out of range"))
 }
 
 const HEX: &[u8] = b"0123456789abcdef";
+
 impl Bytes {
-    pub fn with<T, F: FnOnce(&[u8]) -> T>(self, h: &Heap, f: F) -> T {
-        f(self.0.in_pool(&self.0.storage(h).access()))
-    }
-    pub fn octets(self, h: &Heap) -> Octets<'_> {
-        Octets(self.0.walk(h))
+    // What tells these bytes from all others in the heap: identity::key_of.
+    #[inline(always)]
+    pub fn slot(self) -> u32 {
+        self.0.slot()
     }
     #[inline(always)]
-    pub fn byte(self, h: &Heap, i: i64) -> i64 {
-        self.0.item(h, i) as i64
+    fn header(at: usize, data: usize, len: usize, cap: u32) -> Bytes {
+        unsafe {
+            *(at as *mut Buffer) = Buffer {
+                data,
+                len: len as u32,
+                cap,
+            }
+        };
+        Bytes(Id::from_address(at))
     }
-    pub fn push_byte(self, h: &Heap, value: i64) -> Res<()> {
-        if value < 0 || value > 255 {
-            return Err(h.error(Reason::InvalidArgument, "invalid byte"));
+    #[inline(always)]
+    pub const fn literal(slot: u32) -> Bytes {
+        Bytes(Id::from_slot(slot))
+    }
+    #[inline(always)]
+    pub fn as_slice(self) -> &'static [u8] {
+        let s = self.0.get();
+        unsafe { std::slice::from_raw_parts(s.data as *const u8, s.len as usize) }
+    }
+    #[inline(always)]
+    fn share(self) {
+        // Give up the space for more bytes too. A concatenation can use it.
+        unsafe {
+            let cap = (*self.0.ptr()).cap;
+            if cap & SHARED == 0 {
+                (*self.0.ptr()).cap = SHARED | (cap & LITERAL);
+            }
         }
-        self.0.push(h, value as u8);
+    }
+    // The caller has checked that these bytes are UTF-8.
+    pub fn to_text(self) -> Text {
+        self.share();
+        let s = self.0.get();
+        Text::header(reserve(16), s.data, s.len as usize)
+    }
+    #[inline(always)]
+    pub fn octets(self) -> Octets {
+        Octets { bytes: self, index: 0 }
+    }
+    #[inline(always)]
+    pub fn byte(self, i: i64) -> i64 {
+        let s = self.0.get();
+        let n = if i < 0 { i.wrapping_add(s.len as i64) } else { i };
+        if n.cast_unsigned() >= s.len as u64 {
+            wrong_byte();
+        }
+        unsafe { *(s.data as *const u8).add(n as usize) as i64 }
+    }
+    // Move to bytes of our own, with space for more.
+    #[inline(never)]
+    fn own(self, cap: usize) {
+        let s = *self.0.get();
+        if s.cap & LITERAL != 0 {
+            raise(error(Reason::Error, "write to a literal"));
+        }
+        let data = reserve(rounded_up(cap));
+        copy_to(s.data, data, s.len as usize);
+        unsafe {
+            (*self.0.ptr()).data = data;
+            (*self.0.ptr()).cap = rounded_up(cap) as u32;
+        }
+    }
+    #[inline(always)]
+    pub fn push_byte(self, value: i64) -> Res<()> {
+        if value < 0 || value > 255 {
+            return Err(error(Reason::InvalidArgument, "invalid byte"));
+        }
+        let head = self.0.ptr();
+        unsafe {
+            let len = (*head).len;
+            // A literal and a slice have no space of their own.
+            if len >= (*head).cap || (*head).cap & FLAGS != 0 {
+                self.own((len as usize * 2).max(24));
+            }
+            *((*head).data as *mut u8).add(len as usize) = value as u8;
+            (*head).len = len + 1;
+        }
         Ok(())
     }
-    pub fn put_byte(self, h: &Heap, i: i64, value: i64) {
-        self.0.replace(h, i, (value & 255) as u8);
+    pub fn put_byte(self, i: i64, value: i64) {
+        let s = self.0.get();
+        let n = if i < 0 { i.wrapping_add(s.len as i64) } else { i };
+        if n.cast_unsigned() >= s.len as u64 {
+            wrong_byte();
+        }
+        if s.cap & SHARED != 0 {
+            self.own(s.len as usize);
+        }
+        unsafe { *((*self.0.ptr()).data as *mut u8).add(n as usize) = (value & 255) as u8 };
     }
     #[inline(always)]
-    pub fn length(self, h: &Heap) -> i64 {
-        self.0.length(h)
+    pub fn length(self) -> i64 {
+        self.0.get().len as i64
     }
-    pub fn concat(self, h: &Heap, other: Self) -> Self {
-        Self(self.0.concat(h, other.0))
-    }
-    pub fn slice(self, h: &Heap, start: i64, end: i64) -> Self {
-        Self(self.0.slice(h, start, end))
-    }
-    pub fn suffix(self, h: &Heap, start: i64) -> Self {
-        Self(self.0.suffix(h, start))
-    }
-    pub fn to_array(self, h: &Heap) -> List<i64> {
-        list(h, self.octets(h).collect())
-    }
-    pub fn index_of(self, h: &Heap, v: i64) -> Option<i64> {
-        if v < 0 || v > 255 {
-            return None;
+    pub fn concat(self, other: Self) -> Self {
+        let (a, b) = (self.0.get(), other.0.get());
+        let (size, more) = (a.len as usize, b.len as usize);
+        let before = a.data;
+        let (at, data) = joined(before, size, more);
+        copy_to(b.data, data + size, more);
+        // Space after shared bytes can hold a longer copy of them. Mark both
+        // so a write to either one moves first.
+        if data == before {
+            unsafe { (*self.0.ptr()).cap = SHARED | (a.cap & LITERAL) };
+            return Self::header(at, data, size + more, SHARED);
         }
-        self.0.identity_index(h, v as u8)
+        Self::header(at, data, size + more, (size + more) as u32)
     }
-    pub fn includes(self, h: &Heap, v: i64) -> bool {
-        v >= 0 && v <= 255 && self.0.includes(h, v as u8)
+    pub fn slice(self, start: i64, end: i64) -> Self {
+        self.share();
+        let s = self.0.get();
+        let (a, b) = bounds(start, end, s.len as usize);
+        Self::header(reserve(16), s.data + a, b - a, SHARED)
     }
-    pub fn fits_template(self, h: &Heap, prefix: Self, suffix: Self) -> bool {
-        let bytes = self.0.storage(h).access();
-        let input = self.0.in_pool(&bytes);
-        let start = prefix.0.in_pool(&bytes);
-        let end = suffix.0.in_pool(&bytes);
+    pub fn suffix(self, start: i64) -> Self {
+        self.slice(start, self.length())
+    }
+    pub fn to_array(self) -> List<i64> {
+        let out = new_list();
+        for byte in self.octets() {
+            out.push(byte);
+        }
+        out
+    }
+    pub fn index_of(self, v: i64) -> Option<i64> {
+        self.octets().position(|byte| byte == v).map(|i| i as i64)
+    }
+    pub fn includes(self, v: i64) -> bool {
+        self.octets().any(|byte| byte == v)
+    }
+    pub fn fits_template(self, prefix: Self, suffix: Self) -> bool {
+        let (input, start, end) = (self.as_slice(), prefix.as_slice(), suffix.as_slice());
         input.len() >= start.len() + end.len() && input.starts_with(start) && input.ends_with(end)
     }
-    pub fn compare(self, h: &Heap, other: Self) -> i64 {
-        let bytes = self.0.storage(h).access();
-        self.0.in_pool(&bytes).cmp(other.0.in_pool(&bytes)) as i64
+    pub fn compare(self, other: Self) -> i64 {
+        self.as_slice().cmp(other.as_slice()) as i64
     }
-    pub fn to_hex(self, h: &Heap) -> Text {
-        self.with(h, |data| {
-            let mut s = String::with_capacity(2 * data.len());
-            for &byte in data {
-                s.push(HEX[(byte >> 4) as usize] as char);
-                s.push(HEX[(byte & 15) as usize] as char);
-            }
-            h.text(&s)
-        })
+    // Hex digits need a header of their own. The buffer can change later, unless it is a name,
+    // which keeps the hash for all.
+    pub fn to_hex(self) -> Text {
+        if self.is_name() {
+            return Text(unsafe { NonZeroU64::new_unchecked(DIGITS | self.0.slot() as u64) });
+        }
+        self.share();
+        let s = self.0.get();
+        let at = reserve(16);
+        Self::header(at, s.data, s.len as usize, SHARED);
+        Text(unsafe { NonZeroU64::new_unchecked(DIGITS | (at >> 3) as u64) })
     }
 }
 
-pub fn from_hex(h: &Heap, text: Text) -> Res<Bytes> {
-    let s = text.string(h);
-    if s.len() % 2 != 0 {
-        return Err(h.error(Reason::InvalidArgument, "hex string must have even length"));
+// Bytes as a map key. Nothing writes to a key while it is in a map.
+// A map holds the name with the bytes of its key. So a search compares handles and reads
+// nothing of the keys, and a key that isn't a name yet is in no map.
+impl Key for Bytes {
+    type Mark = ();
+    #[inline(always)]
+    fn known(self) -> Option<Self> {
+        if self.is_name() { Some(self) } else { self.name() }
     }
-    let mut data = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().chunks_exact(2) {
-        match ((pair[0] as char).to_digit(16), (pair[1] as char).to_digit(16)) {
-            (Some(a), Some(b)) => data.push((a * 16 + b) as u8),
-            _ => return Err(h.error(Reason::InvalidArgument, "invalid hex digit")),
+    #[inline(always)]
+    fn kept(self) -> Self {
+        if self.is_name() { self } else { self.make_name() }
+    }
+    #[inline(always)]
+    fn hashed(self) -> u32 {
+        let mixed = self.0.slot().wrapping_mul(0x9e37_79b9);
+        mixed ^ mixed >> 15 | 1
+    }
+    #[inline(always)]
+    fn same_key(self, other: Self) -> bool {
+        self.0 == other.0
+    }
+    #[inline(always)]
+    fn mark(_hash: u32) {}
+    #[inline(always)]
+    fn may_match(_mark: (), held: Self, _hash: u32, key: Self) -> bool {
+        held.0 == key.0
+    }
+    #[inline(always)]
+    fn held_hash(_mark: (), held: Self) -> u32 {
+        if held.is_name() { held.hashed() } else { 0 }
+    }
+    #[inline(always)]
+    fn delete(_mark: &mut (), held: &mut Self) {
+        // No name is here.
+        *held = Bytes(Id::from_address(LITERALS));
+    }
+    #[inline(always)]
+    fn bits(self) -> u64 {
+        self.0.slot() as u64
+    }
+}
+
+impl Bytes {
+    #[inline(always)]
+    fn is_name(self) -> bool {
+        self.0.slot() >= (NAMES >> 3) as u32
+    }
+    // The name with these bytes, if there is one.
+    #[inline(never)]
+    fn name(self) -> Option<Bytes> {
+        let s = self.0.get();
+        find_name(s.data, s.len as usize, hash_name(s.data, s.len as usize)).ok()
+    }
+    #[inline(never)]
+    fn make_name(self) -> Bytes {
+        match self.name() {
+            Some(name) => name,
+            None => {
+                let s = self.0.get();
+                add_name(s.data, s.len as usize)
+            }
         }
     }
-    Ok(h.buffer(data))
 }
 
-pub fn from_array(h: &Heap, values: List<i64>) -> Res<Bytes> {
-    let mut data = Vec::with_capacity(values.length(h) as usize);
-    for n in values.walk(h) {
+#[inline(always)]
+fn rounded_up(size: usize) -> usize {
+    (size + 7) & !7
+}
+
+#[inline(always)]
+fn hex_digit(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => 255,
+    }
+}
+
+pub fn from_hex(text: Text) -> Res<Bytes> {
+    if text.kind() == 2 {
+        let s = text.digits().0.get();
+        return Ok(Bytes::header(reserve(16), s.data, s.len as usize, SHARED));
+    }
+    let s = text.as_str().as_bytes();
+    if s.len() % 2 != 0 {
+        return Err(error(Reason::InvalidArgument, "hex string must have even length"));
+    }
+    let len = s.len() / 2;
+    let (at, data) = contents(len);
+    for i in 0..len {
+        let (a, b) = unsafe { (hex_digit(*s.as_ptr().add(2 * i)), hex_digit(*s.as_ptr().add(2 * i + 1))) };
+        if a == 255 || b == 255 {
+            return Err(error(Reason::InvalidArgument, "invalid hex digit"));
+        }
+        unsafe { *(data as *mut u8).add(i) = a << 4 | b };
+    }
+    Ok(Bytes::header(at, data, len, len as u32))
+}
+
+pub fn from_array(values: List<i64>) -> Res<Bytes> {
+    let mut data = Vec::with_capacity(values.length() as usize);
+    for n in values.walk() {
         if n < 0 || n > 255 {
-            return Err(h.error(Reason::InvalidArgument, "invalid octet"));
+            return Err(error(Reason::InvalidArgument, "invalid octet"));
         }
         data.push(n as u8);
     }
-    Ok(h.buffer(data))
+    Ok(buffer(&data))
 }
 
-pub fn from_utf8(h: &Heap, data: Bytes) -> Res<Text> {
-    data.with(h, |s| match std::str::from_utf8(s) {
-        Ok(text) => Ok(h.text(text)),
-        Err(_) => Err(h.error(Reason::InvalidArgument, "invalid UTF-8")),
+pub fn from_utf8(data: Bytes) -> Res<Text> {
+    match std::str::from_utf8(data.as_slice()) {
+        Ok(_) => Ok(data.to_text()),
+        Err(_) => Err(error(Reason::InvalidArgument, "invalid UTF-8")),
+    }
+}
+
+pub fn zeroes(n: i64) -> Res<Bytes> {
+    if n < 0 {
+        return Err(error(Reason::InvalidArgument, "negative buffer size"));
+    }
+    Ok(buffer(&vec![0; n as usize]))
+}
+
+// Cache keys are bytes that only ever get compared, never read as text.
+impl Bytes {
+    #[inline(always)]
+    fn extend(self, size: usize) -> usize {
+        let head = self.0.ptr();
+        unsafe {
+            let len = (*head).len as usize;
+            if len + size > (*head).cap as usize || (*head).cap & FLAGS != 0 {
+                self.own((2 * (len + size)).max(48));
+            }
+            (*head).len = (len + size) as u32;
+            (*head).data + len
+        }
+    }
+}
+#[inline(always)]
+pub fn push_key_word(data: Bytes, value: i64, size: i64) {
+    let to = data.extend(8);
+    unsafe {
+        (to as *mut u64).write_unaligned(value.cast_unsigned());
+        (*data.0.ptr()).len -= 8 - size as u32;
+    }
+}
+pub fn push_key_text(data: Bytes, value: Bytes) {
+    let from = value.0.get();
+    push_key_word(data, from.len as i64, 4);
+    let to = data.extend(from.len as usize);
+    copy_to(from.data, to, from.len as usize);
+}
+pub fn extend_bytes(output: Bytes, input: Bytes) {
+    let more = input.0.get().len as usize;
+    let to = output.extend(more);
+    copy_to(input.0.get().data, to, more);
+}
+pub fn repeat_byte(output: Bytes, byte: i64, count: i64) {
+    let to = output.extend(count as usize);
+    unsafe { std::ptr::write_bytes(to as *mut u8, byte as u8, count as usize) };
+}
+#[inline(always)]
+pub fn cache_key_text(data: Bytes) -> Text {
+    data.to_text()
+}
+
+pub fn join_bytes(parts: List<Bytes>, separator: Bytes) -> Bytes {
+    let (parts, separator) = (parts.items(), separator.0.get());
+    let gaps = parts.len().saturating_sub(1) * separator.len as usize;
+    let size = gaps + parts.iter().map(|it| it.0.get().len as usize).sum::<usize>();
+    let (at, data) = contents(size);
+    let mut end = data;
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            copy_to(separator.data, end, separator.len as usize);
+            end += separator.len as usize;
+        }
+        let part = part.0.get();
+        copy_to(part.data, end, part.len as usize);
+        end += part.len as usize;
+    }
+    Bytes::header(at, data, size, size as u32)
+}
+// Types are told apart by their handles, so neither of these reads one.
+fn type_handles<'a, T: 'a>(types: Option<List<Id<T>>>) -> &'a [Id<T>] {
+    match types {
+        Some(types) => types.items(),
+        None => &[],
+    }
+}
+pub fn hash_types<T>(seed: i64, types: Option<List<Id<T>>>) -> i64 {
+    hash_handles(seed, type_handles(types), None)
+}
+// The same for the list with one more type at its end.
+pub fn hash_types_and_last<T>(seed: i64, types: List<Id<T>>, last: Id<T>) -> i64 {
+    hash_handles(seed, types.items(), Some(last))
+}
+#[inline(always)]
+fn hash_handles<T>(seed: i64, types: &[Id<T>], last: Option<Id<T>>) -> i64 {
+    let count = types.len() as u64 + last.is_some() as u64;
+    let mut h = folded(seed.cast_unsigned() ^ 0xa076_1d64_78bd_642f, count ^ 0xe703_7ed1_a0b4_28db);
+    let mut pairs = types.chunks_exact(2);
+    for pair in &mut pairs {
+        h = folded(h ^ pair[0].slot() as u64 ^ (pair[1].slot() as u64) << 32, 0x8ebc_6af0_9c88_c6e3);
+    }
+    let odd = pairs.remainder().first().copied();
+    if let (Some(odd), Some(last)) = (odd, last) {
+        h = folded(h ^ odd.slot() as u64 ^ (last.slot() as u64) << 32, 0x8ebc_6af0_9c88_c6e3);
+    } else if let Some(one) = odd.or(last) {
+        h = folded(h ^ one.slot() as u64, 0x5899_65cc_7537_4cc3);
+    }
+    (h >> 1) as i64
+}
+pub fn rising_positions(places: List<i64>) -> Option<List<i64>> {
+    let mut pairs: Vec<(i64, i64)> = places.items().iter().enumerate().map(|(i, &place)| (place, i as i64)).collect();
+    pairs.sort_by_key(|pair| pair.0);
+    if pairs.windows(2).any(|two| two[0].0 == two[1].0) {
+        return None;
+    }
+    let positions = new_list();
+    positions.expect(pairs.len() as i64);
+    for pair in pairs {
+        positions.push(pair.1);
+    }
+    Some(positions)
+}
+// Both halves of a product, so that every bit of the input reaches every bit of the result.
+#[inline(always)]
+fn folded(a: u64, b: u64) -> u64 {
+    let product = a as u128 * b as u128;
+    product as u64 ^ (product >> 64) as u64
+}
+pub fn same_type_lists<T>(left: Option<List<Id<T>>>, right: Option<List<Id<T>>>) -> bool {
+    left == right || type_handles(left) == type_handles(right)
+}
+
+// The generator lays out every literal at the start of the heap and passes
+// its handle. The text itself is there for whoever reads the source.
+macro_rules! text {
+    ($slot:literal, $value:literal) => {
+        Text::literal($slot)
+    };
+}
+macro_rules! bytes {
+    ($slot:literal, $value:literal) => {
+        Bytes::literal($slot)
+    };
+}
+
+type Block = u8x32;
+
+// The 32 bytes from a position on. They can lie past the end of the text, but not past the
+// mapping.
+#[inline(always)]
+fn block(text: Bytes, at: i64) -> Block {
+    Block::from_array(unsafe { *((text.0.get().data + at as usize) as *const [u8; 32]) })
+}
+
+// The first position before `end` that `stops` picks from the blocks, or `end`.
+#[inline(always)]
+fn first_stop(pos: i64, end: i64, stops: impl Fn(i64) -> Mask<i8, 32> + Drop) -> i64 {
+    let mut at = pos;
+    while at < end {
+        if let Some(first) = stops(at).first_set() {
+            return (at + first as i64).min(end);
+        }
+        at += 32;
+    }
+    end
+}
+
+// The first quote, backslash or line break.
+pub fn plain_string_end(source: Bytes, pos: i64, end: i64) -> i64 {
+    let is = |block: Block, byte: u8| block.simd_eq(Block::splat(byte));
+    first_stop(pos, end, |at| {
+        let here = block(source, at);
+        is(here, b'"') | is(here, b'\'') | is(here, b'\\') | is(here, b'\n') | is(here, b'\r')
     })
 }
 
-pub fn zeroes(h: &Heap, n: i64) -> Res<Bytes> {
-    if n < 0 {
-        return Err(h.error(Reason::InvalidArgument, "negative buffer size"));
+// The "*/" that ends a comment, or `end`.
+pub fn comment_end(source: Bytes, pos: i64, end: i64) -> i64 {
+    let found = first_stop(pos, end - 1, |at| {
+        let (here, next) = (block(source, at), block(source, at + 1));
+        here.simd_eq(Block::splat(b'*')) & next.simd_eq(Block::splat(b'/'))
+    });
+    if found < end - 1 { found } else { end }
+}
+
+// The position after the last line break between two positions, or -1.
+pub fn last_line_start(source: Bytes, pos: i64, end: i64) -> i64 {
+    let mut at = end;
+    while at > pos {
+        at -= 32;
+        let here = block(source, at);
+        let breaks = here.simd_eq(Block::splat(b'\n')) | here.simd_eq(Block::splat(b'\r')) | here.simd_eq(Block::splat(0xe2));
+        let mut left = breaks.to_bitmask() as u32;
+        while left != 0 {
+            let last = 31 - left.leading_zeros();
+            let start = at + last as i64;
+            if start < pos {
+                return -1;
+            }
+            let text = unsafe { *((source.0.get().data + start as usize) as *const [u8; 3]) };
+            if text[0] != 0xe2 {
+                return start + 1;
+            }
+            if text[1] == 0x80 && text[2] & 0xfe == 0xa8 && start + 3 <= end {
+                return start + 3;
+            }
+            left &= !(1 << last);
+        }
     }
-    Ok(h.buffer(vec![0; n as usize]))
+    -1
+}
+
+// The replacement character stands for numbers that no character has.
+pub fn encode_rune(point: i64) -> Bytes {
+    let point = u32::try_from(point).ok().and_then(char::from_u32);
+    buffer(point.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut [0; 4]).as_bytes())
+}
+
+// The first line feed, carriage return or start of a wide line separator, or `end`.
+pub fn next_line_end(text: Bytes, pos: i64, end: i64) -> i64 {
+    first_stop(pos, end, |at| {
+        let here = block(text, at);
+        here.simd_eq(Block::splat(b'\n')) | here.simd_eq(Block::splat(b'\r')) | here.simd_eq(Block::splat(0xe2))
+    })
+}
+
+// The first byte that can end a stretch of JSDoc text, or `end`.
+pub fn jsdoc_text_end(text: Bytes, pos: i64, end: i64) -> i64 {
+    let is = |block: Block, byte: u8| block.simd_eq(Block::splat(byte));
+    first_stop(pos, end, |at| {
+        let here = block(text, at);
+        is(here, b'\n') | is(here, b'\r') | is(here, b'`') | is(here, b'{') | is(here, b'@')
+            | here.simd_gt(Block::splat(0x7f))
+    })
+}
+
+// The first place of a byte from a position on, or `end`.
+#[inline(always)]
+pub fn next_byte(text: Bytes, byte: i64, pos: i64, end: i64) -> i64 {
+    first_stop(pos, end, |at| block(text, at).simd_eq(Block::splat(byte as u8)))
+}
+
+// The same or -1.
+pub fn index_byte(text: Bytes, byte: i64, pos: i64) -> i64 {
+    let end = text.length();
+    let found = next_byte(text, byte, pos, end);
+    if found < end { found } else { -1 }
+}
+
+pub fn last_index_byte(text: Bytes, byte: i64) -> i64 {
+    let mut at = text.length();
+    while at > 0 {
+        at -= 32;
+        let found = block(text, at).simd_eq(Block::splat(byte as u8)).to_bitmask() as u32;
+        if found != 0 {
+            return (at + 31 - found.leading_zeros() as i64).max(-1);
+        }
+    }
+    -1
+}
+
+// The first place at or after `pos` and up to `limit` with the bytes of `value`, which are at
+// least two. Or -1.
+pub fn index_sequence(text: Bytes, value: Bytes, pos: i64, limit: i64) -> i64 {
+    let (from, bytes) = (text.0.get().data, value.as_slice());
+    let (first, second) = (Block::splat(bytes[0]), Block::splat(bytes[1]));
+    let mut pos = pos;
+    loop {
+        pos = first_stop(pos, limit + 1, |at| block(text, at).simd_eq(first) & block(text, at + 1).simd_eq(second));
+        if pos > limit {
+            return -1;
+        }
+        if same_memory(from + pos as usize, value.0.get().data, bytes.len()) {
+            return pos;
+        }
+        pos += 1;
+    }
+}
+
+// The first byte in a JSON string that doesn't stand for itself.
+pub fn plain_json_end(text: Bytes, pos: i64) -> i64 {
+    first_stop(pos, text.length(), |at| {
+        let here = block(text, at);
+        here.simd_eq(Block::splat(b'"'))
+            | here.simd_eq(Block::splat(b'\\'))
+            | here.simd_lt(Block::splat(32))
+            | here.simd_ge(Block::splat(128))
+    })
+}
+
+// The first byte that isn't a letter, a digit, an underscore or a dollar sign.
+#[inline(always)]
+pub fn plain_name_end(source: Bytes, pos: i64, end: i64) -> i64 {
+    let mut at = pos;
+    while at < end {
+        let here = unsafe { *((source.0.get().data + at as usize) as *const [u8; 16]) };
+        let count = name_bytes(u8x16::from_array(here)) as i64;
+        if count < 16 {
+            return (at + count).min(end);
+        }
+        at += 16;
+    }
+    end
+}
+
+// The number that a text of up to 15 digits writes the way JavaScript would, or -1.
+pub fn plain_integer(text: Bytes) -> i64 {
+    let text = text.as_slice();
+    if text.is_empty() || text.len() > 15 || text[0] == b'0' && text.len() > 1 {
+        return -1;
+    }
+    let mut value = 0i64;
+    for &c in text {
+        if !c.is_ascii_digit() {
+            return -1;
+        }
+        value = value * 10 + (c - b'0') as i64;
+    }
+    value
+}
+// Tells numbers apart, but not the two zeros.
+pub fn number_key(value: f64) -> i64 {
+    if value == 0.0 { 0 } else { value.to_bits() as i64 }
+}
+
+// The first position where the text could be "import" or "require", or its length.
+pub fn next_import_or_require(text: Bytes, position: i64) -> i64 {
+    let end = text.length();
+    first_stop(position, end, |at| {
+        let (here, third) = (block(text, at), block(text, at + 2));
+        here.simd_eq(Block::splat(b'i')) & third.simd_eq(Block::splat(b'p'))
+            | here.simd_eq(Block::splat(b'r')) & third.simd_eq(Block::splat(b'q'))
+    })
+}
+
+// A slice of a source whose bounds are known to be in range.
+#[inline(always)]
+pub fn source_range(source: Bytes, start: i64, end: i64) -> Bytes {
+    source.share();
+    let from = source.0.get().data + start as usize;
+    Bytes::header(reserve(16), from, (end - start) as usize, SHARED)
+}
+
+// The same for a name, of which each has one object. Long strings aren't names.
+#[inline(always)]
+pub fn name_range(source: Bytes, start: i64, end: i64) -> Bytes {
+    if end - start > 64 {
+        return source_range(source, start, end);
+    }
+    let (from, len) = (source.0.get().data + start as usize, (end - start) as usize);
+    match find_name(from, len, hash_name(from, len)) {
+        Ok(name) => name,
+        Err(_) => add_name(from, len),
+    }
+}
+
+// The first bytes of a word.
+static FIRST: [u128; 17] = {
+    let mut masks = [0; 17];
+    let mut len = 1;
+    while len <= 16 {
+        masks[len] = u128::MAX >> (128 - 8 * len);
+        len += 1;
+    }
+    masks
+};
+
+// Up to 16 bytes, and zeros after them. The bytes that it reads and drops can lie past the end
+// of a text, but not past the mapping.
+#[inline(always)]
+fn short_name(from: usize, len: usize) -> u128 {
+    unsafe { (from as *const u128).read_unaligned() & *FIRST.as_ptr().add(len) }
+}
+
+#[inline(always)]
+fn hash_name(from: usize, len: usize) -> u32 {
+    if len > 16 {
+        return hash_memory(from, len);
+    }
+    hash_word(short_name(from, len), len)
+}
+#[inline(always)]
+fn hash_word(word: u128, len: usize) -> u32 {
+    let mixed = folded(word as u64 ^ 0xa076_1d64_78bd_642f, (word >> 64) as u64 ^ 0xe703_7ed1_a0b4_28db ^ len as u64);
+    (mixed ^ mixed >> 32) as u32 & !FLAGS | 1
+}
+
+#[inline(always)]
+fn same_name(known: &Buffer, from: usize, len: usize) -> bool {
+    known.len as usize == len
+        && if len > 16 {
+            same_memory(known.data, from, len)
+        } else {
+            short_name(known.data, len) == short_name(from, len)
+        }
+}
+
+// Reads the name at the start of a token if it is short and nothing after it could belong to it.
+// The first byte is known to start one.
+#[inline(always)]
+pub fn scan_plain_name(state: Id<scanner::State>, source: Bytes, start: i64, end: i64) -> bool {
+    let from = source.0.get().data + start as usize;
+    let word = unsafe { *(from as *const [u8; 16]) };
+    let len = name_bytes(u8x16::from_array(word));
+    if len == 16 || start + len as i64 >= end {
+        return false;
+    }
+    let next = unsafe { *((from + len) as *const u8) };
+    if next >= 128 || next == b'\\' {
+        return false;
+    }
+    let word = u128::from_le_bytes(word) & unsafe { *FIRST.as_ptr().add(len) };
+    let hash = hash_word(word, len);
+    let name = find(hash, |known| {
+        let known = known.0.get();
+        known.len as usize == len && short_name(known.data, len) == word
+    });
+    let name = match name {
+        Ok(name) => name,
+        Err(_) => add_name(from, len),
+    };
+    unsafe {
+        (*state.ptr()).pos = (start + len as i64) as i32;
+        (*state.ptr()).value = name;
+        (*state.ptr()).kind = name_kind(name);
+    }
+    true
+}
+
+// How many of the bytes at the start are letters, digits, underscores or dollar signs.
+#[inline(always)]
+fn name_bytes(bytes: u8x16) -> usize {
+    let within = |bytes: u8x16, first: u8, count: u8| (bytes - u8x16::splat(first)).simd_lt(u8x16::splat(count));
+    let name = within(bytes | u8x16::splat(0x20), b'a', 26)
+        | within(bytes, b'0', 10)
+        | bytes.simd_eq(u8x16::splat(b'_'))
+        | bytes.simd_eq(u8x16::splat(b'$'));
+    (!(name.to_bitmask() as u32)).trailing_zeros() as usize
+}
+
+// The first position at or after `pos` without a space, or `end`.
+#[inline(always)]
+pub fn after_spaces(source: Bytes, pos: i64, end: i64) -> i64 {
+    first_stop(pos, end, |at| block(source, at).simd_ne(Block::splat(b' ')))
+}
+
+// All names are here and nothing else is, so the place of an object tells whether it is one.
+// Two that differ in their place differ.
+pub const NAMES: usize = BASE + (26 << 30);
+// The text of a name is this far from its object. Between are the data of all identifiers with
+// that name, which is the handle of the name itself, and its kind.
+const NAME: usize = 24;
+const DATA: usize = 16;
+const KIND: usize = 20;
+
+#[inline(always)]
+pub fn identifier(value: ast::Identifier) -> Id<ast::Identifier> {
+    if value.text.is_name() {
+        return Id::from_slot(value.text.0.slot() + (DATA >> 3) as u32);
+    }
+    alloc(value)
+}
+
+// The table of all names has the hash of each and its handle. A search needs no lock: a place
+// gets its handle once, after the hash, and a larger table replaces the old one when it is ready.
+// This and the table are among the names, so that processes can share it all. Each step of an
+// addition leaves them in order, so another process can go on if one ends in the middle.
+struct Names {
+    // The address of the table, and the logarithm of its size in the highest byte.
+    table: AtomicU64,
+    used: u32,
+    // The process that adds one, or 0.
+    adding: AtomicU32,
+    top: usize,
+}
+
+#[inline(always)]
+fn names() -> *mut Names {
+    NAMES as *mut Names
+}
+
+#[inline(always)]
+fn name_slot(table: u64, slot: u32) -> &'static [AtomicU32; 2] {
+    let at = (table & (1 << 56) - 1) as usize;
+    unsafe { &*((at + 8 * slot as usize) as *const [AtomicU32; 2]) }
+}
+fn fill_name_slot(table: u64, slot: u32, hash: u32, name: u32) {
+    let place = name_slot(table, slot);
+    place[0].store(hash, Ordering::Relaxed);
+    place[1].store(name, Ordering::Release);
+}
+#[inline(always)]
+fn name_mask(table: u64) -> u32 {
+    (1u32 << (table >> 56)) - 1
+}
+
+// The object of a name, or the slot where the search for it ended.
+#[inline(always)]
+fn find_name(from: usize, len: usize, hash: u32) -> Result<Bytes, u32> {
+    find(hash, |known| same_name(known.0.get(), from, len))
+}
+#[inline(always)]
+fn find(hash: u32, same: impl Fn(Bytes) -> bool + Drop) -> Result<Bytes, u32> {
+    let table = unsafe { (*names()).table.load(Ordering::Acquire) };
+    let mask = name_mask(table);
+    let mut slot = hash >> 1 & mask;
+    loop {
+        let place = name_slot(table, slot);
+        let name = place[1].load(Ordering::Acquire);
+        if name == 0 {
+            return Err(slot);
+        }
+        if place[0].load(Ordering::Relaxed) == hash {
+            let known = Bytes(Id::from_slot(name));
+            if same(known) {
+                return Ok(known);
+            }
+        }
+        slot = slot + 1 & mask;
+    }
+}
+
+#[inline(never)]
+fn add_name(from: usize, len: usize) -> Bytes {
+    let hash = hash_name(from, len);
+    let names = unsafe { &mut *names() };
+    let mut tries = 0;
+    let process = process();
+    while let Err(other) = names.adding.compare_exchange(0, process, Ordering::Acquire, Ordering::Relaxed) {
+        tries += 1;
+        if tries % 64 == 0 {
+            std::thread::yield_now();
+        }
+        if tries % 65536 == 0 && has_ended(other) {
+            _ = names.adding.compare_exchange(other, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        std::hint::spin_loop();
+    }
+    // Another thread or process may have added it.
+    let name = find_name(from, len, hash).unwrap_or_else(|slot| {
+        // Its text follows it, so that a comparison finds both in one place.
+        let at = names.top;
+        names.top = at + (NAME + len + 7 & !7);
+        copy_to(from, at + NAME, len);
+        let name = Bytes::header(at, at + NAME, len, SHARED);
+        unsafe {
+            *((at + DATA) as *mut ast::Identifier) = ast::Identifier { text: name };
+            *((at + KIND) as *mut ast::Kind) = scanner::identifier_kind_bytes(name);
+        }
+        let table = names.table.load(Ordering::Relaxed);
+        fill_name_slot(table, slot, hash, name.0.slot());
+        names.used += 1;
+        if 2 * names.used >= name_mask(table) {
+            more_names();
+        }
+        name
+    });
+    names.adding.store(0, Ordering::Release);
+    name
+}
+
+// New pages are zero, which stands for a place without a name.
+#[cold]
+#[inline(never)]
+pub fn more_names() {
+    let names = unsafe { &mut *names() };
+    let old = names.table.load(Ordering::Relaxed);
+    let bits = if old == 0 { 12 } else { (old >> 56) + 1 };
+    let slots = 1u32 << bits;
+    if old == 0 {
+        names.top = NAMES + (size_of::<Names>() + 7 & !7);
+    }
+    let table = names.top as u64 | bits << 56;
+    names.top += 8 * slots as usize;
+    for i in 0..if old == 0 { 0 } else { slots / 2 } {
+        let place = name_slot(old, i);
+        let (hash, name) = (place[0].load(Ordering::Relaxed), place[1].load(Ordering::Relaxed));
+        if name != 0 {
+            let mut slot = hash >> 1 & slots - 1;
+            while name_slot(table, slot)[1].load(Ordering::Relaxed) != 0 {
+                slot = slot + 1 & slots - 1;
+            }
+            fill_name_slot(table, slot, hash, name);
+        }
+    }
+    names.table.store(table, Ordering::Release);
+}
+
+// Let later copies of this process see the names of each other.
+pub fn share_names() -> bool {
+    unsafe extern "C" {
+        fn ts_share(at: usize, used: usize, size: usize) -> i32;
+    }
+    unsafe { ts_share(NAMES, name_pages().len(), BASE + SIZE - NAMES) != 0 }
+}
+
+pub fn as_name(text: Bytes) -> Bytes {
+    if text.is_name() { text } else { text.make_name() }
+}
+
+// The handle of a name is good in all processes that share them.
+pub fn name_handle(text: Bytes) -> u32 {
+    as_name(text).0.slot()
+}
+pub fn name_at(handle: u32) -> Bytes {
+    Bytes(Id::from_slot(handle))
+}
+
+// The pages with all names so far.
+pub fn name_pages() -> &'static [u8] {
+    let size = unsafe { (*names()).top } - NAMES + 4095 & !4095;
+    unsafe { std::slice::from_raw_parts(NAMES as *const u8, size) }
+}
+
+#[inline(always)]
+pub fn name_kind(name: Bytes) -> ast::Kind {
+    if name.is_name() {
+        return unsafe { *((((name.0.slot() as usize) << 3) + KIND) as *const ast::Kind) };
+    }
+    scanner::identifier_kind_bytes(name)
+}
+
+// The kinds are declared in the order of their numbers; the generator checks it.
+#[inline(always)]
+pub fn kind_number(kind: ast::Kind) -> i64 {
+    kind as i64
 }

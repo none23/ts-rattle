@@ -1,197 +1,172 @@
 // Ported from ns_parser/heritage.baml
 use crate::*;
 
-pub fn heritage_clause_start(h: &Heap, p: Id<parser::Parser>) -> Res<bool> {
-    Ok(((p.read(h).token == ast::Kind::ExtendsKeyword) || (p.read(h).token == ast::Kind::ImplementsKeyword)))
+pub fn heritage_clause_start(p: Id<parser::Parser>) -> bool {
+    ((p.get().token == ast::Kind::ExtendsKeyword) || (p.get().token == ast::Kind::ImplementsKeyword))
 }
 
-pub fn heritage_element_start(h: &Heap, p: Id<parser::Parser>, in_recovery: bool) -> Res<bool> {
-    if (p.read(h).token == ast::Kind::OpenBraceToken) {
-        let saved = parser::parser_Parser_mark(h, p)?;
+pub fn heritage_element_start(p: Id<parser::Parser>, in_recovery: bool) -> bool {
+    if (p.get().token == ast::Kind::OpenBraceToken) {
+        let saved = parser::parser_Parser_mark(p);
         let mut result = true;
-        if (parser::parser_Parser_next(h, p, true)? == ast::Kind::CloseBraceToken) {
-            parser::parser_Parser_next(h, p, true)?;
-            result = (((p.read(h).token == ast::Kind::CommaToken) || (p.read(h).token == ast::Kind::OpenBraceToken))
-                || parser::heritage_clause_start(h, p)?);
+        if (parser::parser_Parser_next(p, true) == ast::Kind::CloseBraceToken) {
+            parser::parser_Parser_next(p, true);
+            result = (((p.get().token == ast::Kind::CommaToken) || (p.get().token == ast::Kind::OpenBraceToken))
+                || parser::heritage_clause_start(p));
         };
-        parser::parser_Parser_rewind(h, p, saved)?;
-        return Ok(result);
+        parser::parser_Parser_rewind(p, saved);
+        return result;
     };
     let starts = if in_recovery {
-        parser::parser_Parser_is_identifier(h, p)?
+        parser::parser_Parser_is_identifier(p)
     } else {
-        parser::start_left_hand_side(h, p)?
+        parser::start_left_hand_side(p)
     };
     if (!starts) {
-        return Ok(false);
+        return false;
     };
-    if (!parser::heritage_clause_start(h, p)?) {
-        return Ok(true);
+    if (!parser::heritage_clause_start(p)) {
+        return true;
     };
-    let saved = parser::parser_Parser_mark(h, p)?;
-    parser::parser_Parser_next(h, p, true)?;
-    let next_expression = parser::start_expression(h, p)?;
-    parser::parser_Parser_rewind(h, p, saved)?;
-    Ok((!next_expression))
+    let saved = parser::parser_Parser_mark(p);
+    parser::parser_Parser_next(p, true);
+    let next_expression = parser::start_expression(p);
+    parser::parser_Parser_rewind(p, saved);
+    (!next_expression)
 }
 
-pub fn heritage_clauses(h: &Heap, p: Id<parser::Parser>, is_interface: bool) -> Res<Option<Id<ast::NodeList>>> {
-    Ok(if parser::heritage_clause_start(h, p)? {
-        Some(parser::node_list(
-            h,
-            p,
-            parser::ListContext::HeritageClauses,
-            is_interface,
-        )?)
+pub fn heritage_clauses(p: Id<parser::Parser>, is_interface: bool) -> Option<Id<ast::NodeList>> {
+    if parser::heritage_clause_start(p) {
+        Some(parser::node_list(p, parser::ListContext::HeritageClauses, is_interface))
     } else {
         None
-    })
+    }
 }
 
-pub fn heritage_clause(h: &Heap, p: Id<parser::Parser>, is_interface: bool) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    let token = p.read(h).token;
-    parser::parser_Parser_next(h, p, true)?;
+pub fn heritage_clause(p: Id<parser::Parser>, is_interface: bool) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let token = p.get().token;
+    parser::parser_Parser_next(p, true);
     let type_heritage = ((is_interface && (token == ast::Kind::ExtendsKeyword))
         || ((!is_interface) && (token == ast::Kind::ImplementsKeyword)));
     let types = parser::delimited_list(
-        h,
         p,
         parser::ListContext::HeritageElements,
         false,
         false,
         type_heritage,
         false,
-    )?;
+    );
     let result = parser::parser_Parser_finish(
-        h,
         p,
         ast::ast_Factory_node(
-            h,
-            p.read(h).factory,
+            p.get().factory,
             ast::Kind::HeritageClause,
-            pack(alloc(h, ast::HeritageClause { token, types })),
+            pack(alloc(ast::HeritageClause { token, types })),
             None,
-        )?,
+        ),
         pos,
-    )?;
-    if (parser::check_js_node(h, result)? && (token == ast::Kind::ImplementsKeyword)) {
+    );
+    if (parser::check_js_node(result) && (token == ast::Kind::ImplementsKeyword)) {
         parser::js_error(
-            h,
             p,
-            result.read(h).start,
-            result.read(h).end,
+            (result.get().start as i64),
+            (result.get().end as i64),
             8005i64,
-            new_list::<Variant>(h),
-        )?;
+            crate::locals().list::<Variant>(),
+        );
     };
-    Ok(result)
+    result
 }
 
-pub fn valid_heritage_type(h: &Heap, node: Id<ast::Node>) -> Res<bool> {
-    if (node.read(h).kind == ast::Kind::Identifier) {
-        return Ok((node.read(h).start != node.read(h).end));
+pub fn valid_heritage_type(node: Id<ast::Node>) -> bool {
+    if (node.get().kind == ast::Kind::Identifier) {
+        return ((node.get().start as i64) != (node.get().end as i64));
     };
-    let data = node.read(h).data;
-    Ok(match data {
+    let data = node.get().data.variant();
+    match data {
         _case1 if is::<Id<ast::AccessExpression>>(_case1) => {
-            ((((node.read(h).kind == ast::Kind::PropertyAccessExpression) && (!parser::optional_chain(h, node)?))
-                && (unpack::<Id<ast::AccessExpression>>(data).read(h).name.read(h).start
-                    != unpack::<Id<ast::AccessExpression>>(data).read(h).name.read(h).end))
-                && parser::valid_heritage_type(h, unpack::<Id<ast::AccessExpression>>(data).read(h).expression)?)
+            ((((node.get().kind == ast::Kind::PropertyAccessExpression) && (!parser::optional_chain(node)))
+                && ((unpack::<Id<ast::AccessExpression>>(data).get().name.get().start as i64)
+                    != (unpack::<Id<ast::AccessExpression>>(data).get().name.get().end as i64)))
+                && parser::valid_heritage_type(unpack::<Id<ast::AccessExpression>>(data).get().expression))
         }
         _case1 => false,
-    })
+    }
 }
 
-pub fn heritage_entity_name(h: &Heap, p: Id<parser::Parser>, node: Id<ast::Node>) -> Res<Id<ast::Node>> {
-    if (node.read(h).kind == ast::Kind::Identifier) {
-        return Ok(node);
+pub fn heritage_entity_name(p: Id<parser::Parser>, node: Id<ast::Node>) -> Id<ast::Node> {
+    if (node.get().kind == ast::Kind::Identifier) {
+        return node;
     };
-    let data = node.read(h).data;
-    Ok(match data {
+    let data = node.get().data.variant();
+    match data {
         _case1 if is::<Id<ast::AccessExpression>>(_case1) => {
-            let left =
-                parser::heritage_entity_name(h, p, unpack::<Id<ast::AccessExpression>>(data).read(h).expression)?;
+            let left = parser::heritage_entity_name(p, unpack::<Id<ast::AccessExpression>>(data).get().expression);
             let result = parser::parser_Parser_finish(
-                h,
                 p,
                 ast::ast_Factory_node(
-                    h,
-                    p.read(h).factory,
+                    p.get().factory,
                     ast::Kind::QualifiedName,
-                    pack(alloc(
-                        h,
-                        ast::QualifiedName {
-                            left,
-                            right: unpack::<Id<ast::AccessExpression>>(data).read(h).name,
-                        },
-                    )),
+                    pack(alloc(ast::QualifiedName {
+                        left,
+                        right: unpack::<Id<ast::AccessExpression>>(data).get().name,
+                    })),
                     None,
-                )?,
-                node.read(h).start,
-            )?;
-            put!(h, result, end, node.read(h).end);
+                ),
+                (node.get().start as i64),
+            );
+            put!(result, end, to_i32((node.get().end as i64)));
             result
         }
-        _case1 => return Err(h.panic_at("parser.heritage_entity_name", h.text("Invalid heritage entity name"))),
-    })
+        _case1 => panic_at(
+            text!(537402061, "parser.heritage_entity_name"),
+            text!(537402067, "Invalid heritage entity name"),
+        ),
+    }
 }
 
-pub fn heritage_element(h: &Heap, p: Id<parser::Parser>, type_heritage: bool) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    let inner = parser::left_hand_side(h, p)?;
+pub fn heritage_element(p: Id<parser::Parser>, type_heritage: bool) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let inner = parser::left_hand_side(p);
     let mut result = inner;
-    if (inner.read(h).kind != ast::Kind::ExpressionWithTypeArguments) {
-        let args = parser::type_arguments(h, p)?;
+    if (inner.get().kind != ast::Kind::ExpressionWithTypeArguments) {
+        let args = parser::type_arguments(p);
         result = parser::parser_Parser_finish(
-            h,
             p,
             ast::ast_Factory_node(
-                h,
-                p.read(h).factory,
+                p.get().factory,
                 ast::Kind::ExpressionWithTypeArguments,
-                pack(alloc(
-                    h,
-                    ast::Instantiation {
-                        expression: inner,
-                        arguments: args,
-                    },
-                )),
+                pack(alloc(ast::Instantiation {
+                    expression: inner,
+                    arguments: args,
+                })),
                 None,
-            )?,
+            ),
             pos,
-        )?;
+        );
     };
-    let data = result.read(h).data;
+    let data = result.get().data.variant();
     match data {
         _case1 if is::<Id<ast::Instantiation>>(_case1) => {
-            if (type_heritage
-                && parser::valid_heritage_type(h, unpack::<Id<ast::Instantiation>>(data).read(h).expression)?)
-            {
-                let name =
-                    parser::heritage_entity_name(h, p, unpack::<Id<ast::Instantiation>>(data).read(h).expression)?;
+            if (type_heritage && parser::valid_heritage_type(unpack::<Id<ast::Instantiation>>(data).get().expression)) {
+                let name = parser::heritage_entity_name(p, unpack::<Id<ast::Instantiation>>(data).get().expression);
                 return parser::parser_Parser_finish(
-                    h,
                     p,
                     ast::ast_Factory_node(
-                        h,
-                        p.read(h).factory,
+                        p.get().factory,
                         ast::Kind::TypeReference,
-                        pack(alloc(
-                            h,
-                            ast::TypeReference {
-                                name,
-                                arguments: unpack::<Id<ast::Instantiation>>(data).read(h).arguments,
-                            },
-                        )),
+                        pack(alloc(ast::TypeReference {
+                            name,
+                            arguments: unpack::<Id<ast::Instantiation>>(data).get().arguments,
+                        })),
                         None,
-                    )?,
+                    ),
                     pos,
                 );
             }
         }
         _case1 => {}
     };
-    Ok(result)
+    result
 }

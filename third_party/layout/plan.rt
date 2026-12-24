@@ -1,0 +1,414 @@
+//! Chooses the order of a function's blocks, and the order of the functions, by how often each ran.
+
+#![dialect(Rattle)]
+
+use checked::{At, AtMut};
+use crate::code::{Function, Next};
+
+/// A way from one block to another, and how often it was taken.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub from: u32,
+    pub to: u32,
+    pub runs: u64,
+    pub is_branch: bool,
+}
+
+/// The ways between a function's blocks. `runs` has a number for each block, and then one for each branch: how often it
+/// didn't jump.
+pub fn ways(function: &Function, runs: &[u64]) -> Vec<Way> {
+    let count = function.blocks.len();
+    let mut found: Vec<Way> = Vec::new();
+    for (i, it) in function.blocks.iter().enumerate() {
+        let (from, own) = (i as u32, *runs.at(i));
+        match it.next {
+            Next::Falls => found.push(Way {
+                from,
+                to: from + 1,
+                runs: own,
+                is_branch: false,
+            }),
+            Next::Jump(to) => found.push(Way {
+                from,
+                to,
+                runs: own,
+                is_branch: false,
+            }),
+            Next::Branch(_, to) => {
+                let other = own.min(*runs.at(count + it.branches as usize));
+                found.push(Way {
+                    from,
+                    to,
+                    runs: own - other,
+                    is_branch: true,
+                });
+                found.push(Way {
+                    from,
+                    to: from + 1,
+                    runs: other,
+                    is_branch: true,
+                });
+            }
+            Next::Stops if it.table > 0 => {
+                // How often each row was taken isn't known, only how often its block ran.
+                let mut targets = function.tables.at(it.table as usize - 1).1.clone();
+                targets.sort_unstable();
+                targets.dedup();
+                let all: u64 = targets
+                    .iter()
+                    .map(|it| own.min(*runs.at(*it as usize)))
+                    .sum();
+                for to in targets {
+                    let most = own.min(*runs.at(to as usize));
+                    let runs = if all > own {
+                        (most as u128 * own as u128 / all as u128) as u64
+                    } else {
+                        most
+                    };
+                    found.push(Way {
+                        from,
+                        to,
+                        runs,
+                        is_branch: true,
+                    });
+                }
+            }
+            Next::Stops => {}
+        }
+    }
+    found.retain(|it| it.runs > 0);
+    found
+}
+
+/// What a way is worth in some order of blocks, by the distance that it jumps (Newell and Pupyrev, "Improved basic block
+/// reordering", and LLVM's CodeLayout.cpp).
+fn worth(end: u64, start: u64, way: &Way) -> f64 {
+    const FORWARD: f64 = 1024.0;
+    const BACKWARD: f64 = 640.0;
+    let share = if end == start {
+        if way.is_branch { 1.0 } else { 1.05 }
+    } else if end < start {
+        0.1 * (1.0 - (start - end) as f64 / FORWARD).max(0.0)
+    } else {
+        0.1 * (1.0 - (end - start) as f64 / BACKWARD).max(0.0)
+    };
+    share * way.runs as f64
+}
+
+#[derive(Drop)]
+struct Chain {
+    blocks: Vec<u32>,
+    /// The ways that start or end in it, by their places in the list.
+    ways: Vec<u32>,
+    worth: f64,
+    size: u64,
+    runs: f64,
+}
+
+/// A chain that is longer is no longer cut to take another into its middle.
+const LONGEST_CUT: usize = 128;
+
+#[derive(Drop)]
+struct Search<'a> {
+    ways: &'a [Way],
+    sizes: &'a [u64],
+    chains: Vec<Chain>,
+    owner: Vec<u32>,
+    /// Scratch: the place of each block in the order that is tried.
+    places: Vec<u64>,
+}
+
+impl<'a> Search<'a> {
+    /// What the ways within these blocks are worth, in this order. Ways to other chains count nothing.
+    fn price(&mut self, parts: &[&[u32]], ways: &[&[u32]], one: u32, other: u32) -> f64 {
+        let mut at = 0;
+        for part in parts {
+            for block in *part {
+                *self.places.at_mut(*block as usize) = at;
+                at += *self.sizes.at(*block as usize);
+            }
+        }
+        let mut sum = 0.0;
+        for (k, list) in ways.iter().enumerate() {
+            for number in *list {
+                let way = self.ways.at(*number as usize);
+                let (from, to) = (
+                    *self.owner.at(way.from as usize),
+                    *self.owner.at(way.to as usize),
+                );
+                if (from != one && from != other)
+                    || (to != one && to != other)
+                    || (k == 1 && (from == one || to == one))
+                {
+                    continue;
+                }
+                sum += worth(
+                    *self.places.at(way.from as usize) + *self.sizes.at(way.from as usize),
+                    *self.places.at(way.to as usize),
+                    way,
+                );
+            }
+        }
+        sum
+    }
+
+    /// The best order of two chains as one: how much it is worth more than both apart, where the first is cut, and how.
+    fn best(&mut self, one: u32, other: u32) -> (f64, usize, u8) {
+        let x = std::mem::take(&mut self.chains.at_mut(one as usize).blocks);
+        let y = std::mem::take(&mut self.chains.at_mut(other as usize).blocks);
+        let (first, second) = (
+            std::mem::take(&mut self.chains.at_mut(one as usize).ways),
+            std::mem::take(&mut self.chains.at_mut(other as usize).ways),
+        );
+        let apart = self.chains.at(one as usize).worth + self.chains.at(other as usize).worth;
+        let has_entry = |list: &[u32]| list.first() == Some(&0);
+        let mut best = (0.0, 0, 0);
+        let ways: [&[u32]; 2] = [&first, &second];
+        let mut consider = |this: &mut Self, parts: &[&[u32]], cut: usize, form: u8| {
+            let begins = parts
+                .iter()
+                .find(|it| !it.is_empty())
+                .map_or(false, |it| has_entry(it));
+            if (has_entry(&x) || has_entry(&y)) && !begins {
+                return;
+            }
+            let gain = this.price(parts, &ways, one, other) - apart;
+            if gain > best.0 + 1e-8 {
+                best = (gain, cut, form);
+            }
+        };
+        consider(self, &[&x, &y], x.len(), 0);
+        if x.len() <= LONGEST_CUT {
+            for cut in 1..x.len() {
+                let (x1, x2) = x.split_at(cut);
+                consider(self, &[x1, &y, x2], cut, 1);
+                consider(self, &[&y, x2, x1], cut, 2);
+                consider(self, &[x2, x1, &y], cut, 3);
+            }
+        }
+        self.chains.at_mut(one as usize).blocks = x;
+        self.chains.at_mut(other as usize).blocks = y;
+        self.chains.at_mut(one as usize).ways = first;
+        self.chains.at_mut(other as usize).ways = second;
+        best
+    }
+
+    fn merge(&mut self, one: u32, other: u32, cut: usize, form: u8) {
+        let x = std::mem::take(&mut self.chains.at_mut(one as usize).blocks);
+        let y = std::mem::take(&mut self.chains.at_mut(other as usize).blocks);
+        let (x1, x2) = x.split_at(cut);
+        let parts: [&[u32]; 3] = match form {
+            0 => [&x, &y, &[]],
+            1 => [x1, &y, x2],
+            2 => [&y, x2, x1],
+            _ => [x2, x1, &y],
+        };
+        let blocks = parts.concat();
+        for block in &y {
+            *self.owner.at_mut(*block as usize) = one;
+        }
+        let mut ways = std::mem::take(&mut self.chains.at_mut(one as usize).ways);
+        ways.append(&mut std::mem::take(&mut self.chains.at_mut(other as usize).ways));
+        ways.sort_unstable();
+        ways.dedup();
+        let worth = self.price(&[&blocks], &[&ways], one, one);
+        let (size, runs) = (
+            self.chains.at(other as usize).size,
+            self.chains.at(other as usize).runs,
+        );
+        let own = self.chains.at_mut(one as usize);
+        own.blocks = blocks;
+        own.ways = ways;
+        own.worth = worth;
+        own.size += size;
+        own.runs += runs;
+    }
+}
+
+/// Orders the blocks for which `is_hot` holds, so that the ways that are taken most fall through or are short.
+pub fn order_blocks(function: &Function, runs: &[u64], ways: &[Way], is_hot: &[bool]) -> Vec<u32> {
+    let count = function.blocks.len();
+    // A jump may go away or be added, so a block's size is a guess.
+    let sizes: Vec<u64> = function
+        .blocks
+        .iter()
+        .map(|it| (it.end - it.start) as u64 + u64::from(it.next != Next::Falls) * 2)
+        .collect();
+    let ways: Vec<Way> = ways
+        .iter()
+        .copied()
+        .filter(|it| *is_hot.at(it.from as usize) && *is_hot.at(it.to as usize))
+        .collect();
+    let mut search = Search {
+        ways: &ways,
+        sizes: &sizes,
+        chains: Vec::new(),
+        owner: vec![u32::MAX; count],
+        places: vec![0; count],
+    };
+    for i in 0..count {
+        let (size, runs) = (*sizes.at(i), *runs.at(i) as f64);
+        let blocks = if *is_hot.at(i) {
+            vec![i as u32]
+        } else {
+            Vec::new()
+        };
+        search.chains.push(Chain {
+            blocks,
+            ways: Vec::new(),
+            worth: 0.0,
+            size,
+            runs,
+        });
+        *search.owner.at_mut(i) = i as u32;
+    }
+    for (number, it) in ways.iter().enumerate() {
+        search
+            .chains
+            .at_mut(it.from as usize)
+            .ways
+            .push(number as u32);
+        if it.from != it.to {
+            search
+                .chains
+                .at_mut(it.to as usize)
+                .ways
+                .push(number as u32);
+        }
+    }
+    for i in 0..count {
+        if *is_hot.at(i) {
+            let (blocks, own) = ([i as u32], search.chains.at(i).ways.clone());
+            search.chains.at_mut(i).worth = search.price(&[&blocks], &[&own], i as u32, i as u32);
+        }
+    }
+
+    // The gain of each pair of chains with a way between them, in either order.
+    let mut gains: Vec<(u32, u32, (f64, usize, u8))> = Vec::new();
+    let mut pairs: Vec<(u32, u32)> = ways
+        .iter()
+        .filter(|it| it.from != it.to)
+        .map(|it| (it.from.min(it.to), it.from.max(it.to)))
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    for (one, other) in pairs {
+        gains.push((one, other, search.best(one, other)));
+        gains.push((other, one, search.best(other, one)));
+    }
+    loop {
+        let mut best = (0.0, 0);
+        for (i, it) in gains.iter().enumerate() {
+            if it.2.0 > best.0 {
+                best = (it.2.0, i);
+            }
+        }
+        if best.0 <= 0.0 {
+            break;
+        }
+        let (one, other, (_, cut, form)) = *gains.at(best.1);
+        search.merge(one, other, cut, form);
+        let mut near = Vec::new();
+        gains.retain(|it| {
+            let touches = it.0 == one || it.1 == one || it.0 == other || it.1 == other;
+            if touches {
+                near.push(if it.0 == one || it.0 == other {
+                    it.1
+                } else {
+                    it.0
+                });
+            }
+            !touches
+        });
+        near.sort_unstable();
+        near.dedup();
+        for it in near {
+            if it != one && it != other {
+                gains.push((one, it, search.best(one, it)));
+                gains.push((it, one, search.best(it, one)));
+            }
+        }
+    }
+
+    // The chain with the entry comes first, and then the densest.
+    let mut rest: Vec<&Chain> = search
+        .chains
+        .iter()
+        .filter(|it| !it.blocks.is_empty())
+        .collect();
+    rest.sort_by(|a, b| {
+        let key = |it: &Chain| (*it.blocks.at(0) != 0, -it.runs / it.size.max(1) as f64);
+        let (a, b) = (key(a), key(b));
+        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+    });
+    rest.iter()
+        .flat_map(|it| it.blocks.iter().copied())
+        .collect()
+}
+
+/// A function's hot part, for the order of functions.
+#[derive(Drop)]
+pub struct Unit {
+    pub size: u64,
+    /// How many bytes of it ran.
+    pub heat: f64,
+    /// The units that call it, and how often.
+    pub callers: Vec<(u32, u64)>,
+}
+
+/// Puts a function after the one that calls it most, while the group stays small and hot enough, and the hottest groups
+/// first (Ottoni and Maher, "Optimizing function placement for large-scale data-center applications").
+pub fn order_functions(units: &[Unit], largest: u64) -> Vec<u32> {
+    const THINNEST: f64 = 8.0;
+    let density = |heat: f64, size: u64| heat / size.max(1) as f64;
+    let mut order: Vec<u32> = (0..units.len() as u32).collect();
+    order.sort_by(|a, b| {
+        let of = |it: &u32| density(units.at(*it as usize).heat, units.at(*it as usize).size);
+        of(b).total_cmp(&of(a)).then(a.cmp(b))
+    });
+    let mut groups: Vec<(Vec<u32>, u64, f64)> = units
+        .iter()
+        .enumerate()
+        .map(|(i, it)| (vec![i as u32], it.size, it.heat))
+        .collect();
+    let mut owner: Vec<u32> = (0..units.len() as u32).collect();
+    for it in &order {
+        let unit = units.at(*it as usize);
+        let all: u64 = unit.callers.iter().map(|it| it.1).sum();
+        let Some((caller, calls)) = unit
+            .callers
+            .iter()
+            .copied()
+            .max_by_key(|it| (it.1, u32::MAX - it.0))
+        else {
+            continue;
+        };
+        let (own, into) = (
+            *owner.at(*it as usize) as usize,
+            *owner.at(caller as usize) as usize,
+        );
+        if own == into || caller == *it || calls * 10 < all {
+            continue;
+        }
+        let (size, heat) = (
+            groups.at(own).1 + groups.at(into).1,
+            groups.at(own).2 + groups.at(into).2,
+        );
+        if size > largest
+            || density(groups.at(into).2, groups.at(into).1) > THINNEST * density(heat, size)
+        {
+            continue;
+        }
+        let moved = std::mem::take(&mut groups.at_mut(own).0);
+        for it in &moved {
+            *owner.at_mut(*it as usize) = into as u32;
+        }
+        groups.at_mut(into).0.extend_from_slice(&moved);
+        (groups.at_mut(into).1, groups.at_mut(into).2) = (size, heat);
+    }
+    groups.retain(|it| !it.0.is_empty());
+    groups.sort_by(|a, b| density(b.2, b.1)
+        .total_cmp(&density(a.2, a.1))
+        .then(a.0.at(0).cmp(b.0.at(0))));
+    groups.iter().flat_map(|it| it.0.iter().copied()).collect()
+}

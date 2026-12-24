@@ -8,11 +8,17 @@ from pathlib import Path
 import shlex
 import subprocess
 
+from start_tables import add_start_tables
+
 ROOT = Path(__file__).resolve().parents[1]
 RATTLE = Path(os.environ.get("RATTLE", ROOT / ".tools/rattle-src/rattle/build/rattle")).resolve()
 LIBRARY = Path(os.environ.get("RATTLE_ROOT", RATTLE.parent.parent)) / "library"
-TARGET = ROOT / "target"
+TARGET = Path(os.environ.get("TARGET", ROOT / "target")).resolve()
 CRATE = "ts_rattle"
+# How often each block ran in training, and in what order. It guides O3 and changes no behavior. scripts/profile records it.
+PROFILE = Path(os.environ.get("PROFILE", ROOT / "port/profile.txt")).resolve()
+# What third_party/layout does with the machine code: "apply" the profile's order, add counters ("count"), or "no".
+LAYOUT = os.environ.get("LAYOUT", "apply")
 # The seven library crates and their direct dependencies at the pinned revision.
 DEPS = {
     "core": (),
@@ -28,7 +34,7 @@ LIBS = tuple(DEPS)[:-1]
 THREADS = os.environ.get("THREADS", str(min(4, len(os.sched_getaffinity(0)))))
 
 
-def step(action, name, output, *args):
+def step(action, name, output, *args, input=None):
     print(f"{action} {name}", flush=True)
     subprocess.run(
         [
@@ -38,10 +44,6 @@ def step(action, name, output, *args):
             ",".join(LIBS),
             "--crate-name",
             name,
-            # Checking Send on the test build's shared heap visits thousands
-            # of pool types. Rattle's default search limit stops at 128.
-            "--search-depth",
-            "512",
             "--threads",
             THREADS,
             "--output",
@@ -49,10 +51,11 @@ def step(action, name, output, *args):
             *args,
         ],
         check=True,
+        input=input,
     )
 
 
-def sources(folder, name, path, *, library=False):
+def sources(folder, name, path, *options, library=False, output=None):
     deps = []
     for d in DEPS[name]:
         deps.extend(["--interface", folder / (d + ".rti"), "--codegen-interface", folder / (d + ".rtc")])
@@ -68,7 +71,115 @@ def sources(folder, name, path, *, library=False):
             path,
         )
         outputs = ["--export-output", folder / (name + ".rtg")]
-    step("bodies", name, folder / (name + ".rtb"), *outputs, *deps, path)
+    step("bodies", name, (output or folder) / (name + ".rtb"), *options, *outputs, *deps, path)
+
+
+def prebuild(executable, heap):
+    """Append a heap that already holds the library files; see ts_image in src/host.c."""
+    # A path from here and fixed addresses, so that any checkout builds the same program.
+    subprocess.run(["setarch", "-R", executable, "--prebuild", "lib", heap], cwd=ROOT, check=True)
+    pages = heap.read_bytes()
+    with executable.open("ab") as file:
+        file.write(bytes(-file.tell() % 4096))
+        file.write(pages)
+
+
+def link(out, folder, executable, image, objects):
+    """Link the program. A release has one object, whose code first goes into the order in which it runs."""
+    options = ("--unproved", "--image", image)
+    if len(objects) > 1 or LAYOUT == "no" or not PROFILE.is_file():
+        step("link", CRATE, executable, *options, *objects)
+        return
+    layout, laid = folder / "layout", folder / "laid.rts"
+    source = ROOT / "third_party/layout"
+    step(
+        "build",
+        "layout",
+        layout,
+        "--unproved",
+        "-O3",
+        *(",".join((f"{d}={out / d}.rti", *DEPS[d])) for d in LIBS),
+        f"checked={source / 'checked/lib.rt'},core,std",
+        f"layout={source / 'main.rt'},core,std,checked",
+    )
+    subprocess.run([layout, LAYOUT, objects[0], PROFILE, laid], check=True)
+    # The new object has no listing. The linker accepts that only from a pipe.
+    step("link", CRATE, executable, *options, "/dev/stdin", input=laid.read_bytes())
+    if LAYOUT == "apply":
+        subprocess.run([layout, "check", laid, executable], check=True)
+
+
+def program(out, name, release, server, check):
+    """Build the command or the server. Only the server has code for sharing the heap between
+    threads; the checks for that made the command 5% slower."""
+    folder = out / name
+    folder.mkdir(exist_ok=True)
+    sources(out, CRATE, ROOT / "src/main.rt", "--env", f"{CRATE}/SERVER={server}", output=folder)
+    if check:
+        return
+    own = folder / (CRATE + ".rts")
+    if release:
+        step(
+            "object",
+            CRATE,
+            own,
+            "-O3",
+            "--whole-program",
+            "--no-fallback",
+            *(["--profile", PROFILE] if PROFILE.is_file() else []),
+            folder / (CRATE + ".rtb"),
+            *(out / (d + ".rtb") for d in LIBS),
+        )
+        objects = [own]
+    else:
+        # A crate needs the bodies of its dependencies, including indirect ones.
+        objects = []
+        for crate in DEPS:
+
+            def below(node):
+                return set(DEPS[node]).union(*(below(d) for d in DEPS[node]))
+
+            deps = below(crate)
+            at = folder if crate == CRATE else out
+            obj = at / (crate + ".rts")
+            if crate == CRATE or not obj.is_file():
+                library = crate != CRATE
+                step(
+                    "object",
+                    crate,
+                    obj,
+                    *(["-O3"] if library else []),
+                    at / (crate + ".rtb"),
+                    *(out / (d + (".rtb" if library else ".rtg")) for d in LIBS if d in deps),
+                )
+            objects.append(obj)
+    imports = folder / "imports.o"
+    image = folder / "image"
+    step("imports", CRATE, imports, *objects)
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    subprocess.run(
+        [
+            *cc,
+            "-std=c11",
+            "-O2",
+            "-static",
+            "-Wl,--build-id=none",
+            f'-DLITERALS="{ROOT / "src/literals.bin"}"',
+            imports,
+            ROOT / "src/host.c",
+            "-o",
+            image,
+        ],
+        check=True,
+    )
+    executable = folder / "compiler"
+    link(out, folder, executable, image, objects)
+    executable.chmod(0o755)
+    if release:
+        add_start_tables(executable)
+        prebuild(executable, folder / "heap")
+    executable.replace(TARGET / name)
+    print(TARGET / name)
 
 
 def main():
@@ -76,6 +187,7 @@ def main():
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--check", action="store_true", help="Stop after type and borrow checking")
     options.add_argument("--release", action="store_true", help="Optimize the whole program at -O3")
+    parser.add_argument("--no-server", action="store_true", help="Skip the program for watch, --lsp and --api")
     args = parser.parse_args()
     if not RATTLE.is_file() or not (LIBRARY / "std/src/lib.rt").is_file():
         parser.error("Run scripts/bootstrap, or point RATTLE at an existing rattle/build/rattle")
@@ -91,66 +203,9 @@ def main():
         for name in LIBS:
             sources(out, name, LIBRARY / name / "src/lib.rt", library=True)
         stamp.touch()
-    sources(out, CRATE, ROOT / "src/main.rt")
-    if args.check:
-        return
-    own = out / (CRATE + ".rts")
-    if args.release:
-        step(
-            "object",
-            CRATE,
-            own,
-            "-O3",
-            "--whole-program",
-            "--no-fallback",
-            out / (CRATE + ".rtb"),
-            *(out / (name + ".rtb") for name in LIBS),
-        )
-        objects = [own]
-    else:
-        # A crate needs the bodies of its dependencies, including indirect ones.
-        objects = []
-        for name in DEPS:
-
-            def below(node):
-                return set(DEPS[node]).union(*(below(d) for d in DEPS[node]))
-
-            deps = below(name)
-            obj = out / (name + ".rts")
-            if name == CRATE or not obj.is_file():
-                release = name != CRATE
-                step(
-                    "object",
-                    name,
-                    obj,
-                    *(["-O3"] if release else []),
-                    out / (name + ".rtb"),
-                    *(out / (d + (".rtb" if release else ".rtg")) for d in LIBS if d in deps),
-                )
-            objects.append(obj)
-    imports = out / "imports.o"
-    image = out / "image"
-    step("imports", CRATE, imports, *objects)
-    cc = shlex.split(os.environ.get("CC", "cc"))
-    subprocess.run(
-        [
-            *cc,
-            "-std=c11",
-            "-O2",
-            "-static",
-            "-Wl,--build-id=none",
-            imports,
-            ROOT / "src/host.c",
-            "-o",
-            image,
-        ],
-        check=True,
-    )
-    executable = out / "compiler"
-    step("link", CRATE, executable, "--unproved", "--image", image, *objects)
-    executable.chmod(0o755)
-    executable.replace(TARGET / "ts-rattle")
-    print(TARGET / "ts-rattle")
+    program(out, "ts-rattle", args.release, "", args.check)
+    if not args.check and not args.no_server:
+        program(out, "ts-rattle-server", args.release, "1", False)
 
 
 if __name__ == "__main__":

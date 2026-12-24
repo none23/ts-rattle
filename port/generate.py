@@ -2,16 +2,25 @@
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
 import re
 import sys
 import subprocess
 
+from local import keep
 from emit import (
+    FIRST,
+    ORDER,
     Expr,
+    LITERALS,
     Lower,
     Port,
+    MAPPERS,
+    PLACES,
+    RARE,
+    SMALL,
     ROOT,
     bare,
     element,
@@ -25,7 +34,7 @@ from emit import (
 )
 
 SRC = ROOT / "src"
-GENERATED = []
+GENERATED = {}
 ENTRIES = [
     "compile",
     "compiler_request",
@@ -40,19 +49,35 @@ ENTRIES = [
 
 
 def write(name, body):
-    f = SRC / name
-    GENERATED.append(f)
-    f.parent.mkdir(parents=True, exist_ok=True)
-    text = body.rstrip() + "\n"
-    if not f.exists() or f.read_text() != text:
-        f.write_text(text)
+    GENERATED[name] = body.rstrip() + "\n"
+
+
+def save():
+    """Write the files that changed, after moving short-lived objects to the second stack."""
+    units = {name: text for name, text in GENERATED.items() if "/unit_" in name}
+    moved, count = keep(units, GENERATED["early.rt"])
+    # A list that gets room right after it is made can have it from the start.
+    roomy = re.compile(r"let (\w+)(: [^;=\n]+)? = (?:new_list|list_to_push)::<([^\n]+)>\(\);\n\1\.expect\(([^\n]*)\);")
+    for name, text in (units | moved).items():
+        moved[name] = roomy.sub(r"let \1\2 = crate::list_for::<\3>(\4);", text)
+    for name, text in (GENERATED | moved).items():
+        f = SRC / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if not f.exists() or f.read_text() != text:
+            f.write_text(text)
+    for f in SRC.glob("*/unit_*.rt"):
+        if str(f.relative_to(SRC)) not in GENERATED:
+            f.unlink()
+    print(count, "places make a local object")
 
 
 def dispatch(p, sig):
     c = p.c
-    args = ["h: &Heap"] + [f"{rust(k)}: {p.rt(t)}" for k, t, _ in sig.args]
+    args = [f"{rust(k)}: {p.rt(t)}" for k, t, _ in sig.args]
     name = fn_name(sig)
-    out = [f"pub fn {name}({', '.join(args)}) -> Res<{p.rt(sig.result)}> {{", "match self_.tag.get() {"]
+    # With one or two classes to choose from, the choice costs less than the call.
+    few = "#[inline(always)]\n" if len(c.impls[sig.owner]) < 3 else ""
+    out = [f"{few}pub fn {name}({', '.join(args)}) -> {p.rt(sig.result)} {{", "match self_.tag.get() {"]
     for owner in c.impls[sig.owner]:
         options = [item for item in c.methods[owner].get(sig.name, []) if item.interface == sig.owner]
         if not options and sig.fn.body:
@@ -61,22 +86,41 @@ def dispatch(p, sig):
             raise ValueError(f"No unique method {sig.owner}.{sig.name} on {owner}")
         impl = options[0]
         p.called[sig.key].add(impl.key)
-        args = ["h", "unpack(self_)"] + [rust(k) for k, _, _ in sig.args[1:]]
+        args = ["unpack(self_)"] + [rust(k) for k, _, _ in sig.args[1:]]
         callee = rust(impl.ns) + "::" + fn_name(impl)
         call = f"{callee}({', '.join(args)})"
         if impl.result != sig.result:
-            converted = Lower(p, sig).cast(Expr(impl.result, call + "?"), sig.result)
-            call = "Ok(" + converted.code + ")"
+            call = Lower(p, sig).cast(Expr(impl.result, call), sig.result).code
         out.append(f"<{path(owner)} as Stored>::TAG => {call},")
     out.append(f'_ => unreachable!("invalid receiver for {sig.key}"),')
     return "\n".join(out + ["}", "}"])
 
 
 def schema(p, sym):
-    fields = p.c.classes[sym]
-    out = ["#[derive(Clone, Copy)]", "pub struct " + rust(sym.split(".")[-1]) + " {"]
-    for name, ty in fields.items():
-        out.append(f"pub {rust(name)}: {p.rt(ty)},")
+    if sym == "checker.TypeMapper":
+        return "pub use crate::TypeMapper;"
+    fields = {name: ty for name, ty in p.c.classes[sym].items() if (sym, name) not in PLACES}
+    title = rust(sym.split(".")[-1])
+
+    def struct(title, names, derived="Clone, Copy"):
+        out = [f"#[derive({derived})]", f"pub struct {title} {{"]
+        if sym in FIRST or sym in ORDER:
+            out.insert(0, "#[repr(C)]")
+        for name in names:
+            ty = path(fields[name]) if FIRST.get(sym) == name else p.rt(fields[name])
+            small = p.stored(sym, name)
+            if (sym, name) in SMALL:
+                ty = "Small"
+            out.append(f"pub {rust(name)}: {ty.replace('i64', small) if small else ty},")
+        return out
+
+    rare = RARE.get(sym, ())
+    first = ORDER.get(sym, "").split()
+    names = [*first, *(name for name in fields if name not in first)]
+    out = struct(title, [name for name in names if name not in rare])
+    if rare:
+        out.append(f"pub rare: Option<Id<{path(sym)}Rare>>,")
+        out += ["}", *struct(title + "Rare", [n for n in fields if n in rare], "Clone, Copy, Default")]
     out.append("}")
     return "\n".join(out)
 
@@ -92,15 +136,15 @@ def enumeration(p, sym):
         out += [
             f"impl Pack for {name} {{",
             f"const KIND: u32 = {tag};",
-            "fn bits(self) -> u64 { self as u64 }",
-            "fn from_bits(bits: u64) -> Self { match bits {",
+            "#[inline(always)] fn variant(self) -> Variant { tagged(Self::KIND, self as u32) }",
+            "fn from_variant(value: Variant) -> Self { match enum_bits(value) {",
         ]
         out.extend(f"{i} => Self::{rust(k)}," for i, k in enumerate(values))
         out += ["_ => unreachable!(),", "} }", "}"]
     if (sym, "to_string") in p.intrinsics:
-        out += [f"impl Show for {name} {{", "fn show(self, h: &Heap) -> Text { h.text(match self {"]
-        out.extend(f'{name}::{rust(k)} => "{k}",' for k in values)
-        out += ["}) }", "}"]
+        out += [f"impl Show for {name} {{", "fn show(self) -> Text { match self {"]
+        out.extend(f"{name}::{rust(k)} => " + LITERALS.text(f'"{k}"') + "," for k in values)
+        out += ["} }", "}"]
     return "\n".join(out)
 
 
@@ -153,11 +197,13 @@ def compiler(p):
         """#[macro_use]
 mod runtime;
 pub use runtime::*;
-mod heap;
-pub use heap::Pools;
+#[macro_use]
+mod early;
+mod tags;
 mod entry;
 mod equality;
 mod driver;
+mod native;
 
 #[unconfined]
 fn main() { driver::run(); }
@@ -167,66 +213,24 @@ fn main() { driver::run(); }
     return modules
 
 
+def early(p):
+    """Write the starts of functions that callers copy."""
+    write("early.rt", "\n".join(p.early[k] for k in sorted(p.early)))
+
+
 def stores(p):
-    rows = sorted(path(t) for t in p.c.classes)
-    buckets = (
-        rows
-        + sorted(p.stores | {"Vec<i64>", "Vec<Text>", "Vec<u8>", "Task<()>", "Vec<DirItem>"})
-        + ["Big"]
-    )
+    """Number the classes and collections that can stand behind a union."""
+    first = [path(t) for t in MAPPERS]
+    rows = first + sorted(path(t) for t in p.c.classes if path(t) not in first)
     code = ["use crate::*;"]
-    # Backing already requires droppable cells. Deriving another bound for
-    # each cell overflows Rattle's per-function limit in the heap destructor.
-    top = ["#[derive_where(Drop)]", "pub struct Pools<S: Backing> {"]
-    init = ["impl<S: Backing> Pools<S> {", "pub fn new() -> Self {", "Self {"]
-
-    def access(field):
-        return (
-            "match &h.inner {"
-            f"Storage::Local(p) => Slot::Local(&p.{field}),"
-            f"Storage::Shared(p) => Slot::Shared(&p.{field}),"
-            "}"
-        )
-
-    code.append("impl Heap {")
-    for key, ty, value in [
-        ("strings", "Interner", "Interner::new()"),
-        ("wide", "Vec<Wide>", "Vec::new()"),
-        ("files", "Files", "Vec::new()"),
-        ("permits", "Permits", "Vec::new()"),
-        ("js_case_data", "Option<text::JSCaseTables>", "None"),
-    ]:
-        top.append(f"{key}: S::Cell<{ty}>,")
-        init.append(f"{key}: S::new_cell({value}),")
-        code.append(f"pub fn {key}(&self) -> Slot<'_, {ty}> {{ let h = self; {access(key)} }}")
-    code.append("}")
-    # Reserve each source type's tag even if all its values are inline.
-    inline = {path(t) for t in p.values}
-    for start in range(0, len(buckets), 64):
-        i = start // 64
-        group = [
-            (slot, t) for slot, t in enumerate(buckets[start : start + 64], start + 1)
-            if t not in inline
-        ]
-        code += ["#[derive_where(Drop)]", f"struct Group{i}<S: Backing> {{"]
-        code += [f"field_{slot}: S::Cell<Vec<{t}>>," for slot, t in group]
-        code += ["}", f"impl<S: Backing> Group{i}<S> {{", "fn new() -> Box<Self> {", "Box::new(Self {"]
-        code += [f"field_{slot}: S::new_cell(Vec::new())," for slot, t in group]
-        code += ["})", "}", "}"]
-        for slot, t in group:
-            code += [
-                f"impl Stored for {t} {{",
-                f"const TAG: u32 = {slot};",
-                "#[inline(always)]",
-                "fn pool(h: &Heap) -> Slot<'_, Vec<Self>> {",
-                access(f"group_{i}.field_{slot}"),
-                "}",
-                "}",
-            ]
-        top.append(f"group_{i}: Box<Group{i}<S>>,")
-        init.append(f"group_{i}: Group{i}::new(),")
-    write("heap.rt", "\n".join(code + top + ["}"] + init + ["}", "}", "}"]))
-    print(len(buckets) - len(inline), "typed storage pools")
+    for tag, t in enumerate(rows + sorted(p.stores), 1):
+        if t.startswith(("List<", "Map<")):
+            t = ("Array<" if t[0] == "L" else "Table<") + t.split("<", 1)[1]
+        code.append(f"impl Stored for {t} {{ const TAG: u32 = {tag}; }}")
+    code.append("impl Stored for Big { const TAG: u32 = 100009; }")
+    write("tags.rt", "\n".join(code))
+    (SRC / "literals.bin").write_bytes(LITERALS.image)
+    print(len(LITERALS.known), "literals,", len(LITERALS.image), "bytes")
 
 
 def equality(p):
@@ -234,9 +238,10 @@ def equality(p):
     seen = set()
     dynamic = set()
     out = ["use crate::*;"]
+    reader = Lower(p, next(iter(p.c.index)))
 
     def visit(ty):
-        t = bare(ty)
+        t = p.only.get(bare(ty), bare(ty))
         if t in seen or t in ("null", "bigint", "uint8array"):
             return
         seen.add(t)
@@ -252,19 +257,17 @@ def equality(p):
         else:
             lines = [
                 f"impl Equivalent for {p.rt(t)} {{",
-                "fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {",
+                "fn equivalent(self, other: Self, seen: &mut Compared) -> bool {",
             ]
             if t in p.c.classes:
-                lines += [
-                    "if self == other || !seen.insert((<Self as Pack>::KIND, self.index(), other.index())) { return true; }",
-                    "let a = self.read(h);",
-                    "let b = other.read(h);",
-                ]
+                if t not in p.values:
+                    lines.append(
+                        "if self == other || !seen.insert((<Self as Pack>::KIND, self.slot(), other.slot())) { return true; }"
+                    )
                 for key, field in p.c.classes[t].items():
                     visit(field)
-                    lines.append(
-                        f"if !a.{rust(key)}.equivalent(h, b.{rust(key)}, seen) {{ return false; }}"
-                    )
+                    left, right = (reader.field(Expr(t, code), key).code for code in ("self", "other"))
+                    lines.append(f"if !({left}).equivalent({right}, seen) {{ return false; }}")
                 lines.append("true")
             else:
                 lines.append("self == other")
@@ -275,14 +278,14 @@ def equality(p):
     out.extend(
         [
             "impl Equivalent for Variant {",
-            "fn equivalent(self, h: &Heap, other: Self, seen: &mut Compared) -> bool {",
+            "fn equivalent(self, other: Self, seen: &mut Compared) -> bool {",
             "if self.tag != other.tag { return false; }",
             "match self.tag.get() {",
         ]
     )
     for t in ["uint8array", "bigint", "float", *sorted(dynamic)]:
         out.append(
-            f"<{p.packed(t)} as Pack>::KIND => unpack::<{p.packed(t)}>(self).equivalent(h, unpack(other), seen),"
+            f"<{p.packed(t)} as Pack>::KIND => unpack::<{p.packed(t)}>(self).equivalent(unpack(other), seen),"
         )
     out.extend(["_ => self == other,", "}", "}", "}"])
     write("equality.rt", "\n".join(out))
@@ -309,7 +312,7 @@ def records(p, types, read):
             out.extend(
                 [
                     f"impl ToJson for {path(ty)} {{",
-                    "fn to_json(self, h: &Heap) -> Json {",
+                    "fn to_json(self) -> Json {",
                     "let name = match self {",
                 ]
             )
@@ -322,25 +325,25 @@ def records(p, types, read):
                 out.extend(
                     [
                         f"impl FromJson for Id<{path(ty)}> {{",
-                        "fn from_json(h: &Heap, value: &Json) -> Res<Self> {",
-                        "value.check_object(h)?;",
-                        "Ok(alloc(h, " + path(ty) + " {",
+                        "fn from_json(value: &Json) -> Res<Self> {",
+                        "value.check_object()?;",
+                        "Ok(alloc(" + path(ty) + " {",
                     ]
                 )
                 for key, ty2 in fields.items():
-                    out.append(f'{rust(key)}: FromJson::from_json(h, value.field("{key}"))?,')
+                    out.append(f'{rust(key)}: FromJson::from_json(value.field("{key}"))?,')
                 out.extend(["}))", "}", "}"])
             else:
                 out.extend(
                     [
                         f"impl ToJson for Id<{path(ty)}> {{",
-                        "fn to_json(self, h: &Heap) -> Json {",
-                        "let value = self.read(h);",
+                        "fn to_json(self) -> Json {",
+                        "let value = self.get();",
                         "Json::Object(vec![",
                     ]
                 )
                 for key in fields:
-                    out.append(f'("{key}".to_string(), value.{rust(key)}.to_json(h)),')
+                    out.append(f'("{key}".to_string(), value.{rust(key)}.to_json()),')
                 out.extend(["])", "}", "}"])
             for ty2 in fields.values():
                 visit(ty2)
@@ -363,23 +366,29 @@ def records(p, types, read):
 
 
 def entry(p, extra):
-    dispatch = ["pub fn run(h: &Heap, entry: &str, input: &Json) -> Res<Json> {", "match entry {"]
-    for entry in [*("cli." + key for key in ENTRIES), *extra]:
+    entries = [*("cli." + key for key in ENTRIES), *extra]
+    names = ", ".join(f'"{p.c.functions[entry].name}"' for entry in entries)
+    dispatch = [
+        f"pub const NAMES: &[&str] = &[{names}];",
+        "pub fn run(entry: &str, input: &Json) -> Res<Json> {",
+        "match entry {",
+    ]
+    for entry in entries:
         sig = p.c.functions[entry]
         key = sig.name
-        call = ["h"]
+        call = []
         dispatch.append(f'"{key}" => {{')
         lower = Lower(p, sig)
         for name, t, default in sig.args:
             p.json_in.add(t)
-            read = f'FromJson::from_json(h, input.field("{name}"))?'
+            read = f'FromJson::from_json(input.field("{name}"))?'
             if default:
                 read = f'if input.has("{name}") {{ {read} }} else {{ {lower.value(default,t)} }}'
             dispatch.append(f"let {rust(name)}: {p.rt(t)} = {read};")
             call.append(rust(name))
-        dispatch.extend([f"Ok({path(entry)}({', '.join(call)})?.to_json(h))", "},"])
+        dispatch.extend([f"Ok({path(entry)}({', '.join(call)}).to_json())", "},"])
         p.json_out.add(sig.result)
-    dispatch.extend(['_ => Err(h.error(Reason::InvalidArgument,"unknown compiler entry")),', "}", "}"])
+    dispatch.extend(['_ => Err(error(Reason::InvalidArgument,"unknown compiler entry")),', "}", "}"])
     write(
         "entry.rt",
         "use crate::*;\n"
@@ -406,18 +415,14 @@ def main():
     entry(p, args.entry)
     equality(p)
     stores(p)
+    early(p)
+    save()
     if not args.no_format:
-        for start in range(0, len(GENERATED), 100):
-            subprocess.run(
-                [
-                    "rustfmt",
-                    "--edition=2024",
-                    "--config",
-                    "max_width=120,skip_children=true",
-                    *GENERATED[start : start + 100],
-                ],
-                check=True,
-            )
+        command = ["rustfmt", "--edition=2024", "--config", "max_width=120,skip_children=true"]
+        files = [SRC / name for name in GENERATED]
+        parts = [files[start : start + 100] for start in range(0, len(files), 100)]
+        with ThreadPoolExecutor() as pool:
+            list(pool.map(lambda part: subprocess.run([*command, *part], check=True), parts))
     print(len(modules), "namespaces,", len(p.used_ifaces), "interface methods")
     print("input", sorted(p.json_in), "output", sorted(p.json_out))
 

@@ -1,0 +1,543 @@
+#![dialect(Rattle)]
+
+use checked::{At, AtMut};
+use crate::code::{self, Counters, Function, study};
+use crate::object::{
+    self, Definition, FUNCTION, NEAR, Object, RUNTIME, Relocation, STATIC, SYSTEM_CALL, Symbol,
+    THUNK, block_of, definitions, write_code, write_zeros,
+};
+use crate::plan;
+use std::collections::{HashMap, HashSet};
+
+/// The room of an item in the text (link/src/section.rt).
+fn slot(len: usize) -> u64 {
+    (len as u64).div_ceil(16) * 16
+}
+
+fn hex(word: &str) -> Option<u64> {
+    u64::from_str_radix(word, 16).ok()
+}
+
+/// What lies before the counters and after them.
+const START: u64 = 1 << 38;
+const END: u64 = 1 << 39;
+
+fn counter(number: u64) -> Symbol {
+    Symbol {
+        kind: STATIC,
+        more: 0,
+        id: (1 << 40) + number,
+    }
+}
+
+/// Something that refers to all of these. The linker leaves out each item that `main` doesn't lead to, but this belongs to none, as
+/// its symbol is that of a system call. So it stays, and all of these with it.
+fn keep_all(targets: impl Iterator<Item = Symbol> + Drop) -> Vec<u8> {
+    let symbol = Symbol {
+        kind: RUNTIME,
+        more: SYSTEM_CALL,
+        id: u64::from_be_bytes(*b"\0\0layout"),
+    };
+    let all: Vec<Relocation> = targets
+        .enumerate()
+        .map(|(i, target)| Relocation {
+            offset: 4 * i as u32,
+            field: NEAR,
+            more: 0,
+            target,
+        })
+        .collect();
+    let mut out = Vec::new();
+    write_code(
+        symbol,
+        b"layout::keep_all",
+        &[1],
+        &vec![0; 4 * all.len()],
+        &all,
+        &mut out,
+    );
+    block_of(&[&out])
+}
+
+fn is_code(it: &Definition) -> bool {
+    it.code.as_ref().is_some_and(|code| !code.0.is_empty())
+}
+
+/// Whether it gets counters, as the code of a function that ran by the profile.
+fn is_counted(it: &Definition, ran: &HashSet<u64>) -> bool {
+    matches!(it.symbol.kind, FUNCTION | THUNK) && is_code(it) && ran.contains(&it.symbol.id)
+}
+
+fn study_definition<'a>(it: &'a Definition<'a>) -> Option<Function<'a>> {
+    let (code, relocations) = it.code.as_ref()?;
+    study(code, relocations)
+}
+
+fn read(path: &str) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+fn write(path: &str, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap_or_else(|error| panic!("{path}: {error}"));
+}
+
+/// The functions that ran, by the lines `f ID ..` of a profile.
+fn ran(profile: &str) -> HashSet<u64> {
+    profile
+        .lines()
+        .filter_map(|it| hex(it.strip_prefix("f ")?.split(' ').next()?))
+        .collect()
+}
+
+fn count(input: &str, profile: &str, output: &str) {
+    let (file, profile) = (read(input), String::from_utf8(read(profile)).unwrap());
+    let object = Object::read(&file);
+    let ran = ran(&profile);
+    let (mut blocks, mut first, mut refused) = (Vec::new(), 0u64, 0);
+    for block in &object.blocks {
+        let all = definitions(block);
+        let mut new: Vec<Vec<u8>> = vec![Vec::new(); all.len()];
+        let mut has_new = false;
+        for (it, new) in all.iter().zip(&mut new).filter(|it| is_counted(it.0, &ran)) {
+            let Some(function) = study_definition(it) else {
+                refused += 1;
+                continue;
+            };
+            let order: Vec<u32> = (0..function.blocks.len() as u32).collect();
+            let parts = function.arrange(
+                [&order, &[]],
+                Some(Counters {
+                    first,
+                    symbol: counter,
+                }),
+            );
+            assert!(parts.crossings.is_empty());
+            first += function.counter_count() as u64;
+            write_code(
+                it.symbol,
+                it.name,
+                it.interface,
+                &parts.code[0],
+                &parts.relocations[0],
+                new,
+            );
+            has_new = true;
+        }
+        if !has_new {
+            blocks.push(block.to_vec());
+            continue;
+        }
+        let whole: Vec<&[u8]> = all
+            .iter()
+            .zip(&new)
+            .map(|(it, new)| if new.is_empty() { it.whole } else { new })
+            .collect();
+        blocks.push(block_of(&whole));
+    }
+    // Without this, the counters of a function that no longer runs would go with it.
+    blocks.push(keep_all(
+        [START]
+            .into_iter()
+            .chain(0..first)
+            .chain([END])
+            .map(counter),
+    ));
+    // Whole pages hold the counters and nothing else.
+    let mut extra = |number: u64, name: &str, size: u64| {
+        let mut out = Vec::new();
+        write_zeros(counter(number), name.as_bytes(), &[1], size, &mut out);
+        blocks.push(block_of(&[&out]));
+    };
+    extra(START, "counters::START", 8192);
+    for number in 0..first {
+        extra(number, "counter", 16);
+    }
+    extra(END, "counters::END", 8192);
+    write(output, &object.write(&blocks));
+    eprintln!("layout: {first} counters; {refused} functions stay as they are, since this doesn't know all of their code");
+}
+
+/// A list of blocks as text: runs of neighbors, with dots between them.
+fn list(order: &[u32]) -> String {
+    let (mut text, mut i) = (String::new(), 0);
+    while i < order.len() {
+        let start = i;
+        while i + 1 < order.len() && *order.at(i + 1) == *order.at(i) + 1 {
+            i += 1;
+        }
+        if !text.is_empty() {
+            text.push('.');
+        }
+        text.push_str(&format!("{:x}", *order.at(start)));
+        if i > start {
+            text.push_str(&format!("-{:x}", *order.at(i)));
+        }
+        i += 1;
+    }
+    text
+}
+
+fn parse_list(text: &str) -> Option<Vec<u32>> {
+    let mut order = Vec::new();
+    for word in text.split('.') {
+        let (first, last) = word.split_once('-').unwrap_or((word, word));
+        for it in hex(first)?..=hex(last)? {
+            order.push(it as u32);
+        }
+    }
+    Some(order)
+}
+
+/// A number that a variable can change, to try others.
+fn setting(name: &str, usual: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|it| it.parse().ok())
+        .unwrap_or(usual)
+}
+
+fn plan(input: &str, profile: &str, counts: &str) {
+    let (file, profile, counts) = (
+        read(input),
+        String::from_utf8(read(profile)).unwrap(),
+        read(counts),
+    );
+    let counts: Vec<u64> = (0..counts.len() / 8)
+        .map(|i| object::word64(&counts, 8 * i))
+        .collect();
+    let object = Object::read(&file);
+    let ran = ran(&profile);
+    // Code that ran at most `seldom` times isn't worth a place among the rest. A group of functions stays within `largest` bytes.
+    let (seldom, largest) = (setting("SELDOM", 100), setting("GROUP", 65536));
+
+    let mut first = 0;
+    let (mut lines, mut found, mut numbers, mut calls) = (
+        Vec::new(),
+        Vec::new(),
+        HashMap::new(),
+        Vec::new(),
+    );
+    let (mut sizes, mut all_sizes, mut most) = (0, 0, 0u64);
+    for block in &object.blocks {
+        for it in definitions(block).iter().filter(|it| is_counted(it, &ran)) {
+            let Some(function) = study_definition(it) else {
+                continue;
+            };
+            let runs = counts.at(first..first + function.counter_count());
+            first += function.counter_count();
+            let blocks = function.blocks.len();
+            let mut is_hot: Vec<bool> = runs.at(..blocks).iter().map(|it| *it > seldom).collect();
+            if !is_hot.iter().any(|it| *it) {
+                continue;
+            }
+            *is_hot.at_mut(0) = true;
+            let ways = plan::ways(&function, runs);
+            let order = plan::order_blocks(&function, runs, &ways, &is_hot);
+            let (mut size, mut heat) = (0, 0.0);
+            for number in &order {
+                let block = function.blocks.at(*number as usize);
+                size += (block.end - block.start) as u64 + 2;
+                heat += *runs.at(*number as usize) as f64 * (block.end - block.start) as f64;
+            }
+            sizes += size;
+            all_sizes += function.code.len();
+            most = most.max(size);
+            let number = found.len() as u32;
+            numbers.insert((it.symbol.kind, it.symbol.id), number);
+            let mut block = 0;
+            for call in &function.relocations {
+                while call.offset >= function.blocks.at(block).end && block + 1 < blocks {
+                    block += 1;
+                }
+                if matches!(call.target.kind, FUNCTION | THUNK)
+                    && call.field == object::NEAR
+                    && *runs.at(block) > 0
+                {
+                    calls.push((number, (call.target.kind, call.target.id), *runs.at(block)));
+                }
+            }
+            found.push(plan::Unit {
+                size,
+                heat,
+                callers: Vec::new(),
+            });
+            lines.push(
+                format!("o {:x}{:016x} {:x} {}", it.symbol.kind, it.symbol.id, function.shape(), list(&order)),
+            );
+        }
+    }
+    assert!(first == counts.len(), "these counts are from another program");
+    for (caller, callee, runs) in calls {
+        if let Some(callee) = numbers.get(&callee) {
+            let callers = &mut found.at_mut(*callee as usize).callers;
+            match callers.iter_mut().find(|it| it.0 == caller) {
+                Some(it) => it.1 += runs,
+                None => callers.push((caller, runs)),
+            }
+        }
+    }
+    for number in plan::order_functions(&found, largest) {
+        println!("{}", *lines.at(number as usize));
+    }
+    eprintln!("layout: {} functions ran, {sizes} of their {all_sizes} bytes; the largest has {most}", found.len());
+}
+
+/// A definition of code at the start of the new file.
+#[derive(Drop)]
+struct Placed<'a> {
+    symbol: Symbol,
+    name: Vec<u8>,
+    interface: &'a [u8],
+    code: Vec<u8>,
+    relocations: Vec<Relocation>,
+    /// Another definition before it with the same address.
+    before: Option<&'a [u8]>,
+    place: u64,
+}
+
+fn apply(input: &str, profile: &str, output: &str) {
+    let (file, profile) = (read(input), String::from_utf8(read(profile)).unwrap());
+    let object = Object::read(&file);
+    let mut wanted: HashMap<(u8, u64), usize> = HashMap::new();
+    let mut lines = Vec::new();
+    for line in profile.lines().filter(|it| it.starts_with("o ")) {
+        let words: Vec<&str> = line.split(' ').collect();
+        if let (Some(id), Some(shape), Some(order)) = (
+            hex(words.at(1).at(1..)),
+            hex(*words.at(2)),
+            parse_list(*words.at(3)),
+        ) {
+            wanted.insert(((*words.at(1).as_bytes().at(0) - b'0'), id), lines.len());
+            lines.push((shape as u32, order));
+        }
+    }
+
+    let blocks: Vec<Vec<Definition>> = object.blocks.iter().map(|it| definitions(it)).collect();
+    // The definition for each line, by its block and its number there.
+    let mut sources = vec![None; lines.len()];
+    for (i, all) in blocks.iter().enumerate() {
+        for (k, it) in all.iter().enumerate() {
+            if let (Some(line), true) = (wanted.get(&(it.symbol.kind, it.symbol.id)), is_code(it)) {
+                *sources.at_mut(*line) = Some((i, k));
+            }
+        }
+    }
+
+    let (mut hot, mut cold, mut crossings, mut moved) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![0u32; blocks.len()],
+    );
+    let (mut stale, mut tests) = (0, 0);
+    for (line, source) in lines.iter().zip(&sources) {
+        let Some((i, k)) = *source else {
+            continue;
+        };
+        let it = blocks.at(i).at(k);
+        let mut before = None;
+        *moved.at_mut(i) |= 1 << k;
+        if k > 0
+            && blocks.at(i).at(k - 1).symbol.kind == THUNK
+            && !is_code(blocks.at(i).at(k - 1))
+        {
+            before = Some(blocks.at(i).at(k - 1).whole);
+            *moved.at_mut(i) |= 1 << (k - 1);
+        }
+        let (code, relocations) = it.code.as_ref().unwrap();
+        let function = study_definition(it).filter(|it| it.shape() == line.0);
+        let Some(mut function) = function else {
+            stale += 1;
+            hot.push(Placed {
+                symbol: it.symbol,
+                name: it.name.to_vec(),
+                interface: it.interface,
+                code: code.to_vec(),
+                relocations: relocations.clone(),
+                before,
+                place: 0,
+            });
+            continue;
+        };
+        let mut is_hot = vec![false; function.blocks.len()];
+        for number in &line.1 {
+            *is_hot.at_mut(*number as usize) = true;
+        }
+        let rest: Vec<u32> = (0..function.blocks.len() as u32)
+            .filter(|it| !*is_hot.at(*it as usize))
+            .collect();
+        tests += function.drop_tests();
+        let parts = function.arrange([&line.1, &rest], None);
+        let ([first, second], [one, other]) = (parts.code, parts.relocations);
+        let mut name = it.name.to_vec();
+        if !second.is_empty() {
+            crossings.push((hot.len(), cold.len(), parts.crossings));
+            name.extend_from_slice(b".cold");
+            let symbol = Symbol {
+                kind: STATIC,
+                more: 0,
+                id: it.symbol.id,
+            };
+            cold.push(Placed {
+                symbol,
+                name,
+                interface: it.interface,
+                code: second,
+                relocations: other,
+                before: None,
+                place: 0,
+            });
+        }
+        let name = it.name.to_vec();
+        hot.push(Placed {
+            symbol: it.symbol,
+            name,
+            interface: it.interface,
+            code: first,
+            relocations: one,
+            before,
+            place: 0,
+        });
+    }
+
+    // PERF: a function that starts with a line of the cache brings in no bytes of the one before it: 5% fewer misses.
+    for it in &mut hot {
+        let len = it.code.len().next_multiple_of(64);
+        it.code.resize(len, code::FILL);
+    }
+    let mut at = 0;
+    for it in hot.iter_mut().chain(&mut cold) {
+        it.place = at;
+        at += slot(it.code.len());
+    }
+    let hot_size: u64 = hot.iter().map(|it| slot(it.code.len())).sum();
+    for (one, other, crossings) in crossings {
+        for it in crossings {
+            let places = [hot.at(one).place, cold.at(other).place];
+            let distance = places
+                .at(1 - it.part)
+                .wrapping_add(it.to as i32 as u64)
+                .wrapping_sub(*places.at(it.part) + it.from as u64);
+            let code = if it.part == 0 {
+                &mut hot.at_mut(one).code
+            } else {
+                &mut cold.at_mut(other).code
+            };
+            code.at_mut(it.at as usize..it.at as usize + 4)
+                .copy_from_slice(&(distance as u32).to_le_bytes());
+        }
+    }
+
+    let mut out = Vec::new();
+    for it in hot.iter().chain(&cold) {
+        let mut own = Vec::new();
+        write_code(
+            it.symbol,
+            &it.name,
+            it.interface,
+            &it.code,
+            &it.relocations,
+            &mut own,
+        );
+        match it.before {
+            Some(before) => out.push(block_of(&[before, &own])),
+            None => out.push(block_of(&[&own])),
+        }
+    }
+    for (i, all) in blocks.iter().enumerate() {
+        if *moved.at(i) == 0 {
+            out.push(object.blocks.at(i).to_vec());
+            continue;
+        }
+        let rest: Vec<&[u8]> = all
+            .iter()
+            .enumerate()
+            .filter(|it| *moved.at(i) >> it.0 & 1 == 0)
+            .map(|it| it.1.whole)
+            .collect();
+        if !rest.is_empty() {
+            out.push(block_of(&rest));
+        }
+    }
+    // Each place depends on all those before it, so all of them have to stay.
+    out.push(keep_all(hot.iter().map(|it| it.symbol)));
+    write(output, &object.write(&out));
+    eprintln!(
+        "layout: {} functions in {hot_size} bytes, and {} bytes of them apart; {stale} have changed since the profile; {tests} tests of the \
+         stack are gone",
+        hot.len(),
+        at - hot_size
+    );
+}
+
+/// The addresses of an executable's symbols. A few names have more than one.
+fn symbols(file: &[u8]) -> HashMap<&[u8], Vec<u64>> {
+    let (start, count) = (
+        object::word64(file, 0x28) as usize,
+        object::word32(file, 0x3C) as usize & 0xFFFF,
+    );
+    let mut found = HashMap::new();
+    for i in 0..count {
+        let at = start + 64 * i;
+        if object::word32(file, at + 4) != 2 {
+            continue;
+        }
+        let (first, size) = (
+            object::word64(file, at + 24) as usize,
+            object::word64(file, at + 32) as usize,
+        );
+        let names = object::word64(
+            file,
+            start + 64 * object::word32(file, at + 40) as usize + 24,
+        ) as usize;
+        for at in (first..first + size).step_by(24) {
+            let name = names + object::word32(file, at) as usize;
+            let len = file.at(name..).iter().position(|it| *it == 0).unwrap();
+            found
+                .entry(file.at(name..name + len))
+                .or_insert_with(Vec::new)
+                .push(object::word64(file, at + 8));
+        }
+    }
+    found
+}
+
+fn check(input: &str, program: &str) {
+    let (file, program) = (read(input), read(program));
+    let object = Object::read(&file);
+    let symbols = symbols(&program);
+    let (mut at, mut start, mut count) = (0, None, 0);
+    let blocks: Vec<Vec<Definition>> = object.blocks.iter().map(|it| definitions(it)).collect();
+    let is_apart = |it: &Definition| it.symbol.kind == STATIC && is_code(it);
+    let last = blocks
+        .iter()
+        .rposition(|all| all.iter().any(is_apart))
+        .map_or(0, |it| it + 1);
+    for it in blocks.at(..last).iter().flatten().filter(|it| is_code(it)) {
+        let mut name = it.name.to_vec();
+        if it.symbol.kind == THUNK {
+            name.extend_from_slice(b".thunk");
+        }
+        let addresses = symbols.get(&name[..]).map_or(&[][..], |it| it);
+        let start = *start.get_or_insert(*addresses.at(0));
+        assert!(addresses.contains(&(start + at)), "{} isn't where it should be", String::from_utf8_lossy(&name));
+        at += slot(it.code.as_ref().unwrap().0.len());
+        count += 1;
+    }
+    eprintln!("layout: {count} parts of functions are where they should be");
+}
+
+pub fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    let words: Vec<&str> = arguments.iter().skip(1).map(|it| it.as_str()).collect();
+    match words[..] {
+        ["count", input, profile, output] => count(input, profile, output),
+        ["plan", input, profile, counts] => plan(input, profile, counts),
+        ["apply", input, profile, output] => apply(input, profile, output),
+        ["check", input, program] => check(input, program),
+        _ => {
+            eprintln!("usage: layout count|apply OBJECT PROFILE NEW, layout plan OBJECT PROFILE COUNTS, layout check NEW PROGRAM");
+            std::process::exit(2);
+        }
+    }
+}

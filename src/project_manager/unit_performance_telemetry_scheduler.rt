@@ -1,185 +1,164 @@
 // Ported from ns_project_manager/performance_telemetry_scheduler.baml
 use crate::*;
 
-// The Native background queue starts independent cancellable tasks. This worker
-// owns its original Future; shutdown awaits it before retiring the Session.
-pub fn project_manager_PerformanceClock_now(h: &Heap, self_: Variant) -> Res<Big> {
-    match self_.tag.get() {
-        <lsp_server::PerformanceLSPClock as Stored>::TAG => {
-            lsp_server::lsp_server_PerformanceLSPClock_project_manager_PerformanceClock_now(h, unpack(self_))
-        }
-        _ => unreachable!("invalid receiver for project_manager.PerformanceClock.now"),
-    }
-}
-
-pub fn project_manager_PerformanceClock_sleep_until(h: &Heap, self_: Variant, deadline: Big) -> Res<bool> {
-    match self_.tag.get() {
-        <lsp_server::PerformanceLSPClock as Stored>::TAG => {
-            lsp_server::lsp_server_PerformanceLSPClock_project_manager_PerformanceClock_sleep_until(
-                h,
-                unpack(self_),
-                deadline,
-            )
-        }
-        _ => unreachable!("invalid receiver for project_manager.PerformanceClock.sleep_until"),
-    }
-}
 #[derive(Clone, Copy)]
 pub struct PerformanceTelemetry {
     pub enabled: bool,
-    pub receiver: Option<Variant>,
-    pub source: Variant,
-    pub provider: Variant,
-    pub clock: Variant,
+    pub receiver: Option<Id<lsp_server::PerformanceLSPClient>>,
+    pub source: Id<project_manager::ManagerPerformanceSource>,
+    pub provider: Id<lsp_server::PerformanceRuntimeFacts>,
+    pub clock: Id<lsp_server::PerformanceLSPClock>,
     pub logger: Option<Variant>,
     pub started: Big,
     pub stopped: bool,
     pub task: Option<Job<i64>>,
 }
 pub fn performance_telemetry(
-    h: &Heap,
     enabled: bool,
-    receiver: Option<Variant>,
-    source: Variant,
-    provider: Variant,
-    clock: Variant,
+    receiver: Option<Id<lsp_server::PerformanceLSPClient>>,
+    source: Id<project_manager::ManagerPerformanceSource>,
+    provider: Id<lsp_server::PerformanceRuntimeFacts>,
+    clock: Id<lsp_server::PerformanceLSPClock>,
     logger: Option<Variant>,
-) -> Res<Id<project_manager::PerformanceTelemetry>> {
-    Ok(alloc(
-        h,
-        project_manager::PerformanceTelemetry {
-            enabled,
-            receiver,
-            source,
-            provider,
-            clock,
-            logger,
-            started: project_manager::project_manager_PerformanceClock_now(h, clock)?,
-            stopped: false,
-            task: None,
-        },
-    ))
-}
-
-pub fn send_performance_telemetry(h: &Heap, state: Id<project_manager::PerformanceTelemetry>) -> Res<()> {
-    let receiver = state.read(h).receiver;
-    if ((receiver).is_none() || (!state.read(h).enabled)) {
-        return Ok(());
-    };
-    let snapshot = project_manager::project_manager_PerformanceSnapshotSource_snapshot(h, state.read(h).source)?;
-    let runtime = project_manager::project_manager_PerformanceRuntimeProvider_sample(h, state.read(h).provider)?;
-    let event = project_manager::performance_event(
-        h,
-        snapshot,
-        runtime,
-        project_manager::project_manager_PerformanceClock_now(h, state.read(h).clock)?
-            .big_sub(h, state.read(h).started),
-    )?;
-    let failure =
-        project_manager::project_manager_PerformanceTelemetryClient_send_telemetry(h, (receiver).unwrap(), event)?;
-    let logger = state.read(h).logger;
-    Ok(if ((failure).is_some() && (logger).is_some()) {
-        project::project_Logger_logf(
-            h,
-            (logger).unwrap(),
-            h.bytes(b"Error sending performance telemetry: ")
-                .concat(h, (failure).unwrap()),
-        )?;
+) -> Id<project_manager::PerformanceTelemetry> {
+    alloc(project_manager::PerformanceTelemetry {
+        enabled,
+        receiver,
+        source,
+        provider,
+        clock,
+        logger,
+        started: lsp_server::lsp_server_PerformanceLSPClock_project_manager_PerformanceClock_now(clock),
+        stopped: false,
+        task: None,
     })
 }
 
-pub fn performance_telemetry_tick(h: &Heap, state: Id<project_manager::PerformanceTelemetry>) -> Res<()> {
-    let receiver = state.read(h).receiver;
-    Ok(
-        if ((receiver).is_some()
-            && project_manager::project_manager_PerformanceTelemetryClient_is_active(h, (receiver).unwrap())?)
-        {
-            project_manager::send_performance_telemetry(h, state)?;
-        },
-    )
+pub fn send_performance_telemetry(state: Id<project_manager::PerformanceTelemetry>) -> () {
+    let receiver = state.get().receiver;
+    if ((receiver).is_none() || (!state.get().enabled)) {
+        return ();
+    };
+    let snapshot =
+        project_manager::project_manager_ManagerPerformanceSource_project_manager_PerformanceSnapshotSource_snapshot(
+            state.get().source,
+        );
+    let runtime = lsp_server::lsp_server_PerformanceRuntimeFacts_project_manager_PerformanceRuntimeProvider_sample(
+        state.get().provider,
+    );
+    let event = project_manager::performance_event(
+        snapshot,
+        runtime,
+        lsp_server::lsp_server_PerformanceLSPClock_project_manager_PerformanceClock_now(state.get().clock)
+            .big_sub(state.get().started),
+    );
+    let failure = lsp_server::lsp_server_PerformanceLSPClient_project_manager_PerformanceTelemetryClient_send_telemetry(
+        (receiver).unwrap(),
+        event,
+    );
+    let logger = state.get().logger;
+    if ((failure).is_some() && (logger).is_some()) {
+        project::project_Logger_logf(
+            (logger).unwrap(),
+            bytes!(537405517, b"Error sending performance telemetry: ").concat((failure).unwrap()),
+        );
+    }
 }
 
-pub fn performance_telemetry_worker(h: &Heap, state: Id<project_manager::PerformanceTelemetry>) -> Res<i64> {
+pub fn performance_telemetry_tick(state: Id<project_manager::PerformanceTelemetry>) -> () {
+    let receiver = state.get().receiver;
+    if ((receiver).is_some()
+        && lsp_server::lsp_server_PerformanceLSPClient_project_manager_PerformanceTelemetryClient_is_active(
+            (receiver).unwrap(),
+        ))
+    {
+        project_manager::send_performance_telemetry(state);
+    }
+}
+
+pub fn performance_telemetry_worker(state: Id<project_manager::PerformanceTelemetry>) -> i64 {
     let interval = Big(300000000000i128);
-    let mut next = project_manager::project_manager_PerformanceClock_now(h, state.read(h).clock)?.big_add(h, interval);
-    while (!state.read(h).stopped) {
+    let mut next = lsp_server::lsp_server_PerformanceLSPClock_project_manager_PerformanceClock_now(state.get().clock)
+        .big_add(interval);
+    while (!state.get().stopped) {
         {
-            if ((!project_manager::project_manager_PerformanceClock_sleep_until(h, state.read(h).clock, next)?)
-                || state.read(h).stopped)
+            if ((!lsp_server::lsp_server_PerformanceLSPClock_project_manager_PerformanceClock_sleep_until(
+                state.get().clock,
+                next,
+            )) || state.get().stopped)
             {
                 break;
             };
-            let now = project_manager::project_manager_PerformanceClock_now(h, state.read(h).clock)?;
-            if (now.compare(h, next) < 0) {
+            let now =
+                lsp_server::lsp_server_PerformanceLSPClock_project_manager_PerformanceClock_now(state.get().clock);
+            if (now.compare(next) < 0) {
                 continue;
             };
             // Go's ticker retains one pending tick and drops further missed ticks.
             // Advance before sending, so a tick during a slow send is delivered once
             // immediately on the next turn, without an unbounded catch-up loop.
             next = next.big_add(
-                h,
-                now.big_sub(h, next)
-                    .big_div(h, interval)
-                    .big_add(h, Big(1i128))
-                    .big_mul(h, interval),
+                now.big_sub(next)
+                    .big_div(interval)
+                    .big_add(Big(1i128))
+                    .big_mul(interval),
             );
-            project_manager::performance_telemetry_tick(h, state)?;
+            project_manager::performance_telemetry_tick(state);
         };
     }
-    Ok(0i64)
+    0i64
 }
 
-pub fn start_performance_telemetry(h: &Heap, state: Option<Id<project_manager::PerformanceTelemetry>>) -> Res<()> {
+pub fn start_performance_telemetry(state: Option<Id<project_manager::PerformanceTelemetry>>) -> () {
     if (state).is_none() {
-        return Ok(());
+        return ();
     };
     let active: Id<project_manager::PerformanceTelemetry> = (state).unwrap();
-    if ((!active.read(h).enabled) || active.read(h).stopped) {
-        return Ok(());
+    if ((!active.get().enabled) || active.get().stopped) {
+        return ();
     };
-    if (active.read(h).task).is_some() {
-        return Err(h.panic_at(
-            "project_manager.start_performance_telemetry",
-            h.text("Performance telemetry may only start once per Session"),
-        ));
+    if (active.get().task).is_some() {
+        panic_at(
+            text!(537405524, "project_manager.start_performance_telemetry"),
+            text!(537405532, "Performance telemetry may only start once per Session"),
+        );
     };
     put!(
-        h,
         active,
         task,
-        Some(spawn(h, None, move |h| -> Res<i64> {
-            Ok({ project_manager::performance_telemetry_worker(h, active)? })
+        Some(spawn(None, move || -> i64 {
+            { project_manager::performance_telemetry_worker(active) }
         }))
     );
-    Ok(())
+    ()
 }
 
-pub fn stop_performance_telemetry(h: &Heap, state: Option<Id<project_manager::PerformanceTelemetry>>) -> Res<()> {
+pub fn stop_performance_telemetry(state: Option<Id<project_manager::PerformanceTelemetry>>) -> () {
     if (state).is_none() {
-        return Ok(());
+        return ();
     };
-    if (state).unwrap().read(h).stopped {
-        return Ok(());
+    if (state).unwrap().get().stopped {
+        return ();
     };
-    put!(h, (state).unwrap(), stopped, true);
-    let task = (state).unwrap().read(h).task;
-    put!(h, (state).unwrap(), task, None);
-    Ok(if (task).is_some() {
-        if (!(task).unwrap().is_settled(h)) {
-            (task).unwrap().cancel(h);
+    put!((state).unwrap(), stopped, true);
+    let task = (state).unwrap().get().task;
+    put!((state).unwrap(), task, None);
+    if (task).is_some() {
+        if (!(task).unwrap().is_settled()) {
+            (task).unwrap().cancel();
         };
         let _joined = {
-            let _scope2 = (|| -> Res<Jump<(), i64>> { Ok(Jump::Next((task).unwrap().wait(h)?)) })();
+            let _scope2 = protect(|| -> Jump<(), i64> { Jump::Next((task).unwrap().wait()) });
             match _scope2 {
                 Ok(Jump::Next(v)) => v,
-                Ok(Jump::Return(v)) => return Ok(v),
+                Ok(Jump::Return(v)) => return v,
                 Ok(Jump::Break) => unreachable!(),
                 Ok(Jump::Continue) => unreachable!(),
                 Err(error) => match error {
                     _case1 if _case1.reason == Reason::Cancelled => 0i64,
-                    _ => return Err(error),
+                    _ => raise(error),
                 },
             }
         };
-    })
+    }
 }

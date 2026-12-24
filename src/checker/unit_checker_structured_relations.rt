@@ -10,43 +10,48 @@ pub struct CheckerStructuredRelationState {
     pub identity: Id<checker::Relation>,
     pub comparable: Id<checker::Relation>,
     pub reliability_flags: i64,
-    pub marker_types: Map<Text, bool>,
     pub variance_stack: List<Id<checker::CheckerVarianceStackEntry>>,
     pub variance_links: Map<Text, Id<checker::CheckerVarianceLinks>>,
     pub array_variances: List<i64>,
+    pub open_variance_reads: i64,
     pub report_unmeasurable_mapper: Option<Id<checker::TypeMapper>>,
     pub report_unreliable_mapper: Option<Id<checker::TypeMapper>>,
+    pub generic_keys: Map<Text, i64>,
+    pub spare: Option<Id<checker::CheckerStructuredRelater>>,
+    pub no_errors: Id<checker::CheckerDeferredTargetErrorState>,
 }
-pub fn checker_structured_relation_state(h: &Heap) -> Res<Id<checker::CheckerStructuredRelationState>> {
-    Ok(alloc(
-        h,
-        checker::CheckerStructuredRelationState {
-            enums: None,
-            identity: alloc(h, checker::Relation { results: None }),
-            comparable: alloc(h, checker::Relation { results: None }),
-            reliability_flags: 0i64,
-            marker_types: new_map::<Text, bool>(h),
-            variance_stack: new_list::<Id<checker::CheckerVarianceStackEntry>>(h),
-            variance_links: new_map::<Text, Id<checker::CheckerVarianceLinks>>(h),
-            array_variances: crate::list(h, vec![1i64]),
-            report_unmeasurable_mapper: None,
-            report_unreliable_mapper: None,
-        },
-    ))
+pub fn checker_structured_relation_state() -> Id<checker::CheckerStructuredRelationState> {
+    alloc(checker::CheckerStructuredRelationState {
+        enums: None,
+        identity: checker::relation(),
+        comparable: checker::relation(),
+        reliability_flags: 0i64,
+        variance_stack: new_list::<Id<checker::CheckerVarianceStackEntry>>(),
+        variance_links: new_map::<Text, Id<checker::CheckerVarianceLinks>>(),
+        array_variances: crate::list([1i64]),
+        open_variance_reads: 0i64,
+        report_unmeasurable_mapper: None,
+        report_unreliable_mapper: None,
+        generic_keys: new_map::<Text, i64>(),
+        spare: None,
+        no_errors: alloc(checker::CheckerDeferredTargetErrorState {
+            chain: new_list::<Id<checker::RelationMessage>>(),
+            related: None,
+        }),
+    })
 }
 
 pub fn checker_structured_relation_owner(
-    h: &Heap,
     checker: Id<checker::Checker>,
     kind: checker::TypeRelationKind,
-) -> Res<Id<checker::Relation>> {
+) -> Id<checker::Relation> {
     if (kind == checker::TypeRelationKind::Identity) {
-        return Ok(checker.read(h).structured_relations.read(h).identity);
+        return checker.get().structured_relations.get().identity;
     };
     if (kind == checker::TypeRelationKind::Comparable) {
-        return Ok(checker.read(h).structured_relations.read(h).comparable);
+        return checker.get().structured_relations.get().comparable;
     };
-    checker::checker_scalar_relation_owner(h, checker, kind)
+    checker::checker_scalar_relation_owner(checker, kind)
 }
 
 #[derive(Clone, Copy)]
@@ -59,162 +64,230 @@ pub struct CheckerStructuredRelater {
     pub related_info: Option<List<Id<diagnostics::Diagnostic>>>,
     pub source_stack: List<Id<checker::Type>>,
     pub target_stack: List<Id<checker::Type>>,
-    pub maybe_keys: List<Text>,
-    pub maybe_set: Map<Text, bool>,
+    pub maybe: List<Id<checker::KnownRelation>>,
+    pub maybe_before: List<Option<Id<checker::CheckerStructuredRelater>>>,
     pub expanding_flags: i64,
     pub overflow: bool,
     pub relation_count: i64,
+    pub variance_error: Option<List<Id<checker::RelationMessage>>>,
+    pub spare: Option<Id<checker::CheckerStructuredRelater>>,
 }
+// Most comparisons inside a relation start without an intersection state.
+pub fn checker_CheckerStructuredRelater_checker_TypeRelationComparer_compare_types(
+    self_: Id<checker::CheckerStructuredRelater>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    report_errors: bool,
+) -> i64 {
+    checker::checker_structured_related(self_, source, target, 3i64, report_errors, 0i64, None)
+}
+
+pub fn checker_CheckerStructuredRelater_checker_TypeRelationErrorReporter_report_relation_error(
+    self_: Id<checker::CheckerStructuredRelater>,
+    message: Id<diagnostics::Message>,
+    arguments: List<Bytes>,
+) -> () {
+    // Native reportError appends these leaf relation messages verbatim.
+    // Property-chain rewriting remains in its existing outer owner.
+    let values: List<Variant> = crate::list_for::<Variant>(arguments.length());
+    for argument in arguments.walk() {
+        values.push(pack(argument));
+    }
+    self_.get().chain.push(alloc(checker::RelationMessage {
+        code: message.get().code,
+        arguments: values,
+    }));
+    ()
+}
+
 pub fn checker_structured_relater(
-    h: &Heap,
     checker: Id<checker::Checker>,
     kind: checker::TypeRelationKind,
     chain: List<Id<checker::RelationMessage>>,
-) -> Res<Id<checker::CheckerStructuredRelater>> {
-    let relation = checker::checker_structured_relation_owner(h, checker, kind)?;
-    let size = match match relation.read(h).results {
-        Some(_it1) => Some(_it1.length(h)),
-        None => None,
-    } {
-        Some(_value2) => _value2,
-        None => 0i64,
-    };
-    Ok(alloc(
-        h,
-        checker::CheckerStructuredRelater {
+) -> Id<checker::CheckerStructuredRelater> {
+    let state = checker.get().structured_relations;
+    let relation = checker::checker_structured_relation_owner(checker, kind);
+    let relation_count = ((16000000i64).checked_sub(relation.get().count).unwrap())
+        .checked_div(8i64)
+        .unwrap();
+    let mut r = state.get().spare;
+    if (r).is_some() {
+        put!(state, spare, (r).unwrap().get().spare);
+        put!((r).unwrap(), spare, None);
+        put!((r).unwrap(), kind, kind);
+        put!((r).unwrap(), relation, relation);
+        put!((r).unwrap(), relation_count, relation_count);
+    } else {
+        r = Some(alloc(checker::CheckerStructuredRelater {
             checker,
             kind,
             relation,
-            chain: chain.slice(h, 0i64, chain.length(h)),
+            chain: new_list::<Id<checker::RelationMessage>>(),
             error_node: None,
             related_info: None,
-            source_stack: new_list::<Id<checker::Type>>(h),
-            target_stack: new_list::<Id<checker::Type>>(h),
-            maybe_keys: new_list::<Text>(h),
-            maybe_set: new_map::<Text, bool>(h),
+            source_stack: new_list::<Id<checker::Type>>(),
+            target_stack: new_list::<Id<checker::Type>>(),
+            maybe: new_list::<Id<checker::KnownRelation>>(),
+            maybe_before: new_list::<Option<Id<checker::CheckerStructuredRelater>>>(),
             expanding_flags: 0i64,
             overflow: false,
-            relation_count: ((16000000i64).checked_sub(size).unwrap()).checked_div(8i64).unwrap(),
-        },
-    ))
+            relation_count,
+            variance_error: None,
+            spare: None,
+        }));
+    };
+    for message in chain.walk() {
+        (r).unwrap().get().chain.push(message);
+    }
+    (r).unwrap()
+}
+
+// Only for a relater nobody else holds, after its comparison returned normally.
+pub fn checker_structured_release_relater(r: Id<checker::CheckerStructuredRelater>) -> () {
+    if (((r.get().source_stack.length() != 0i64) || (r.get().target_stack.length() != 0i64))
+        || (r.get().maybe.length() != 0i64))
+    {
+        return ();
+    };
+    r.get().chain.clear();
+    put!(r, error_node, None);
+    put!(r, related_info, None);
+    put!(r, expanding_flags, 0i64);
+    put!(r, overflow, false);
+    put!(r, variance_error, None);
+    let state = r.get().checker.get().structured_relations;
+    put!(r, spare, state.get().spare);
+    put!(state, spare, Some(r));
+    ()
 }
 
 // Comparability also accepts the reverse relation, but only the forward check reports errors.
 pub fn checker_structured_simple_relation(
-    h: &Heap,
     checker: Id<checker::Checker>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
     kind: checker::TypeRelationKind,
     r: Option<Id<checker::CheckerStructuredRelater>>,
     report_errors: bool,
-) -> Res<bool> {
-    if (((kind == checker::TypeRelationKind::Comparable)
-        && ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::Never)?) == 0i64))
-        && checker::checker_SimpleTypeRelations_related_to(h, checker.read(h).relations, target, source, kind, None)?)
+) -> bool {
+    if (((kind == checker::TypeRelationKind::Comparable) && (((target.get().flags as i64) & 262144i64) == 0i64))
+        && checker::checker_SimpleTypeRelations_related_to(checker.get().relations, target, source, kind, None))
     {
-        return Ok(true);
+        return true;
     };
-    let reporter: Option<Variant> = if (report_errors && (r).is_some()) {
-        Some(pack(alloc(
-            h,
-            checker::CheckerSignatureRelaterReporter { relater: (r).unwrap() },
-        )))
+    let reporter: Option<Id<checker::CheckerStructuredRelater>> = if (report_errors && (r).is_some()) {
+        Some((r).unwrap())
     } else {
         None
     };
-    checker::checker_SimpleTypeRelations_related_to(h, checker.read(h).relations, source, target, kind, reporter)
+    checker::checker_SimpleTypeRelations_related_to(checker.get().relations, source, target, kind, reporter)
 }
 
 // These types must be normalized before their flags can decide identity.
-pub fn checker_structured_simple_identity(
-    h: &Heap,
-    source: Id<checker::Type>,
-    target: Id<checker::Type>,
-) -> Res<Option<bool>> {
-    let deferred = (((checker::type_bit(h, checker::TypeFlag::UnionOrIntersection)?
-        | checker::type_bit(h, checker::TypeFlag::IndexedAccess)?)
-        | checker::type_bit(h, checker::TypeFlag::Conditional)?)
-        | checker::type_bit(h, checker::TypeFlag::Substitution)?);
-    if (((source.read(h).flags | target.read(h).flags) & deferred) != 0i64) {
-        return Ok(None);
+pub fn checker_structured_simple_identity(source: Id<checker::Type>, target: Id<checker::Type>) -> Option<bool> {
+    let deferred = (((402653184i64 | 33554432i64) | 67108864i64) | 16777216i64);
+    if ((((source.get().flags as i64) | (target.get().flags as i64)) & deferred) != 0i64) {
+        return None;
     };
-    if (source.read(h).flags != target.read(h).flags) {
-        return Ok(Some(false));
+    if ((source.get().flags as i64) != (target.get().flags as i64)) {
+        return Some(false);
     };
-    if ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Singleton)?) != 0i64) {
-        return Ok(Some(true));
+    if (((source.get().flags as i64) & 394239i64) != 0i64) {
+        return Some(true);
     };
-    Ok(None)
+    None
 }
 
 pub fn checker_structured_is_type_related_to(
-    h: &Heap,
     checker: Id<checker::Checker>,
     original_source: Id<checker::Type>,
     original_target: Id<checker::Type>,
     kind: checker::TypeRelationKind,
-) -> Res<bool> {
-    let source = if checker::is_fresh_literal_type(h, original_source)? {
-        checker::regular_literal_type(h, original_source)?
+) -> bool {
+    let source = if checker::is_fresh_literal_type(original_source) {
+        checker::regular_literal_type(original_source)
     } else {
         original_source
     };
-    let target = if checker::is_fresh_literal_type(h, original_target)? {
-        checker::regular_literal_type(h, original_target)?
+    let target = if checker::is_fresh_literal_type(original_target) {
+        checker::regular_literal_type(original_target)
     } else {
         original_target
     };
-    if checker::same_type(h, Some(source), Some(target))? {
-        return Ok(true);
+    if checker::same_type(Some(source), Some(target)) {
+        return true;
     };
     if (kind == checker::TypeRelationKind::Identity) {
-        let identity = checker::checker_structured_simple_identity(h, source, target)?;
+        let identity = checker::checker_structured_simple_identity(source, target);
         if (identity).is_some() {
-            return Ok((identity).unwrap());
+            return (identity).unwrap();
         }
-    } else if checker::checker_structured_simple_relation(h, checker, source, target, kind, None, false)? {
-        return Ok(true);
+    } else if checker::checker_structured_simple_relation(checker, source, target, kind, None, false) {
+        return true;
     };
-    if (((source.read(h).flags & target.read(h).flags) & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64) {
+    checker::checker_structured_compare(checker, source, target, kind)
+}
+
+// Whether two different types relate that the simple rules leave open.
+pub fn checker_structured_compare(
+    checker: Id<checker::Checker>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    kind: checker::TypeRelationKind,
+) -> bool {
+    if ((((source.get().flags as i64) & (target.get().flags as i64)) & 1048576i64) != 0i64) {
         let key = checker::checker_structured_relation_key(
-            h,
             checker,
             source,
             target,
             0i64,
             (kind == checker::TypeRelationKind::Identity),
             false,
-        )?
-        .read(h)
-        .key;
-        let cached =
-            checker::checker_Relation_get(h, checker::checker_structured_relation_owner(h, checker, kind)?, key)?;
+        );
+        let cached = checker::checker_Relation_get(checker::checker_structured_relation_owner(checker, kind), key);
         if (cached != 0i64) {
-            return Ok(((cached & 1i64) != 0i64));
-        }
+            return ((cached & 1i64) != 0i64);
+        };
+        return checker::checker_structured_check_relation(
+            checker,
+            source,
+            target,
+            kind,
+            false,
+            crate::locals().list::<Id<checker::RelationMessage>>(),
+            None,
+            None,
+        );
     };
-    if (((source.read(h).flags | target.read(h).flags)
-        & checker::type_bit(h, checker::TypeFlag::StructuredOrInstantiable)?)
-        == 0i64)
-    {
-        return Ok(false);
+    if ((((source.get().flags as i64) | (target.get().flags as i64)) & 536346624i64) == 0i64) {
+        return false;
     };
-    checker::checker_structured_check_relation(
-        h,
+    let settled = checker::checker_structured_relation_owner(checker, kind).get().settled;
+    let pair = ((source.get().id as i64).checked_mul(4294967296i64).unwrap())
+        .checked_add((target.get().id as i64))
+        .unwrap();
+    let known = settled.lookup(pair);
+    if (known).is_some() {
+        return checker::same_type(Some((known).unwrap()), Some(source));
+    };
+    let before = checker::checker_unsettled_work(checker);
+    let result = checker::checker_structured_check_relation(
         checker,
         source,
         target,
         kind,
         false,
-        new_list::<Id<checker::RelationMessage>>(h),
+        crate::locals().list::<Id<checker::RelationMessage>>(),
         None,
         None,
-    )
+    );
+    if checker::checker_is_settled(checker, before) {
+        settled.insert(pair, if result { source } else { target });
+    };
+    result
 }
 
 pub fn checker_structured_check_relation(
-    h: &Heap,
     checker: Id<checker::Checker>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
@@ -223,182 +296,157 @@ pub fn checker_structured_check_relation(
     chain: List<Id<checker::RelationMessage>>,
     existing_relater: Option<Id<checker::CheckerStructuredRelater>>,
     head_message: Option<i64>,
-) -> Res<bool> {
+) -> bool {
     let relater = match existing_relater {
         Some(_value1) => _value1,
-        None => checker::checker_structured_relater(h, checker, kind, chain)?,
+        None => checker::checker_structured_relater(checker, kind, chain),
     };
-    let result =
-        checker::checker_structured_related(h, relater, source, target, 3i64, report_errors, 0i64, head_message)?;
-    if (relater.read(h).overflow && (existing_relater).is_none()) {
+    let result = checker::checker_structured_related(relater, source, target, 3i64, report_errors, 0i64, head_message);
+    if (relater.get().overflow && (existing_relater).is_none()) {
         let key = checker::checker_structured_relation_key(
-            h,
             checker,
             source,
             target,
             0i64,
             (kind == checker::TypeRelationKind::Identity),
             false,
-        )?
-        .read(h)
-        .key;
-        checker::checker_Relation_set(h, relater.read(h).relation, key, 34i64)?;
+        );
+        checker::checker_Relation_set(
+            relater.get().relation,
+            checker::checker_Relation_result(relater.get().relation, key),
+            34i64,
+        );
         // Failed | ComplexityOverflow
-        let recorder = checker.read(h).tracing;
+        // The next comparison reports this again.
+        put!(
+            checker.get().structured_relations,
+            open_variance_reads,
+            (checker.get().structured_relations.get().open_variance_reads)
+                .checked_add(1i64)
+                .unwrap()
+        );
+        let recorder = checker.get().tracing;
         if (recorder).is_some() {
             runtime_profiling::trace_checker_instant(
-                h,
                 Some((recorder).unwrap()),
-                h.bytes(b"checkTypes"),
-                h.bytes(b"checkTypeRelatedTo_DepthLimit"),
+                bytes!(536892661, b"checkTypes"),
+                bytes!(536903754, b"checkTypeRelatedTo_DepthLimit"),
                 Some(runtime_profiling::trace_values(
-                    h,
-                    crate::list(
-                        h,
-                        vec![
-                            h.bytes(b"sourceId"),
-                            h.bytes(b"targetId"),
-                            h.bytes(b"depth"),
-                            h.bytes(b"targetDepth"),
-                        ],
-                    ),
-                    crate::list(
-                        h,
-                        vec![
-                            Some(pack(alloc(h, Big(0i128).big_add(h, Big(source.read(h).id as i128))))),
-                            Some(pack(alloc(h, Big(0i128).big_add(h, Big(target.read(h).id as i128))))),
-                            Some(pack(alloc(
-                                h,
-                                Big(0i128).big_add(h, Big(relater.read(h).source_stack.length(h) as i128)),
-                            ))),
-                            Some(pack(alloc(
-                                h,
-                                Big(0i128).big_add(h, Big(relater.read(h).target_stack.length(h) as i128)),
-                            ))),
-                        ],
-                    ),
-                )?),
-            )?;
+                    crate::locals().items([
+                        bytes!(536892673, b"sourceId"),
+                        bytes!(536892676, b"targetId"),
+                        bytes!(536903760, b"depth"),
+                        bytes!(536903763, b"targetDepth"),
+                    ]),
+                    crate::locals().items([
+                        Some(pack(alloc(Big(0i128).big_add(Big((source.get().id as i64) as i128))))),
+                        Some(pack(alloc(Big(0i128).big_add(Big((target.get().id as i64) as i128))))),
+                        Some(pack(alloc(
+                            Big(0i128).big_add(Big(relater.get().source_stack.length() as i128)),
+                        ))),
+                        Some(pack(alloc(
+                            Big(0i128).big_add(Big(relater.get().target_stack.length() as i128)),
+                        ))),
+                    ]),
+                )),
+            );
         };
         // Native reports this even without an explicit error node. The caller's
         // existing diagnostic owner supplies currentNode; do not return false silently.
-        let node = match checker.read(h).current_node {
+        let node = match checker.get().current_node {
             Some(_value2) => _value2,
-            None => {
-                return Err(h.panic_at(
-                    "checker.checker_structured_check_relation",
-                    h.text("Excessive comparison complexity has no current node"),
-                ));
-            }
+            None => panic_at(
+                text!(536903767, "checker.checker_structured_check_relation"),
+                text!(536903775, "Excessive comparison complexity has no current node"),
+            ),
         };
         checker::checker_Checker_error(
-            h,
             checker,
             Some(node),
             2859i64,
-            Some(crate::list(
-                h,
-                vec![
-                    pack(checker::type_to_string(h, checker, source)?),
-                    pack(checker::type_to_string(h, checker, target)?),
-                ],
-            )),
-        )?;
+            Some(crate::locals().items([
+                pack(checker::type_to_string(checker, source)),
+                pack(checker::type_to_string(checker, target)),
+            ])),
+        );
     };
-    if (!(chain == relater.read(h).chain)) {
-        while (chain.length(h) != 0i64) {
-            {
-                chain.pop(h);
-            };
-        }
-        for message in relater.read(h).chain.walk(h) {
-            chain.push(h, message);
+    if (!(chain == relater.get().chain)) {
+        chain.clear();
+        chain.expect(relater.get().chain.length());
+        for message in relater.get().chain.walk() {
+            chain.push(message);
         }
     };
-    Ok((result != 0i64))
+    if (existing_relater).is_none() {
+        checker::checker_structured_release_relater(relater);
+    };
+    (result != 0i64)
 }
 
-pub fn checker_structured_is_weak_object(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    type_: Id<checker::Type>,
-) -> Res<bool> {
-    let resolved = checker::checker_resolve_structured_type_members(h, checker, type_)?;
-    let properties = resolved.read(h).properties;
-    if ((properties).is_none() || ((properties).unwrap().length(h) == 0i64)) {
-        return Ok(false);
-    };
-    if ((match match resolved.read(h).signatures {
-        Some(_it1) => Some(_it1.length(h)),
+pub fn checker_structured_is_weak_object(checker: Id<checker::Checker>, type_: Id<checker::Type>) -> bool {
+    let resolved = early_checker_resolve_structured_type_members!(checker, type_);
+    if ((match match resolved.get().signatures {
+        Some(_it1) => Some(_it1.length()),
         None => None,
     } {
         Some(_value2) => _value2,
         None => 0i64,
     } != 0i64)
-        || (match match resolved.read(h).index_infos {
-            Some(_it3) => Some(_it3.length(h)),
+        || (match match resolved.get().index_infos {
+            Some(_it3) => Some(_it3.length()),
             None => None,
         } {
             Some(_value4) => _value4,
             None => 0i64,
         } != 0i64))
     {
-        return Ok(false);
+        return false;
     };
-    for property in (properties).unwrap().walk(h) {
-        if ((property.read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Optional)?) == 0i64) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let members = resolved.get().members;
+    (checker::checker_has_properties(checker, members) && checker::checker_all_members_optional(checker, members))
 }
 
-pub fn checker_structured_is_weak_type(h: &Heap, checker: Id<checker::Checker>, type_: Id<checker::Type>) -> Res<bool> {
-    if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64) {
-        return checker::checker_structured_is_weak_object(h, checker, type_);
+pub fn checker_structured_is_weak_type(checker: Id<checker::Checker>, type_: Id<checker::Type>) -> bool {
+    if (((type_.get().flags as i64) & 1048576i64) != 0i64) {
+        return checker::checker_structured_is_weak_object(checker, type_);
     };
-    if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Substitution)?) != 0i64) {
-        let data = type_.read(h).data;
-        return Ok(match data {
+    if (((type_.get().flags as i64) & 16777216i64) != 0i64) {
+        let data = type_.get().data;
+        return match data {
             _case1 if is::<Id<checker::SubstitutionType>>(_case1) => checker::checker_structured_is_weak_type(
-                h,
                 checker,
-                match unpack::<Id<checker::SubstitutionType>>(data).read(h).base_type {
+                match unpack::<Id<checker::SubstitutionType>>(data).get().base_type {
                     Some(_value2) => _value2,
-                    None => {
-                        return Err(h.panic_at(
-                            "checker.checker_structured_is_weak_type",
-                            h.text("Substitution has no base"),
-                        ));
-                    }
+                    None => panic_at(
+                        text!(536903784, "checker.checker_structured_is_weak_type"),
+                        text!(536903791, "Substitution has no base"),
+                    ),
                 },
-            )?,
-            _case1 => {
-                return Err(h.panic_at(
-                    "checker.checker_structured_is_weak_type",
-                    h.text("Substitution has no payload"),
-                ));
-            }
-        });
+            ),
+            _case1 => panic_at(
+                text!(536903784, "checker.checker_structured_is_weak_type"),
+                text!(536891472, "Substitution has no payload"),
+            ),
+        };
     };
-    if (!checker::checker_Type_is_intersection(h, type_)?) {
-        return Ok(false);
+    if (!checker::checker_Type_is_intersection(type_)) {
+        return false;
     };
-    for member in match checker::checker_Type_types(h, type_)? {
+    for member in match checker::checker_Type_types(type_) {
         Some(_value3) => _value3,
-        None => new_list::<Id<checker::Type>>(h),
+        None => no_items::<Id<checker::Type>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if (!checker::checker_structured_is_weak_type(h, checker, member)?) {
-            return Ok(false);
+        if (!checker::checker_structured_is_weak_type(checker, member)) {
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
+// Native isRelatedToEx.
 pub fn checker_structured_related(
-    h: &Heap,
     r: Id<checker::CheckerStructuredRelater>,
     original_source: Id<checker::Type>,
     original_target: Id<checker::Type>,
@@ -406,300 +454,209 @@ pub fn checker_structured_related(
     report_errors: bool,
     intersection_state: i64,
     head_message: Option<i64>,
-) -> Res<i64> {
-    checker::checker_relation_evaluate(
-        h,
-        r,
-        crate::list(
-            h,
-            vec![pack(checker::checker_related_frame(
-                h,
-                original_source,
-                original_target,
-                recursion_flags,
-                report_errors,
-                intersection_state,
-                head_message,
-            )?)],
-        ),
-    )
-}
-
-pub fn checker_structured_related_start(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerRelatedFrame>,
-) -> Res<Variant> {
-    let original_source = frame.read(h).original_source;
-    let original_target = frame.read(h).original_target;
-    if checker::same_type(h, Some(original_source), Some(original_target))? {
-        return Ok(pack((1i64).checked_neg().unwrap()));
+) -> i64 {
+    if checker::same_type(Some(original_source), Some(original_target)) {
+        return (1i64).checked_neg().unwrap();
     };
-    let checker = r.read(h).checker;
-    if (((original_source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64)
-        && ((original_target.read(h).flags & checker::type_bit(h, checker::TypeFlag::Primitive)?) != 0i64))
-    {
-        return checker::checker_structured_compare(h, r, frame, original_source, original_target, false);
-    };
-    let services = checker::checker_type_services(h, checker)?;
-    let source =
-        checker::checker_CheckerTypeNormalization_get(h, services.read(h).normalization, original_source, false)?;
-    let mut target =
-        checker::checker_CheckerTypeNormalization_get(h, services.read(h).normalization, original_target, true)?;
-    put!(h, frame, source, source);
-    put!(h, frame, target, target);
-    if checker::same_type(h, Some(source), Some(target))? {
-        return Ok(pack((1i64).checked_neg().unwrap()));
-    };
-    if (r.read(h).kind == checker::TypeRelationKind::Identity) {
-        return checker::checker_structured_identity_frame(h, checker, source, target, frame.read(h).recursion_flags);
-    };
-    if (checker::checker_Type_is_type_parameter(h, source)?
-        && checker::same_type(
-            h,
-            checker::checker_TypeConstraints_get(h, services.read(h).constraints, source)?,
-            Some(target),
-        )?)
-    {
-        return Ok(pack((1i64).checked_neg().unwrap()));
-    };
-    if (((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::DefinitelyNonNullable)?) != 0i64)
-        && checker::checker_Type_is_union(h, target)?)
-    {
-        target = match checker::checker_structured_non_nullable_target(h, services, target)? {
-            Some(_value1) => _value1,
-            None => target,
+    let checker = r.get().checker;
+    let mut source = original_source;
+    let mut target = original_target;
+    if ((((source.get().flags as i64) & 1048576i64) == 0i64) || (((target.get().flags as i64) & 12713980i64) == 0i64)) {
+        let services = checker::checker_type_services(checker);
+        source = early_checker_CheckerTypeNormalization_get!(services.get().normalization, original_source, false);
+        target = early_checker_CheckerTypeNormalization_get!(services.get().normalization, original_target, true);
+        if checker::same_type(Some(source), Some(target)) {
+            return (1i64).checked_neg().unwrap();
         };
-        if checker::same_type(h, Some(source), Some(target))? {
-            return Ok(pack((1i64).checked_neg().unwrap()));
+        if (r.get().kind == checker::TypeRelationKind::Identity) {
+            if ((source.get().flags as i64) != (target.get().flags as i64)) {
+                return 0i64;
+            };
+            if (((source.get().flags as i64) & 394239i64) != 0i64) {
+                return (1i64).checked_neg().unwrap();
+            };
+            if (checker.get().tracing).is_some() {
+                runtime_profiling::trace_large_unions(checker.get().tracing, source, target);
+            };
+            return checker::checker_structured_recursive(r, source, target, false, 0i64, recursion_flags);
+        };
+        if (checker::checker_Type_is_type_parameter(source)
+            && checker::same_type(
+                checker::checker_TypeConstraints_get(services.get().constraints, source),
+                Some(target),
+            ))
+        {
+            return (1i64).checked_neg().unwrap();
+        };
+        if ((((source.get().flags as i64) & 13893600i64) != 0i64) && checker::checker_Type_is_union(target)) {
+            target = match checker::checker_structured_non_nullable_target(services, target) {
+                Some(_value1) => _value1,
+                None => target,
+            };
+            if checker::same_type(Some(source), Some(target)) {
+                return (1i64).checked_neg().unwrap();
+            }
+        };
+        if checker::checker_structured_simple_relation(checker, source, target, r.get().kind, Some(r), report_errors) {
+            return (1i64).checked_neg().unwrap();
+        };
+        if ((((source.get().flags as i64) | (target.get().flags as i64)) & 536346624i64) != 0i64) {
+            let check_properties = ((intersection_state & 2i64) == 0i64);
+            if (((check_properties && checker::is_object_literal_type(source))
+                && (((source.get().object_flags as i64) & 8192i64) != 0i64))
+                && checker::checker_property_relation_has_excess(r, source, target, report_errors))
+            {
+                if report_errors {
+                    checker::checker_relation_report_relation_error(
+                        r,
+                        source,
+                        if (original_target.get().alias).is_some() {
+                            original_target
+                        } else {
+                            target
+                        },
+                        head_message,
+                    );
+                };
+                return 0i64;
+            };
+            if checker::checker_structured_lacks_common_property(r, source, target, check_properties) {
+                if report_errors {
+                    checker::checker_property_relation_report_common(
+                        r,
+                        original_source,
+                        original_target,
+                        source,
+                        target,
+                    );
+                };
+                return 0i64;
+            };
+            if (checker.get().tracing).is_some() {
+                runtime_profiling::trace_large_unions(checker.get().tracing, source, target);
+            };
+            let result = if checker::checker_structured_skip_caching(source, target) {
+                checker::checker_structured_union_related(r, source, target, report_errors, intersection_state)
+            } else {
+                checker::checker_structured_recursive(
+                    r,
+                    source,
+                    target,
+                    report_errors,
+                    intersection_state,
+                    recursion_flags,
+                )
+            };
+            if (result != 0i64) {
+                return result;
+            }
         }
-    };
-    return checker::checker_structured_compare(h, r, frame, source, target, true);
-}
-
-pub fn checker_structured_identity_frame(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    source: Id<checker::Type>,
-    target: Id<checker::Type>,
-    recursion_flags: i64,
-) -> Res<Variant> {
-    if (source.read(h).flags != target.read(h).flags) {
-        return Ok(pack(0i64));
-    };
-    if ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Singleton)?) != 0i64) {
-        return Ok(pack((1i64).checked_neg().unwrap()));
-    };
-    runtime_profiling::trace_large_unions(h, checker.read(h).tracing, source, target)?;
-    Ok(pack(checker::checker_recursive_frame(
-        h,
-        source,
-        target,
-        false,
-        0i64,
-        recursion_flags,
-    )?))
-}
-
-pub fn checker_structured_compare(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerRelatedFrame>,
-    source: Id<checker::Type>,
-    target: Id<checker::Type>,
-    allow_recursion: bool,
-) -> Res<Variant> {
-    if checker::checker_structured_simple_relation(
-        h,
-        r.read(h).checker,
-        source,
-        target,
-        r.read(h).kind,
-        Some(r),
-        frame.read(h).report_errors,
-    )? {
-        return Ok(pack((1i64).checked_neg().unwrap()));
-    };
-    if (allow_recursion
-        && (((source.read(h).flags | target.read(h).flags)
-            & checker::type_bit(h, checker::TypeFlag::StructuredOrInstantiable)?)
-            != 0i64))
+    } else if checker::checker_structured_simple_relation(checker, source, target, r.get().kind, Some(r), report_errors)
     {
-        return checker::checker_structured_check_properties_and_recurse(h, r, frame, source, target);
+        return (1i64).checked_neg().unwrap();
     };
-    if frame.read(h).report_errors {
+    if report_errors {
         checker::checker_relation_report_error_results(
-            h,
             r,
-            frame.read(h).original_source,
-            frame.read(h).original_target,
+            original_source,
+            original_target,
             source,
             target,
-            frame.read(h).head_message,
-        )?;
+            head_message,
+        );
     };
-    Ok(pack(0i64))
+    0i64
 }
 
 // Only unwrap T | null, T | undefined, or T | null | undefined in canonical union order.
 pub fn checker_structured_non_nullable_target(
-    h: &Heap,
     services: Id<checker::CheckerTypeServices>,
     target: Id<checker::Type>,
-) -> Res<Option<Id<checker::Type>>> {
-    let types = checker::checker_Type_types(h, target)?;
+) -> Option<Id<checker::Type>> {
+    let types = checker::checker_Type_types(target);
     if (types).is_none() {
-        return Ok(None);
+        return None;
     };
-    let count = (types).unwrap().length(h);
+    let count = (types).unwrap().length();
     if ((count != 2i64) && (count != 3i64)) {
-        return Ok(None);
+        return None;
     };
-    let nullable = checker::type_bit(h, checker::TypeFlag::Nullable)?;
-    if ((((types).unwrap().item(h, 0i64).read(h).flags & nullable) == 0i64)
-        || ((count == 3i64) && (((types).unwrap().item(h, 1i64).read(h).flags & nullable) == 0i64)))
+    let nullable = 12i64;
+    if (((((types).unwrap().item(0i64).get().flags as i64) & nullable) == 0i64)
+        || ((count == 3i64) && ((((types).unwrap().item(1i64).get().flags as i64) & nullable) == 0i64)))
     {
-        return Ok(None);
+        return None;
     };
-    let candidate = (types).unwrap().item(h, (count).checked_sub(1i64).unwrap());
-    if ((candidate.read(h).flags & nullable) != 0i64) {
-        return Ok(None);
+    let candidate = (types).unwrap().item((count).checked_sub(1i64).unwrap());
+    if (((candidate.get().flags as i64) & nullable) != 0i64) {
+        return None;
     };
-    Ok(Some(checker::checker_CheckerTypeNormalization_get(
-        h,
-        services.read(h).normalization,
+    Some(early_checker_CheckerTypeNormalization_get!(
+        services.get().normalization,
         candidate,
-        true,
-    )?))
+        true
+    ))
 }
 
-pub fn checker_structured_check_properties_and_recurse(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerRelatedFrame>,
-    source: Id<checker::Type>,
-    target: Id<checker::Type>,
-) -> Res<Variant> {
-    let checker = r.read(h).checker;
-    let report_errors = frame.read(h).report_errors;
-    let intersection_state = frame.read(h).intersection_state;
-    let check_properties = ((intersection_state & 2i64) == 0i64);
-    if (((check_properties && checker::is_object_literal_type(h, source)?)
-        && ((source.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::FreshLiteral)?) != 0i64))
-        && checker::checker_property_relation_has_excess(h, r, source, target, report_errors)?)
-    {
-        if (!report_errors) {
-            return Ok(pack(0i64));
-        };
-        let original_target = frame.read(h).original_target;
-        let error_target = if (original_target.read(h).alias).is_some() {
-            original_target
-        } else {
-            target
-        };
-        checker::checker_relation_report_relation_error(h, r, source, error_target, frame.read(h).head_message)?;
-        return Ok(pack(0i64));
-    };
-    if checker::checker_structured_lacks_common_property(h, r, source, target, check_properties)? {
-        if report_errors {
-            checker::checker_property_relation_report_common(
-                h,
-                r,
-                frame.read(h).original_source,
-                frame.read(h).original_target,
-                source,
-                target,
-            )?;
-        };
-        return Ok(pack(0i64));
-    };
-    runtime_profiling::trace_large_unions(h, checker.read(h).tracing, source, target)?;
-    // Only a continuing comparison should expose the unwrapped target to the parent frame.
-    put!(h, frame, source, source);
-    put!(h, frame, target, target);
-    if checker::checker_structured_skip_caching(h, source, target)? {
-        return Ok(pack(checker::checker_union_frame(
-            h,
-            source,
-            target,
-            report_errors,
-            intersection_state,
-        )?));
-    };
-    Ok(pack(checker::checker_recursive_frame(
-        h,
-        source,
-        target,
-        report_errors,
-        intersection_state,
-        frame.read(h).recursion_flags,
-    )?))
-}
-
-pub fn checker_structured_skip_caching(h: &Heap, source: Id<checker::Type>, target: Id<checker::Type>) -> Res<bool> {
-    Ok((((checker::checker_Type_is_union(h, source)?
-        && (match match checker::checker_Type_types(h, source)? {
-            Some(_it1) => Some(_it1.length(h)),
+pub fn checker_structured_skip_caching(source: Id<checker::Type>, target: Id<checker::Type>) -> bool {
+    (((checker::checker_Type_is_union(source)
+        && (match match checker::checker_Type_types(source) {
+            Some(_it1) => Some(_it1.length()),
             None => None,
         } {
             Some(_value2) => _value2,
             None => 0i64,
         } < 4i64))
-        && (!checker::checker_Type_is_union(h, target)?))
-        || ((checker::checker_Type_is_union(h, target)?
-            && (match match checker::checker_Type_types(h, target)? {
-                Some(_it3) => Some(_it3.length(h)),
+        && (!checker::checker_Type_is_union(target)))
+        || ((checker::checker_Type_is_union(target)
+            && (match match checker::checker_Type_types(target) {
+                Some(_it3) => Some(_it3.length()),
                 None => None,
             } {
                 Some(_value4) => _value4,
                 None => 0i64,
             } < 4i64))
-            && ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::StructuredOrInstantiable)?) == 0i64))))
+            && (((source.get().flags as i64) & 536346624i64) == 0i64)))
 }
 
 pub fn checker_structured_lacks_common_property(
-    h: &Heap,
     r: Id<checker::CheckerStructuredRelater>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
     check_properties: bool,
-) -> Res<bool> {
-    let checker = r.read(h).checker;
-    let global = match checker.read(h).global {
+) -> bool {
+    let checker = r.get().checker;
+    let global = match checker.get().global {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "checker.checker_structured_lacks_common_property",
-                h.text("Checker globals are not initialized"),
-            ));
-        }
+        None => panic_at(
+            text!(536903796, "checker.checker_structured_lacks_common_property"),
+            text!(536889164, "Checker globals are not initialized"),
+        ),
     };
-    if ((r.read(h).kind == checker::TypeRelationKind::Comparable) && (!checker::is_unit_type(h, source)?)) {
-        return Ok(false);
+    if ((r.get().kind == checker::TypeRelationKind::Comparable) && (!checker::is_unit_type(source))) {
+        return false;
     };
     if (!check_properties) {
-        return Ok(false);
+        return false;
     };
-    let object_or_intersection =
-        (checker::type_bit(h, checker::TypeFlag::Object)? | checker::type_bit(h, checker::TypeFlag::Intersection)?);
-    if ((target.read(h).flags & object_or_intersection) == 0i64) {
-        return Ok(false);
+    let object_or_intersection = (1048576i64 | 268435456i64);
+    if (((target.get().flags as i64) & object_or_intersection) == 0i64) {
+        return false;
     };
-    if (((source.read(h).flags & (object_or_intersection | checker::type_bit(h, checker::TypeFlag::Primitive)?))
-        == 0i64)
-        || checker::same_type(h, Some(source), Some(global.read(h).object_type))?)
+    if ((((source.get().flags as i64) & (object_or_intersection | 12713980i64)) == 0i64)
+        || checker::same_type(Some(source), Some(global.get().object_type)))
     {
-        return Ok(false);
+        return false;
     };
-    if (!checker::checker_structured_is_weak_type(h, checker, target)?) {
-        return Ok(false);
+    if (!checker::checker_structured_is_weak_type(checker, target)) {
+        return false;
     };
-    let properties = checker::checker_get_properties_of_type(h, checker, source)?;
-    if (((properties).is_none() || ((properties).unwrap().length(h) == 0i64))
-        && (!checker::has_call_or_construct_signatures(h, checker, source)?))
+    let properties = checker::checker_get_properties_of_type(checker, source);
+    if (((properties).is_none() || ((properties).unwrap().length() == 0i64))
+        && (!checker::has_call_or_construct_signatures(checker, source)))
     {
-        return Ok(false);
+        return false;
     };
-    let jsx = ((source.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::JsxAttributes)?) != 0i64);
-    Ok((!checker::checker_property_relation_has_common(h, checker, source, target, jsx)?))
+    let jsx = (((source.get().object_flags as i64) & 2048i64) != 0i64);
+    (!checker::checker_property_relation_has_common(checker, source, target, jsx))
 }

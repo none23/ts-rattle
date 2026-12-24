@@ -2,988 +2,662 @@
 use crate::*;
 
 // Structured-reference relation dispatch from relater.go.
-pub fn checker_structured_is_empty_object_type(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    type_: Id<checker::Type>,
-) -> Res<bool> {
-    if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64) {
-        if (((type_.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::Mapped)?) != 0i64)
-            && checker::checker_GenericTypeQueries_is_generic_mapped_type(
-                h,
-                checker::checker_type_services(h, checker)?
-                    .read(h)
-                    .indexed
-                    .read(h)
-                    .generics,
-                type_,
-            )?)
+pub fn checker_structured_is_empty_object_type(checker: Id<checker::Checker>, type_: Id<checker::Type>) -> bool {
+    if (((type_.get().flags as i64) & 1048576i64) != 0i64) {
+        if ((((type_.get().object_flags as i64) & 32i64) != 0i64)
+            && early_checker_GenericTypeQueries_is_generic_mapped_type!(
+                checker::checker_type_services(checker).get().indexed.get().generics,
+                type_
+            ))
         {
-            return Ok(false);
+            return false;
         };
-        let data = checker::checker_resolve_structured_type_members(h, checker, type_)?;
-        return Ok(
-            ((((!checker::same_type(h, Some(type_), Some(checker.read(h).types.read(h).any_function_type))?)
-                && (match data.read(h).properties {
-                    Some(_value1) => _value1,
-                    None => new_list::<Id<ast::Symbol>>(h),
-                }
-                .length(h)
-                    == 0i64))
-                && (match data.read(h).signatures {
-                    Some(_value2) => _value2,
-                    None => new_list::<Id<checker::Signature>>(h),
-                }
-                .length(h)
-                    == 0i64))
-                && (match data.read(h).index_infos {
-                    Some(_value3) => _value3,
-                    None => new_list::<Id<checker::IndexInfo>>(h),
-                }
-                .length(h)
-                    == 0i64)),
-        );
+        let data = early_checker_resolve_structured_type_members!(checker, type_);
+        return ((((!checker::same_type(Some(type_), Some(checker.get().types.get().any_function_type)))
+            && (!checker::checker_has_properties(checker, data.get().members)))
+            && (match data.get().signatures {
+                Some(_value1) => _value1,
+                None => no_items::<Id<checker::Signature>>(),
+            }
+            .length()
+                == 0i64))
+            && (match data.get().index_infos {
+                Some(_value2) => _value2,
+                None => no_items::<Id<checker::IndexInfo>>(),
+            }
+            .length()
+                == 0i64));
     };
-    if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::NonPrimitive)?) != 0i64) {
-        return Ok(true);
+    if (((type_.get().flags as i64) & 131072i64) != 0i64) {
+        return true;
     };
-    if ((type_.read(h).flags & checker::type_bit(h, checker::TypeFlag::UnionOrIntersection)?) == 0i64) {
-        return Ok(false);
+    if (((type_.get().flags as i64) & 402653184i64) == 0i64) {
+        return false;
     };
-    let is_union = checker::checker_Type_is_union(h, type_)?;
+    let is_union = checker::checker_Type_is_union(type_);
     // One empty union member suffices. Every intersection member must be empty.
-    for member in match checker::checker_Type_types(h, type_)? {
-        Some(_value4) => _value4,
-        None => new_list::<Id<checker::Type>>(h),
+    for member in match checker::checker_Type_types(type_) {
+        Some(_value3) => _value3,
+        None => no_items::<Id<checker::Type>>(),
     }
-    .walk(h)
+    .walk()
     {
-        if (checker::checker_structured_is_empty_object_type(h, checker, member)? == is_union) {
-            return Ok(is_union);
+        if (checker::checker_structured_is_empty_object_type(checker, member) == is_union) {
+            return is_union;
         }
     }
-    Ok((!is_union))
+    (!is_union)
 }
 
+// Native structuredTypeRelatedTo: the worker, then the constraint and property probes
+// that can overturn it. Only success restores the saved error state.
 pub fn checker_structured_type_related(
-    h: &Heap,
     r: Id<checker::CheckerStructuredRelater>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
     report_errors: bool,
     intersection_state: i64,
-) -> Res<i64> {
-    checker::checker_relation_evaluate(
-        h,
-        r,
-        crate::list(
-            h,
-            vec![pack(checker::checker_type_related_frame(
-                h,
-                r,
-                source,
-                target,
-                report_errors,
-                intersection_state,
-                true,
-            )?)],
-        ),
-    )
+) -> i64 {
+    let saved = checker::checker_deferred_target_error_state(r);
+    let mut result =
+        checker::checker_structured_type_related_worker(r, source, target, report_errors, intersection_state, saved);
+    if (r.get().kind != checker::TypeRelationKind::Identity) {
+        if (result == 0i64) {
+            let constraint = checker::checker_structured_constraint_probe(r, source, target);
+            if (constraint).is_some() {
+                result = checker::checker_structured_related(
+                    r,
+                    (constraint).unwrap(),
+                    target,
+                    1i64,
+                    false,
+                    intersection_state,
+                    None,
+                );
+            }
+        };
+        if ((result != 0i64) && ((((source.get().flags as i64) & (target.get().flags as i64)) & 1048576i64) == 0i64)) {
+            result = (result
+                & checker::checker_structured_extra_properties(r, source, target, report_errors, intersection_state));
+        }
+    };
+    if (result != 0i64) {
+        checker::checker_deferred_target_restore_error(r, saved);
+    };
+    result
 }
 
 pub fn checker_structured_constraint_probe(
-    h: &Heap,
     r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-) -> Res<Option<Id<checker::CheckerRelatedFrame>>> {
-    let source = frame.read(h).source;
-    let target = frame.read(h).target;
-    if ((r.read(h).kind == checker::TypeRelationKind::Identity) || (frame.read(h).finish_result != 0i64)) {
-        return Ok(None);
-    };
-    let members = if checker::checker_Type_is_intersection(h, source)? {
-        match checker::checker_Type_types(h, source)? {
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+) -> Option<Id<checker::Type>> {
+    let members = if checker::checker_Type_is_intersection(source) {
+        match checker::checker_Type_types(source) {
             Some(_value1) => _value1,
-            None => new_list::<Id<checker::Type>>(h),
+            None => new_list::<Id<checker::Type>>(),
         }
-    } else if (checker::checker_Type_is_type_parameter(h, source)? && checker::checker_Type_is_union(h, target)?) {
-        crate::list(h, vec![source])
+    } else if (checker::checker_Type_is_type_parameter(source) && checker::checker_Type_is_union(target)) {
+        crate::list([source])
     } else {
-        return Ok(None);
+        return None;
     };
     let constraint = checker::checker_effective_intersection_constraint(
-        h,
-        r.read(h).checker,
+        r.get().checker,
         members,
-        checker::checker_Type_is_union(h, target)?,
-    )?;
+        checker::checker_Type_is_union(target),
+    );
     if (constraint).is_none() {
-        return Ok(None);
+        return None;
     };
-    let includes_source = if checker::checker_Type_is_union(h, (constraint).unwrap())? {
-        match checker::checker_Type_types(h, (constraint).unwrap())? {
+    let includes_source = if checker::checker_Type_is_union((constraint).unwrap()) {
+        match checker::checker_Type_types((constraint).unwrap()) {
             Some(_value2) => _value2,
-            None => new_list::<Id<checker::Type>>(h),
+            None => no_items::<Id<checker::Type>>(),
         }
-        .identity_index(h, source)
+        .identity_index(source)
         .is_some()
     } else {
-        checker::same_type(h, Some((constraint).unwrap()), Some(source))?
+        checker::same_type(Some((constraint).unwrap()), Some(source))
     };
     if includes_source {
-        return Ok(None);
-    };
-    Ok(Some(checker::checker_related_frame(
-        h,
-        (constraint).unwrap(),
-        target,
-        1i64,
-        false,
-        frame.read(h).intersection_state,
-        None,
-    )?))
-}
-
-pub fn checker_structured_extra_properties_probe(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-) -> Res<Option<Id<checker::CheckerPropertiesFrame>>> {
-    put!(
-        h,
-        frame,
-        finish_result,
-        match frame.read(h).child {
-            Some(_value1) => _value1,
-            None => frame.read(h).finish_result,
-        }
-    );
-    put!(h, frame, child, None);
-    if (r.read(h).kind == checker::TypeRelationKind::Identity) {
-        return Ok(None);
-    };
-    let generics = checker::checker_type_services(h, r.read(h).checker)?
-        .read(h)
-        .indexed
-        .read(h)
-        .generics;
-    if (frame.read(h).finish_result == 0i64) {
-        return Ok(None);
-    };
-    let source = frame.read(h).source;
-    let target = frame.read(h).target;
-    if (((((frame.read(h).intersection_state & 2i64) == 0i64) && checker::checker_Type_is_intersection(h, target)?)
-        && (!checker::checker_GenericTypeQueries_is_generic_object_type(h, generics, target)?))
-        && ((source.read(h).flags
-            & (checker::type_bit(h, checker::TypeFlag::Object)?
-                | checker::type_bit(h, checker::TypeFlag::Intersection)?))
-            != 0i64))
-    {
-        put!(h, frame, phase, 5i64);
-        put!(
-            h,
-            frame,
-            finish_index,
-            (checker::is_object_literal_type(h, source)?
-                && ((source.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::FreshLiteral)?)
-                    != 0i64))
-        );
-        return Ok(Some(checker::checker_properties_frame(
-            h,
-            source,
-            target,
-            frame.read(h).report_errors,
-            new_map::<Text, bool>(h),
-            false,
-            0i64,
-            false,
-        )?));
-    };
-    if (((((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) == 0i64)
-        || checker::checker_GenericTypeQueries_is_generic_object_type(h, generics, target)?)
-        || checker::checker_structured_is_array_or_tuple(h, r.read(h).checker, target)?)
-        || (!checker::checker_Type_is_intersection(h, source)?))
-    {
-        return Ok(None);
-    };
-    let apparent = checker::checker_ApparentTypes_checker_ApparentTypeResolver_apparent_type(
-        h,
-        checker::checker_type_services(h, r.read(h).checker)?.read(h).apparent,
-        source,
-    )?;
-    let extra = ((apparent.read(h).flags & checker::type_bit(h, checker::TypeFlag::StructuredType)?) != 0i64);
-    for member in match checker::checker_Type_types(h, source)? {
-        Some(_value2) => _value2,
-        None => new_list::<Id<checker::Type>>(h),
+        None
+    } else {
+        Some((constraint).unwrap())
     }
-    .walk(h)
-    {
-        if (checker::same_type(h, Some(member), Some(target))?
-            || ((member.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::NonInferrableType)?)
-                != 0i64))
-        {
-            return Ok(None);
-        }
-    }
-    if (!extra) {
-        return Ok(None);
-    };
-    put!(h, frame, phase, 5i64);
-    Ok(Some(checker::checker_properties_frame(
-        h,
-        source,
-        target,
-        frame.read(h).report_errors,
-        new_map::<Text, bool>(h),
-        true,
-        frame.read(h).intersection_state,
-        false,
-    )?))
 }
 
-// A constraint probe without a child falls through to the extra-property probe in the same step.
-pub fn checker_structured_type_related_finish_step(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-) -> Res<Variant> {
-    if (frame.read(h).phase == 3i64) {
-        put!(h, frame, phase, 4i64);
-        let constraint = checker::checker_structured_constraint_probe(h, r, frame)?;
-        if (constraint).is_some() {
-            return Ok(pack((constraint).unwrap()));
-        }
-    };
-    match frame.read(h).phase {
-        _case1 if (_case1 == 4i64) => {
-            let properties = checker::checker_structured_extra_properties_probe(h, r, frame)?;
-            if (properties).is_some() {
-                return Ok(pack((properties).unwrap()));
-            }
-        }
-        _case1 if (_case1 == 5i64) => {
-            put!(
-                h,
-                frame,
-                finish_result,
-                (frame.read(h).finish_result
-                    & match frame.read(h).child {
-                        Some(_value2) => _value2,
-                        None =>
-                            return Err(h.panic_at(
-                                "checker.checker_structured_type_related_finish_step",
-                                h.text("Missing extra-property relation result")
-                            )),
-                    })
-            );
-            put!(h, frame, child, None);
-            if ((frame.read(h).finish_result != 0i64) && frame.read(h).finish_index) {
-                put!(
-                    h,
-                    frame,
-                    finish_result,
-                    (frame.read(h).finish_result
-                        & checker::checker_property_relation_indexes(
-                            h,
-                            r,
-                            frame.read(h).source,
-                            frame.read(h).target,
-                            false,
-                            frame.read(h).report_errors,
-                            0i64
-                        )?)
-                );
-            }
-        }
-        _case1 => {}
-    };
-    if (frame.read(h).finish_result != 0i64) {
-        checker::checker_deferred_target_restore_error(h, r, frame.read(h).saved)?;
-    };
-    Ok(pack(frame.read(h).finish_result))
-}
-
-// Null resumes structural comparison. Both variance probes share the worker's
-// error snapshot, including any failure saved by the earlier alias probe.
-pub fn checker_structured_finish_variances(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-    work: Id<checker::CheckerTypeArgumentsFrame>,
-    result: i64,
-) -> Res<Option<i64>> {
-    if (result != 0i64) {
-        return Ok(Some(result));
-    };
-    let mut invariant = false;
-    for variance in work.read(h).variances.walk(h) {
-        if ((variance & checker::variance_bit(h, checker::VarianceFlag::AllowsStructuralFallback)?) != 0i64) {
-            put!(h, frame, original_error, None);
-            checker::checker_deferred_target_restore_error(h, r, frame.read(h).worker_saved)?;
-            return Ok(None);
-        };
-        invariant = (invariant
-            || ((variance & checker::variance_bit(h, checker::VarianceFlag::VarianceMask)?)
-                == checker::variance_bit(h, checker::VarianceFlag::Invariant)?));
-    }
-    put!(
-        h,
-        frame,
-        variance_failed,
-        (!checker::checker_structured_has_covariant_void_argument(h, work.read(h).targets, work.read(h).variances)?)
-    );
-    if ((!frame.read(h).variance_failed) || (work.read(h).variances.length(h) == 0i64)) {
-        return Ok(None);
-    };
-    if ((!frame.read(h).report_errors) || (!invariant)) {
-        return Ok(Some(0i64));
-    };
-    put!(
-        h,
-        frame,
-        original_error,
-        Some(r.read(h).chain.slice(h, 0i64, r.read(h).chain.length(h)))
-    );
-    checker::checker_deferred_target_restore_error(h, r, frame.read(h).worker_saved)?;
-    Ok(None)
-}
-
-// Keep the raw worker entry distinct from structuredTypeRelatedTo's final
-// constraint/property probes and saved-error restoration.
-pub fn checker_structured_type_related_worker(
-    h: &Heap,
+// Intersections compare member by member, so check their combined properties as well.
+pub fn checker_structured_extra_properties(
     r: Id<checker::CheckerStructuredRelater>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
     report_errors: bool,
     intersection_state: i64,
-) -> Res<i64> {
-    checker::checker_relation_evaluate(
-        h,
-        r,
-        crate::list(
-            h,
-            vec![pack(checker::checker_type_related_frame(
-                h,
-                r,
-                source,
-                target,
-                report_errors,
-                intersection_state,
-                false,
-            )?)],
-        ),
-    )
-}
-
-pub fn checker_structured_identity_members(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    source: Id<checker::Type>,
-    target: Id<checker::Type>,
-) -> Res<i64> {
-    let mut result = (1i64).checked_neg().unwrap();
-    for member in match checker::checker_Type_types(h, source)? {
+) -> i64 {
+    let generics = checker::checker_type_services(r.get().checker)
+        .get()
+        .indexed
+        .get()
+        .generics;
+    if (((((intersection_state & 2i64) == 0i64) && checker::checker_Type_is_intersection(target))
+        && (!checker::checker_GenericTypeQueries_is_generic_object_type(generics, target)))
+        && (((source.get().flags as i64) & (1048576i64 | 268435456i64)) != 0i64))
+    {
+        let mut result =
+            checker::checker_property_relation_properties(r, source, target, report_errors, None, false, 0i64);
+        if (((result != 0i64) && checker::is_object_literal_type(source))
+            && (((source.get().object_flags as i64) & 8192i64) != 0i64))
+        {
+            result =
+                (result & checker::checker_property_relation_indexes(r, source, target, false, report_errors, 0i64));
+        };
+        return result;
+    };
+    if ((((((target.get().flags as i64) & 1048576i64) == 0i64) || (!checker::checker_Type_is_intersection(source)))
+        || checker::checker_GenericTypeQueries_is_generic_object_type(generics, target))
+        || checker::checker_structured_is_array_or_tuple(r.get().checker, target))
+    {
+        return (1i64).checked_neg().unwrap();
+    };
+    let apparent = checker::checker_ApparentTypes_checker_ApparentTypeResolver_apparent_type(
+        checker::checker_type_services(r.get().checker).get().apparent,
+        source,
+    );
+    if (((apparent.get().flags as i64) & 403701760i64) == 0i64) {
+        return (1i64).checked_neg().unwrap();
+    };
+    for member in match checker::checker_Type_types(source) {
         Some(_value1) => _value1,
-        None => new_list::<Id<checker::Type>>(h),
+        None => no_items::<Id<checker::Type>>(),
     }
-    .walk(h)
+    .walk()
     {
-        let related = checker::checker_structured_some_target(h, r, member, target, false, 0i64)?;
-        if (related == 0i64) {
-            return Ok(0i64);
-        };
-        result = (result & related);
+        if (checker::same_type(Some(member), Some(target))
+            || (((member.get().object_flags as i64) & 262144i64) != 0i64))
+        {
+            return (1i64).checked_neg().unwrap();
+        }
     }
-    Ok(result)
+    checker::checker_property_relation_properties(r, source, target, report_errors, None, true, intersection_state)
 }
 
-pub fn checker_structured_identity_worker(
-    h: &Heap,
+// Native relateVariances. The three results above continue with a structural comparison.
+// After VARIANCES_FAILED, r.variance_error holds the errors it had reported.
+pub fn checker_structured_variances_related(
     r: Id<checker::CheckerStructuredRelater>,
-    source: Id<checker::Type>,
-    target: Id<checker::Type>,
-) -> Res<Option<i64>> {
-    if ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::UnionOrIntersection)?) != 0i64) {
-        let forward = checker::checker_structured_identity_members(h, r, source, target)?;
-        if (forward == 0i64) {
-            return Ok(Some(0i64));
-        };
-        return Ok(Some(
-            (forward & checker::checker_structured_identity_members(h, r, target, source)?),
-        ));
-    };
-    if checker::checker_Type_is_index(h, source)? {
-        return Ok(Some(checker::checker_structured_related(
-            h,
-            r,
-            match checker::checker_Type_target(h, source)? {
-                Some(_value1) => _value1,
-                None => {
-                    return Err(h.panic_at(
-                        "checker.checker_structured_identity_worker",
-                        h.text("Index has no target"),
-                    ));
-                }
-            },
-            match checker::checker_Type_target(h, target)? {
-                Some(_value2) => _value2,
-                None => {
-                    return Err(h.panic_at(
-                        "checker.checker_structured_identity_worker",
-                        h.text("Index has no target"),
-                    ));
-                }
-            },
-            3i64,
-            false,
-            0i64,
-            None,
-        )?));
-    };
-    let deferred = ((((checker::type_bit(h, checker::TypeFlag::IndexedAccess)?
-        | checker::type_bit(h, checker::TypeFlag::Conditional)?)
-        | checker::type_bit(h, checker::TypeFlag::Substitution)?)
-        | checker::type_bit(h, checker::TypeFlag::TemplateLiteral)?)
-        | checker::type_bit(h, checker::TypeFlag::StringMapping)?);
-    if ((source.read(h).flags & deferred) != 0i64) {
-        return Ok(Some(checker::checker_structured_identity_deferred(
-            h, r, source, target,
-        )?));
-    };
-    if ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) == 0i64) {
-        return Ok(Some(0i64));
-    };
-    Ok(None)
-}
-
-pub fn checker_structured_before_alias(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-    union_result: Option<i64>,
-) -> Res<Option<Variant>> {
-    let source = frame.read(h).worker_source;
-    let target = frame.read(h).target;
-    if (r.read(h).kind == checker::TypeRelationKind::Identity) {
-        return Ok((checker::checker_structured_identity_worker(h, r, source, target)?).map(|it| pack(it)));
-    };
-    if (((source.read(h).flags | target.read(h).flags) & checker::type_bit(h, checker::TypeFlag::UnionOrIntersection)?)
-        == 0i64)
-    {
-        return Ok(None);
-    };
-    if (union_result).is_none() {
-        return Ok(Some(pack(checker::checker_union_frame(
-            h,
-            source,
-            target,
-            frame.read(h).report_errors,
-            frame.read(h).intersection_state,
-        )?)));
-    };
-    if ((union_result).unwrap() != 0i64) {
-        return Ok(Some(pack((union_result).unwrap())));
-    };
-    let intersection_targets = ((checker::type_bit(h, checker::TypeFlag::Object)?
-        | checker::type_bit(h, checker::TypeFlag::Union)?)
-        | checker::type_bit(h, checker::TypeFlag::Instantiable)?);
-    if ((((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Instantiable)?) != 0i64)
-        || (((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64)
-            && checker::checker_Type_is_union(h, target)?))
-        || (checker::checker_Type_is_intersection(h, source)?
-            && ((target.read(h).flags & intersection_targets) != 0i64)))
-    {
-        return Ok(None);
-    };
-    Ok(Some(pack(0i64)))
-}
-
-pub fn checker_structured_alias_variances_step(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-) -> Res<Option<Variant>> {
-    let source = frame.read(h).worker_source;
-    let target = frame.read(h).target;
-    let source_alias = source.read(h).alias;
-    let target_alias = target.read(h).alias;
-    if (((((((source_alias).is_none() || (target_alias).is_none())
-        || ((source.read(h).flags
-            & (checker::type_bit(h, checker::TypeFlag::Object)?
-                | checker::type_bit(h, checker::TypeFlag::Conditional)?))
-            == 0i64))
-        || (match (source_alias).unwrap().read(h).type_arguments {
-            Some(_value1) => _value1,
-            None => new_list::<Id<checker::Type>>(h),
-        }
-        .length(h)
-            == 0i64))
-        || (!ast::same_symbol(
-            h,
-            (source_alias).unwrap().read(h).symbol,
-            (target_alias).unwrap().read(h).symbol,
-        )?))
-        || checker::checker_structured_is_marker_type(h, r.read(h).checker, source)?)
-        || checker::checker_structured_is_marker_type(h, r.read(h).checker, target)?)
-    {
-        return Ok(None);
-    };
-    let checker = r.read(h).checker;
-    let symbol = match (source_alias).unwrap().read(h).symbol {
-        Some(_value2) => _value2,
-        None => {
-            return Err(h.panic_at(
-                "checker.checker_structured_alias_variances_step",
-                h.text("Related alias has no symbol"),
-            ));
-        }
-    };
-    let variances = checker::checker_get_alias_variances(h, checker, symbol)?;
-    if (variances.length(h) == 0i64) {
-        return Ok(Some(pack(1i64)));
-    };
-    let parameters = match checker::checker_type_alias_links(h, checker, symbol)?
-        .read(h)
-        .type_parameters
-    {
-        Some(_value3) => _value3,
-        None => new_list::<Id<checker::Type>>(h),
-    };
-    let minimum = checker::checker_min_type_argument_count(h, parameters)?;
-    let declaration = symbol.read(h).value_declaration;
-    let is_js = ((declaration).is_some() && ast::is_in_js_file(h, (declaration).unwrap())?);
-    let sources = match checker::checker_fill_missing_type_arguments(
-        h,
-        checker,
-        (source_alias).unwrap().read(h).type_arguments,
-        parameters,
-        minimum,
-        is_js,
-    )? {
-        Some(_value4) => _value4,
-        None => new_list::<Id<checker::Type>>(h),
-    };
-    let targets = match checker::checker_fill_missing_type_arguments(
-        h,
-        checker,
-        (target_alias).unwrap().read(h).type_arguments,
-        parameters,
-        minimum,
-        is_js,
-    )? {
-        Some(_value5) => _value5,
-        None => new_list::<Id<checker::Type>>(h),
-    };
-    let pending = checker::checker_type_arguments_frame(
-        h,
+    sources: List<Id<checker::Type>>,
+    targets: List<Id<checker::Type>>,
+    variances: List<i64>,
+    report_errors: bool,
+    intersection_state: i64,
+    saved: Id<checker::CheckerDeferredTargetErrorState>,
+) -> i64 {
+    let result = checker::checker_structured_type_arguments_related(
+        r,
         sources,
         targets,
         variances,
-        frame.read(h).report_errors,
-        frame.read(h).intersection_state,
-    )?;
-    put!(h, frame, variance_work, Some(pending));
-    put!(h, frame, worker_stage, 1i64);
-    Ok(Some(pack(pending)))
+        report_errors,
+        intersection_state,
+    );
+    if (result != 0i64) {
+        return result;
+    };
+    let mut invariant = false;
+    for variance in variances.walk() {
+        if ((variance & 24i64) != 0i64) {
+            checker::checker_deferred_target_restore_error(r, saved);
+            return 2i64;
+        };
+        invariant = (invariant || ((variance & 7i64) == 0i64));
+    }
+    if checker::checker_structured_has_covariant_void_argument(targets, variances) {
+        return 4i64;
+    };
+    if ((!report_errors) || (!invariant)) {
+        return 0i64;
+    };
+    put!(
+        r,
+        variance_error,
+        Some(r.get().chain.slice(0i64, r.get().chain.length()))
+    );
+    checker::checker_deferred_target_restore_error(r, saved);
+    5i64
 }
 
-pub fn checker_structured_single_tuple_related(
-    h: &Heap,
+pub fn checker_structured_identity_members(
     r: Id<checker::CheckerStructuredRelater>,
     source: Id<checker::Type>,
     target: Id<checker::Type>,
-) -> Res<i64> {
-    let checker = r.read(h).checker;
-    if (checker::is_single_element_generic_tuple_type(h, source)?
-        && (!checker::target_tuple_type(h, source)?.read(h).readonly))
+) -> i64 {
+    let mut result = (1i64).checked_neg().unwrap();
+    for member in match checker::checker_Type_types(source) {
+        Some(_value1) => _value1,
+        None => no_items::<Id<checker::Type>>(),
+    }
+    .walk()
     {
-        let result = checker::checker_structured_related(
-            h,
+        let related = checker::checker_structured_some_target(r, member, target, false, 0i64);
+        if (related == 0i64) {
+            return 0i64;
+        };
+        result = (result & related);
+    }
+    result
+}
+
+pub fn checker_structured_identity_worker(
+    r: Id<checker::CheckerStructuredRelater>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+) -> Option<i64> {
+    if (((source.get().flags as i64) & 402653184i64) != 0i64) {
+        let forward = checker::checker_structured_identity_members(r, source, target);
+        if (forward == 0i64) {
+            return Some(0i64);
+        };
+        return Some((forward & checker::checker_structured_identity_members(r, target, source)));
+    };
+    if checker::checker_Type_is_index(source) {
+        return Some(checker::checker_structured_related(
             r,
-            match checker::checker_CheckerHost_checker_TypeArgumentResolver_type_arguments(
-                h,
-                checker.read(h).host,
-                source,
-            )? {
+            match checker::checker_Type_target(source) {
                 Some(_value1) => _value1,
-                None => new_list::<Id<checker::Type>>(h),
-            }
-            .item(h, 0i64),
-            target,
-            1i64,
+                None => panic_at(
+                    text!(536903818, "checker.checker_structured_identity_worker"),
+                    text!(536888219, "Index has no target"),
+                ),
+            },
+            match checker::checker_Type_target(target) {
+                Some(_value2) => _value2,
+                None => panic_at(
+                    text!(536903818, "checker.checker_structured_identity_worker"),
+                    text!(536888219, "Index has no target"),
+                ),
+            },
+            3i64,
             false,
             0i64,
             None,
-        )?;
+        ));
+    };
+    let deferred = ((((33554432i64 | 67108864i64) | 16777216i64) | 4194304i64) | 8388608i64);
+    if (((source.get().flags as i64) & deferred) != 0i64) {
+        return Some(checker::checker_structured_identity_deferred(r, source, target));
+    };
+    if (((source.get().flags as i64) & 1048576i64) == 0i64) {
+        return Some(0i64);
+    };
+    None
+}
+
+// Whether a failed member-by-member comparison still allows a structural one.
+pub fn checker_structured_union_falls_through(source: Id<checker::Type>, target: Id<checker::Type>) -> bool {
+    let intersection_targets = ((1048576i64 | 134217728i64) | 132644864i64);
+    (((((source.get().flags as i64) & 132644864i64) != 0i64)
+        || ((((source.get().flags as i64) & 1048576i64) != 0i64) && checker::checker_Type_is_union(target)))
+        || (checker::checker_Type_is_intersection(source)
+            && (((target.get().flags as i64) & intersection_targets) != 0i64)))
+}
+
+// Null means the two types are not instantiations of one alias.
+pub fn checker_structured_alias_variances(
+    r: Id<checker::CheckerStructuredRelater>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    report_errors: bool,
+    intersection_state: i64,
+    saved: Id<checker::CheckerDeferredTargetErrorState>,
+) -> Option<i64> {
+    let source_alias = source.get().alias;
+    let target_alias = target.get().alias;
+    if (((((((source_alias).is_none() || (target_alias).is_none())
+        || (((source.get().flags as i64) & (1048576i64 | 67108864i64)) == 0i64))
+        || (match match (source_alias).unwrap().get().type_arguments {
+            Some(_it1) => Some(_it1.length()),
+            None => None,
+        } {
+            Some(_value2) => _value2,
+            None => 0i64,
+        } == 0i64))
+        || (!ast::same_symbol(
+            (source_alias).unwrap().get().symbol,
+            (target_alias).unwrap().get().symbol,
+        )))
+        || checker::checker_structured_is_marker_type(r.get().checker, source))
+        || checker::checker_structured_is_marker_type(r.get().checker, target))
+    {
+        return None;
+    };
+    let checker = r.get().checker;
+    let symbol = match (source_alias).unwrap().get().symbol {
+        Some(_value3) => _value3,
+        None => panic_at(
+            text!(536903826, "checker.checker_structured_alias_variances"),
+            text!(536903834, "Related alias has no symbol"),
+        ),
+    };
+    let variances = checker::checker_get_alias_variances(checker, symbol);
+    if (variances.length() == 0i64) {
+        return Some(1i64);
+    };
+    let parameters = match checker::checker_type_alias_links(checker, symbol).get().type_parameters {
+        Some(_value4) => _value4,
+        None => new_list::<Id<checker::Type>>(),
+    };
+    let minimum = checker::checker_min_type_argument_count(parameters);
+    let declaration = symbol.get().value_declaration;
+    let is_js = ((declaration).is_some() && ast::is_in_js_file((declaration).unwrap()));
+    let sources = match checker::checker_fill_missing_type_arguments(
+        checker,
+        (source_alias).unwrap().get().type_arguments,
+        parameters,
+        minimum,
+        is_js,
+    ) {
+        Some(_value5) => _value5,
+        None => new_list::<Id<checker::Type>>(),
+    };
+    let targets = match checker::checker_fill_missing_type_arguments(
+        checker,
+        (target_alias).unwrap().get().type_arguments,
+        parameters,
+        minimum,
+        is_js,
+    ) {
+        Some(_value6) => _value6,
+        None => new_list::<Id<checker::Type>>(),
+    };
+    Some(checker::checker_structured_variances_related(
+        r,
+        sources,
+        targets,
+        variances,
+        report_errors,
+        intersection_state,
+        saved,
+    ))
+}
+
+pub fn checker_structured_single_tuple_related(
+    r: Id<checker::CheckerStructuredRelater>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+) -> i64 {
+    let checker = r.get().checker;
+    if (checker::is_single_element_generic_tuple_type(source) && (!checker::target_tuple_type(source).get().readonly)) {
+        let result =
+            checker::checker_structured_related(
+                r,
+                match checker::checker_CheckerHost_checker_TypeArgumentResolver_type_arguments(
+                    checker.get().host,
+                    source,
+                ) {
+                    Some(_value1) => _value1,
+                    None => no_items::<Id<checker::Type>>(),
+                }
+                .item(0i64),
+                target,
+                1i64,
+                false,
+                0i64,
+                None,
+            );
         if (result != 0i64) {
-            return Ok(result);
+            return result;
         }
     };
-    if (checker::is_single_element_generic_tuple_type(h, target)?
-        && (checker::target_tuple_type(h, target)?.read(h).readonly
+    if (checker::is_single_element_generic_tuple_type(target)
+        && (checker::target_tuple_type(target).get().readonly
             || checker::checker_structured_is_mutable_array_or_tuple(
-                h,
                 checker,
                 checker::checker_BaseConstraintTypes_base_constraint_or_type(
-                    h,
-                    checker::checker_type_services(h, checker)?.read(h).base,
+                    checker::checker_type_services(checker).get().base,
                     source,
-                )?,
-            )?))
+                ),
+            )))
     {
-        return checker::checker_structured_related(
-            h,
+        return checker::checker_structured_related(r, source, match checker::checker_CheckerHost_checker_TypeArgumentResolver_type_arguments(checker.get().host, target) { Some(_value2) => _value2, None => no_items::<Id<checker::Type>>() }.item(0i64), 2i64, false, 0i64, None);
+    };
+    0i64
+}
+
+// Null continues with the apparent source type.
+pub fn checker_structured_deferred_source(
+    r: Id<checker::CheckerStructuredRelater>,
+    source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    report_errors: bool,
+    intersection_state: i64,
+    saved: Id<checker::CheckerDeferredTargetErrorState>,
+    generics: Id<checker::GenericTypeQueries>,
+) -> Option<i64> {
+    let source_result =
+        checker::checker_deferred_source_related(r, source, target, report_errors, intersection_state, saved);
+    if (source_result).is_some() {
+        return Some((source_result).unwrap());
+    };
+    if (((target.get().object_flags as i64) & 32i64) == 0i64) {
+        return None;
+    };
+    if ((((r.get().kind != checker::TypeRelationKind::Subtype)
+        && (r.get().kind != checker::TypeRelationKind::StrictSubtype))
+        && checker::is_partial_mapped_type(target))
+        && checker::checker_structured_is_empty_object_type(r.get().checker, source))
+    {
+        return Some((1i64).checked_neg().unwrap());
+    };
+    if (!early_checker_GenericTypeQueries_is_generic_mapped_type!(generics, target)) {
+        return None;
+    };
+    if (!early_checker_GenericTypeQueries_is_generic_mapped_type!(generics, source)) {
+        return Some(0i64);
+    };
+    Some(checker::checker_generic_mapped_type_related(
+        r,
+        source,
+        target,
+        report_errors,
+    ))
+}
+
+// Native structuredTypeRelatedToWorker.
+pub fn checker_structured_type_related_worker(
+    r: Id<checker::CheckerStructuredRelater>,
+    original_source: Id<checker::Type>,
+    target: Id<checker::Type>,
+    report_errors: bool,
+    intersection_state: i64,
+    saved: Id<checker::CheckerDeferredTargetErrorState>,
+) -> i64 {
+    let checker = r.get().checker;
+    let mut source = original_source;
+    let identity = (r.get().kind == checker::TypeRelationKind::Identity);
+    if identity {
+        let result = checker::checker_structured_identity_worker(r, source, target);
+        if (result).is_some() {
+            return (result).unwrap();
+        }
+    } else if ((((source.get().flags as i64) | (target.get().flags as i64)) & 402653184i64) != 0i64) {
+        let result = checker::checker_structured_union_related(r, source, target, report_errors, intersection_state);
+        if ((result != 0i64) || (!checker::checker_structured_union_falls_through(source, target))) {
+            return result;
+        }
+    };
+    // A failed variance check decides the result, but a structural comparison may
+    // first explain it better. The original error is what it reported itself.
+    let mut variance_failed = false;
+    let mut original_error: Option<List<Id<checker::RelationMessage>>> = None;
+    let alias =
+        checker::checker_structured_alias_variances(r, source, target, report_errors, intersection_state, saved);
+    if (alias).is_some() {
+        if ((alias).unwrap() == 5i64) {
+            variance_failed = true;
+            original_error = r.get().variance_error;
+        } else if (((alias).unwrap() != 2i64) && ((alias).unwrap() != 4i64)) {
+            return (alias).unwrap();
+        }
+    };
+    let tuple = checker::checker_structured_single_tuple_related(r, source, target);
+    if (tuple != 0i64) {
+        return tuple;
+    };
+    if (((target.get().flags as i64)
+        & (((((524288i64 | 33554432i64) | 2097152i64) | 67108864i64) | 4194304i64) | 8388608i64))
+        != 0i64)
+    {
+        let deferred = checker::checker_deferred_target_related(
             r,
             source,
-            match checker::checker_CheckerHost_checker_TypeArgumentResolver_type_arguments(
-                h,
-                checker.read(h).host,
-                target,
-            )? {
+            target,
+            report_errors,
+            intersection_state,
+            saved,
+            original_error,
+        );
+        let result = deferred.get().result;
+        if (result).is_some() {
+            return (result).unwrap();
+        };
+        original_error = deferred.get().original_error;
+    };
+    let services = checker::checker_type_services(checker);
+    let generics = services.get().indexed.get().generics;
+    if (((((target.get().object_flags as i64) & 32i64) != 0i64)
+        && early_checker_GenericTypeQueries_is_generic_mapped_type!(generics, target))
+        && (!identity))
+    {
+        let mapped =
+            checker::checker_generic_mapped_target_related(r, source, target, report_errors, saved, original_error);
+        let result = mapped.get().result;
+        if (result).is_some() {
+            return (result).unwrap();
+        };
+        original_error = mapped.get().original_error;
+    };
+    let source_result = checker::checker_structured_deferred_source(
+        r,
+        source,
+        target,
+        report_errors,
+        intersection_state,
+        saved,
+        generics,
+    );
+    if (source_result).is_some() {
+        return (source_result).unwrap();
+    };
+    let source_is_primitive = (((source.get().flags as i64) & 12713980i64) != 0i64);
+    if (!identity) {
+        source =
+            checker::checker_ApparentTypes_checker_ApparentTypeResolver_apparent_type(services.get().apparent, source);
+    } else if early_checker_GenericTypeQueries_is_generic_mapped_type!(generics, source) {
+        return 0i64;
+    };
+    if ((((((((source.get().object_flags as i64) & (target.get().object_flags as i64)) & 4i64) != 0i64)
+        && checker::same_type(
+            checker::checker_Type_target(source),
+            checker::checker_Type_target(target),
+        ))
+        && (!checker::checker_Type_is_tuple_type(source)))
+        && (!checker::checker_structured_is_marker_type(checker, source)))
+        && (!checker::checker_structured_is_marker_type(checker, target)))
+    {
+        // When strictNullChecks is disabled, the element type of the empty array literal is undefinedWideningType.
+        if checker::checker_structured_is_empty_array_literal_type(checker, source) {
+            return (1i64).checked_neg().unwrap();
+        };
+        let variances = checker::checker_get_variances(
+            checker,
+            match checker::checker_Type_target(source) {
+                Some(_value1) => _value1,
+                None => panic_at(
+                    text!(536903840, "checker.checker_structured_type_related_worker"),
+                    text!(536888257, "Reference has no target"),
+                ),
+            },
+        );
+        // An empty list marks variances that are being computed right now.
+        if (variances.length() == 0i64) {
+            return 1i64;
+        };
+        let related = checker::checker_structured_variances_related(
+            r,
+            match checker::checker_CheckerHost_checker_TypeArgumentResolver_type_arguments(checker.get().host, source) {
                 Some(_value2) => _value2,
-                None => new_list::<Id<checker::Type>>(h),
-            }
-            .item(h, 0i64),
-            2i64,
-            false,
+                None => new_list::<Id<checker::Type>>(),
+            },
+            match checker::checker_CheckerHost_checker_TypeArgumentResolver_type_arguments(checker.get().host, target) {
+                Some(_value3) => _value3,
+                None => new_list::<Id<checker::Type>>(),
+            },
+            variances,
+            report_errors,
+            intersection_state,
+            saved,
+        );
+        if (related == 5i64) {
+            variance_failed = true;
+            original_error = r.get().variance_error;
+        } else if (related == 2i64) {
+            original_error = None;
+        } else if (related == 4i64) {
+            variance_failed = false;
+        } else {
+            return related;
+        }
+    } else if (checker::checker_is_array_type(checker, target)
+        && ((checker::checker_is_readonly_array_type(checker, target)
+            && checker::checker_structured_every_array_or_tuple(checker, source))
+            || checker::checker_structured_every_mutable_tuple(source)))
+    {
+        if identity {
+            return 0i64;
+        };
+        return checker::checker_structured_related(
+            r,
+            checker::checker_structured_number_index_type(checker, source),
+            checker::checker_structured_number_index_type(checker, target),
+            3i64,
+            report_errors,
             0i64,
             None,
         );
+    } else if ((early_is_generic_tuple_type!(source) && checker::checker_Type_is_tuple_type(target))
+        && (!early_is_generic_tuple_type!(target)))
+    {
+        let constraint = checker::checker_BaseConstraintTypes_base_constraint_or_type(services.get().base, source);
+        if (!checker::same_type(Some(constraint), Some(source))) {
+            return checker::checker_structured_related(r, constraint, target, 1i64, report_errors, 0i64, None);
+        }
+    } else if (((((r.get().kind == checker::TypeRelationKind::Subtype)
+        || (r.get().kind == checker::TypeRelationKind::StrictSubtype))
+        && checker::checker_structured_is_empty_object_type(checker, target))
+        && (((target.get().object_flags as i64) & 8192i64) != 0i64))
+        && (!checker::checker_structured_is_empty_object_type(checker, source)))
+    {
+        return 0i64;
     };
-    Ok(0i64)
-}
-
-pub fn checker_structured_deferred_source_step(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-    generics: Id<checker::GenericTypeQueries>,
-) -> Res<Option<Variant>> {
-    let source = frame.read(h).worker_source;
-    let target = frame.read(h).target;
-    if ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Conditional)?) != 0i64) {
-        return Ok(Some(pack(checker::checker_conditional_relation_frame(
-            h,
+    if (((source.get().flags as i64) & (1048576i64 | 268435456i64)) == 0i64) {
+        return 0i64;
+    };
+    if (((target.get().flags as i64) & 1048576i64) != 0i64) {
+        return checker::checker_property_relation_structural(
+            r,
             source,
             target,
-            frame.read(h).report_errors,
-            frame.read(h).worker_saved,
-        )?)));
-    };
-    let source_result = checker::checker_deferred_source_related(
-        h,
-        r,
-        source,
-        target,
-        frame.read(h).report_errors,
-        frame.read(h).intersection_state,
-        frame.read(h).worker_saved,
-    )?;
-    if (source_result).is_some() {
-        return Ok(Some(pack((source_result).unwrap())));
-    };
-    if ((target.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::Mapped)?) == 0i64) {
-        return Ok(None);
-    };
-    if ((((r.read(h).kind != checker::TypeRelationKind::Subtype)
-        && (r.read(h).kind != checker::TypeRelationKind::StrictSubtype))
-        && checker::is_partial_mapped_type(h, target)?)
-        && checker::checker_structured_is_empty_object_type(h, r.read(h).checker, source)?)
-    {
-        return Ok(Some(pack((1i64).checked_neg().unwrap())));
-    };
-    if (!checker::checker_GenericTypeQueries_is_generic_mapped_type(h, generics, target)?) {
-        return Ok(None);
-    };
-    if (!checker::checker_GenericTypeQueries_is_generic_mapped_type(h, generics, source)?) {
-        return Ok(Some(pack(0i64)));
-    };
-    Ok(Some(pack(checker::checker_generic_mapped_type_related(
-        h,
-        r,
-        source,
-        target,
-        frame.read(h).report_errors,
-    )?)))
-}
-
-pub fn checker_structured_reference_variances_step(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-    original_error: Option<List<Id<checker::RelationMessage>>>,
-) -> Res<Variant> {
-    let checker = r.read(h).checker;
-    let source = frame.read(h).worker_source;
-    let target = frame.read(h).target;
-    if checker::checker_structured_is_empty_array_literal_type(h, checker, source)? {
-        return Ok(pack((1i64).checked_neg().unwrap()));
-    };
-    let variances = checker::checker_get_variances(
-        h,
-        checker,
-        match checker::checker_Type_target(h, source)? {
-            Some(_value1) => _value1,
-            None => {
-                return Err(h.panic_at(
-                    "checker.checker_structured_reference_variances_step",
-                    h.text("Reference has no target"),
-                ));
-            }
-        },
-    )?;
-    if (variances.length(h) == 0i64) {
-        return Ok(pack(1i64));
-    };
-    let pending = checker::checker_type_arguments_frame(
-        h,
-        match checker::checker_CheckerHost_checker_TypeArgumentResolver_type_arguments(h, checker.read(h).host, source)?
-        {
-            Some(_value2) => _value2,
-            None => new_list::<Id<checker::Type>>(h),
-        },
-        match checker::checker_CheckerHost_checker_TypeArgumentResolver_type_arguments(h, checker.read(h).host, target)?
-        {
-            Some(_value3) => _value3,
-            None => new_list::<Id<checker::Type>>(h),
-        },
-        variances,
-        frame.read(h).report_errors,
-        frame.read(h).intersection_state,
-    )?;
-    put!(h, frame, original_error, original_error);
-    put!(h, frame, variance_work, Some(pending));
-    put!(h, frame, worker_stage, 2i64);
-    Ok(pack(pending))
-}
-
-pub fn checker_structured_reference_step(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-    original_error: Option<List<Id<checker::RelationMessage>>>,
-) -> Res<Option<Variant>> {
-    let checker = r.read(h).checker;
-    let source = frame.read(h).worker_source;
-    let target = frame.read(h).target;
-    if (((((((source.read(h).object_flags & target.read(h).object_flags)
-        & checker::object_bit(h, checker::ObjectFlag::Reference)?)
-        != 0i64)
-        && checker::same_type(
-            h,
-            checker::checker_Type_target(h, source)?,
-            checker::checker_Type_target(h, target)?,
-        )?)
-        && (!checker::checker_Type_is_tuple_type(h, source)?))
-        && (!checker::checker_structured_is_marker_type(h, checker, source)?))
-        && (!checker::checker_structured_is_marker_type(h, checker, target)?))
-    {
-        return Ok(Some(checker::checker_structured_reference_variances_step(
-            h,
-            r,
-            frame,
+            source_is_primitive,
+            report_errors,
+            saved.get().chain,
+            intersection_state,
+            variance_failed,
             original_error,
-        )?));
-    } else if (checker::checker_is_array_type(h, checker, target)?
-        && ((checker::checker_is_readonly_array_type(h, checker, target)?
-            && checker::checker_structured_every_array_or_tuple(h, checker, source)?)
-            || checker::checker_structured_every_mutable_tuple(h, source)?))
-    {
-        if (r.read(h).kind == checker::TypeRelationKind::Identity) {
-            return Ok(Some(pack(0i64)));
-        };
-        return Ok(Some(pack(checker::checker_structured_related(
-            h,
-            r,
-            checker::checker_structured_number_index_type(h, checker, source)?,
-            checker::checker_structured_number_index_type(h, checker, target)?,
-            3i64,
-            frame.read(h).report_errors,
-            0i64,
-            None,
-        )?)));
-    } else if ((checker::is_generic_tuple_type(h, source)? && checker::checker_Type_is_tuple_type(h, target)?)
-        && (!checker::is_generic_tuple_type(h, target)?))
-    {
-        let constraint = checker::checker_BaseConstraintTypes_base_constraint_or_type(
-            h,
-            checker::checker_type_services(h, checker)?.read(h).base,
-            source,
-        )?;
-        if (!checker::same_type(h, Some(constraint), Some(source))?) {
-            return Ok(Some(pack(checker::checker_structured_related(
-                h,
-                r,
-                constraint,
-                target,
-                1i64,
-                frame.read(h).report_errors,
-                0i64,
-                None,
-            )?)));
-        }
-    } else if (((((r.read(h).kind == checker::TypeRelationKind::Subtype)
-        || (r.read(h).kind == checker::TypeRelationKind::StrictSubtype))
-        && checker::checker_structured_is_empty_object_type(h, checker, target)?)
-        && ((target.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::FreshLiteral)?) != 0i64))
-        && (!checker::checker_structured_is_empty_object_type(h, checker, source)?))
-    {
-        return Ok(Some(pack(0i64)));
+        );
     };
-    Ok(None)
-}
-
-pub fn checker_structured_object_fallback(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-    original_error: Option<List<Id<checker::RelationMessage>>>,
-) -> Res<Variant> {
-    let source = frame.read(h).worker_source;
-    let target = frame.read(h).target;
-    if ((source.read(h).flags
-        & (checker::type_bit(h, checker::TypeFlag::Object)? | checker::type_bit(h, checker::TypeFlag::Intersection)?))
-        == 0i64)
-    {
-        return Ok(pack(0i64));
+    if checker::checker_Type_is_union(target) {
+        return checker::checker_structured_discriminated_type(r, source, target);
     };
-    if ((target.read(h).flags & checker::type_bit(h, checker::TypeFlag::Object)?) != 0i64) {
-        return Ok(pack(checker::checker_structural_property_frame(
-            h,
-            source,
-            target,
-            frame.read(h).worker_source_primitive,
-            frame.read(h).report_errors,
-            frame.read(h).worker_saved.read(h).chain,
-            frame.read(h).intersection_state,
-            frame.read(h).variance_failed,
-            original_error,
-        )?));
-    };
-    if checker::checker_Type_is_union(h, target)? {
-        return Ok(pack(checker::checker_structured_discriminated_type(
-            h, r, source, target,
-        )?));
-    };
-    Ok(pack(0i64))
-}
-
-pub fn checker_structured_after_alias(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-) -> Res<Variant> {
-    let mut source = frame.read(h).worker_source;
-    let target = frame.read(h).target;
-    let tuple = checker::checker_structured_single_tuple_related(h, r, source, target)?;
-    if (tuple != 0i64) {
-        return Ok(pack(tuple));
-    };
-    // Target probes may replace the error used by structural comparison. Only a
-    // suspended reference probe needs to save that replacement on the parent frame.
-    let mut deferred = checker::checker_deferred_target_related(
-        h,
-        r,
-        source,
-        target,
-        frame.read(h).report_errors,
-        frame.read(h).intersection_state,
-        frame.read(h).worker_saved,
-        frame.read(h).original_error,
-    )?;
-    let target_result = deferred.read(h).result;
-    if (target_result).is_some() {
-        return Ok(pack((target_result).unwrap()));
-    };
-    let services = checker::checker_type_services(h, r.read(h).checker)?;
-    let generics = services.read(h).indexed.read(h).generics;
-    if ((((target.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::Mapped)?) != 0i64)
-        && checker::checker_GenericTypeQueries_is_generic_mapped_type(h, generics, target)?)
-        && (r.read(h).kind != checker::TypeRelationKind::Identity))
-    {
-        deferred = checker::checker_generic_mapped_target_related(
-            h,
-            r,
-            source,
-            target,
-            frame.read(h).report_errors,
-            frame.read(h).worker_saved,
-            deferred.read(h).original_error,
-        )?;
-        let mapped_result = deferred.read(h).result;
-        if (mapped_result).is_some() {
-            return Ok(pack((mapped_result).unwrap()));
-        }
-    };
-    let source_result = checker::checker_structured_deferred_source_step(h, r, frame, generics)?;
-    if (source_result).is_some() {
-        return Ok((source_result).unwrap());
-    };
-    put!(
-        h,
-        frame,
-        worker_source_primitive,
-        ((source.read(h).flags & checker::type_bit(h, checker::TypeFlag::Primitive)?) != 0i64)
-    );
-    if (r.read(h).kind != checker::TypeRelationKind::Identity) {
-        source = checker::checker_ApparentTypes_checker_ApparentTypeResolver_apparent_type(
-            h,
-            services.read(h).apparent,
-            source,
-        )?;
-    } else if checker::checker_GenericTypeQueries_is_generic_mapped_type(h, generics, source)? {
-        return Ok(pack(0i64));
-    };
-    put!(h, frame, worker_source, source);
-    Ok(
-        match checker::checker_structured_reference_step(h, r, frame, deferred.read(h).original_error)? {
-            Some(_value1) => _value1,
-            None => checker::checker_structured_object_fallback(h, r, frame, deferred.read(h).original_error)?,
-        },
-    )
-}
-
-pub fn checker_structured_type_related_worker_step(
-    h: &Heap,
-    r: Id<checker::CheckerStructuredRelater>,
-    frame: Id<checker::CheckerTypeRelatedFrame>,
-    union_result: Option<i64>,
-) -> Res<Variant> {
-    let work = frame.read(h).variance_work;
-    if (work).is_some() {
-        let result = checker::checker_structured_finish_variances(
-            h,
-            r,
-            frame,
-            (work).unwrap(),
-            match frame.read(h).child {
-                Some(_value1) => _value1,
-                None => {
-                    return Err(h.panic_at(
-                        "checker.checker_structured_type_related_worker_step",
-                        h.text("Missing variance argument result"),
-                    ));
-                }
-            },
-        )?;
-        put!(h, frame, child, None);
-        put!(h, frame, variance_work, None);
-        if (result).is_some() {
-            return Ok(pack((result).unwrap()));
-        }
-    };
-    Ok(match frame.read(h).worker_stage {
-        _case2 if (_case2 == 0i64) => match checker::checker_structured_before_alias(h, r, frame, union_result)? {
-            Some(_value4) => _value4,
-            None => match checker::checker_structured_alias_variances_step(h, r, frame)? {
-                Some(_value3) => _value3,
-                None => checker::checker_structured_after_alias(h, r, frame)?,
-            },
-        },
-        _case2 if (true) && (frame.read(h).worker_stage <= 1i64) => {
-            checker::checker_structured_after_alias(h, r, frame)?
-        }
-        _case2 => checker::checker_structured_object_fallback(h, r, frame, frame.read(h).original_error)?,
-    })
+    0i64
 }

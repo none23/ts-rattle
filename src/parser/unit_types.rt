@@ -1,417 +1,400 @@
 // Ported from ns_parser/types.baml
 use crate::*;
 
-pub fn parse_type(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    Ok(
-        match parser::parse_continued(h, p, parser::parse_frame(h, parser::ParseGoal::Type)?)?
-            .read(h)
-            .node
-        {
-            Some(_value1) => _value1,
-            None => return Err(h.panic_at("parser.parse_type", h.text("Type result missing"))),
-        },
+pub fn parse_type(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let saved = p.get().context_flags;
+    put!(p, context_flags, (p.get().context_flags & (!10240i64)));
+    let node = if parser::function_type_start(p) {
+        parser::function_type(p)
+    } else {
+        let pos = parser::parser_Parser_node_pos(p);
+        parser::type_after_union(p, pos, parser::union_type(p, true))
+    };
+    put!(p, context_flags, saved);
+    node
+}
+
+pub fn type_after_union(p: Id<parser::Parser>, pos: i64, node: Id<ast::Node>) -> Id<ast::Node> {
+    if ((((p.get().context_flags & 16384i64) != 0i64) || parser::parser_Parser_preceding_line_break(p))
+        || (!parser::parser_Parser_optional(p, ast::Kind::ExtendsKeyword)))
+    {
+        return node;
+    };
+    let extends_type = parser::type_in_context(p, true);
+    parser::expected(p, ast::Kind::QuestionToken);
+    let saved = p.get().context_flags;
+    put!(p, context_flags, (p.get().context_flags | 536870912i64));
+    let when_true = parser::type_in_context(p, false);
+    put!(p, context_flags, saved);
+    parser::expected(p, ast::Kind::ColonToken);
+    let when_false = parser::type_in_context(p, false);
+    parser::parser_Parser_finish(
+        p,
+        ast::ast_Factory_node(
+            p.get().factory,
+            ast::Kind::ConditionalType,
+            pack(alloc(ast::ConditionalType {
+                check: node,
+                extends_type,
+                when_true,
+                when_false,
+            })),
+            None,
+        ),
+        pos,
     )
 }
 
-pub fn type_after_union(h: &Heap, p: Id<parser::Parser>, pos: i64, node: Id<ast::Node>) -> Res<Id<ast::Node>> {
-    let frame = parser::parse_frame(h, parser::ParseGoal::TypeAfterUnion)?;
-    put!(h, frame, pos, pos);
-    put!(h, frame, node, Some(node));
-    Ok(match parser::parse_continued(h, p, frame)?.read(h).node {
-        Some(_value1) => _value1,
-        None => return Err(h.panic_at("parser.type_after_union", h.text("Conditional type result missing"))),
-    })
+pub fn type_in_context(p: Id<parser::Parser>, disallow: bool) -> Id<ast::Node> {
+    let saved = p.get().context_flags;
+    let conditional = 16384i64;
+    if disallow {
+        put!(p, context_flags, (p.get().context_flags | conditional));
+    } else {
+        put!(p, context_flags, (p.get().context_flags & (!conditional)));
+    };
+    let node = parser::parse_type(p);
+    put!(p, context_flags, saved);
+    node
 }
 
-pub fn type_in_context(h: &Heap, p: Id<parser::Parser>, disallow: bool) -> Res<Id<ast::Node>> {
-    let frame = parser::parse_frame(h, parser::ParseGoal::TypeContext)?;
-    put!(h, frame, flags, if disallow { 1i64 } else { 0i64 });
-    Ok(match parser::parse_continued(h, p, frame)?.read(h).node {
-        Some(_value1) => _value1,
-        None => return Err(h.panic_at("parser.type_in_context", h.text("Type context result missing"))),
-    })
-}
-
-pub fn union_constituent(h: &Heap, p: Id<parser::Parser>, union_: bool, leading: bool) -> Res<Id<ast::Node>> {
-    if (leading && parser::function_type_start(h, p)?) {
-        let node = parser::function_type(h, p)?;
-        let code = match node.read(h).kind {
+pub fn union_constituent(p: Id<parser::Parser>, union_: bool, leading: bool) -> Id<ast::Node> {
+    if (leading && parser::function_type_start(p)) {
+        let node = parser::function_type(p);
+        let code = match node.get().kind {
             _case1 if (_case1 == ast::Kind::FunctionType) && union_ => 1385i64,
             _case1 if (_case1 == ast::Kind::FunctionType) => 1387i64,
             _case1 if (true) && union_ => 1386i64,
             _case1 => 1388i64,
         };
         parser::parser_Parser_report(
-            h,
             p,
             code,
-            node.read(h).start,
-            (node.read(h).end).checked_sub(node.read(h).start).unwrap(),
-            new_list::<Variant>(h),
-        )?;
-        return Ok(node);
+            (node.get().start as i64),
+            (node.get().end as i64).checked_sub((node.get().start as i64)).unwrap(),
+            crate::locals().list::<Variant>(),
+        );
+        return node;
     };
-    Ok(if union_ {
-        parser::union_type(h, p, false)?
+    if union_ {
+        parser::union_type(p, false)
     } else {
-        parser::type_operator(h, p)?
-    })
+        parser::type_operator(p)
+    }
 }
 
-pub fn union_type(h: &Heap, p: Id<parser::Parser>, union_: bool) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
+pub fn union_type(p: Id<parser::Parser>, union_: bool) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
     let operator = if union_ {
         ast::Kind::BarToken
     } else {
         ast::Kind::AmpersandToken
     };
-    let leading = parser::parser_Parser_optional(h, p, operator)?;
-    let node = parser::union_constituent(h, p, union_, leading)?;
-    parser::union_type_rest(h, p, union_, pos, node, leading)
+    let leading = parser::parser_Parser_optional(p, operator);
+    let node = parser::union_constituent(p, union_, leading);
+    parser::union_type_rest(p, union_, pos, node, leading)
 }
 
 pub fn union_type_rest(
-    h: &Heap,
     p: Id<parser::Parser>,
     union_: bool,
     pos: i64,
     mut node: Id<ast::Node>,
     leading: bool,
-) -> Res<Id<ast::Node>> {
+) -> Id<ast::Node> {
     let operator = if union_ {
         ast::Kind::BarToken
     } else {
         ast::Kind::AmpersandToken
     };
-    if ((p.read(h).token == operator) || leading) {
-        let types = crate::list(h, vec![node]);
-        while parser::parser_Parser_optional(h, p, operator)? {
+    if ((p.get().token == operator) || leading) {
+        let types = crate::list([node]);
+        while parser::parser_Parser_optional(p, operator) {
             {
-                types.push(h, parser::union_constituent(h, p, union_, true)?);
+                types.push(parser::union_constituent(p, union_, true));
             };
         }
         node = parser::parser_Parser_finish(
-            h,
             p,
             ast::ast_Factory_node(
-                h,
-                p.read(h).factory,
+                p.get().factory,
                 if union_ {
                     ast::Kind::UnionType
                 } else {
                     ast::Kind::IntersectionType
                 },
-                pack(alloc(
-                    h,
-                    ast::TypeSequence {
-                        types: Some(alloc(
-                            h,
-                            ast::NodeList {
-                                start: pos,
-                                end: parser::parser_Parser_node_pos(h, p)?,
-                                nodes: types,
-                                missing: false,
-                            },
-                        )),
-                    },
-                )),
+                pack(alloc(ast::TypeSequence {
+                    types: Some(alloc(ast::NodeList {
+                        start: to_i32(pos),
+                        end: to_i32(parser::parser_Parser_node_pos(p)),
+                        nodes: types,
+                        missing: false,
+                    })),
+                })),
                 None,
-            )?,
+            ),
             pos,
-        )?;
+        );
     };
-    Ok(node)
+    node
 }
 
-pub fn type_operator(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    let operator = p.read(h).token;
-    let pos = parser::parser_Parser_node_pos(h, p)?;
+pub fn type_operator(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let operator = p.get().token;
+    let pos = parser::parser_Parser_node_pos(p);
     if (((operator == ast::Kind::KeyOfKeyword) || (operator == ast::Kind::UniqueKeyword))
         || (operator == ast::Kind::ReadonlyKeyword))
     {
-        parser::parser_Parser_next(h, p, true)?;
+        parser::parser_Parser_next(p, true);
         return parser::parser_Parser_finish(
-            h,
             p,
             ast::ast_Factory_node(
-                h,
-                p.read(h).factory,
+                p.get().factory,
                 ast::Kind::TypeOperator,
-                pack(alloc(
-                    h,
-                    ast::TypeOperator {
-                        operator,
-                        type_: parser::type_operator(h, p)?,
-                    },
-                )),
+                pack(alloc(ast::TypeOperator {
+                    operator,
+                    type_: parser::type_operator(p),
+                })),
                 None,
-            )?,
+            ),
             pos,
         );
     };
     if (operator == ast::Kind::InferKeyword) {
-        parser::parser_Parser_next(h, p, true)?;
-        let start = parser::parser_Parser_node_pos(h, p)?;
-        let name = parser::parser_Parser_identifier(h, p, false, None, 18016i64, false)?;
+        parser::parser_Parser_next(p, true);
+        let start = parser::parser_Parser_node_pos(p);
+        let name = parser::parser_Parser_identifier(p, false, None, 18016i64, false);
         let mut constraint: Option<Id<ast::Node>> = None;
-        let saved = parser::parser_Parser_mark(h, p)?;
-        if parser::parser_Parser_optional(h, p, ast::Kind::ExtendsKeyword)? {
-            let candidate = parser::type_in_context(h, p, true)?;
-            if (((p.read(h).context_flags & ast::node_bit(h, ast::NodeFlag::DisallowConditionalTypesContext)?) != 0i64)
-                || (p.read(h).token != ast::Kind::QuestionToken))
-            {
+        let saved = parser::parser_Parser_mark(p);
+        if parser::parser_Parser_optional(p, ast::Kind::ExtendsKeyword) {
+            let candidate = parser::type_in_context(p, true);
+            if (((p.get().context_flags & 16384i64) != 0i64) || (p.get().token != ast::Kind::QuestionToken)) {
                 constraint = Some(candidate);
             }
         };
         if (constraint).is_none() {
-            parser::parser_Parser_rewind(h, p, saved)?;
+            parser::parser_Parser_rewind(p, saved);
         };
         let parameter = parser::parser_Parser_finish(
-            h,
             p,
             ast::ast_Factory_node(
-                h,
-                p.read(h).factory,
+                p.get().factory,
                 ast::Kind::TypeParameter,
-                pack(alloc(
-                    h,
-                    ast::TypeParameter {
-                        modifiers: None,
-                        name,
-                        constraint,
-                        expression: None,
-                        default_type: None,
-                    },
-                )),
+                pack(alloc(ast::TypeParameter {
+                    modifiers: None,
+                    name,
+                    constraint,
+                    expression: None,
+                    default_type: None,
+                })),
                 None,
-            )?,
+            ),
             start,
-        )?;
+        );
         return parser::parser_Parser_finish(
-            h,
             p,
             ast::ast_Factory_node(
-                h,
-                p.read(h).factory,
+                p.get().factory,
                 ast::Kind::InferType,
-                pack(alloc(h, ast::SingleType { type_: Some(parameter) })),
+                pack(alloc(ast::SingleType { type_: Some(parameter) })),
                 None,
-            )?,
+            ),
             pos,
         );
     };
-    let saved = p.read(h).context_flags;
-    put!(
-        h,
-        p,
-        context_flags,
-        (p.read(h).context_flags & (!ast::node_bit(h, ast::NodeFlag::DisallowConditionalTypesContext)?))
-    );
-    let node = parser::postfix_type(h, p)?;
-    put!(h, p, context_flags, saved);
-    Ok(node)
+    let saved = p.get().context_flags;
+    put!(p, context_flags, (p.get().context_flags & (!16384i64)));
+    let node = parser::postfix_type(p);
+    put!(p, context_flags, saved);
+    node
 }
 
-pub fn postfix_type(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    let node = parser::non_array_type(h, p)?;
-    parser::postfix_type_rest(h, p, pos, node)
+pub fn postfix_type(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let node = parser::non_array_type(p);
+    parser::postfix_type_rest(p, pos, node)
 }
 
-pub fn postfix_type_rest(h: &Heap, p: Id<parser::Parser>, pos: i64, mut node: Id<ast::Node>) -> Res<Id<ast::Node>> {
-    while (!parser::parser_Parser_preceding_line_break(h, p)?) {
+pub fn postfix_type_rest(p: Id<parser::Parser>, pos: i64, mut node: Id<ast::Node>) -> Id<ast::Node> {
+    while (!parser::parser_Parser_preceding_line_break(p)) {
         {
-            if (p.read(h).token == ast::Kind::ExclamationToken) {
-                parser::parser_Parser_next(h, p, true)?;
+            if (p.get().token == ast::Kind::ExclamationToken) {
+                parser::parser_Parser_next(p, true);
                 node = parser::parser_Parser_finish(
-                    h,
                     p,
                     ast::ast_Factory_node(
-                        h,
-                        p.read(h).factory,
+                        p.get().factory,
                         ast::Kind::JSDocNonNullableType,
-                        pack(alloc(h, ast::SingleType { type_: Some(node) })),
+                        pack(alloc(ast::SingleType { type_: Some(node) })),
                         None,
-                    )?,
+                    ),
                     pos,
-                )?;
-            } else if (p.read(h).token == ast::Kind::QuestionToken) {
-                let saved = parser::parser_Parser_mark(h, p)?;
-                parser::parser_Parser_next(h, p, true)?;
-                let conditional = parser::start_type(h, p, false)?;
-                parser::parser_Parser_rewind(h, p, saved)?;
+                );
+            } else if (p.get().token == ast::Kind::QuestionToken) {
+                let saved = parser::parser_Parser_mark(p);
+                parser::parser_Parser_next(p, true);
+                let conditional = parser::start_type(p, false);
+                parser::parser_Parser_rewind(p, saved);
                 if conditional {
                     break;
                 };
-                parser::parser_Parser_next(h, p, true)?;
+                parser::parser_Parser_next(p, true);
                 node = parser::parser_Parser_finish(
-                    h,
                     p,
                     ast::ast_Factory_node(
-                        h,
-                        p.read(h).factory,
+                        p.get().factory,
                         ast::Kind::JSDocNullableType,
-                        pack(alloc(h, ast::SingleType { type_: Some(node) })),
+                        pack(alloc(ast::SingleType { type_: Some(node) })),
                         None,
-                    )?,
+                    ),
                     pos,
-                )?;
-            } else if parser::parser_Parser_optional(h, p, ast::Kind::OpenBracketToken)? {
-                if parser::start_type(h, p, false)? {
-                    let index = parser::parse_type(h, p)?;
-                    parser::expected(h, p, ast::Kind::CloseBracketToken)?;
+                );
+            } else if parser::parser_Parser_optional(p, ast::Kind::OpenBracketToken) {
+                if parser::start_type(p, false) {
+                    let index = parser::parse_type(p);
+                    parser::expected(p, ast::Kind::CloseBracketToken);
                     node = parser::parser_Parser_finish(
-                        h,
                         p,
                         ast::ast_Factory_node(
-                            h,
-                            p.read(h).factory,
+                            p.get().factory,
                             ast::Kind::IndexedAccessType,
-                            pack(alloc(h, ast::IndexedType { object: node, index })),
+                            pack(alloc(ast::IndexedType { object: node, index })),
                             None,
-                        )?,
+                        ),
                         pos,
-                    )?;
+                    );
                 } else {
-                    parser::expected(h, p, ast::Kind::CloseBracketToken)?;
+                    parser::expected(p, ast::Kind::CloseBracketToken);
                     node = parser::parser_Parser_finish(
-                        h,
                         p,
                         ast::ast_Factory_node(
-                            h,
-                            p.read(h).factory,
+                            p.get().factory,
                             ast::Kind::ArrayType,
-                            pack(alloc(h, ast::SingleType { type_: Some(node) })),
+                            pack(alloc(ast::SingleType { type_: Some(node) })),
                             None,
-                        )?,
+                        ),
                         pos,
-                    )?;
+                    );
                 }
             } else {
                 break;
             }
         };
     }
-    Ok(node)
+    node
 }
 
-pub fn is_primitive_type(h: &Heap, kind: ast::Kind) -> Res<bool> {
-    Ok(match kind {
-        _case1 if (_case1 == ast::Kind::AnyKeyword) => true,
-        _case1 if (_case1 == ast::Kind::UnknownKeyword) => true,
-        _case1 if (_case1 == ast::Kind::StringKeyword) => true,
-        _case1 if (_case1 == ast::Kind::NumberKeyword) => true,
-        _case1 if (_case1 == ast::Kind::BigIntKeyword) => true,
-        _case1 if (_case1 == ast::Kind::SymbolKeyword) => true,
-        _case1 if (_case1 == ast::Kind::BooleanKeyword) => true,
-        _case1 if (_case1 == ast::Kind::UndefinedKeyword) => true,
-        _case1 if (_case1 == ast::Kind::NeverKeyword) => true,
-        _case1 if (_case1 == ast::Kind::ObjectKeyword) => true,
-        _case1 => false,
-    })
+#[inline(always)]
+pub fn is_primitive_type(kind: ast::Kind) -> bool {
+    static TABLE: [bool; 352] = [
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, true, false, false, true, false, false, false, false, false, false, false, false,
+        false, false, true, false, false, false, true, true, false, false, true, true, false, true, false, true, false,
+        false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    ];
+    TABLE[kind as usize]
 }
 
-pub fn non_array_type(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    if parser::is_primitive_type(h, p.read(h).token)? {
-        let saved = parser::parser_Parser_mark(h, p)?;
-        let mut node = parser::keyword_type_node(h, p)?;
-        if (p.read(h).token != ast::Kind::DotToken) {
-            return Ok(node);
+pub fn non_array_type(p: Id<parser::Parser>) -> Id<ast::Node> {
+    if parser::is_primitive_type(p.get().token) {
+        let saved = parser::parser_Parser_mark(p);
+        let mut node = parser::keyword_type_node(p);
+        if (p.get().token != ast::Kind::DotToken) {
+            return node;
         };
-        parser::parser_Parser_rewind(h, p, saved)?;
-        return parser::type_reference(h, p);
+        parser::parser_Parser_rewind(p, saved);
+        return parser::type_reference(p);
     };
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    match p.read(h).token {
+    let pos = parser::parser_Parser_node_pos(p);
+    match p.get().token {
         _case1 if (_case1 == ast::Kind::AsteriskEqualsToken) => {
-            scanner::rescan_asterisk_equals(h, p.read(h).scanner)?;
-            parser::parser_Parser_next(h, p, true)?;
+            scanner::rescan_asterisk_equals(p.get().scanner);
+            parser::parser_Parser_next(p, true);
             return parser::parser_Parser_finish(
-                h,
                 p,
                 ast::ast_Factory_node(
-                    h,
-                    p.read(h).factory,
+                    p.get().factory,
                     ast::Kind::JSDocAllType,
-                    pack(alloc(h, ast::Token {})),
+                    pack(alloc(ast::Token {})),
                     None,
-                )?,
+                ),
                 pos,
             );
         }
         _case1 if (_case1 == ast::Kind::AsteriskToken) => {
-            parser::parser_Parser_next(h, p, true)?;
+            parser::parser_Parser_next(p, true);
             return parser::parser_Parser_finish(
-                h,
                 p,
                 ast::ast_Factory_node(
-                    h,
-                    p.read(h).factory,
+                    p.get().factory,
                     ast::Kind::JSDocAllType,
-                    pack(alloc(h, ast::Token {})),
+                    pack(alloc(ast::Token {})),
                     None,
-                )?,
+                ),
                 pos,
             );
         }
         _case1 if (_case1 == ast::Kind::QuestionQuestionToken) => {
-            scanner::rescan_question(h, p.read(h).scanner)?;
-            parser::parser_Parser_next(h, p, true)?;
+            scanner::rescan_question(p.get().scanner);
+            parser::parser_Parser_next(p, true);
             return parser::parser_Parser_finish(
-                h,
                 p,
                 ast::ast_Factory_node(
-                    h,
-                    p.read(h).factory,
+                    p.get().factory,
                     ast::Kind::JSDocNullableType,
-                    pack(alloc(
-                        h,
-                        ast::SingleType {
-                            type_: Some(parser::type_operator(h, p)?),
-                        },
-                    )),
+                    pack(alloc(ast::SingleType {
+                        type_: Some(parser::type_operator(p)),
+                    })),
                     None,
-                )?,
+                ),
                 pos,
             );
         }
         _case1 if (_case1 == ast::Kind::QuestionToken) => {
-            parser::parser_Parser_next(h, p, true)?;
+            parser::parser_Parser_next(p, true);
             return parser::parser_Parser_finish(
-                h,
                 p,
                 ast::ast_Factory_node(
-                    h,
-                    p.read(h).factory,
+                    p.get().factory,
                     ast::Kind::JSDocNullableType,
-                    pack(alloc(
-                        h,
-                        ast::SingleType {
-                            type_: Some(parser::type_operator(h, p)?),
-                        },
-                    )),
+                    pack(alloc(ast::SingleType {
+                        type_: Some(parser::type_operator(p)),
+                    })),
                     None,
-                )?,
+                ),
                 pos,
             );
         }
         _case1 if (_case1 == ast::Kind::ExclamationToken) => {
-            parser::parser_Parser_next(h, p, true)?;
+            parser::parser_Parser_next(p, true);
             return parser::parser_Parser_finish(
-                h,
                 p,
                 ast::ast_Factory_node(
-                    h,
-                    p.read(h).factory,
+                    p.get().factory,
                     ast::Kind::JSDocNonNullableType,
-                    pack(alloc(
-                        h,
-                        ast::SingleType {
-                            type_: Some(parser::type_operator(h, p)?),
-                        },
-                    )),
+                    pack(alloc(ast::SingleType {
+                        type_: Some(parser::type_operator(p)),
+                    })),
                     None,
-                )?,
+                ),
                 pos,
             );
         }
@@ -424,618 +407,535 @@ pub fn non_array_type(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
                 || (_case1 == ast::Kind::FalseKeyword)
                 || (_case1 == ast::Kind::NullKeyword) =>
         {
-            return parser::literal_type(h, p, false);
+            return parser::literal_type(p, false);
         }
         _case1 if (_case1 == ast::Kind::MinusToken) => {
-            let saved = parser::parser_Parser_mark(h, p)?;
-            parser::parser_Parser_next(h, p, true)?;
-            let numeric =
-                ((p.read(h).token == ast::Kind::NumericLiteral) || (p.read(h).token == ast::Kind::BigIntLiteral));
-            parser::parser_Parser_rewind(h, p, saved)?;
+            let saved = parser::parser_Parser_mark(p);
+            parser::parser_Parser_next(p, true);
+            let numeric = ((p.get().token == ast::Kind::NumericLiteral) || (p.get().token == ast::Kind::BigIntLiteral));
+            parser::parser_Parser_rewind(p, saved);
             if numeric {
-                return parser::literal_type(h, p, true);
+                return parser::literal_type(p, true);
             }
         }
         _case1 if (_case1 == ast::Kind::VoidKeyword) => {
-            return parser::keyword_type_node(h, p);
+            return parser::keyword_type_node(p);
         }
         _case1 if (_case1 == ast::Kind::ThisKeyword) => {
-            let mut node = parser::this_type(h, p, pos)?;
-            if ((p.read(h).token == ast::Kind::IsKeyword) && (!parser::parser_Parser_preceding_line_break(h, p)?)) {
-                parser::parser_Parser_next(h, p, true)?;
+            let mut node = parser::this_type(p, pos);
+            if ((p.get().token == ast::Kind::IsKeyword) && (!parser::parser_Parser_preceding_line_break(p))) {
+                parser::parser_Parser_next(p, true);
                 node = parser::parser_Parser_finish(
-                    h,
                     p,
                     ast::ast_Factory_node(
-                        h,
-                        p.read(h).factory,
+                        p.get().factory,
                         ast::Kind::TypePredicate,
-                        pack(alloc(
-                            h,
-                            ast::TypePredicate {
-                                asserts: None,
-                                name: node,
-                                type_: Some(parser::parse_type(h, p)?),
-                            },
-                        )),
+                        pack(alloc(ast::TypePredicate {
+                            asserts: None,
+                            name: node,
+                            type_: Some(parser::parse_type(p)),
+                        })),
                         None,
-                    )?,
+                    ),
                     pos,
-                )?;
+                );
             };
-            return Ok(node);
+            return node;
         }
         _case1 if (_case1 == ast::Kind::TypeOfKeyword) => {
-            return parser::type_query(h, p, pos);
+            return parser::type_query(p, pos);
         }
         _case1 if (_case1 == ast::Kind::OpenBraceToken) => {
-            return parser::object_type(h, p);
+            return parser::object_type(p);
         }
         _case1 if (_case1 == ast::Kind::OpenBracketToken) => {
             let types = parser::bracketed_list(
-                h,
                 p,
                 parser::ListContext::Tuple,
                 ast::Kind::OpenBracketToken,
                 ast::Kind::CloseBracketToken,
                 false,
-            )?;
+            );
             return parser::parser_Parser_finish(
-                h,
                 p,
                 ast::ast_Factory_node(
-                    h,
-                    p.read(h).factory,
+                    p.get().factory,
                     ast::Kind::TupleType,
-                    pack(alloc(h, ast::TypeSequence { types: Some(types) })),
+                    pack(alloc(ast::TypeSequence { types: Some(types) })),
                     None,
-                )?,
+                ),
                 pos,
             );
         }
         _case1 if (_case1 == ast::Kind::OpenParenToken) => {
-            return parser::parenthesized_type(h, p);
+            return parser::parenthesized_type(p);
         }
         _case1 if (_case1 == ast::Kind::ImportKeyword) => {
-            return parser::import_type(h, p);
+            return parser::import_type(p);
         }
         _case1 if (_case1 == ast::Kind::AssertsKeyword) => {
-            return parser::asserts_type_or_reference(h, p, pos);
+            return parser::asserts_type_or_reference(p, pos);
         }
         _case1 if (_case1 == ast::Kind::TemplateHead) => {
-            return parser::template_type(h, p);
+            return parser::template_type(p);
         }
         _case1 => {}
     };
-    parser::type_reference(h, p)
+    parser::type_reference(p)
 }
 
-pub fn type_query(h: &Heap, p: Id<parser::Parser>, pos: i64) -> Res<Id<ast::Node>> {
-    let saved = parser::parser_Parser_mark(h, p)?;
-    let is_import = (parser::parser_Parser_next(h, p, true)? == ast::Kind::ImportKeyword);
-    parser::parser_Parser_rewind(h, p, saved)?;
+pub fn type_query(p: Id<parser::Parser>, pos: i64) -> Id<ast::Node> {
+    let saved = parser::parser_Parser_mark(p);
+    let is_import = (parser::parser_Parser_next(p, true) == ast::Kind::ImportKeyword);
+    parser::parser_Parser_rewind(p, saved);
     if is_import {
-        return parser::import_type(h, p);
+        return parser::import_type(p);
     };
-    parser::parser_Parser_next(h, p, true)?;
-    let name = parser::parser_Parser_entity_name(h, p, true, true, None)?;
+    parser::parser_Parser_next(p, true);
+    let name = parser::parser_Parser_entity_name(p, true, true, None);
     let mut args: Option<Id<ast::NodeList>> = None;
-    if (!parser::parser_Parser_preceding_line_break(h, p)?) {
-        args = parser::type_arguments(h, p)?;
+    if (!parser::parser_Parser_preceding_line_break(p)) {
+        args = parser::type_arguments(p);
     };
     parser::parser_Parser_finish(
-        h,
         p,
         ast::ast_Factory_node(
-            h,
-            p.read(h).factory,
+            p.get().factory,
             ast::Kind::TypeQuery,
-            pack(alloc(h, ast::TypeReference { name, arguments: args })),
+            pack(alloc(ast::TypeReference { name, arguments: args })),
             None,
-        )?,
+        ),
         pos,
     )
 }
 
-pub fn this_type(h: &Heap, p: Id<parser::Parser>, pos: i64) -> Res<Id<ast::Node>> {
-    parser::parser_Parser_next(h, p, true)?;
+pub fn this_type(p: Id<parser::Parser>, pos: i64) -> Id<ast::Node> {
+    parser::parser_Parser_next(p, true);
     parser::parser_Parser_finish(
-        h,
         p,
-        ast::ast_Factory_node(
-            h,
-            p.read(h).factory,
-            ast::Kind::ThisType,
-            pack(alloc(h, ast::Token {})),
-            None,
-        )?,
+        ast::ast_Factory_node(p.get().factory, ast::Kind::ThisType, pack(alloc(ast::Token {})), None),
         pos,
     )
 }
 
-pub fn asserts_type_or_reference(h: &Heap, p: Id<parser::Parser>, pos: i64) -> Res<Id<ast::Node>> {
-    let saved = parser::parser_Parser_mark(h, p)?;
-    parser::parser_Parser_next(h, p, true)?;
-    let predicate = (scanner::is_identifier_or_keyword(h, p.read(h).token)?
-        && (!parser::parser_Parser_preceding_line_break(h, p)?));
-    parser::parser_Parser_rewind(h, p, saved)?;
+pub fn asserts_type_or_reference(p: Id<parser::Parser>, pos: i64) -> Id<ast::Node> {
+    let saved = parser::parser_Parser_mark(p);
+    parser::parser_Parser_next(p, true);
+    let predicate =
+        (scanner::is_identifier_or_keyword(p.get().token) && (!parser::parser_Parser_preceding_line_break(p)));
+    parser::parser_Parser_rewind(p, saved);
     if (!predicate) {
-        return parser::type_reference(h, p);
+        return parser::type_reference(p);
     };
-    let asserts = parser::token_node(h, p)?;
-    let name = if (p.read(h).token == ast::Kind::ThisKeyword) {
-        parser::this_type(h, p, parser::parser_Parser_node_pos(h, p)?)?
+    let asserts = parser::token_node(p);
+    let name = if (p.get().token == ast::Kind::ThisKeyword) {
+        parser::this_type(p, parser::parser_Parser_node_pos(p))
     } else {
-        parser::parser_Parser_identifier(h, p, false, None, 18016i64, false)?
+        parser::parser_Parser_identifier(p, false, None, 18016i64, false)
     };
     let mut type_: Option<Id<ast::Node>> = None;
-    if parser::parser_Parser_optional(h, p, ast::Kind::IsKeyword)? {
-        type_ = Some(parser::parse_type(h, p)?);
+    if parser::parser_Parser_optional(p, ast::Kind::IsKeyword) {
+        type_ = Some(parser::parse_type(p));
     };
     parser::parser_Parser_finish(
-        h,
         p,
         ast::ast_Factory_node(
-            h,
-            p.read(h).factory,
+            p.get().factory,
             ast::Kind::TypePredicate,
-            pack(alloc(
-                h,
-                ast::TypePredicate {
-                    asserts: Some(asserts),
-                    name,
-                    type_,
-                },
-            )),
+            pack(alloc(ast::TypePredicate {
+                asserts: Some(asserts),
+                name,
+                type_,
+            })),
             None,
-        )?,
+        ),
         pos,
     )
 }
 
-pub fn keyword_type_node(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    let node = ast::ast_Factory_node(
-        h,
-        p.read(h).factory,
-        p.read(h).token,
-        pack(alloc(h, ast::KeywordType {})),
-        None,
-    )?;
-    parser::parser_Parser_next(h, p, true)?;
-    parser::parser_Parser_finish(h, p, node, pos)
+pub fn keyword_type_node(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let node = ast::ast_Factory_node(p.get().factory, p.get().token, pack(alloc(ast::KeywordType {})), None);
+    parser::parser_Parser_next(p, true);
+    parser::parser_Parser_finish(p, node, pos)
 }
 
-pub fn literal_type(h: &Heap, p: Id<parser::Parser>, negative: bool) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
+pub fn literal_type(p: Id<parser::Parser>, negative: bool) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
     if negative {
-        parser::parser_Parser_next(h, p, true)?;
+        parser::parser_Parser_next(p, true);
     };
-    let mut inner = if (((p.read(h).token == ast::Kind::TrueKeyword) || (p.read(h).token == ast::Kind::FalseKeyword))
-        || (p.read(h).token == ast::Kind::NullKeyword))
+    let mut inner = if (((p.get().token == ast::Kind::TrueKeyword) || (p.get().token == ast::Kind::FalseKeyword))
+        || (p.get().token == ast::Kind::NullKeyword))
     {
-        parser::token_node(h, p)?
+        parser::token_node(p)
     } else {
-        parser::literal(h, p)?
+        parser::literal(p)
     };
     if negative {
         inner = parser::parser_Parser_finish(
-            h,
             p,
             ast::ast_Factory_node(
-                h,
-                p.read(h).factory,
+                p.get().factory,
                 ast::Kind::PrefixUnaryExpression,
-                pack(alloc(
-                    h,
-                    ast::UnaryExpression {
-                        operator: ast::Kind::MinusToken,
-                        operand: inner,
-                    },
-                )),
+                pack(alloc(ast::UnaryExpression {
+                    operator: ast::Kind::MinusToken,
+                    operand: inner,
+                })),
                 None,
-            )?,
+            ),
             pos,
-        )?;
+        );
     };
     parser::parser_Parser_finish(
-        h,
         p,
         ast::ast_Factory_node(
-            h,
-            p.read(h).factory,
+            p.get().factory,
             ast::Kind::LiteralType,
-            pack(alloc(h, ast::LiteralType { literal: inner })),
+            pack(alloc(ast::LiteralType { literal: inner })),
             None,
-        )?,
+        ),
         pos,
     )
 }
 
-pub fn reference_type_arguments(h: &Heap, p: Id<parser::Parser>) -> Res<Option<Id<ast::NodeList>>> {
-    if (!parser::parser_Parser_preceding_line_break(h, p)?) {
-        put!(h, p, token, scanner::scanner_Scanner_rescan_less(h, p.read(h).scanner)?);
-        if (p.read(h).token == ast::Kind::LessThanToken) {
-            return parser::type_arguments(h, p);
+pub fn reference_type_arguments(p: Id<parser::Parser>) -> Option<Id<ast::NodeList>> {
+    if (!parser::parser_Parser_preceding_line_break(p)) {
+        put!(p, token, scanner::scanner_Scanner_rescan_less(p.get().scanner));
+        if (p.get().token == ast::Kind::LessThanToken) {
+            return parser::type_arguments(p);
         }
     };
-    Ok(None)
+    None
 }
 
-pub fn type_arguments(h: &Heap, p: Id<parser::Parser>) -> Res<Option<Id<ast::NodeList>>> {
-    Ok(if (p.read(h).token == ast::Kind::LessThanToken) {
+pub fn type_arguments(p: Id<parser::Parser>) -> Option<Id<ast::NodeList>> {
+    if (p.get().token == ast::Kind::LessThanToken) {
         Some(parser::bracketed_list(
-            h,
             p,
             parser::ListContext::TypeArguments,
             ast::Kind::LessThanToken,
             ast::Kind::GreaterThanToken,
             false,
-        )?)
+        ))
     } else {
         None
-    })
+    }
 }
 
-pub fn type_reference(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    let name = parser::parser_Parser_entity_name(h, p, true, false, Some(1110i64))?;
-    let args = parser::reference_type_arguments(h, p)?;
+pub fn type_reference(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let name = parser::parser_Parser_entity_name(p, true, false, Some(1110i64));
+    let args = parser::reference_type_arguments(p);
     parser::parser_Parser_finish(
-        h,
         p,
         ast::ast_Factory_node(
-            h,
-            p.read(h).factory,
+            p.get().factory,
             ast::Kind::TypeReference,
-            pack(alloc(h, ast::TypeReference { name, arguments: args })),
+            pack(alloc(ast::TypeReference { name, arguments: args })),
             None,
-        )?,
+        ),
         pos,
     )
 }
 
-pub fn type_parameter(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    let mods = parser::modifiers(h, p, false, true, false)?;
-    let name = parser::parser_Parser_identifier(h, p, false, None, 18016i64, false)?;
+pub fn type_parameter(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let mods = parser::modifiers(p, false, true, false);
+    let name = parser::parser_Parser_identifier(p, false, None, 18016i64, false);
     let mut constraint: Option<Id<ast::Node>> = None;
     let mut inner: Option<Id<ast::Node>> = None;
-    if parser::parser_Parser_optional(h, p, ast::Kind::ExtendsKeyword)? {
-        if (parser::start_type(h, p, false)? || (!parser::start_expression(h, p)?)) {
-            constraint = Some(parser::parse_type(h, p)?);
+    if parser::parser_Parser_optional(p, ast::Kind::ExtendsKeyword) {
+        if (parser::start_type(p, false) || (!parser::start_expression(p))) {
+            constraint = Some(parser::parse_type(p));
         } else {
-            inner = Some(parser::unary(h, p)?);
+            inner = Some(parser::unary(p));
         }
     };
     let mut default_type: Option<Id<ast::Node>> = None;
-    if parser::parser_Parser_optional(h, p, ast::Kind::EqualsToken)? {
-        default_type = Some(parser::parse_type(h, p)?);
+    if parser::parser_Parser_optional(p, ast::Kind::EqualsToken) {
+        default_type = Some(parser::parse_type(p));
     };
     parser::parser_Parser_finish(
-        h,
         p,
         ast::ast_Factory_node(
-            h,
-            p.read(h).factory,
+            p.get().factory,
             ast::Kind::TypeParameter,
-            pack(alloc(
-                h,
-                ast::TypeParameter {
-                    modifiers: mods,
-                    name,
-                    constraint,
-                    expression: inner,
-                    default_type,
-                },
-            )),
+            pack(alloc(ast::TypeParameter {
+                modifiers: mods,
+                name,
+                constraint,
+                expression: inner,
+                default_type,
+            })),
             None,
-        )?,
+        ),
         pos,
     )
 }
 
-pub fn type_parameters(h: &Heap, p: Id<parser::Parser>) -> Res<Option<Id<ast::NodeList>>> {
-    Ok(if (p.read(h).token == ast::Kind::LessThanToken) {
+pub fn type_parameters(p: Id<parser::Parser>) -> Option<Id<ast::NodeList>> {
+    if (p.get().token == ast::Kind::LessThanToken) {
         Some(parser::bracketed_list(
-            h,
             p,
             parser::ListContext::TypeParameters,
             ast::Kind::LessThanToken,
             ast::Kind::GreaterThanToken,
             false,
-        )?)
+        ))
     } else {
         None
-    })
+    }
 }
 
-pub fn type_or_predicate(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    if parser::parser_Parser_is_identifier(h, p)? {
-        let saved = parser::parser_Parser_mark(h, p)?;
-        let pos = parser::parser_Parser_node_pos(h, p)?;
-        let name = parser::parser_Parser_identifier(h, p, false, None, 18016i64, false)?;
-        if ((p.read(h).token == ast::Kind::IsKeyword) && (!parser::parser_Parser_preceding_line_break(h, p)?)) {
-            parser::parser_Parser_next(h, p, true)?;
+pub fn type_or_predicate(p: Id<parser::Parser>) -> Id<ast::Node> {
+    if parser::parser_Parser_is_identifier(p) {
+        let saved = parser::parser_Parser_mark(p);
+        let pos = parser::parser_Parser_node_pos(p);
+        let name = parser::parser_Parser_identifier(p, false, None, 18016i64, false);
+        if ((p.get().token == ast::Kind::IsKeyword) && (!parser::parser_Parser_preceding_line_break(p))) {
+            parser::parser_Parser_next(p, true);
             return parser::parser_Parser_finish(
-                h,
                 p,
                 ast::ast_Factory_node(
-                    h,
-                    p.read(h).factory,
+                    p.get().factory,
                     ast::Kind::TypePredicate,
-                    pack(alloc(
-                        h,
-                        ast::TypePredicate {
-                            asserts: None,
-                            name,
-                            type_: Some(parser::parse_type(h, p)?),
-                        },
-                    )),
+                    pack(alloc(ast::TypePredicate {
+                        asserts: None,
+                        name,
+                        type_: Some(parser::parse_type(p)),
+                    })),
                     None,
-                )?,
+                ),
                 pos,
             );
         };
-        parser::parser_Parser_rewind(h, p, saved)?;
+        parser::parser_Parser_rewind(p, saved);
     };
-    parser::parse_type(h, p)
+    parser::parse_type(p)
 }
 
-pub fn return_type(h: &Heap, p: Id<parser::Parser>, token: ast::Kind, is_type: bool) -> Res<Option<Id<ast::Node>>> {
+pub fn return_type(p: Id<parser::Parser>, token: ast::Kind, is_type: bool) -> Option<Id<ast::Node>> {
     let mut parse = false;
     if (token == ast::Kind::EqualsGreaterThanToken) {
-        parser::expected(h, p, token)?;
+        parser::expected(p, token);
         parse = true;
-    } else if parser::parser_Parser_optional(h, p, ast::Kind::ColonToken)? {
+    } else if parser::parser_Parser_optional(p, ast::Kind::ColonToken) {
         parse = true;
-    } else if (is_type && (p.read(h).token == ast::Kind::EqualsGreaterThanToken)) {
-        parser::parser_Parser_current_error(h, p, 1005i64, crate::list(h, vec![pack(h.text(":"))]))?;
-        parser::parser_Parser_next(h, p, true)?;
+    } else if (is_type && (p.get().token == ast::Kind::EqualsGreaterThanToken)) {
+        parser::parser_Parser_current_error(p, 1005i64, crate::locals().items([pack(text!(536880047, ":"))]));
+        parser::parser_Parser_next(p, true);
         parse = true;
     };
     if (!parse) {
-        return Ok(None);
+        return None;
     };
-    let saved = p.read(h).context_flags;
-    put!(
-        h,
-        p,
-        context_flags,
-        (p.read(h).context_flags & (!ast::node_bit(h, ast::NodeFlag::DisallowConditionalTypesContext)?))
-    );
-    let node = parser::type_or_predicate(h, p)?;
-    put!(h, p, context_flags, saved);
-    Ok(Some(node))
+    let saved = p.get().context_flags;
+    put!(p, context_flags, (p.get().context_flags & (!16384i64)));
+    let node = parser::type_or_predicate(p);
+    put!(p, context_flags, saved);
+    Some(node)
 }
 
-pub fn tuple_element_type(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    if parser::parser_Parser_optional(h, p, ast::Kind::DotDotDotToken)? {
+pub fn tuple_element_type(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    if parser::parser_Parser_optional(p, ast::Kind::DotDotDotToken) {
         return parser::parser_Parser_finish(
-            h,
             p,
             ast::ast_Factory_node(
-                h,
-                p.read(h).factory,
+                p.get().factory,
                 ast::Kind::RestType,
-                pack(alloc(
-                    h,
-                    ast::SingleType {
-                        type_: Some(parser::parse_type(h, p)?),
-                    },
-                )),
+                pack(alloc(ast::SingleType {
+                    type_: Some(parser::parse_type(p)),
+                })),
                 None,
-            )?,
+            ),
             pos,
         );
     };
-    let node = parser::parse_type(h, p)?;
-    let data = node.read(h).data;
+    let node = parser::parse_type(p);
+    let data = node.get().data.variant();
     match data {
         _case1 if is::<Id<ast::SingleType>>(_case1) => {
-            let inner = unpack::<Id<ast::SingleType>>(data).read(h).type_;
-            if (((node.read(h).kind == ast::Kind::JSDocNullableType) && (inner).is_some())
-                && (node.read(h).start == (inner).unwrap().read(h).start))
+            let inner = unpack::<Id<ast::SingleType>>(data).get().type_;
+            if (((node.get().kind == ast::Kind::JSDocNullableType) && (inner).is_some())
+                && ((node.get().start as i64) == ((inner).unwrap().get().start as i64)))
             {
                 let replacement = ast::ast_Factory_node(
-                    h,
-                    p.read(h).factory,
+                    p.get().factory,
                     ast::Kind::OptionalType,
-                    pack(alloc(
-                        h,
-                        ast::SingleType {
-                            type_: Some((inner).unwrap()),
-                        },
-                    )),
+                    pack(alloc(ast::SingleType {
+                        type_: Some((inner).unwrap()),
+                    })),
                     None,
-                )?;
-                put!(h, replacement, flags, node.read(h).flags);
-                put!(h, replacement, start, node.read(h).start);
-                put!(h, replacement, end, node.read(h).end);
-                put!(h, (inner).unwrap(), parent, Some(replacement));
-                return Ok(replacement);
+                );
+                put!(replacement, flags, to_u32((node.get().flags as i64)));
+                put!(replacement, start, to_i32((node.get().start as i64)));
+                put!(replacement, end, to_i32((node.get().end as i64)));
+                put!((inner).unwrap(), parent, Some(replacement));
+                return replacement;
             }
         }
         _case1 => {}
     };
-    Ok(node)
+    node
 }
 
-pub fn tuple_element(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    let saved = parser::parser_Parser_mark(h, p)?;
-    if (p.read(h).token == ast::Kind::DotDotDotToken) {
-        parser::parser_Parser_next(h, p, true)?;
+pub fn tuple_element(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let saved = parser::parser_Parser_mark(p);
+    if (p.get().token == ast::Kind::DotDotDotToken) {
+        parser::parser_Parser_next(p, true);
     };
     let mut named = false;
-    if scanner::is_identifier_or_keyword(h, p.read(h).token)? {
-        parser::parser_Parser_next(h, p, true)?;
-        named = ((p.read(h).token == ast::Kind::ColonToken)
-            || ((p.read(h).token == ast::Kind::QuestionToken)
-                && (parser::parser_Parser_next(h, p, true)? == ast::Kind::ColonToken)));
+    if scanner::is_identifier_or_keyword(p.get().token) {
+        parser::parser_Parser_next(p, true);
+        named = ((p.get().token == ast::Kind::ColonToken)
+            || ((p.get().token == ast::Kind::QuestionToken)
+                && (parser::parser_Parser_next(p, true) == ast::Kind::ColonToken)));
     };
-    parser::parser_Parser_rewind(h, p, saved)?;
+    parser::parser_Parser_rewind(p, saved);
     if (!named) {
-        return parser::tuple_element_type(h, p);
+        return parser::tuple_element_type(p);
     };
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    let jsdoc = p.read(h).scanner.read(h).state.read(h).flags;
-    let rest = parser::optional_token(h, p, ast::Kind::DotDotDotToken)?;
-    let name = parser::parser_Parser_identifier(h, p, true, None, 18016i64, false)?;
-    let question = parser::optional_token(h, p, ast::Kind::QuestionToken)?;
-    parser::expected(h, p, ast::Kind::ColonToken)?;
-    let type_ = parser::tuple_element_type(h, p)?;
+    let pos = parser::parser_Parser_node_pos(p);
+    let jsdoc = (p.get().scanner.get().state.get().flags as i64);
+    let rest = parser::optional_token(p, ast::Kind::DotDotDotToken);
+    let name = parser::parser_Parser_identifier(p, true, None, 18016i64, false);
+    let question = parser::optional_token(p, ast::Kind::QuestionToken);
+    parser::expected(p, ast::Kind::ColonToken);
+    let type_ = parser::tuple_element_type(p);
     parser::with_jsdoc(
-        h,
         p,
         parser::parser_Parser_finish(
-            h,
             p,
             ast::ast_Factory_node(
-                h,
-                p.read(h).factory,
+                p.get().factory,
                 ast::Kind::NamedTupleMember,
-                pack(alloc(
-                    h,
-                    ast::NamedTuple {
-                        rest,
-                        name,
-                        question,
-                        type_,
-                    },
-                )),
+                pack(alloc(ast::NamedTuple {
+                    rest,
+                    name,
+                    question,
+                    type_,
+                })),
                 None,
-            )?,
+            ),
             pos,
-        )?,
+        ),
         jsdoc,
     )
 }
 
-pub fn function_type_start(h: &Heap, p: Id<parser::Parser>) -> Res<bool> {
-    if ((p.read(h).token == ast::Kind::LessThanToken) || (p.read(h).token == ast::Kind::NewKeyword)) {
-        return Ok(true);
+pub fn function_type_start(p: Id<parser::Parser>) -> bool {
+    if ((p.get().token == ast::Kind::LessThanToken) || (p.get().token == ast::Kind::NewKeyword)) {
+        return true;
     };
-    if (p.read(h).token == ast::Kind::AbstractKeyword) {
-        let saved = parser::parser_Parser_mark(h, p)?;
-        let result = (parser::parser_Parser_next(h, p, true)? == ast::Kind::NewKeyword);
-        parser::parser_Parser_rewind(h, p, saved)?;
-        return Ok(result);
+    if (p.get().token == ast::Kind::AbstractKeyword) {
+        let saved = parser::parser_Parser_mark(p);
+        let result = (parser::parser_Parser_next(p, true) == ast::Kind::NewKeyword);
+        parser::parser_Parser_rewind(p, saved);
+        return result;
     };
-    if (p.read(h).token != ast::Kind::OpenParenToken) {
-        return Ok(false);
+    if (p.get().token != ast::Kind::OpenParenToken) {
+        return false;
     };
-    let saved = parser::parser_Parser_mark(h, p)?;
-    parser::parser_Parser_next(h, p, true)?;
-    let result = parser::function_type_parameters_start(h, p)?;
-    parser::parser_Parser_rewind(h, p, saved)?;
-    Ok(result)
+    let saved = parser::parser_Parser_mark(p);
+    parser::parser_Parser_next(p, true);
+    let result = parser::function_type_parameters_start(p);
+    parser::parser_Parser_rewind(p, saved);
+    result
 }
 
-pub fn function_type_parameters_start(h: &Heap, p: Id<parser::Parser>) -> Res<bool> {
-    if ((p.read(h).token == ast::Kind::CloseParenToken) || (p.read(h).token == ast::Kind::DotDotDotToken)) {
-        return Ok(true);
+pub fn function_type_parameters_start(p: Id<parser::Parser>) -> bool {
+    if ((p.get().token == ast::Kind::CloseParenToken) || (p.get().token == ast::Kind::DotDotDotToken)) {
+        return true;
     };
-    if ast::is_modifier(h, p.read(h).token)? {
-        parser::modifiers(h, p, false, false, false)?;
+    if ast::is_modifier(p.get().token) {
+        parser::modifiers(p, false, false, false);
     };
-    parser::parser_Parser_optional(h, p, ast::Kind::DotDotDotToken)?;
-    if (parser::parser_Parser_is_identifier(h, p)? || (p.read(h).token == ast::Kind::ThisKeyword)) {
-        parser::parser_Parser_next(h, p, true)?;
-    } else if ((p.read(h).token == ast::Kind::OpenBracketToken) || (p.read(h).token == ast::Kind::OpenBraceToken)) {
-        let count = match p.read(h).diagnostics {
+    parser::parser_Parser_optional(p, ast::Kind::DotDotDotToken);
+    if (parser::parser_Parser_is_identifier(p) || (p.get().token == ast::Kind::ThisKeyword)) {
+        parser::parser_Parser_next(p, true);
+    } else if ((p.get().token == ast::Kind::OpenBracketToken) || (p.get().token == ast::Kind::OpenBraceToken)) {
+        let count = match p.get().diagnostics {
             Some(_value1) => _value1,
-            None => new_list::<Id<diagnostics::Diagnostic>>(h),
+            None => no_items::<Id<diagnostics::Diagnostic>>(),
         }
-        .length(h);
-        parser::binding_name(h, p, 18016i64)?;
+        .length();
+        parser::binding_name(p, 18016i64);
         if (count
-            != match p.read(h).diagnostics {
+            != match p.get().diagnostics {
                 Some(_value2) => _value2,
-                None => new_list::<Id<diagnostics::Diagnostic>>(h),
+                None => no_items::<Id<diagnostics::Diagnostic>>(),
             }
-            .length(h))
+            .length())
         {
-            return Ok(false);
+            return false;
         }
     } else {
-        return Ok(false);
+        return false;
     };
-    Ok(
-        (((((p.read(h).token == ast::Kind::ColonToken) || (p.read(h).token == ast::Kind::CommaToken))
-            || (p.read(h).token == ast::Kind::QuestionToken))
-            || (p.read(h).token == ast::Kind::EqualsToken))
-            || ((p.read(h).token == ast::Kind::CloseParenToken)
-                && (parser::parser_Parser_next(h, p, true)? == ast::Kind::EqualsGreaterThanToken))),
-    )
+    (((((p.get().token == ast::Kind::ColonToken) || (p.get().token == ast::Kind::CommaToken))
+        || (p.get().token == ast::Kind::QuestionToken))
+        || (p.get().token == ast::Kind::EqualsToken))
+        || ((p.get().token == ast::Kind::CloseParenToken)
+            && (parser::parser_Parser_next(p, true) == ast::Kind::EqualsGreaterThanToken)))
 }
 
-pub fn function_type(h: &Heap, p: Id<parser::Parser>) -> Res<Id<ast::Node>> {
-    let pos = parser::parser_Parser_node_pos(h, p)?;
-    let jsdoc = p.read(h).scanner.read(h).state.read(h).flags;
+pub fn function_type(p: Id<parser::Parser>) -> Id<ast::Node> {
+    let pos = parser::parser_Parser_node_pos(p);
+    let jsdoc = (p.get().scanner.get().state.get().flags as i64);
     let mut mods: Option<Id<ast::NodeList>> = None;
-    if (p.read(h).token == ast::Kind::AbstractKeyword) {
-        let modifier = parser::token_node(h, p)?;
-        mods = Some(alloc(
-            h,
-            ast::NodeList {
-                start: modifier.read(h).start,
-                end: modifier.read(h).end,
-                nodes: crate::list(h, vec![modifier]),
-                missing: false,
-            },
-        ));
+    if (p.get().token == ast::Kind::AbstractKeyword) {
+        let modifier = parser::token_node(p);
+        mods = Some(alloc(ast::NodeList {
+            start: to_i32((modifier.get().start as i64)),
+            end: to_i32((modifier.get().end as i64)),
+            nodes: crate::list([modifier]),
+            missing: false,
+        }));
     };
-    let constructor = parser::parser_Parser_optional(h, p, ast::Kind::NewKeyword)?;
-    let generics = parser::type_parameters(h, p)?;
-    let params = parser::parameters(h, p, 4i64)?;
-    let returns = parser::return_type(h, p, ast::Kind::EqualsGreaterThanToken, false)?;
+    let constructor = parser::parser_Parser_optional(p, ast::Kind::NewKeyword);
+    let generics = parser::type_parameters(p);
+    let params = parser::parameters(p, 4i64);
+    let returns = parser::return_type(p, ast::Kind::EqualsGreaterThanToken, false);
     parser::with_jsdoc(
-        h,
         p,
         parser::parser_Parser_finish(
-            h,
             p,
             ast::ast_Factory_node(
-                h,
-                p.read(h).factory,
+                p.get().factory,
                 if constructor {
                     ast::Kind::ConstructorType
                 } else {
                     ast::Kind::FunctionType
                 },
-                pack(alloc(
-                    h,
-                    ast::FunctionType {
-                        full_signature: None,
-                        modifiers: mods,
-                        type_parameters: generics,
-                        parameters: Some(params),
-                        return_type: returns,
-                    },
-                )),
+                pack(alloc(ast::FunctionType {
+                    full_signature: None,
+                    modifiers: mods,
+                    type_parameters: generics,
+                    parameters: Some(params),
+                    return_type: returns,
+                })),
                 None,
-            )?,
+            ),
             pos,
-        )?,
+        ),
         jsdoc,
     )
 }
 
-pub fn start_parameter(h: &Heap, p: Id<parser::Parser>) -> Res<bool> {
-    Ok(
-        (((((p.read(h).token == ast::Kind::DotDotDotToken) || parser::binding_name_start(h, p)?)
-            || ast::is_modifier(h, p.read(h).token)?)
-            || (p.read(h).token == ast::Kind::AtToken))
-            || parser::start_type(h, p, true)?),
-    )
+pub fn start_parameter(p: Id<parser::Parser>) -> bool {
+    (((((p.get().token == ast::Kind::DotDotDotToken) || parser::binding_name_start(p))
+        || ast::is_modifier(p.get().token))
+        || (p.get().token == ast::Kind::AtToken))
+        || parser::start_type(p, true))
 }
 
-pub fn start_type(h: &Heap, p: Id<parser::Parser>, in_parameter: bool) -> Res<bool> {
-    if parser::is_primitive_type(h, p.read(h).token)? {
-        return Ok(true);
+pub fn start_type(p: Id<parser::Parser>, in_parameter: bool) -> bool {
+    if parser::is_primitive_type(p.get().token) {
+        return true;
     };
-    Ok(match p.read(h).token {
+    match p.get().token {
         _case1 if (_case1 == ast::Kind::ReadonlyKeyword) => true,
         _case1 if (_case1 == ast::Kind::UniqueKeyword) => true,
         _case1 if (_case1 == ast::Kind::VoidKeyword) => true,
@@ -1065,26 +965,25 @@ pub fn start_type(h: &Heap, p: Id<parser::Parser>, in_parameter: bool) -> Res<bo
         _case1 if (_case1 == ast::Kind::FunctionKeyword) => (!in_parameter),
         _case1 if (_case1 == ast::Kind::MinusToken) => {
             if in_parameter {
-                return Ok(false);
+                return false;
             };
-            let saved = parser::parser_Parser_mark(h, p)?;
-            parser::parser_Parser_next(h, p, true)?;
-            let result =
-                ((p.read(h).token == ast::Kind::NumericLiteral) || (p.read(h).token == ast::Kind::BigIntLiteral));
-            parser::parser_Parser_rewind(h, p, saved)?;
+            let saved = parser::parser_Parser_mark(p);
+            parser::parser_Parser_next(p, true);
+            let result = ((p.get().token == ast::Kind::NumericLiteral) || (p.get().token == ast::Kind::BigIntLiteral));
+            parser::parser_Parser_rewind(p, saved);
             result
         }
         _case1 if (_case1 == ast::Kind::OpenParenToken) => {
             if in_parameter {
-                return Ok(false);
+                return false;
             };
-            let saved = parser::parser_Parser_mark(h, p)?;
-            parser::parser_Parser_next(h, p, true)?;
-            let result = (((p.read(h).token == ast::Kind::CloseParenToken) || parser::start_parameter(h, p)?)
-                || parser::start_type(h, p, false)?);
-            parser::parser_Parser_rewind(h, p, saved)?;
+            let saved = parser::parser_Parser_mark(p);
+            parser::parser_Parser_next(p, true);
+            let result = (((p.get().token == ast::Kind::CloseParenToken) || parser::start_parameter(p))
+                || parser::start_type(p, false));
+            parser::parser_Parser_rewind(p, saved);
             result
         }
-        _case1 => parser::parser_Parser_is_identifier(h, p)?,
-    })
+        _case1 => parser::parser_Parser_is_identifier(p),
+    }
 }

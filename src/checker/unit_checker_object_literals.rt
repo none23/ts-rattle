@@ -7,6 +7,7 @@ use crate::*;
 pub struct CheckerObjectLiteralState {
     pub node: Id<ast::Node>,
     pub contextual: Option<Id<checker::Type>>,
+    pub plain: bool,
     pub properties: Id<ast::SymbolTable>,
     pub ordered: List<Id<ast::Symbol>>,
     pub offset: i64,
@@ -18,234 +19,207 @@ pub struct CheckerObjectLiteralState {
     pub computed_symbol: bool,
 }
 pub fn checker_object_literal_create_type(
-    h: &Heap,
     checker: Id<checker::Checker>,
     state: Id<checker::CheckerObjectLiteralState>,
-) -> Res<Id<checker::Type>> {
-    let infos: List<Id<checker::IndexInfo>> = new_list::<Id<checker::IndexInfo>>(h);
-    let readonly = checker::checker_return_body_const_context(h, checker, state.read(h).node)?;
-    let properties = state
-        .read(h)
-        .ordered
-        .slice(h, state.read(h).offset, state.read(h).ordered.length(h));
-    if state.read(h).computed_string {
-        infos.push(
-            h,
-            checker::checker_get_object_literal_index_info(
-                h,
-                checker,
-                readonly,
-                properties,
-                checker.read(h).types.read(h).string_type,
-            )?,
-        );
+) -> Id<checker::Type> {
+    let result = if state.get().plain {
+        checker::checker_new_object_with_members(checker, state.get().node.get().symbol, state.get().ordered, None)
+    } else {
+        checker::checker_new_anonymous_type(
+            checker,
+            state.get().node.get().symbol,
+            Some(state.get().properties),
+            None,
+            None,
+            checker::checker_object_literal_index_infos(checker, state),
+        )
     };
-    if state.read(h).computed_number {
-        infos.push(
-            h,
-            checker::checker_get_object_literal_index_info(
-                h,
-                checker,
-                readonly,
-                properties,
-                checker.read(h).types.read(h).number_type,
-            )?,
-        );
-    };
-    if state.read(h).computed_symbol {
-        infos.push(
-            h,
-            checker::checker_get_object_literal_index_info(
-                h,
-                checker,
-                readonly,
-                properties,
-                checker.read(h).types.read(h).es_symbol_type,
-            )?,
-        );
-    };
-    let result = checker::checker_new_anonymous_type(
-        h,
-        checker,
-        state.read(h).node.read(h).symbol,
-        Some(state.read(h).properties),
-        None,
-        None,
-        if (infos.length(h) == 0i64) { None } else { Some(infos) },
-    )?;
     put!(
-        h,
         result,
         object_flags,
-        (result.read(h).object_flags
-            | ((state.read(h).object_flags | checker::object_bit(h, checker::ObjectFlag::ObjectLiteral)?)
-                | checker::object_bit(h, checker::ObjectFlag::ContainsObjectOrArrayLiteral)?))
+        to_u32(((result.get().object_flags as i64) | ((state.get().object_flags | 128i64) | 131072i64)))
     );
-    if ((state.read(h).contextual).is_none() && checker::checker_object_literal_is_js(h, state.read(h).node)?) {
+    if ((state.get().contextual).is_none() && checker::checker_object_literal_is_js(state.get().node)) {
         put!(
-            h,
             result,
             object_flags,
-            (result.read(h).object_flags | checker::object_bit(h, checker::ObjectFlag::JSLiteral)?)
+            to_u32(((result.get().object_flags as i64) | 4096i64))
         );
     };
-    if state.read(h).computed_pattern {
+    if state.get().computed_pattern {
         put!(
-            h,
             result,
             object_flags,
-            (result.read(h).object_flags
-                | checker::object_bit(h, checker::ObjectFlag::ObjectLiteralPatternWithComputedProperties)?)
+            to_u32(((result.get().object_flags as i64) | 512i64))
         );
     };
-    if state.read(h).destructuring {
+    if state.get().destructuring {
         checker
-            .read(h)
+            .get()
             .contextual_type_patterns
-            .insert(h, crate::display(h, result.read(h).id), state.read(h).node);
+            .insert(crate::display((result.get().id as i64)), state.get().node);
     };
-    Ok(result)
+    result
+}
+
+pub fn checker_object_literal_index_infos(
+    checker: Id<checker::Checker>,
+    state: Id<checker::CheckerObjectLiteralState>,
+) -> Option<List<Id<checker::IndexInfo>>> {
+    let infos: List<Id<checker::IndexInfo>> = list_to_push::<Id<checker::IndexInfo>>();
+    let readonly = checker::checker_return_body_const_context(checker, state.get().node);
+    let properties = state
+        .get()
+        .ordered
+        .slice(state.get().offset, state.get().ordered.length());
+    if state.get().computed_string {
+        infos.push(checker::checker_get_object_literal_index_info(
+            checker,
+            readonly,
+            properties,
+            checker.get().types.get().string_type,
+        ));
+    };
+    if state.get().computed_number {
+        infos.push(checker::checker_get_object_literal_index_info(
+            checker,
+            readonly,
+            properties,
+            checker.get().types.get().number_type,
+        ));
+    };
+    if state.get().computed_symbol {
+        infos.push(checker::checker_get_object_literal_index_info(
+            checker,
+            readonly,
+            properties,
+            checker.get().types.get().es_symbol_type,
+        ));
+    };
+    if (infos.length() == 0i64) { None } else { Some(infos) }
 }
 
 pub fn checker_object_literal_flush(
-    h: &Heap,
     checker: Id<checker::Checker>,
     state: Id<checker::CheckerObjectLiteralState>,
     spread: Id<checker::Type>,
     readonly: bool,
     final_flush: bool,
-) -> Res<Id<checker::Type>> {
+) -> Id<checker::Type> {
     let result = checker::checker_object_spreads_type(
-        h,
         checker,
         spread,
-        checker::checker_object_literal_create_type(h, checker, state)?,
-        state.read(h).node.read(h).symbol,
-        state.read(h).object_flags,
+        checker::checker_object_literal_create_type(checker, state),
+        state.get().node.get().symbol,
+        state.get().object_flags,
         readonly,
-    )?;
-    put!(h, state, ordered, new_list::<Id<ast::Symbol>>(h));
-    put!(h, state, properties, ast::symbol_table(h)?);
-    put!(h, state, computed_string, false);
-    put!(h, state, computed_number, false);
+    );
+    put!(state, ordered, new_list::<Id<ast::Symbol>>());
+    put!(state, properties, ast::symbol_table());
+    put!(state, computed_string, false);
+    put!(state, computed_number, false);
     // Native final merging clears string/number flags but retains the symbol flag.
     if (!final_flush) {
-        put!(h, state, computed_symbol, false);
+        put!(state, computed_symbol, false);
     };
-    Ok(result)
+    result
 }
 
-pub fn checker_object_literal_is_js(h: &Heap, node: Id<ast::Node>) -> Res<bool> {
-    Ok((ast::is_in_js_file(h, node)? && ((node.read(h).flags & ast::node_bit(h, ast::NodeFlag::JsonFile)?) == 0i64)))
+pub fn checker_object_literal_is_js(node: Id<ast::Node>) -> bool {
+    (ast::is_in_js_file(node) && (((node.get().flags as i64) & 33554432i64) == 0i64))
 }
 
 pub fn checker_object_literal_expando(
-    h: &Heap,
     checker: Id<checker::Checker>,
     node: Id<ast::Node>,
     properties: List<Id<ast::Node>>,
-) -> Res<Option<Id<checker::Type>>> {
-    let symbol = node.read(h).symbol;
-    if ((properties.length(h) != 0i64) || (symbol).is_none()) {
-        return Ok(None);
+) -> Option<Id<checker::Type>> {
+    let symbol = node.get().symbol;
+    if ((properties.length() != 0i64) || (symbol).is_none()) {
+        return None;
     };
-    let exports = (symbol).unwrap().read(h).exports;
-    if ((exports).is_none() || ((exports).unwrap().read(h).entries.length(h) == 0i64)) {
-        return Ok(None);
+    let exports = (symbol).unwrap().get().exports;
+    if ((exports).is_none() || ((exports).unwrap().get().entries.length() == 0i64)) {
+        return None;
     };
     let result = checker::checker_new_anonymous_type(
-        h,
         checker,
         Some((symbol).unwrap()),
         Some((exports).unwrap()),
         None,
         None,
         None,
-    )?;
-    if checker::checker_object_literal_is_js(h, node)? {
+    );
+    if checker::checker_object_literal_is_js(node) {
         put!(
-            h,
             result,
             object_flags,
-            (result.read(h).object_flags | checker::object_bit(h, checker::ObjectFlag::JSLiteral)?)
+            to_u32(((result.get().object_flags as i64) | 4096i64))
         );
     };
-    Ok(Some(result))
+    Some(result)
 }
 
 pub fn checker_object_literal_computed_name(
-    h: &Heap,
     checker: Id<checker::Checker>,
     name: Option<Id<ast::Node>>,
-) -> Res<Option<Id<checker::Type>>> {
-    if ((name).is_some() && ((name).unwrap().read(h).kind == ast::Kind::ComputedPropertyName)) {
-        return Ok(Some(checker::checker_check_computed_property_name(
-            h,
-            checker,
-            (name).unwrap(),
-        )?));
+) -> Option<Id<checker::Type>> {
+    if ((name).is_some() && ((name).unwrap().get().kind == ast::Kind::ComputedPropertyName)) {
+        return Some(checker::checker_check_computed_property_name(checker, (name).unwrap()));
     };
-    Ok(None)
+    None
 }
 
 pub fn checker_object_literal_record_member(
-    h: &Heap,
     checker: Id<checker::Checker>,
     state: Id<checker::CheckerObjectLiteralState>,
     member: Option<Id<ast::Symbol>>,
     computed: Option<Id<checker::Type>>,
-) -> Res<()> {
-    if ((computed).is_none() || checker::is_type_usable_as_property_name(h, (computed).unwrap())?) {
-        let property = match member {
+) -> () {
+    if state.get().plain {
+        state.get().ordered.push(match member {
             Some(_value1) => _value1,
-            None => {
-                return Err(h.panic_at(
-                    "checker.checker_object_literal_record_member",
-                    h.text("Object member has no symbol"),
-                ));
-            }
+            None => panic_at(
+                text!(536901757, "checker.checker_object_literal_record_member"),
+                text!(536901765, "Object member has no symbol"),
+            ),
+        });
+        return ();
+    };
+    if ((computed).is_none() || checker::is_type_usable_as_property_name((computed).unwrap())) {
+        let property = match member {
+            Some(_value2) => _value2,
+            None => panic_at(
+                text!(536901757, "checker.checker_object_literal_record_member"),
+                text!(536901765, "Object member has no symbol"),
+            ),
         };
-        ast::ast_SymbolTable_set(h, state.read(h).properties, property.read(h).name, property)?;
+        ast::ast_SymbolTable_set(state.get().properties, property.get().name, property);
     } else if checker::is_type_assignable_to(
-        h,
         checker,
         (computed).unwrap(),
-        checker.read(h).types.read(h).string_number_symbol_type,
-    )? {
-        if checker::is_type_assignable_to(
-            h,
-            checker,
-            (computed).unwrap(),
-            checker.read(h).types.read(h).number_type,
-        )? {
-            put!(h, state, computed_number, true);
-        } else if checker::is_type_assignable_to(
-            h,
-            checker,
-            (computed).unwrap(),
-            checker.read(h).types.read(h).es_symbol_type,
-        )? {
-            put!(h, state, computed_symbol, true);
+        checker.get().types.get().string_number_symbol_type,
+    ) {
+        if checker::is_type_assignable_to(checker, (computed).unwrap(), checker.get().types.get().number_type) {
+            put!(state, computed_number, true);
+        } else if checker::is_type_assignable_to(checker, (computed).unwrap(), checker.get().types.get().es_symbol_type)
+        {
+            put!(state, computed_symbol, true);
         } else {
-            put!(h, state, computed_string, true);
+            put!(state, computed_string, true);
         };
-        if state.read(h).destructuring {
-            put!(h, state, computed_pattern, true);
+        if state.get().destructuring {
+            put!(state, computed_pattern, true);
         }
     };
-    state.read(h).ordered.push(
-        h,
-        match member {
-            Some(_value2) => _value2,
-            None => {
-                return Err(h.panic_at(
-                    "checker.checker_object_literal_record_member",
-                    h.text("Object member has no symbol"),
-                ));
-            }
-        },
-    );
-    Ok(())
+    state.get().ordered.push(match member {
+        Some(_value3) => _value3,
+        None => panic_at(
+            text!(536901757, "checker.checker_object_literal_record_member"),
+            text!(536901765, "Object member has no symbol"),
+        ),
+    });
+    ()
 }
 
 #[derive(Clone, Copy)]
@@ -260,464 +234,416 @@ pub struct CheckerObjectLiteralMembers {
 }
 
 pub fn checker_CheckerObjectLiteralMembers_apply_optionality(
-    h: &Heap,
     self_: Id<checker::CheckerObjectLiteralMembers>,
     declaration: Id<ast::Node>,
     name: Option<Id<ast::Node>>,
     source: Id<ast::Symbol>,
     property: Id<ast::Symbol>,
-) -> Res<()> {
-    if (self_.read(h).state.read(h).destructuring && checker::checker_object_literal_has_default_value(h, declaration)?)
-    {
+) -> () {
+    if (self_.get().state.get().destructuring && checker::checker_object_literal_has_default_value(declaration)) {
+        put!(property, flags, to_u32(((property.get().flags as i64) | 16777216i64)));
+        return ();
+    };
+    let pattern = self_.get().pattern;
+    if ((pattern).is_none() || ((((pattern).unwrap().get().object_flags as i64) & 512i64) != 0i64)) {
+        return ();
+    };
+    let implied = checker::checker_get_property_of_type(self_.get().checker, (pattern).unwrap(), source.get().name);
+    if (implied).is_some() {
         put!(
-            h,
             property,
             flags,
-            (property.read(h).flags | ast::symbol_bit(h, ast::SymbolFlag::Optional)?)
-        );
-        return Ok(());
-    };
-    let pattern = self_.read(h).pattern;
-    if ((pattern).is_none()
-        || (((pattern).unwrap().read(h).object_flags
-            & checker::object_bit(h, checker::ObjectFlag::ObjectLiteralPatternWithComputedProperties)?)
-            != 0i64))
-    {
-        return Ok(());
-    };
-    let implied =
-        checker::checker_get_property_of_type(h, self_.read(h).checker, (pattern).unwrap(), source.read(h).name)?;
-    Ok(if (implied).is_some() {
-        put!(
-            h,
-            property,
-            flags,
-            (property.read(h).flags
-                | ((implied).unwrap().read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Optional)?))
+            to_u32(((property.get().flags as i64) | (((implied).unwrap().get().flags as i64) & 16777216i64)))
         );
     } else if (checker::find_index_info(
-        h,
-        checker::checker_get_index_infos_of_type(h, self_.read(h).checker, (pattern).unwrap())?,
-        self_.read(h).checker.read(h).types.read(h).string_type,
-    )?)
+        checker::checker_get_index_infos_of_type(self_.get().checker, (pattern).unwrap()),
+        self_.get().checker.get().types.get().string_type,
+    ))
     .is_none()
     {
         checker::checker_Checker_error(
-            h,
-            self_.read(h).checker,
+            self_.get().checker,
             name,
             2353i64,
-            Some(crate::list(
-                h,
-                vec![
-                    pack(checker::checker_merge_symbol_display_name(
-                        h,
-                        self_.read(h).checker,
-                        source,
-                    )?),
-                    pack(checker::type_to_string(h, self_.read(h).checker, (pattern).unwrap())?),
-                ],
-            )),
-        )?;
-    })
+            Some(crate::locals().items([
+                pack(checker::checker_merge_symbol_display_name(self_.get().checker, source)),
+                pack(checker::type_to_string(self_.get().checker, (pattern).unwrap())),
+            ])),
+        );
+    }
 }
 
 pub fn checker_CheckerObjectLiteralMembers_record_inference_site(
-    h: &Heap,
     self_: Id<checker::CheckerObjectLiteralMembers>,
     declaration: Id<ast::Node>,
     type_: Id<checker::Type>,
-) -> Res<()> {
-    if (((self_.read(h).state.read(h).contextual).is_none() || ((self_.read(h).check_mode & 2i64) == 0i64))
-        || ((self_.read(h).check_mode & 4i64) != 0i64))
+) -> () {
+    if (((self_.get().state.get().contextual).is_none() || ((self_.get().check_mode & 2i64) == 0i64))
+        || ((self_.get().check_mode & 4i64) != 0i64))
     {
-        return Ok(());
+        return ();
     };
-    if ((declaration.read(h).kind != ast::Kind::PropertyAssignment)
-        && (declaration.read(h).kind != ast::Kind::MethodDeclaration))
+    if ((declaration.get().kind != ast::Kind::PropertyAssignment)
+        && (declaration.get().kind != ast::Kind::MethodDeclaration))
     {
-        return Ok(());
+        return ();
     };
-    if (!checker::checker_outer_is_context_sensitive(h, declaration)?) {
-        return Ok(());
+    if (!checker::checker_outer_is_context_sensitive(declaration)) {
+        return ();
     };
-    let context =
-        match checker::checker_get_inference_context(h, self_.read(h).checker, self_.read(h).state.read(h).node)? {
-            Some(_value1) => _value1,
-            None => {
-                return Err(h.panic_at(
-                    "checker.CheckerObjectLiteralMembers.record_inference_site",
-                    h.text("Inferential object has no inference context"),
-                ));
-            }
-        };
-    let inference_node = if (declaration.read(h).kind == ast::Kind::PropertyAssignment) {
-        match ast::node_initializer(h, declaration)? {
+    let context = match checker::checker_get_inference_context(self_.get().checker, self_.get().state.get().node) {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(536901771, "checker.CheckerObjectLiteralMembers.record_inference_site"),
+            text!(536901781, "Inferential object has no inference context"),
+        ),
+    };
+    let inference_node = if (declaration.get().kind == ast::Kind::PropertyAssignment) {
+        match ast::node_initializer(declaration) {
             Some(_value2) => _value2,
-            None => {
-                return Err(h.panic_at(
-                    "checker.CheckerObjectLiteralMembers.record_inference_site",
-                    h.text("Property has no initializer"),
-                ));
-            }
+            None => panic_at(
+                text!(536901771, "checker.CheckerObjectLiteralMembers.record_inference_site"),
+                text!(536888946, "Property has no initializer"),
+            ),
         }
     } else {
         declaration
     };
-    let sites = match context.read(h).intra_expression_inference_sites {
+    let sites = match context.get().intra_expression_inference_sites {
         Some(_value3) => _value3,
-        None => new_list::<Id<checker::CheckerIntraExpressionInferenceSite>>(h),
+        None => new_list::<Id<checker::CheckerIntraExpressionInferenceSite>>(),
     };
-    sites.push(
-        h,
-        alloc(
-            h,
-            checker::CheckerIntraExpressionInferenceSite {
-                node: inference_node,
-                type_,
-            },
-        ),
-    );
-    put!(h, context, intra_expression_inference_sites, Some(sites));
-    Ok(())
+    sites.push(alloc(checker::CheckerIntraExpressionInferenceSite {
+        node: inference_node,
+        type_,
+    }));
+    put!(context, intra_expression_inference_sites, Some(sites));
+    ()
 }
 
 pub fn checker_CheckerObjectLiteralMembers_check_property(
-    h: &Heap,
     self_: Id<checker::CheckerObjectLiteralMembers>,
     declaration: Id<ast::Node>,
     source: Id<ast::Symbol>,
     name: Option<Id<ast::Node>>,
     computed: Option<Id<checker::Type>>,
-) -> Res<Id<ast::Symbol>> {
-    let checker = self_.read(h).checker;
-    let type_ = match declaration.read(h).kind {
+) -> Id<ast::Symbol> {
+    let checker = self_.get().checker;
+    let type_ = match declaration.get().kind {
         _case1 if (_case1 == ast::Kind::PropertyAssignment) => {
-            checker::checker_check_object_literal_property_assignment(
-                h,
-                checker,
-                declaration,
-                self_.read(h).check_mode,
-            )?
+            checker::checker_check_object_literal_property_assignment(checker, declaration, self_.get().check_mode)
         }
         _case1 if (_case1 == ast::Kind::ShorthandPropertyAssignment) => {
             checker::checker_check_object_literal_shorthand(
-                h,
                 checker,
                 declaration,
-                self_.read(h).state.read(h).destructuring,
-                self_.read(h).check_mode,
-            )?
+                self_.get().state.get().destructuring,
+                self_.get().check_mode,
+            )
         }
-        _case1 => checker::checker_check_object_literal_method(h, checker, declaration, self_.read(h).check_mode)?,
+        _case1 => checker::checker_check_object_literal_method(checker, declaration, self_.get().check_mode),
     };
     put!(
-        h,
-        self_.read(h).state,
+        self_.get().state,
         object_flags,
-        (self_.read(h).state.read(h).object_flags
-            | (type_.read(h).object_flags & checker::object_bit(h, checker::ObjectFlag::PropagatingFlags)?))
+        (self_.get().state.get().object_flags | ((type_.get().object_flags as i64) & 458752i64))
     );
-    let name_type = if ((computed).is_some() && checker::is_type_usable_as_property_name(h, (computed).unwrap())?) {
+    let name_type = if ((computed).is_some() && checker::is_type_usable_as_property_name((computed).unwrap())) {
         Some({ (computed).unwrap() })
     } else {
         let _: Option<()> = { None };
         None
     };
-    let flags = (ast::symbol_bit(h, ast::SymbolFlag::Property)? | source.read(h).flags);
+    let flags = (4i64 | (source.get().flags as i64));
     let property = if (name_type).is_none() {
         checker::checker_SymbolFactory_new_symbol(
-            h,
-            checker.read(h).symbols,
+            checker.get().symbols,
             flags,
-            source.read(h).name,
-            self_.read(h).check_flags,
-        )?
+            source.get().name,
+            self_.get().check_flags,
+        )
     } else {
         checker::checker_SymbolFactory_new_symbol(
-            h,
-            checker.read(h).symbols,
+            checker.get().symbols,
             flags,
-            checker::property_name_from_type(h, (name_type).unwrap())?,
-            (self_.read(h).check_flags | ast::check_bit(h, ast::CheckFlag::Late)?),
-        )?
+            checker::property_name_from_type((name_type).unwrap()),
+            (self_.get().check_flags | 32768i64),
+        )
     };
-    let links = checker::checker_CheckerSignatureSymbolHost_checker_SignatureSymbolHost_links(
-        h,
-        alloc(h, checker::CheckerSignatureSymbolHost { checker }),
-        property,
-    )?;
+    let links = checker::checker_Checker_links(checker, property);
     if (name_type).is_some() {
-        put!(h, links, name_type, Some((name_type).unwrap()));
+        put_rare!(
+            links,
+            name_type,
+            Some((name_type).unwrap()),
+            checker::CheckerSymbolLinksRare
+        );
     };
-    checker::checker_CheckerObjectLiteralMembers_apply_optionality(h, self_, declaration, name, source, property)?;
-    put!(h, property, declarations, source.read(h).declarations);
-    put!(h, property, parent, source.read(h).parent);
-    put!(h, property, value_declaration, source.read(h).value_declaration);
-    put!(h, links, resolved_type, Some(type_));
-    put!(h, links, target, Some(source));
-    put!(
-        h,
-        checker::checker_Checker_symbol_entry(h, checker, property)?,
-        value_type,
-        Some(type_)
-    );
-    let all_properties = self_.read(h).all_properties;
+    checker::checker_CheckerObjectLiteralMembers_apply_optionality(self_, declaration, name, source, property);
+    put!(property, declarations, source.get().declarations);
+    put!(property, parent, source.get().parent);
+    put!(property, value_declaration, source.get().value_declaration);
+    put!(links, value_type, Some(type_));
+    put!(links, target, Some(source));
+    let all_properties = self_.get().all_properties;
     if (all_properties).is_some() {
-        ast::ast_SymbolTable_set(h, (all_properties).unwrap(), property.read(h).name, property)?;
+        ast::ast_SymbolTable_set((all_properties).unwrap(), property.get().name, property);
     };
-    checker::checker_CheckerObjectLiteralMembers_record_inference_site(h, self_, declaration, type_)?;
-    Ok(property)
+    checker::checker_CheckerObjectLiteralMembers_record_inference_site(self_, declaration, type_);
+    property
 }
 
 pub fn checker_CheckerObjectLiteralMembers_check_spread(
-    h: &Heap,
     self_: Id<checker::CheckerObjectLiteralMembers>,
     declaration: Id<ast::Node>,
     spread: Id<checker::Type>,
-) -> Res<Id<checker::Type>> {
-    let checker = self_.read(h).checker;
-    let state = self_.read(h).state;
+) -> Id<checker::Type> {
+    let checker = self_.get().checker;
+    let state = self_.get().state;
     let mut left = spread;
-    if (state.read(h).ordered.length(h) > 0i64) {
-        left = checker::checker_object_literal_flush(h, checker, state, left, self_.read(h).readonly, false)?;
+    if (state.get().ordered.length() > 0i64) {
+        left = checker::checker_object_literal_flush(checker, state, left, self_.get().readonly, false);
     };
-    let expression = match ast::node_expression(h, declaration)? {
+    let expression = match ast::node_expression(declaration) {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "checker.CheckerObjectLiteralMembers.check_spread",
-                h.text("Spread has no expression"),
-            ));
-        }
+        None => panic_at(
+            text!(536901789, "checker.CheckerObjectLiteralMembers.check_spread"),
+            text!(536889955, "Spread has no expression"),
+        ),
     };
     let type_ = checker::checker_TypeReduction_checker_TypeReductionResolver_reduced_type(
-        h,
-        checker::checker_type_services(h, checker)?.read(h).reduction,
-        checker::check_expression_uncached_ex(h, checker, expression, (self_.read(h).check_mode & 2i64))?,
-    )?;
-    if (!checker::checker_module_value_valid_spread_type(h, checker, type_)?) {
-        checker::checker_Checker_error(h, checker, Some(declaration), 2698i64, Some(new_list::<Variant>(h)))?;
-        return Ok(checker.read(h).types.read(h).error_type);
+        checker::checker_type_services(checker).get().reduction,
+        checker::check_expression_uncached_ex(checker, expression, (self_.get().check_mode & 2i64)),
+    );
+    if (!checker::checker_module_value_valid_spread_type(checker, type_)) {
+        checker::checker_Checker_error(
+            checker,
+            Some(declaration),
+            2698i64,
+            Some(crate::locals().list::<Variant>()),
+        );
+        return checker.get().types.get().error_type;
     };
-    let merged = checker::checker_object_spreads_merge_union_and_empty(h, checker, type_, self_.read(h).readonly)?;
-    let all_properties = self_.read(h).all_properties;
+    let merged = checker::checker_object_spreads_merge_union_and_empty(checker, type_, self_.get().readonly);
+    let all_properties = self_.get().all_properties;
     if (all_properties).is_some() {
-        checker::checker_object_literal_spread_overrides(h, checker, merged, (all_properties).unwrap(), declaration)?;
+        checker::checker_object_literal_spread_overrides(checker, merged, (all_properties).unwrap(), declaration);
     };
-    put!(h, state, offset, state.read(h).ordered.length(h));
-    if checker::is_error_type(h, left, checker.read(h).types.read(h).error_type)? {
-        return Ok(left);
+    put!(state, offset, state.get().ordered.length());
+    if checker::is_error_type(left, checker.get().types.get().error_type) {
+        return left;
     };
     checker::checker_object_spreads_type(
-        h,
         checker,
         left,
         merged,
-        state.read(h).node.read(h).symbol,
-        state.read(h).object_flags,
-        self_.read(h).readonly,
+        state.get().node.get().symbol,
+        state.get().object_flags,
+        self_.get().readonly,
     )
 }
 
 pub fn checker_CheckerObjectLiteralMembers_check(
-    h: &Heap,
     self_: Id<checker::CheckerObjectLiteralMembers>,
     declarations: List<Id<ast::Node>>,
     initial_spread: Id<checker::Type>,
-) -> Res<Id<checker::Type>> {
-    let checker = self_.read(h).checker;
+) -> Id<checker::Type> {
+    let checker = self_.get().checker;
     // Computed names run before any member value, even if a later spread fails.
-    for declaration in declarations.walk(h) {
-        checker::checker_object_literal_computed_name(h, checker, ast::node_name(h, declaration)?)?;
+    for declaration in declarations.walk() {
+        checker::checker_object_literal_computed_name(checker, ast::node_name(declaration));
     }
     let mut spread = initial_spread;
-    for declaration in declarations.walk(h) {
-        let bound = declaration.read(h).symbol;
+    for declaration in declarations.walk() {
+        let bound = declaration.get().symbol;
         let mut member = if (bound).is_none() {
             let _: Option<()> = { None };
             None
         } else {
             Some({
                 match checker::checker_Checker_get_merged_symbol(
-                    h,
                     checker,
-                    Some(checker::checker_get_late_bound_symbol(h, checker, (bound).unwrap())?),
-                )? {
+                    Some(early_checker_get_late_bound_symbol!(checker, (bound).unwrap())),
+                ) {
                     Some(_value1) => _value1,
                     None => (bound).unwrap(),
                 }
             })
         };
-        let name = ast::node_name(h, declaration)?;
-        let computed = checker::checker_object_literal_computed_name(h, checker, name)?;
-        match declaration.read(h).kind {
+        let name = ast::node_name(declaration);
+        let computed = checker::checker_object_literal_computed_name(checker, name);
+        match declaration.get().kind {
             _case2
                 if (true)
-                    && (((declaration.read(h).kind == ast::Kind::PropertyAssignment)
-                        || (declaration.read(h).kind == ast::Kind::ShorthandPropertyAssignment))
-                        || ast::is_object_literal_method(h, declaration)?) =>
+                    && (((declaration.get().kind == ast::Kind::PropertyAssignment)
+                        || (declaration.get().kind == ast::Kind::ShorthandPropertyAssignment))
+                        || ast::is_object_literal_method(declaration)) =>
             {
                 member = Some(checker::checker_CheckerObjectLiteralMembers_check_property(
-                    h,
                     self_,
                     declaration,
                     match member {
                         Some(_value3) => _value3,
-                        None => {
-                            return Err(h.panic_at(
-                                "checker.CheckerObjectLiteralMembers.check",
-                                h.text("Object property has no bound symbol"),
-                            ));
-                        }
+                        None => panic_at(
+                            text!(536901797, "checker.CheckerObjectLiteralMembers.check"),
+                            text!(536901805, "Object property has no bound symbol"),
+                        ),
                     },
                     name,
                     computed,
-                )?);
+                ));
             }
             _case2 if (_case2 == ast::Kind::SpreadAssignment) => {
-                spread = checker::checker_CheckerObjectLiteralMembers_check_spread(h, self_, declaration, spread)?;
+                spread = checker::checker_CheckerObjectLiteralMembers_check_spread(self_, declaration, spread);
                 continue;
             }
             _case2 if (_case2 == ast::Kind::GetAccessor) || (_case2 == ast::Kind::SetAccessor) => {
-                checker::register_deferred_check_node(h, checker, declaration)?;
+                checker::register_deferred_check_node(checker, declaration);
             }
-            _case2 => {
-                return Err(h.panic_at(
-                    "checker.CheckerObjectLiteralMembers.check",
-                    h.text("Unexpected object literal member"),
-                ));
-            }
+            _case2 => panic_at(
+                text!(536901797, "checker.CheckerObjectLiteralMembers.check"),
+                text!(536901812, "Unexpected object literal member"),
+            ),
         };
-        checker::checker_object_literal_record_member(h, checker, self_.read(h).state, member, computed)?;
+        checker::checker_object_literal_record_member(checker, self_.get().state, member, computed);
     }
-    Ok(spread)
+    spread
+}
+
+// Two properties with the same name share a symbol, which then has a declaration for each. A
+// method can have a namesake with a symbol of its own, and a name that is no property name an
+// internal one.
+pub fn checker_object_literal_is_plain(properties: List<Id<ast::Node>>) -> bool {
+    for property in properties.walk() {
+        match property.get().kind {
+            _case1
+                if (_case1 == ast::Kind::SpreadAssignment)
+                    || (_case1 == ast::Kind::GetAccessor)
+                    || (_case1 == ast::Kind::SetAccessor)
+                    || (_case1 == ast::Kind::MethodDeclaration) =>
+            {
+                return false;
+            }
+            _case1 => {}
+        };
+        let name = ast::node_name(property);
+        if (((name).is_none()
+            || (((name).unwrap().get().kind != ast::Kind::Identifier) && (!ast::string_or_numeric((name).unwrap()))))
+            || (match (property.get().symbol).and_then(|it| it.get().declarations) {
+                Some(_value2) => _value2,
+                None => no_items::<Id<ast::Node>>(),
+            }
+            .length()
+                != 1i64))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn checker_check_object_literal(
-    h: &Heap,
     checker: Id<checker::Checker>,
     node: Id<ast::Node>,
     check_mode: i64,
-) -> Res<Id<checker::Type>> {
-    let properties = checker::checker_object_literal_properties(h, node)?;
-    let expando = checker::checker_object_literal_expando(h, checker, node, properties)?;
+) -> Id<checker::Type> {
+    let properties = checker::checker_object_literal_properties(node);
+    let expando = checker::checker_object_literal_expando(checker, node, properties);
     if (expando).is_some() {
-        return Ok((expando).unwrap());
+        return (expando).unwrap();
     };
-    checker::register_deferred_check_node(h, checker, node)?;
-    let destructuring = (ast::get_assignment_target(h, node)?).is_some();
-    checker::checker_check_grammar_object_literal(h, checker, node, destructuring)?;
+    checker::register_deferred_check_node(checker, node);
+    let destructuring = (ast::get_assignment_target(node)).is_some();
+    let plain = checker::checker_object_literal_is_plain(properties);
+    checker::checker_check_grammar_object_literal(checker, node, destructuring, plain);
+    // Only a spread overrides properties.
     let mut all_properties: Option<Id<ast::SymbolTable>> = None;
-    if checker.read(h).strict_null_checks {
-        all_properties = Some(ast::symbol_table(h)?);
+    if (checker.get().strict_null_checks && (!plain)) {
+        all_properties = Some(ast::symbol_table());
     };
-    let empty = checker.read(h).types.read(h).empty_object_type;
-    let cached_context = checker::checker_get_contextual_type(h, checker, node, 0i64)?;
-    checker.read(h).contextual_infos.push(
-        h,
-        alloc(
-            h,
-            checker::CheckerArgumentContextualInfo {
-                node,
-                type_: cached_context,
-                is_cache: true,
-            },
-        ),
-    );
-    let contextual = checker::checker_get_apparent_type_of_contextual_type(h, checker, node, 0i64)?;
+    let empty = checker.get().types.get().empty_object_type;
+    let cached_context = checker::checker_get_contextual_type(checker, node, 0i64);
+    checker
+        .get()
+        .contextual_infos
+        .push(alloc(checker::CheckerArgumentContextualInfo {
+            node,
+            type_: cached_context,
+            is_cache: true,
+        }));
+    let contextual = checker::checker_get_apparent_type_of_contextual_type(checker, node, 0i64);
     let contextual_pattern = if (contextual).is_none() {
         let _: Option<()> = { None };
         None
     } else {
         checker
-            .read(h)
+            .get()
             .contextual_type_patterns
-            .lookup(h, crate::display(h, (contextual).unwrap().read(h).id))
+            .lookup(crate::display(((contextual).unwrap().get().id as i64)))
     };
     let pattern = if ((contextual_pattern).is_some()
-        && (((contextual_pattern).unwrap().read(h).kind == ast::Kind::ObjectBindingPattern)
-            || ((contextual_pattern).unwrap().read(h).kind == ast::Kind::ObjectLiteralExpression)))
+        && (((contextual_pattern).unwrap().get().kind == ast::Kind::ObjectBindingPattern)
+            || ((contextual_pattern).unwrap().get().kind == ast::Kind::ObjectLiteralExpression)))
     {
         contextual
     } else {
         let _: Option<()> = { None };
         None
     };
-    let readonly = checker::checker_return_body_const_context(h, checker, node)?;
-    let check_flags = if readonly {
-        ast::check_bit(h, ast::CheckFlag::Readonly)?
-    } else {
-        0i64
-    };
-    let state = alloc(
-        h,
-        checker::CheckerObjectLiteralState {
-            node,
-            contextual,
-            properties: ast::symbol_table(h)?,
-            ordered: new_list::<Id<ast::Symbol>>(h),
-            offset: 0i64,
-            object_flags: checker::object_bit(h, checker::ObjectFlag::FreshLiteral)?,
-            destructuring,
-            computed_pattern: false,
-            computed_string: false,
-            computed_number: false,
-            computed_symbol: false,
-        },
-    );
+    let readonly = checker::checker_return_body_const_context(checker, node);
+    let check_flags = if readonly { 8i64 } else { 0i64 };
+    let ordered: List<Id<ast::Symbol>> = crate::list_for::<Id<ast::Symbol>>(properties.length());
+    let state = alloc(checker::CheckerObjectLiteralState {
+        node,
+        contextual,
+        plain,
+        properties: ast::symbol_table(),
+        ordered,
+        offset: 0i64,
+        object_flags: 8192i64,
+        destructuring,
+        computed_pattern: false,
+        computed_string: false,
+        computed_number: false,
+        computed_symbol: false,
+    });
     let mut spread = checker::checker_CheckerObjectLiteralMembers_check(
-        h,
-        alloc(
-            h,
-            checker::CheckerObjectLiteralMembers {
-                checker,
-                state,
-                pattern,
-                all_properties,
-                readonly,
-                check_flags,
-                check_mode,
-            },
-        ),
+        alloc(checker::CheckerObjectLiteralMembers {
+            checker,
+            state,
+            pattern,
+            all_properties,
+            readonly,
+            check_flags,
+            check_mode,
+        }),
         properties,
         empty,
-    )?;
-    checker.read(h).contextual_infos.pop(h);
-    if checker::is_error_type(h, spread, checker.read(h).types.read(h).error_type)? {
-        return Ok(checker.read(h).types.read(h).error_type);
+    );
+    checker.get().contextual_infos.pop();
+    if checker::is_error_type(spread, checker.get().types.get().error_type) {
+        return checker.get().types.get().error_type;
     };
-    if checker::same_type(h, Some(spread), Some(checker.read(h).types.read(h).empty_object_type))? {
-        return checker::checker_object_literal_create_type(h, checker, state);
+    if checker::same_type(Some(spread), Some(checker.get().types.get().empty_object_type)) {
+        return checker::checker_object_literal_create_type(checker, state);
     };
-    if (state.read(h).ordered.length(h) > 0i64) {
-        spread = checker::checker_object_literal_flush(h, checker, state, spread, readonly, true)?;
+    if (state.get().ordered.length() > 0i64) {
+        spread = checker::checker_object_literal_flush(checker, state, spread, readonly, true);
     };
-    Ok(
-        match checker::checker_UnionTypeMapping_map_type(
-            h,
-            alloc(
-                h,
-                checker::UnionTypeMapping {
-                    unions: checker.read(h).unions,
-                },
-            ),
-            spread,
-            pack(alloc(
-                h,
-                checker::CheckerObjectLiteralEmptyReplacement { checker, state },
-            )),
-            false,
-        )? {
-            Some(_value1) => _value1,
-            None => {
-                return Err(h.panic_at(
-                    "checker.checker_check_object_literal",
-                    h.text("Spread mapping removed every type"),
-                ));
-            }
-        },
-    )
+    match checker::checker_UnionTypeMapping_map_type(
+        (checker::UnionTypeMapping {
+            unions: checker.get().unions,
+        }),
+        spread,
+        pack(crate::locals().hold(checker::CheckerObjectLiteralEmptyReplacement { checker, state })),
+        false,
+    ) {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(536901818, "checker.checker_check_object_literal"),
+            text!(536901825, "Spread mapping removed every type"),
+        ),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -726,20 +652,17 @@ pub struct CheckerObjectLiteralEmptyReplacement {
     pub state: Id<checker::CheckerObjectLiteralState>,
 }
 pub fn checker_CheckerObjectLiteralEmptyReplacement_checker_UnionTypeTransform_transform_type(
-    h: &Heap,
     self_: Id<checker::CheckerObjectLiteralEmptyReplacement>,
     type_: Id<checker::Type>,
-) -> Res<Option<Id<checker::Type>>> {
+) -> Option<Id<checker::Type>> {
     if checker::same_type(
-        h,
         Some(type_),
-        Some(self_.read(h).checker.read(h).types.read(h).empty_object_type),
-    )? {
-        return Ok(Some(checker::checker_object_literal_create_type(
-            h,
-            self_.read(h).checker,
-            self_.read(h).state,
-        )?));
+        Some(self_.get().checker.get().types.get().empty_object_type),
+    ) {
+        return Some(checker::checker_object_literal_create_type(
+            self_.get().checker,
+            self_.get().state,
+        ));
     };
-    Ok(Some(type_))
+    Some(type_)
 }

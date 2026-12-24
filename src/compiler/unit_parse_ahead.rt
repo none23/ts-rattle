@@ -1,0 +1,457 @@
+// Ported from ns_compiler/parse_ahead.baml
+use crate::*;
+
+// Loading with several processes. This one posts each file as soon as something needs it.
+// Workers parse and bind them, and look up what they import. A worker starts as a copy of this
+// process, and what it makes is there in this one too. As in Go's parallel loader, files come
+// in any order, and the program gets its own order at the end.
+#[derive(Clone, Copy)]
+pub struct ParseAhead {
+    pub count: i64,
+    pub started: bool,
+    pub files: Map<Bytes, Id<compiler::AheadFile>>,
+    pub waiting: i64,
+}
+#[derive(Clone, Copy)]
+pub struct AheadFile {
+    pub number: i64,
+    pub options: Id<ast::SourceFileParseOptions>,
+    pub finished: bool,
+    pub loaded: Option<Id<compiler::LoadedFile>>,
+    pub waiting: List<Id<compiler::QueuedParseTask>>,
+}
+#[derive(Clone, Copy)]
+pub struct LoadedFile {
+    pub file: Id<ast::SourceFile>,
+    pub is_bound: bool,
+    pub task: Option<Id<compiler::ParseTask>>,
+    pub resolution_error: Option<Text>,
+    pub packages: Map<Text, Id<packagejson::InfoCacheEntry>>,
+}
+// Written in Rattle.
+// The number of the file from now on. Null if there is no room for more.
+#[inline(always)]
+pub fn post_file(options: Id<ast::SourceFileParseOptions>) -> Option<i64> {
+    crate::post_file(options)
+}
+
+#[inline(always)]
+pub fn posted_file(number: i64) -> Id<ast::SourceFileParseOptions> {
+    crate::posted_file(number)
+}
+
+// Whether this process is one of the new ones.
+#[inline(always)]
+pub fn start_file_workers(count: i64) -> bool {
+    crate::start_file_workers(count)
+}
+
+// The first one to take a file has to parse it.
+#[inline(always)]
+pub fn take_file(number: i64) -> bool {
+    crate::take_file(number)
+}
+
+#[inline(always)]
+pub fn take_any_file() -> Option<i64> {
+    crate::take_any_file()
+}
+
+// For a worker, which waits for it. Null once the loader is done.
+#[inline(always)]
+pub fn next_file() -> Option<i64> {
+    crate::next_file()
+}
+
+// Null leaves the file to the loader. The worker ends if it has no memory for another one.
+#[inline(always)]
+pub fn finish_file(number: i64, file: Option<Id<compiler::LoadedFile>>) -> () {
+    crate::finish_file(number, file)
+}
+
+#[inline(always)]
+pub fn end_worker() -> () {
+    crate::end_worker()
+}
+
+// The next one from a worker.
+#[inline(always)]
+pub fn finished_file() -> Option<i64> {
+    crate::finished_file()
+}
+
+// Until there may be one. False if a worker has ended before that.
+#[inline(always)]
+pub fn wait_for_files() -> bool {
+    crate::wait_for_files()
+}
+
+#[inline(always)]
+pub fn loaded_file(number: i64) -> Option<Id<compiler::LoadedFile>> {
+    crate::loaded_file(number)
+}
+
+#[inline(always)]
+pub fn end_file_workers() -> () {
+    crate::end_file_workers()
+}
+
+// Whether other threads may use the same objects.
+#[inline(always)]
+pub fn has_threads() -> bool {
+    crate::has_threads()
+}
+
+pub fn parse_ahead(options: Id<compiler::ProgramConfig>) -> Option<Id<compiler::ParseAhead>> {
+    let processors = compiler::processor_count();
+    // More would take processor time from this process, which has the most to do.
+    let mut count = ((processors).checked_div(4i64).unwrap()).checked_add(2i64).unwrap();
+    if (count < 4i64) {
+        count = 4i64;
+    } else if (count > 8i64) {
+        count = 8i64;
+    };
+    if (count > processors) {
+        count = processors;
+    };
+    if (((((count < 2i64) || compiler::has_threads())
+        || (options
+            .get()
+            .config
+            .get()
+            .parsed_config
+            .get()
+            .compiler_options
+            .get()
+            .single_threaded
+            == 2i64))
+        || (options
+            .get()
+            .config
+            .get()
+            .parsed_config
+            .get()
+            .compiler_options
+            .get()
+            .trace_resolution
+            == 2i64))
+        || (match options.get().config.get().parsed_config.get().project_references {
+            Some(_value1) => _value1,
+            None => no_items::<Id<options::ProjectReference>>(),
+        }
+        .length()
+            != 0i64))
+    {
+        return None;
+    };
+    Some(alloc(compiler::ParseAhead {
+        count,
+        started: false,
+        files: new_map::<Bytes, Id<compiler::AheadFile>>(),
+        waiting: 0i64,
+    }))
+}
+
+// The files of these tasks are next, or soon.
+pub fn post_tasks(loader: Id<compiler::FileLoader>, tasks: List<Id<compiler::ParseTask>>) -> () {
+    let ahead = loader.get().ahead;
+    if (ahead).is_none() {
+        return ();
+    };
+    for task in tasks.walk() {
+        if ((((((((((task.get().failed_lookup || task.get().automatic_type_directive)
+            || (task.get().lib_file).is_some())
+            || (task.get().file).is_some())
+            || task.get().elide_on_depth)
+            || (loader.get().parser.get().task_data.lookup(task.get().path)).is_some())
+            || ((ahead).unwrap().get().files.lookup(task.get().path)).is_some())
+            || (compiler::prebuilt_files().lookup(path::base_file_name(task.get().file_name))).is_some())
+            || (!path::has_extension(task.get().file_name)))
+            || (!compiler::compiler_FileLookup_supported(loader.get().lookup, task.get().path)))
+            || path::file_extension_is_one_of(task.get().file_name, loader.get().mapper_extensions))
+        {
+            continue;
+        };
+        let compiler_options = loader
+            .get()
+            .options
+            .get()
+            .config
+            .get()
+            .parsed_config
+            .get()
+            .compiler_options;
+        let metadata = if path::is_declaration_file_name(task.get().file_name) {
+            task.get().metadata
+        } else {
+            compiler::compiler_FileLoader_source_file_metadata(loader, task, compiler_options)
+        };
+        let options = alloc(ast::SourceFileParseOptions {
+            file_name: task.get().file_name,
+            path_key: task.get().path,
+            module_options: ast::external_module_indicator_options(task.get().file_name, compiler_options, metadata),
+        });
+        let number = compiler::post_file(options);
+        if (number).is_none() {
+            return ();
+        };
+        (ahead).unwrap().get().files.insert(
+            task.get().path,
+            alloc(compiler::AheadFile {
+                number: (number).unwrap(),
+                options,
+                finished: false,
+                loaded: None,
+                waiting: new_list::<Id<compiler::QueuedParseTask>>(),
+            }),
+        );
+    }
+    // Starting a process takes about as long as parsing a few files.
+    if ((!(ahead).unwrap().get().started) && ((ahead).unwrap().get().files.length() >= 16i64)) {
+        put!((ahead).unwrap(), started, true);
+        if compiler::start_file_workers((ahead).unwrap().get().count) {
+            compiler::parse_posted_files(loader);
+        }
+    }
+}
+
+// What a worker does.
+pub fn parse_posted_files(loader: Id<compiler::FileLoader>) -> () {
+    while true {
+        {
+            let number = compiler::next_file();
+            if (number).is_none() {
+                break;
+            };
+            let context = binder::binding_context(None);
+            let file = compiler::parse_posted_file(loader, (number).unwrap(), context);
+            compiler::finish_file((number).unwrap(), compiler::load_ahead(loader, file));
+        };
+    }
+    compiler::end_worker();
+    ()
+}
+
+pub fn parse_posted_file(
+    loader: Id<compiler::FileLoader>,
+    number: i64,
+    context: Id<binder::BindingContext>,
+) -> Option<Id<ast::SourceFile>> {
+    {
+        let _scope2 = protect(|| -> Jump<Option<Id<ast::SourceFile>>, Option<Id<ast::SourceFile>>> {
+            Jump::Next({
+                let file =
+                    compiler::compiler_CompilerHost_get_source_file(loader.get().host, compiler::posted_file(number));
+                if (file).is_some() {
+                    compiler::compiler_FileLoader_bind_early(loader, (file).unwrap(), Some(context));
+                };
+                file
+            })
+        });
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return v,
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(error) => match error {
+                _case1 if _case1.reason == Reason::InvalidArgument => None,
+                _case1 if _case1.reason == Reason::ParseError => None,
+                _ => raise(error),
+            },
+        }
+    }
+}
+
+pub fn load_ahead(
+    loader: Id<compiler::FileLoader>,
+    file: Option<Id<ast::SourceFile>>,
+) -> Option<Id<compiler::LoadedFile>> {
+    if (file).is_none() {
+        return None;
+    };
+    let result = alloc(compiler::LoadedFile {
+        file: (file).unwrap(),
+        is_bound: (file).unwrap().get().is_bound,
+        task: None,
+        resolution_error: None,
+        packages: new_map::<Text, Id<packagejson::InfoCacheEntry>>(),
+    });
+    // The loader has to know which libraries were looked up.
+    if (loader.get().libraries.get().replacement && ((file).unwrap().get().lib_references.length() != 0i64)) {
+        return Some(result);
+    };
+    let packages = module::module_Resolver_get_resolution_data(loader.get().resolver)
+        .get()
+        .package_cache
+        .get()
+        .entries;
+    let known = packages.length();
+    let error = loader.get().resolution_error;
+    put!(loader, resolution_error, None);
+    {
+        let _scope2 = protect(|| -> Jump<Option<Id<compiler::LoadedFile>>, ()> {
+            Jump::Next({
+                let options = loader
+                    .get()
+                    .options
+                    .get()
+                    .config
+                    .get()
+                    .parsed_config
+                    .get()
+                    .compiler_options;
+                let task = compiler::parse_task((file).unwrap().get().file_name, (file).unwrap().get().path_key);
+                put!(
+                    task,
+                    metadata,
+                    compiler::compiler_FileLoader_source_file_metadata(loader, task, options)
+                );
+                compiler::compiler_FileLoader_load_dependencies(loader, task, (file).unwrap(), options);
+                put!(result, task, Some(task));
+            })
+        });
+        match _scope2 {
+            Ok(Jump::Next(v)) => v,
+            Ok(Jump::Return(v)) => return v,
+            Ok(Jump::Break) => unreachable!(),
+            Ok(Jump::Continue) => unreachable!(),
+            Err(error) => match error {
+                _case1 if _case1.reason == Reason::InvalidArgument => {}
+                _case1 if _case1.reason == Reason::ParseError => {}
+                _ => raise(error),
+            },
+        }
+    };
+    put!(result, resolution_error, loader.get().resolution_error);
+    put!(loader, resolution_error, error);
+    if (packages.length() != known) {
+        let _keys_frame = crate::locals();
+        let keys = _keys_frame.keys(packages);
+        {
+            let mut i = known;
+            while (i < keys.length()) {
+                {
+                    result
+                        .get()
+                        .packages
+                        .insert(keys.item(i), packages.lookup(keys.item(i)).unwrap());
+                };
+                i = (i).checked_add(1i64).unwrap();
+            }
+        }
+    };
+    Some(result)
+}
+
+// Null if the loader has to parse the file itself.
+pub fn take_loaded_file(
+    loader: Id<compiler::FileLoader>,
+    task: Id<compiler::ParseTask>,
+) -> Option<Id<compiler::LoadedFile>> {
+    let known = match (loader.get().ahead).map(|it| it.get().files) {
+        Some(_it1) => _it1.lookup(task.get().path),
+        None => None,
+    };
+    // The other options follow from the name.
+    if ((known).is_none() || !same_bytes((known).unwrap().get().options.get().file_name, task.get().file_name)) {
+        return None;
+    };
+    let loaded = (known).unwrap().get().loaded;
+    put!((known).unwrap(), loaded, None);
+    loaded
+}
+
+pub fn load_with_workers(
+    loader: Id<compiler::FileLoader>,
+    ahead: Id<compiler::ParseAhead>,
+    tasks: List<Id<compiler::ParseTask>>,
+) -> () {
+    let parser = loader.get().parser;
+    compiler::post_tasks(loader, tasks);
+    compiler::compiler_FilesParser_start(parser, tasks, Big(0i128));
+    while true {
+        {
+            let work = parser.get().queue.pop();
+            if (work).is_some() {
+                let file = match (loader.get().ahead).map(|it| it.get().files) {
+                    Some(_it1) => _it1.lookup((work).unwrap().get().task.get().path),
+                    None => None,
+                };
+                if ((file).is_none() || (file).unwrap().get().finished) {
+                    compiler::compiler_FilesParser_parse_work(parser, loader, (work).unwrap(), None);
+                } else {
+                    (file).unwrap().get().waiting.push((work).unwrap());
+                    put!(ahead, waiting, (ahead.get().waiting).checked_add(1i64).unwrap());
+                };
+                continue;
+            };
+            if (ahead.get().waiting == 0i64) {
+                break;
+            };
+            let mut number = compiler::finished_file();
+            if (number).is_some() {
+                compiler::finish_posted_file(
+                    loader,
+                    ahead,
+                    (number).unwrap(),
+                    compiler::loaded_file((number).unwrap()),
+                );
+                continue;
+            };
+            number = compiler::take_any_file();
+            if (number).is_some() {
+                let file = compiler::parse_posted_file(
+                    loader,
+                    (number).unwrap(),
+                    match loader.get().binding {
+                        Some(_value2) => _value2,
+                        None => binder::binding_context(None),
+                    },
+                );
+                compiler::finish_posted_file(loader, ahead, (number).unwrap(), compiler::load_ahead(loader, file));
+            } else if (!compiler::wait_for_files()) {
+                // Go on without workers.
+                put!(loader, ahead, None);
+                let _file_frame = crate::locals();
+                for file in _file_frame.values(ahead.get().files).walk() {
+                    compiler::requeue(loader, ahead, file);
+                }
+            }
+        };
+    }
+    if ahead.get().started {
+        compiler::end_file_workers();
+    }
+}
+
+pub fn finish_posted_file(
+    loader: Id<compiler::FileLoader>,
+    ahead: Id<compiler::ParseAhead>,
+    number: i64,
+    loaded: Option<Id<compiler::LoadedFile>>,
+) -> () {
+    let known = match ahead.get().files.lookup(compiler::posted_file(number).get().path_key) {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(537432571, "compiler.finish_posted_file"),
+            text!(537432577, "Nobody posted this file"),
+        ),
+    };
+    put!(known, finished, true);
+    put!(known, loaded, loaded);
+    compiler::requeue(loader, ahead, known);
+    ()
+}
+
+pub fn requeue(loader: Id<compiler::FileLoader>, ahead: Id<compiler::ParseAhead>, file: Id<compiler::AheadFile>) -> () {
+    for work in file.get().waiting.walk() {
+        loader.get().parser.get().queue.push(work);
+    }
+    put!(
+        ahead,
+        waiting,
+        (ahead.get().waiting).checked_sub(file.get().waiting.length()).unwrap()
+    );
+    put!(file, waiting, new_list::<Id<compiler::QueuedParseTask>>());
+    ()
+}

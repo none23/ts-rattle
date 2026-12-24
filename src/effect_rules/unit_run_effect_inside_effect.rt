@@ -11,125 +11,96 @@ pub struct RunEffectInsideEffectMatch {
     pub is_nested_scope: bool,
     pub generator_function: Id<ast::Node>,
 }
-pub fn effect_run_method(h: &Heap, tp: Id<effect_typeparser::TypeParser>, callee: Id<ast::Node>) -> Res<Bytes> {
-    for name in crate::list(
-        h,
-        vec![
-            h.bytes(b"runSync"),
-            h.bytes(b"runPromise"),
-            h.bytes(b"runFork"),
-            h.bytes(b"runCallback"),
-        ],
-    )
-    .walk(h)
-    {
-        if effect_typeparser::is_node_reference_to_effect_module_api(h, tp, Some(callee), name)? {
-            return Ok(name);
+pub fn effect_run_method(tp: Id<effect_typeparser::TypeParser>, callee: Id<ast::Node>) -> Bytes {
+    for name in [
+        bytes!(537361653, b"runSync"),
+        bytes!(537361656, b"runPromise"),
+        bytes!(537361660, b"runFork"),
+        bytes!(537361663, b"runCallback"),
+    ] {
+        if effect_typeparser::is_node_reference_to_effect_module_api(tp, Some(callee), name) {
+            return name;
         }
     }
-    Ok(h.bytes(b""))
+    bytes!(536871491, b"")
 }
 
-pub fn enclosing_effect_generator(
-    h: &Heap,
-    tp: Id<effect_typeparser::TypeParser>,
-    node: Id<ast::Node>,
-) -> Res<Option<Id<ast::Node>>> {
-    let direct = effect_typeparser::get_effect_yield_generator_function(h, tp, Some(node))?;
+pub fn enclosing_effect_generator(tp: Id<effect_typeparser::TypeParser>, node: Id<ast::Node>) -> Option<Id<ast::Node>> {
+    let direct = effect_typeparser::get_effect_yield_generator_function(tp, Some(node));
     if (direct).is_some() {
-        return Ok(Some((direct).unwrap()));
+        return Some((direct).unwrap());
     };
-    let mut current = node.read(h).parent;
+    let mut current = node.get().parent;
     while (current).is_some() {
         {
-            if ((effect_typeparser::get_effect_context_flags(h, tp, Some((current).unwrap()))? & 2i64) != 0i64) {
-                let enclosing =
-                    effect_typeparser::get_effect_yield_generator_function(h, tp, Some((current).unwrap()))?;
+            if ((effect_typeparser::get_effect_context_flags(tp, Some((current).unwrap())) & 2i64) != 0i64) {
+                let enclosing = effect_typeparser::get_effect_yield_generator_function(tp, Some((current).unwrap()));
                 if (enclosing).is_some() {
-                    return Ok(Some((enclosing).unwrap()));
+                    return Some((enclosing).unwrap());
                 }
             };
-            current = (current).unwrap().read(h).parent;
+            current = (current).unwrap().get().parent;
         };
     }
-    Ok(None)
+    None
 }
 
 pub fn analyze_run_effect_inside_effect(
-    h: &Heap,
     tp: Id<effect_typeparser::TypeParser>,
     sf: Id<ast::SourceFile>,
-) -> Res<List<Id<effect_rules::RunEffectInsideEffectMatch>>> {
+) -> List<Id<effect_rules::RunEffectInsideEffectMatch>> {
     let results: List<Id<effect_rules::RunEffectInsideEffectMatch>> =
-        new_list::<Id<effect_rules::RunEffectInsideEffectMatch>>(h);
-    for node in effect_typeparser::node_order(h, tp, sf)?.read(h).nodes.walk(h) {
-        if ((node.read(h).kind != ast::Kind::CallExpression) || (ast::node_arguments(h, node)?.length(h) == 0i64)) {
+        list_to_push::<Id<effect_rules::RunEffectInsideEffectMatch>>();
+    for node in effect_typeparser::node_order(tp, sf).get().nodes.walk() {
+        if ((node.get().kind != ast::Kind::CallExpression) || (ast::node_arguments(node).length() == 0i64)) {
             continue;
         };
-        let callee = effect_rules::node_expression(h, node)?;
-        let method = effect_rules::effect_run_method(h, tp, callee)?;
-        if (method.length(h) == 0i64) {
+        let callee = effect_rules::node_expression(node);
+        let method = effect_rules::effect_run_method(tp, callee);
+        if (method.length() == 0i64) {
             continue;
         };
-        let generator_fn = effect_rules::enclosing_effect_generator(h, tp, node)?;
+        let generator_fn = effect_rules::enclosing_effect_generator(tp, node);
         if (generator_fn).is_none() {
             continue;
         };
-        let body = ast::node_body(h, (generator_fn).unwrap())?;
-        if (((body).is_none() || ((body).unwrap().read(h).kind != ast::Kind::Block))
-            || (ast::node_statements(h, (body).unwrap())?.length(h) == 0i64))
+        let body = ast::node_body((generator_fn).unwrap());
+        if (((body).is_none() || ((body).unwrap().get().kind != ast::Kind::Block))
+            || (ast::node_statements((body).unwrap()).length() == 0i64))
         {
             continue;
         };
-        results.push(
-            h,
-            alloc(
-                h,
-                effect_rules::RunEffectInsideEffectMatch {
-                    source_file: sf,
-                    location: effect_rules::rule_error_range(h, tp, sf, callee)?,
-                    call_node: node,
-                    callee_node: callee,
-                    method_name: method,
-                    is_nested_scope: (!ast::same_node(
-                        h,
-                        ast::containing_function(h, node)?,
-                        Some((generator_fn).unwrap()),
-                    )?),
-                    generator_function: (generator_fn).unwrap(),
-                },
-            ),
-        );
+        results.push(alloc(effect_rules::RunEffectInsideEffectMatch {
+            source_file: sf,
+            location: effect_rules::rule_error_range(tp, sf, callee),
+            call_node: node,
+            callee_node: callee,
+            method_name: method,
+            is_nested_scope: (!ast::same_node(ast::containing_function(node), Some((generator_fn).unwrap()))),
+            generator_function: (generator_fn).unwrap(),
+        }));
     }
-    Ok(results)
+    results
 }
 
-pub fn run_run_effect_inside_effect(
-    h: &Heap,
-    ctx: Id<effect_rules::RuleContext>,
-) -> Res<List<Id<diagnostics::Diagnostic>>> {
-    let results: List<Id<diagnostics::Diagnostic>> = new_list::<Id<diagnostics::Diagnostic>>(h);
-    let v4 =
-        (effect_typeparser::supported_effect_version(h, ctx.read(h).tp)? == effect_typeparser::EffectMajorVersion::V4);
-    for found in effect_rules::analyze_run_effect_inside_effect(h, ctx.read(h).tp, ctx.read(h).source_file)?.walk(h) {
-        let args = crate::list(h, vec![effect_rules::source_text(h, ctx, found.read(h).callee_node)?]);
+pub fn run_run_effect_inside_effect(ctx: Id<effect_rules::RuleContext>) -> List<Id<diagnostics::Diagnostic>> {
+    let results: List<Id<diagnostics::Diagnostic>> = list_to_push::<Id<diagnostics::Diagnostic>>();
+    let v4 = (effect_typeparser::supported_effect_version(ctx.get().tp) == effect_typeparser::EffectMajorVersion::V4);
+    for found in effect_rules::analyze_run_effect_inside_effect(ctx.get().tp, ctx.get().source_file).walk() {
+        let args = crate::list([effect_rules::source_text(ctx, found.get().callee_node)]);
         let mut code = 377024i64;
-        if found.read(h).is_nested_scope {
-            args.push(h, found.read(h).method_name);
+        if found.get().is_nested_scope {
+            args.push(found.get().method_name);
             code = if v4 { 377074i64 } else { 377025i64 };
         };
-        results.push(
-            h,
-            effect_rules::new_diagnostic(
-                h,
-                ctx,
-                found.read(h).source_file,
-                found.read(h).location,
-                code,
-                new_list::<Id<diagnostics::Diagnostic>>(h),
-                args,
-            )?,
-        );
+        results.push(effect_rules::new_diagnostic(
+            ctx,
+            found.get().source_file,
+            found.get().location,
+            code,
+            new_list::<Id<diagnostics::Diagnostic>>(),
+            args,
+        ));
     }
-    Ok(results)
+    results
 }

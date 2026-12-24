@@ -4,24 +4,6 @@ use crate::*;
 // Microsoft TypeScript, Apache-2.0; checker.go21298–21386 at fed0bf241.
 // Value/name/origin links and resolved types remain with their canonical owners.
 #[derive(Clone, Copy)]
-pub struct CheckerMappedMemberLinks {
-    pub key_type: Option<Id<checker::Type>>,
-}
-pub fn checker_mapped_member_links(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    symbol: Id<ast::Symbol>,
-) -> Res<Id<checker::CheckerMappedMemberLinks>> {
-    let key = checker::checker_Checker_key(h, checker, symbol)?;
-    let mut links = checker.read(h).mapped_symbol_links.lookup(h, key);
-    if (links).is_none() {
-        links = Some(alloc(h, checker::CheckerMappedMemberLinks { key_type: None }));
-        checker.read(h).mapped_symbol_links.insert(h, key, (links).unwrap());
-    };
-    Ok((links).unwrap())
-}
-
-#[derive(Clone, Copy)]
 pub struct CheckerMappedMemberCollector {
     pub checker: Id<checker::Checker>,
     pub type_: Id<checker::Type>,
@@ -33,38 +15,30 @@ pub struct CheckerMappedMemberCollector {
     pub link_declarations: bool,
     pub members: Id<ast::SymbolTable>,
     pub indices: Option<List<Id<checker::IndexInfo>>>,
+    pub visited: Option<Id<ast::Symbol>>,
 }
 pub fn checker_CheckerMappedMemberCollector_checker_TypeVisitor_visit_type(
-    h: &Heap,
     self_: Id<checker::CheckerMappedMemberCollector>,
     key: Id<checker::Type>,
-) -> Res<()> {
-    let name = self_.read(h).name_type;
+) -> () {
+    let name = self_.get().name_type;
     let mut property_name = key;
     if (name).is_some() {
         property_name = checker::checker_TypeInstantiationEngine_checker_TypeInstantiator_instantiate_type(
-            h,
-            checker::checker_type_services(h, self_.read(h).checker)?
-                .read(h)
-                .instantiation,
+            checker::checker_type_services(self_.get().checker).get().instantiation,
             (name).unwrap(),
             checker::append_type_mapping(
-                h,
-                checker::checker_Type_mapper(h, self_.read(h).type_)?,
-                self_.read(h).parameter,
+                checker::checker_Type_mapper(self_.get().type_),
+                self_.get().parameter,
                 key,
-            )?,
-        )?;
+            ),
+        );
     };
     checker::for_each_type(
-        h,
         property_name,
-        pack(alloc(
-            h,
-            checker::CheckerMappedMemberNameVisitor { collector: self_, key },
-        )),
-    )?;
-    Ok(())
+        pack(alloc(checker::CheckerMappedMemberNameVisitor { collector: self_, key })),
+    );
+    ()
 }
 
 #[derive(Clone, Copy)]
@@ -73,287 +47,441 @@ pub struct CheckerMappedMemberNameVisitor {
     pub key: Id<checker::Type>,
 }
 pub fn checker_CheckerMappedMemberNameVisitor_checker_TypeVisitor_visit_type(
-    h: &Heap,
     self_: Id<checker::CheckerMappedMemberNameVisitor>,
     name: Id<checker::Type>,
-) -> Res<()> {
-    checker::checker_mapped_member_add(h, self_.read(h).collector, self_.read(h).key, name)?;
-    Ok(())
+) -> () {
+    checker::checker_mapped_member_add(self_.get().collector, self_.get().key, name);
+    ()
 }
 
-pub fn checker_resolve_mapped_type_members(
-    h: &Heap,
-    checker: Id<checker::Checker>,
-    type_: Id<checker::Type>,
-) -> Res<()> {
-    let members = ast::symbol_table(h)?;
+pub fn checker_resolve_mapped_type_members(checker: Id<checker::Checker>, type_: Id<checker::Type>) -> () {
     // Native publishes an empty resolved object before resolving recursive inputs.
-    checker::checker_set_structured_type_members(h, checker, type_, None, None, None, None)?;
-    let declarations = checker::checker_type_services(h, checker)?.read(h).declarations;
-    let parameter = checker::checker_MappedTypeDeclarations_get_type_parameter(h, declarations, type_)?;
-    let constraint = checker::checker_MappedTypeDeclarations_get_constraint_type(h, declarations, type_)?;
-    let mapped = match checker::checker_Type_target(h, type_)? {
+    checker::checker_set_structured_type_members(checker, type_, None, None, None, None);
+    let declarations = checker::checker_type_services(checker).get().declarations;
+    let parameter = checker::checker_MappedTypeDeclarations_get_type_parameter(declarations, type_);
+    let constraint = checker::checker_MappedTypeDeclarations_get_constraint_type(declarations, type_);
+    let mapped = match checker::checker_Type_target(type_) {
         Some(_value1) => _value1,
         None => type_,
     };
-    let name = checker::checker_MappedTypeDeclarations_get_name_type(h, declarations, mapped)?;
-    let link_declarations = (checker::checker_element_access_mapped_name_type_kind(h, checker, mapped)? != 2i64);
-    let template = checker::checker_MappedTypeDeclarations_get_template_type(h, declarations, mapped)?;
-    let modifiers = checker::checker_ApparentTypes_get(
-        h,
-        checker::checker_structured_apparent_types(h, checker)?,
-        checker::checker_MappedTypeDeclarations_get_modifiers_type(h, declarations, type_)?,
-    )?;
-    let collector = alloc(
-        h,
-        checker::CheckerMappedMemberCollector {
-            checker,
-            type_,
-            parameter,
-            name_type: name,
-            template,
-            modifiers,
-            template_modifiers: checker::mapped_type_modifiers(h, type_)?,
-            link_declarations,
-            members,
-            indices: None,
-        },
+    let name = checker::checker_MappedTypeDeclarations_get_name_type(declarations, mapped);
+    let link_declarations = (checker::checker_element_access_mapped_name_type_kind(checker, mapped) != 2i64);
+    let template = checker::checker_MappedTypeDeclarations_get_template_type(declarations, mapped);
+    let modifiers = early_checker_ApparentTypes_get!(
+        checker::checker_structured_apparent_types(checker),
+        checker::checker_MappedTypeDeclarations_get_modifiers_type(declarations, type_)
     );
-    if checker::checker_MappedTypeDeclarations_is_keyof_constraint_declaration(h, declarations, type_)? {
-        checker::visit_mapped_property_keys(
-            h,
-            pack(checker.read(h).host),
-            modifiers,
-            checker::type_bit(h, checker::TypeFlag::StringOrNumberLiteralOrUnique)?,
-            false,
-            checker.read(h).types.read(h).string_type,
-            pack(collector),
-        )?;
-    } else {
-        checker::for_each_type(
-            h,
-            checker::checker_mapped_lower_bound_of_key_type(h, checker, constraint)?,
-            pack(collector),
-        )?;
+    let homomorphic = checker::checker_MappedTypeDeclarations_is_keyof_constraint_declaration(declarations, type_);
+    // The properties of a module can include types, which lookups leave out.
+    let owner = modifiers.get().symbol;
+    let exports = ((owner).is_some() && ((((owner).unwrap().get().flags as i64) & 512i64) != 0i64));
+    if (((homomorphic && (name).is_none()) && (!exports)) && (((modifiers.get().flags as i64) & 1048576i64) != 0i64)) {
+        let source = early_checker_resolve_structured_type_members!(checker, modifiers);
+        let own = match source.get().members {
+            Some(_value2) => _value2,
+            None => checker.get().no_members,
+        };
+        let shape = checker::checker_mapped_member_shape(checker, own, checker::mapped_type_modifiers(type_));
+        if ((shape).is_some()
+            && (match source.get().index_infos {
+                Some(_value3) => _value3,
+                None => no_items::<Id<checker::IndexInfo>>(),
+            }
+            .length()
+                == 0i64))
+        {
+            let result = if ((shape).unwrap().get().symbols.length() == 0i64) {
+                let _: Option<()> = { None };
+                None
+            } else {
+                Some({ checker::mapped_members(own, type_, (shape).unwrap()) })
+            };
+            checker::checker_publish_type_members(type_, result, None, None, None);
+            return ();
+        }
     };
-    checker::checker_set_structured_type_members(
-        h,
+    let members = ast::symbol_table();
+    let collector = alloc(checker::CheckerMappedMemberCollector {
         checker,
         type_,
-        Some(members),
-        None,
-        None,
-        collector.read(h).indices,
-    )?;
-    Ok(())
+        parameter,
+        name_type: name,
+        template,
+        modifiers,
+        template_modifiers: checker::mapped_type_modifiers(type_),
+        link_declarations,
+        members,
+        indices: None,
+        visited: None,
+    });
+    if homomorphic {
+        for property in match checker::checker_get_properties_of_type(checker, modifiers) {
+            Some(_value4) => _value4,
+            None => no_items::<Id<ast::Symbol>>(),
+        }
+        .walk()
+        {
+            put!(collector, visited, if exports { None } else { Some(property) });
+            checker::checker_CheckerMappedMemberCollector_checker_TypeVisitor_visit_type(
+                collector,
+                checker::checker_get_literal_type_from_property(checker, property, 19456i64, false),
+            );
+        }
+        put!(collector, visited, None);
+        checker::visit_mapped_index_keys(
+            checker.get().host,
+            modifiers,
+            false,
+            checker.get().types.get().string_type,
+            pack(collector),
+        );
+    } else {
+        checker::for_each_type(
+            checker::checker_mapped_lower_bound_of_key_type(checker, constraint),
+            pack(collector),
+        );
+    };
+    checker::checker_set_structured_type_members(checker, type_, Some(members), None, None, collector.get().indices);
+    ()
 }
 
 pub fn checker_mapped_member_add(
-    h: &Heap,
     state: Id<checker::CheckerMappedMemberCollector>,
     key: Id<checker::Type>,
     name_type: Id<checker::Type>,
-) -> Res<()> {
-    let checker = state.read(h).checker;
-    if (!checker::is_type_usable_as_property_name(h, name_type)?) {
-        if (checker::checker_structured_valid_index_key_type(h, checker, name_type)?
-            || ((name_type.read(h).flags
-                & (checker::type_bit(h, checker::TypeFlag::Any)? | checker::type_bit(h, checker::TypeFlag::Enum)?))
-                != 0i64))
+) -> () {
+    let checker = state.get().checker;
+    if (!checker::is_type_usable_as_property_name(name_type)) {
+        if (checker::checker_structured_valid_index_key_type(checker, name_type)
+            || (((name_type.get().flags as i64) & (1i64 | 65536i64)) != 0i64))
         {
-            checker::checker_mapped_member_add_index(h, state, key, name_type)?;
+            checker::checker_mapped_member_add_index(state, key, name_type);
         };
-        return Ok(());
+        return ();
     };
-    let name = checker::property_name_from_type(h, name_type)?;
-    let existing = ast::ast_SymbolTable_get(h, state.read(h).members, name)?;
+    let name = checker::property_name_from_type(name_type);
+    let existing = ast::ast_SymbolTable_get(state.get().members, name);
     if (existing).is_none() {
-        checker::checker_mapped_member_add_property(h, state, key, name_type, name)?;
-        return Ok(());
+        checker::checker_mapped_member_add_property(state, key, name_type, name);
+        return ();
     };
-    let values = checker::checker_CheckerSignatureSymbolHost_checker_SignatureSymbolHost_links(
-        h,
-        alloc(h, checker::CheckerSignatureSymbolHost { checker }),
-        (existing).unwrap(),
-    )?;
-    let mapped = checker::checker_mapped_member_links(h, checker, (existing).unwrap())?;
-    put!(
-        h,
+    let values = checker::checker_Checker_links(checker, (existing).unwrap());
+    put_rare!(
         values,
         name_type,
         Some(checker::checker_UnionTypeConstructor_get_union_type(
-            h,
-            checker.read(h).unions,
-            Some(crate::list(
-                h,
-                vec![
-                    match values.read(h).name_type {
-                        Some(_value1) => _value1,
-                        None =>
-                            return Err(h.panic_at(
-                                "checker.checker_mapped_member_add",
-                                h.text("Mapped member name type missing")
-                            )),
-                    },
-                    name_type
-                ]
-            )),
+            checker.get().unions,
+            Some(crate::locals().items([
+                match values.get().rare.and_then(|rare| rare.get().name_type) {
+                    Some(_value1) => _value1,
+                    None => panic_at(
+                        text!(536898020, "checker.checker_mapped_member_add"),
+                        text!(536898027, "Mapped member name type missing")
+                    ),
+                },
+                name_type
+            ])),
             checker::UnionReduction::Literal,
             None,
             None
-        )?)
+        )),
+        checker::CheckerSymbolLinksRare
     );
-    put!(
-        h,
-        mapped,
+    put_rare!(
+        values,
         key_type,
         Some(checker::checker_UnionTypeConstructor_get_union_type(
-            h,
-            checker.read(h).unions,
-            Some(crate::list(
-                h,
-                vec![
-                    match mapped.read(h).key_type {
-                        Some(_value2) => _value2,
-                        None =>
-                            return Err(h.panic_at(
-                                "checker.checker_mapped_member_add",
-                                h.text("Mapped member key type missing")
-                            )),
-                    },
-                    key
-                ]
-            )),
+            checker.get().unions,
+            Some(crate::locals().items([
+                match values.get().rare.and_then(|rare| rare.get().key_type) {
+                    Some(_value2) => _value2,
+                    None => panic_at(
+                        text!(536898020, "checker.checker_mapped_member_add"),
+                        text!(536898033, "Mapped member key type missing")
+                    ),
+                },
+                key
+            ])),
             checker::UnionReduction::Literal,
             None,
             None
-        )?)
+        )),
+        checker::CheckerSymbolLinksRare
     );
-    Ok(())
+    ()
 }
 
 pub fn checker_mapped_member_add_property(
-    h: &Heap,
     state: Id<checker::CheckerMappedMemberCollector>,
     key: Id<checker::Type>,
     name_type: Id<checker::Type>,
     name: Bytes,
-) -> Res<()> {
-    let checker = state.read(h).checker;
-    let modifiers = state.read(h).template_modifiers;
+) -> () {
+    let checker = state.get().checker;
+    let modifiers = state.get().template_modifiers;
     let mut original: Option<Id<ast::Symbol>> = None;
-    if checker::is_type_usable_as_property_name(h, key)? {
-        original = checker::checker_get_property_of_type(
-            h,
-            checker,
-            state.read(h).modifiers,
-            checker::property_name_from_type(h, key)?,
-        )?;
-    };
-    let optional = (((modifiers & checker::mapped_modifier_bit(h, checker::MappedTypeModifier::IncludeOptional)?)
-        != 0i64)
-        || ((((modifiers & checker::mapped_modifier_bit(h, checker::MappedTypeModifier::ExcludeOptional)?) == 0i64)
-            && (original).is_some())
-            && (((original).unwrap().read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Optional)?) != 0i64)));
-    let readonly = (((modifiers & checker::mapped_modifier_bit(h, checker::MappedTypeModifier::IncludeReadonly)?)
-        != 0i64)
-        || ((((modifiers & checker::mapped_modifier_bit(h, checker::MappedTypeModifier::ExcludeReadonly)?) == 0i64)
-            && (original).is_some())
-            && checker::checker_identifier_readonly_symbol(h, checker, (original).unwrap())?));
-    let strip_optional = (((checker.read(h).strict_null_checks && (!optional)) && (original).is_some())
-        && (((original).unwrap().read(h).flags & ast::symbol_bit(h, ast::SymbolFlag::Optional)?) != 0i64));
-    let mut late = 0i64;
-    if (original).is_some() {
-        late = ((original).unwrap().read(h).check_flags & ast::check_bit(h, ast::CheckFlag::Late)?);
-    };
-    let mut flags = ast::symbol_bit(h, ast::SymbolFlag::Property)?;
-    if optional {
-        flags = (flags | ast::symbol_bit(h, ast::SymbolFlag::Optional)?);
-    };
-    let mut checks = (late | ast::check_bit(h, ast::CheckFlag::Mapped)?);
-    if readonly {
-        checks = (checks | ast::check_bit(h, ast::CheckFlag::Readonly)?);
-    };
-    if strip_optional {
-        checks = (checks | ast::check_bit(h, ast::CheckFlag::StripOptional)?);
-    };
-    let property = checker::checker_SymbolFactory_new_symbol(h, checker.read(h).symbols, flags, name, checks)?;
-    let links = checker::checker_CheckerSignatureSymbolHost_checker_SignatureSymbolHost_links(
-        h,
-        alloc(h, checker::CheckerSignatureSymbolHost { checker }),
-        property,
-    )?;
-    put!(h, links, containing_type, Some(state.read(h).type_));
-    put!(h, links, name_type, Some(name_type));
-    put!(
-        h,
-        checker::checker_mapped_member_links(h, checker, property)?,
-        key_type,
-        Some(key)
-    );
-    if (original).is_some() {
-        put!(h, links, synthetic_origin, Some((original).unwrap()));
-        if state.read(h).link_declarations {
-            put!(h, property, declarations, (original).unwrap().read(h).declarations);
+    if checker::is_type_usable_as_property_name(key) {
+        let key_name = if checker::same_type(Some(key), Some(name_type)) {
+            name
+        } else {
+            checker::property_name_from_type(key)
+        };
+        original = state.get().visited;
+        if ((original).is_none() || !same_bytes((original).unwrap().get().name, key_name)) {
+            original = checker::checker_get_property_of_type(checker, state.get().modifiers, key_name);
         }
     };
-    ast::ast_SymbolTable_set(h, state.read(h).members, name, property)?;
-    Ok(())
+    let host = checker.get().host;
+    put!(
+        host,
+        next_symbol_id,
+        (host.get().next_symbol_id).checked_add(1i64).unwrap()
+    );
+    let links = alloc(checker::CheckerSymbolLinks {
+        owner: host.get().symbol_identity_owner,
+        value_type: None,
+        target: None,
+        mapper: None,
+        origin: original,
+        reference_kinds: 0,
+        rare: Some(alloc(checker::CheckerSymbolLinksRare {
+            write_type: None,
+            name_type: Some(name_type),
+            containing_type: Some(state.get().type_),
+            deferred_type: None,
+            key_type: Some(key),
+            alias: None,
+            second_origin: None,
+        })),
+    });
+    let symbol = checker::checker_mapped_member_model(checker, modifiers, original, name);
+    if (!state.get().link_declarations) {
+        put!(symbol, declarations, None);
+    };
+    set_aside!(symbol, links, Some(links));
+    ast::ast_SymbolTable_set(state.get().members, name, symbol);
+    ()
+}
+
+// What a mapped member has from the property it maps and from the modifiers.
+pub fn checker_mapped_member_model(
+    checker: Id<checker::Checker>,
+    modifiers: i64,
+    original: Option<Id<ast::Symbol>>,
+    name: Bytes,
+) -> Id<ast::Symbol> {
+    let optional = (((modifiers & 4i64) != 0i64)
+        || ((((modifiers & 8i64) == 0i64) && (original).is_some())
+            && ((((original).unwrap().get().flags as i64) & 16777216i64) != 0i64)));
+    let readonly = (((modifiers & 1i64) != 0i64)
+        || ((((modifiers & 2i64) == 0i64) && (original).is_some())
+            && checker::checker_identifier_readonly_symbol(checker, (original).unwrap())));
+    let strip_optional = (((checker.get().strict_null_checks && (!optional)) && (original).is_some())
+        && ((((original).unwrap().get().flags as i64) & 16777216i64) != 0i64));
+    let mut late = 0i64;
+    if (original).is_some() {
+        late = (((original).unwrap().get().check_flags as i64) & 32768i64);
+    };
+    let mut flags = 4i64;
+    if optional {
+        flags = (flags | 16777216i64);
+    };
+    let mut checks = (late | 2097152i64);
+    if readonly {
+        checks = (checks | 8i64);
+    };
+    if strip_optional {
+        checks = (checks | 4194304i64);
+    };
+    let symbol = checker::checker_SymbolFactory_new_symbol(checker.get().symbols, flags, name, checks);
+    put!(symbol, declarations, (original).and_then(|it| it.get().declarations));
+    symbol
+}
+
+// What all types that map the members of one shape with the same modifiers have in common.
+// Null if a member would not have the name of its property.
+pub fn checker_mapped_member_shape(
+    checker: Id<checker::Checker>,
+    source: Id<checker::TypeMembers>,
+    modifiers: i64,
+) -> Option<Id<checker::MemberShape>> {
+    let from = early_checker_member_shape!(checker, source);
+    let known = match from.get().mapped {
+        Some(_value1) => _value1,
+        None => no_items::<Id<checker::MemberShape>>(),
+    };
+    for shape in known.walk() {
+        if (shape.get().modifiers == modifiers) {
+            return Some(shape);
+        }
+    }
+    let symbols: List<Id<ast::Symbol>> = list_to_push::<Id<ast::Symbol>>();
+    let names: List<Id<checker::Type>> = list_to_push::<Id<checker::Type>>();
+    let places: List<i64> = list_to_push::<i64>();
+    {
+        let mut i = 0i64;
+        while (i < from.get().symbols.length()) {
+            {
+                let property = from.get().symbols.item(i);
+                let name = checker::checker_member_name_type(checker, from, i);
+                if checker::is_type_usable_as_property_name(name) {
+                    if !same_bytes(checker::property_name_from_type(name), property.get().name) {
+                        return None;
+                    };
+                    symbols.push(checker::checker_mapped_member_model(
+                        checker,
+                        modifiers,
+                        Some(property),
+                        property.get().name,
+                    ));
+                    names.push(name);
+                    places.push(i);
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    let order = checker::checker_member_order(checker, symbols, None);
+    let shape = checker::new_member_shape(
+        checker::checker_symbols_at(symbols, order),
+        None,
+        None,
+        Some(checker::ordered_positions(places, order)),
+    );
+    put!(
+        shape,
+        names,
+        if (order).is_none() {
+            Some(names)
+        } else {
+            Some(checker::checker_types_at(names, (order).unwrap()))
+        }
+    );
+    put!(shape, modifiers, modifiers);
+    put!(from, mapped, Some(known.concat(crate::locals().items([shape]))));
+    Some(shape)
+}
+
+pub fn checker_types_at(types: List<Id<checker::Type>>, positions: List<i64>) -> List<Id<checker::Type>> {
+    let result: List<Id<checker::Type>> = crate::list_for::<Id<checker::Type>>(positions.length());
+    for position in positions.walk() {
+        result.push(types.item(position));
+    }
+    result
+}
+
+pub fn checker_create_mapped_member(
+    checker: Id<checker::Checker>,
+    members: Id<checker::TypeMembers>,
+    shape: Id<checker::MemberShape>,
+    position: i64,
+) -> Id<ast::Symbol> {
+    let model = shape.get().symbols.item(position);
+    let name = match shape.get().names {
+        Some(_value1) => _value1,
+        None => panic_at(
+            text!(536898039, "checker.checker_create_mapped_member"),
+            text!(536898046, "Mapped members have no names"),
+        ),
+    }
+    .item(position);
+    let place = match shape.get().places {
+        Some(_value2) => _value2,
+        None => panic_at(
+            text!(536898039, "checker.checker_create_mapped_member"),
+            text!(536898052, "Mapped members have no places"),
+        ),
+    }
+    .item(position);
+    let source = match members.get().source {
+        Some(_value3) => _value3,
+        None => panic_at(
+            text!(536898039, "checker.checker_create_mapped_member"),
+            text!(536898058, "Mapped members have no source"),
+        ),
+    };
+    let host = checker.get().host;
+    put!(
+        host,
+        next_symbol_id,
+        (host.get().next_symbol_id).checked_add(1i64).unwrap()
+    );
+    let types = members.get().types;
+    let type_ = match types {
+        Some(_it4) => _it4.at(position).flatten(),
+        None => None,
+    };
+    let links = alloc(checker::CheckerSymbolLinks {
+        owner: host.get().symbol_identity_owner,
+        value_type: type_,
+        target: None,
+        mapper: None,
+        origin: Some(checker::checker_member_at(checker, source, place)),
+        reference_kinds: 0,
+        rare: Some(alloc(checker::CheckerSymbolLinksRare {
+            write_type: None,
+            name_type: Some(name),
+            containing_type: members.get().mapped,
+            deferred_type: None,
+            key_type: Some(name),
+            alias: None,
+            second_origin: None,
+        })),
+    });
+    let symbol = checker::checker_SymbolFactory_linked_symbol(
+        checker.get().symbols,
+        (model.get().flags as i64),
+        model.get().name,
+        (model.get().check_flags as i64),
+        model.get().declarations,
+        None,
+        None,
+        links,
+    );
+    if ((types).is_some() && (type_).is_none()) {
+        checker::checker_TypeResolutionStack_name_member(checker.get().resolutions, members, position, symbol);
+    };
+    symbol
 }
 
 pub fn checker_mapped_member_add_index(
-    h: &Heap,
     state: Id<checker::CheckerMappedMemberCollector>,
     key: Id<checker::Type>,
     name_type: Id<checker::Type>,
-) -> Res<()> {
-    let checker = state.read(h).checker;
-    let modifiers = state.read(h).template_modifiers;
+) -> () {
+    let checker = state.get().checker;
+    let modifiers = state.get().template_modifiers;
     let mut index_key = name_type;
-    if ((name_type.read(h).flags
-        & (checker::type_bit(h, checker::TypeFlag::Any)? | checker::type_bit(h, checker::TypeFlag::String)?))
-        != 0i64)
-    {
-        index_key = checker.read(h).types.read(h).string_type;
-    } else if ((name_type.read(h).flags
-        & (checker::type_bit(h, checker::TypeFlag::Number)? | checker::type_bit(h, checker::TypeFlag::Enum)?))
-        != 0i64)
-    {
-        index_key = checker.read(h).types.read(h).number_type;
+    if (((name_type.get().flags as i64) & (1i64 | 32i64)) != 0i64) {
+        index_key = checker.get().types.get().string_type;
+    } else if (((name_type.get().flags as i64) & (64i64 | 65536i64)) != 0i64) {
+        index_key = checker.get().types.get().number_type;
     };
     let property_type = checker::checker_TypeInstantiationEngine_checker_TypeInstantiator_instantiate_type(
-        h,
-        checker::checker_type_services(h, checker)?.read(h).instantiation,
-        state.read(h).template,
+        checker::checker_type_services(checker).get().instantiation,
+        state.get().template,
         checker::append_type_mapping(
-            h,
-            checker::checker_Type_mapper(h, state.read(h).type_)?,
-            state.read(h).parameter,
+            checker::checker_Type_mapper(state.get().type_),
+            state.get().parameter,
             key,
-        )?,
-    )?;
+        ),
+    );
     let original = checker::checker_IndexInfoQueries_find_applicable(
-        h,
-        checker::checker_index_queries(h, checker)?,
-        checker::checker_get_index_infos_of_type(h, checker, state.read(h).modifiers)?,
+        checker::checker_index_queries(checker),
+        checker::checker_get_index_infos_of_type(checker, state.get().modifiers),
         name_type,
-    )?;
-    let readonly = (((modifiers & checker::mapped_modifier_bit(h, checker::MappedTypeModifier::IncludeReadonly)?)
-        != 0i64)
-        || ((((modifiers & checker::mapped_modifier_bit(h, checker::MappedTypeModifier::ExcludeReadonly)?) == 0i64)
-            && (original).is_some())
-            && (original).unwrap().read(h).readonly));
+    );
+    let readonly = (((modifiers & 1i64) != 0i64)
+        || ((((modifiers & 2i64) == 0i64) && (original).is_some()) && (original).unwrap().get().readonly));
     put!(
-        h,
         state,
         indices,
         Some(checker::checker_intersection_members_append_index(
-            h,
             checker,
-            state.read(h).indices,
-            checker::new_index_info(h, Some(index_key), Some(property_type), readonly, None, None)?,
+            state.get().indices,
+            checker::new_index_info(Some(index_key), Some(property_type), readonly, None, None),
             true
-        )?)
+        ))
     );
-    Ok(())
+    ()
 }

@@ -7,9 +7,9 @@ use crate::*;
 #[derive(Clone, Copy)]
 pub struct ParallelFilesParser {
     pub parser: Id<compiler::FilesParser>,
-    pub loader: Variant,
+    pub loader: Id<compiler::FileLoader>,
     pub group: Id<compiler::LoaderWorkGroup>,
-    pub tails: Map<Text, Job<i64>>,
+    pub tails: Map<Bytes, Job<i64>>,
 }
 #[derive(Clone, Copy)]
 pub struct ParallelParseWork {
@@ -17,23 +17,20 @@ pub struct ParallelParseWork {
     pub work: Id<compiler::QueuedParseTask>,
     pub predecessor: Option<Job<i64>>,
 }
-pub fn compiler_ParallelParseWork_compiler_LoaderWork_run(
-    h: &Heap,
-    self_: Id<compiler::ParallelParseWork>,
-) -> Res<i64> {
-    let previous = self_.read(h).predecessor;
+pub fn compiler_ParallelParseWork_compiler_LoaderWork_run(self_: Id<compiler::ParallelParseWork>) -> i64 {
+    let previous = self_.get().predecessor;
     if (previous).is_some() {
         // A failed earlier worker releases the mutex too; the group retains
         // that actual error and waits for every queued task before throwing.
         {
-            let _scope2 = (|| -> Res<Jump<i64, ()>> {
-                Ok(Jump::Next({
-                    (previous).unwrap().wait(h)?;
-                }))
-            })();
+            let _scope2 = protect(|| -> Jump<i64, ()> {
+                Jump::Next({
+                    (previous).unwrap().wait();
+                })
+            });
             match _scope2 {
                 Ok(Jump::Next(v)) => v,
-                Ok(Jump::Return(v)) => return Ok(v),
+                Ok(Jump::Return(v)) => return v,
                 Ok(Jump::Break) => unreachable!(),
                 Ok(Jump::Continue) => unreachable!(),
                 Err(error) => match error {
@@ -43,110 +40,91 @@ pub fn compiler_ParallelParseWork_compiler_LoaderWork_run(
                     _case1 if _case1.reason == Reason::ParseError => {
                         0i64;
                     }
-                    _ => return Err(error),
+                    _ => raise(error),
                 },
             }
         };
     };
-    compiler::files_parser_parallel_work(h, self_.read(h).owner, self_.read(h).work)?;
-    Ok(0i64)
+    compiler::files_parser_parallel_work(self_.get().owner, self_.get().work);
+    0i64
 }
 
 pub fn files_parser_parallel_start(
-    h: &Heap,
     owner: Id<compiler::ParallelFilesParser>,
     tasks: List<Id<compiler::ParseTask>>,
     depth: Big,
-) -> Res<()> {
-    for task in tasks.walk(h) {
-        if (task.read(h).path.length(h) == 0i64) {
-            return Err(h.panic_at(
-                "compiler.files_parser_parallel_start",
-                h.text("parse task must have a path key: ")
-                    .plus(h, path::path_message(h, task.read(h).file_name)?),
-            ));
+) -> () {
+    for task in tasks.walk() {
+        if (task.get().path.length() == 0i64) {
+            panic_at(
+                text!(536911842, "compiler.files_parser_parallel_start"),
+                crate::sum([
+                    text!(536911835, "parse task must have a path key: "),
+                    path::path_message(task.get().file_name),
+                ]),
+            );
         };
-        let key = task.read(h).path.to_hex(h);
-        let mut data = owner.read(h).parser.read(h).task_data.lookup(h, key);
+        let key = task.get().path;
+        let mut data = owner.get().parser.get().task_data.lookup(key);
         let existed = (data).is_some();
         if (data).is_none() {
-            let candidate = alloc(
-                h,
-                compiler::ParseTaskData {
-                    tasks: new_map::<Text, Id<compiler::ParseTask>>(h),
-                    lowest_depth: Big(9223372036854775807i128),
-                    started_sub_tasks: false,
-                    package_id: module::empty_package_id(h)?,
-                },
-            );
-            candidate
-                .read(h)
-                .tasks
-                .insert(h, task.read(h).file_name.to_hex(h), task);
-            owner.read(h).parser.read(h).task_data.insert(h, key, candidate);
+            let candidate = alloc(compiler::ParseTaskData {
+                tasks: new_map::<Bytes, Id<compiler::ParseTask>>(),
+                lowest_depth: Big(9223372036854775807i128),
+                started_sub_tasks: false,
+                package_id: module::empty_package_id(),
+            });
+            candidate.get().tasks.insert(task.get().file_name, task);
+            owner.get().parser.get().task_data.insert(key, candidate);
             data = Some(candidate);
         };
-        let work = alloc(
-            h,
-            compiler::QueuedParseTask {
-                task,
-                data: match data {
-                    Some(_value1) => _value1,
-                    None => {
-                        return Err(h.panic_at(
-                            "compiler.files_parser_parallel_start",
-                            h.text("Parse task registration missing"),
-                        ));
-                    }
-                },
-                existed,
-                depth,
+        let work = alloc(compiler::QueuedParseTask {
+            task,
+            data: match data {
+                Some(_value1) => _value1,
+                None => panic_at(
+                    text!(536911842, "compiler.files_parser_parallel_start"),
+                    text!(536911849, "Parse task registration missing"),
+                ),
             },
-        );
-        let job = alloc(
-            h,
-            compiler::ParallelParseWork {
-                owner,
-                work,
-                predecessor: owner.read(h).tails.lookup(h, key),
-            },
-        );
-        let running = match compiler::loader_workgroup_queue(h, owner.read(h).group, pack(job))? {
+            existed,
+            depth,
+        });
+        let job = alloc(compiler::ParallelParseWork {
+            owner,
+            work,
+            predecessor: owner.get().tails.lookup(key),
+        });
+        let running = match compiler::loader_workgroup_queue(owner.get().group, pack(job)) {
             Some(_value2) => _value2,
-            None => {
-                return Err(h.panic_at(
-                    "compiler.files_parser_parallel_start",
-                    h.text("Parallel parser has a serial workgroup"),
-                ));
-            }
+            None => panic_at(
+                text!(536911842, "compiler.files_parser_parallel_start"),
+                text!(536911855, "Parallel parser has a serial workgroup"),
+            ),
         };
-        owner.read(h).tails.insert(h, key, running);
+        owner.get().tails.insert(key, running);
     }
-    Ok(())
+    ()
 }
 
 pub fn files_parser_run(
-    h: &Heap,
     parser: Id<compiler::FilesParser>,
-    loader: Variant,
+    loader: Id<compiler::FileLoader>,
     tasks: List<Id<compiler::ParseTask>>,
     single_threaded: bool,
-) -> Res<()> {
+) -> () {
     if single_threaded {
-        compiler::compiler_FilesParser_parse(h, parser, loader, tasks)?;
-        return Ok(());
+        compiler::compiler_FilesParser_parse(parser, loader, tasks);
+        return ();
     };
-    let group = compiler::loader_workgroup(h, false)?;
-    let owner = alloc(
-        h,
-        compiler::ParallelFilesParser {
-            parser,
-            loader,
-            group,
-            tails: new_map::<Text, Job<i64>>(h),
-        },
-    );
-    compiler::files_parser_parallel_start(h, owner, tasks, Big(0i128))?;
-    compiler::loader_workgroup_run(h, group)?;
-    Ok(())
+    let group = compiler::loader_workgroup(false);
+    let owner = alloc(compiler::ParallelFilesParser {
+        parser,
+        loader,
+        group,
+        tails: new_map::<Bytes, Job<i64>>(),
+    });
+    compiler::files_parser_parallel_start(owner, tasks, Big(0i128));
+    compiler::loader_workgroup_run(group);
+    ()
 }

@@ -1,1481 +1,1350 @@
 // Ported from ns_lsp_server/dispatch.baml
 use crate::*;
 
-pub fn log(h: &Heap, server: Id<lsp_server::Server>, kind: i64, message: Bytes) -> Res<()> {
-    project::lsp_log_message(h, Some(alloc(h, project::LSPLogger { server })), kind, message)?;
-    Ok(())
+pub fn log(server: Id<lsp_server::Server>, kind: i64, message: Bytes) -> () {
+    project::lsp_log_message(Some(crate::locals().hold(project::LSPLogger { server })), kind, message);
+    ()
 }
 
-pub fn close(h: &Heap, server: Id<lsp_server::Server>) -> Res<()> {
-    lsp_protocol::outgoing_cancel(h, server.read(h).outgoing, None)?;
-    Ok({
-        let _scope1 = (|| -> Res<Jump<(), ()>> {
-            lsp_server::close_session(h, server)?;
-            Ok(Jump::Next(()))
-        })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            lsp_protocol::outgoing_finish(h, server)?;
+pub fn close(server: Id<lsp_server::Server>) -> () {
+    lsp_protocol::outgoing_cancel(server.get().outgoing, None);
+    {
+        let mut _scope1_finish = || -> () {
+            {
+                lsp_protocol::outgoing_finish(server);
+            };
         };
-        match h.after_defer(_scope1) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        let mut _scope1_node = Scope::deferred(&mut _scope1_finish);
+        _scope1_node.enter();
+        let _scope1 = (|| -> Jump<(), ()> {
+            lsp_server::close_session(server);
+            Jump::Next(())
+        })();
+        _scope1_node.finish();
+        match _scope1 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 // Native handleShutdown closes the Session while its response writer stays live.
 // Run's final teardown owns stopping that writer after the client exits.
-pub fn close_session(h: &Heap, server: Id<lsp_server::Server>) -> Res<()> {
-    lsp_server::close_api_sessions(h, server)?;
-    lsp_server::close_adoption_queue(h, server.read(h).adoption_queue)?;
-    project_manager::cancel_snapshot(h, server)?;
-    project_manager::cancel_diagnostics(h, server)?;
-    put!(h, server, idle_deadline, Big(0i128));
+pub fn close_session(server: Id<lsp_server::Server>) -> () {
+    lsp_server::close_api_sessions(server);
+    lsp_server::close_adoption_queue(server.get().adoption_queue);
+    project_manager::cancel_snapshot(server);
+    project_manager::cancel_diagnostics(server);
+    put!(server, idle_deadline, Big(0i128));
     // Cancel/join before retiring the actual root snapshot or disposing IO.
-    project_manager::stop_performance_telemetry(h, server.read(h).performance)?;
-    put!(h, server, performance, None);
-    let manager = server.read(h).manager;
-    put!(h, server, editor, None);
-    put!(h, server, manager, None);
+    project_manager::stop_performance_telemetry(server.get().performance);
+    put!(server, performance, None);
+    let manager = server.get().manager;
+    put!(server, editor, None);
+    put!(server, manager, None);
     if (manager).is_some() {
-        project_manager::project_manager_Manager_close(h, (manager).unwrap())?;
+        project_manager::project_manager_Manager_close((manager).unwrap());
     };
-    let owner = server.read(h).owner;
+    let owner = server.get().owner;
     if (owner).is_some() {
-        contentmapper_project::close_session(h, (owner).unwrap())?;
-        api::close_checker_pool_owner(h, (owner).unwrap())?;
+        contentmapper_project::close_session((owner).unwrap());
+        api::close_checker_pool_owner((owner).unwrap());
     };
-    put!(h, server, pending, new_map::<Text, Id<lsp_server::PendingRequest>>(h));
-    put!(h, server, queued, new_list::<Id<lsp_protocol::IncomingMessage>>(h));
-    put!(
-        h,
-        server,
-        registrations,
-        new_list::<Id<lsp_server::WatchRegistration>>(h)
-    );
-    put!(h, server, watch_groups, new_list::<Id<lsp_server::WatchGroup>>(h));
-    put!(
-        h,
-        server,
-        desired_watch_groups,
-        new_list::<Id<lsp_server::WatchGroup>>(h)
-    );
-    put!(h, server, watch_transaction, None);
-    Ok(())
+    put!(server, pending, new_map::<Text, Id<lsp_server::PendingRequest>>());
+    put!(server, queued, new_list::<Id<lsp_protocol::IncomingMessage>>());
+    put!(server, registrations, new_list::<Id<lsp_server::WatchRegistration>>());
+    put!(server, watch_groups, new_list::<Id<lsp_server::WatchGroup>>());
+    put!(server, desired_watch_groups, new_list::<Id<lsp_server::WatchGroup>>());
+    put!(server, watch_transaction, None);
+    ()
 }
 
-pub fn request_snapshot(h: &Heap, server: Id<lsp_server::Server>, uri: Bytes) -> Res<Id<project_manager::Snapshot>> {
-    let editor = match server.read(h).editor {
+pub fn request_snapshot(server: Id<lsp_server::Server>, uri: Bytes) -> Id<project_manager::Snapshot> {
+    let editor = match server.get().editor {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "lsp_server.request_snapshot",
-                h.text("Language server editor not initialized"),
-            ));
-        }
+        None => panic_at(
+            text!(537383755, "lsp_server.request_snapshot"),
+            text!(537383005, "Language server editor not initialized"),
+        ),
     };
-    let manager = editor.read(h).projects;
-    let previous = manager.read(h).current;
+    let manager = editor.get().projects;
+    let previous = manager.get().current;
     if ((previous).is_some()
         && !same_bytes(
-            h,
-            (previous)
-                .unwrap()
-                .read(h)
-                .collection
-                .read(h)
-                .registry
-                .read(h)
-                .custom_name,
-            manager.read(h).custom_config,
+            (previous).unwrap().get().collection.get().registry.get().custom_name,
+            manager.get().custom_config,
         ))
     {
-        let changes = project_documents::project_documents_Documents_flush(h, editor.read(h).documents)?;
+        let changes = project_documents::project_documents_Documents_flush(editor.get().documents);
         let update = project_manager::update_request(
-            h,
-            project_documents::filesystem_view(
-                h,
-                project_documents::project_documents_OverlayFS_immutable_view(
-                    h,
-                    editor.read(h).documents.read(h).filesystem,
-                )?,
-            )?,
-            changes.read(h).overlays,
-        )?;
-        put!(h, update, changes, changes.read(h).summary);
-        put!(h, update, custom_config, Some(manager.read(h).custom_config));
-        update.read(h).requested_files.push(h, document_uri::file_name(h, uri)?);
+            project_documents::filesystem_view(project_documents::project_documents_OverlayFS_immutable_view(
+                editor.get().documents.get().filesystem,
+            )),
+            changes.get().overlays,
+        );
+        put!(update, changes, changes.get().summary);
+        put!(update, custom_config, Some(manager.get().custom_config));
+        update.get().requested_files.push(document_uri::file_name(uri));
         put!(
-            h,
             update,
             log_request,
-            project_manager::snapshot_log_request(h, 4i64, crate::list(h, vec![uri]), new_list::<Bytes>(h))?
+            project_manager::snapshot_log_request(4i64, crate::locals().items([uri]), crate::locals().list::<Bytes>())
         );
-        let next = project_manager::project_manager_Manager_update(h, manager, update)?;
-        project_manager::project_manager_Manager_retain(h, manager, next)?;
-        return Ok(next);
+        let next = project_manager::project_manager_Manager_update(manager, update);
+        project_manager::project_manager_Manager_retain(manager, next);
+        return next;
     };
-    project_manager::project_manager_Editor_request_file(h, editor, uri, false, true)
+    project_manager::project_manager_Editor_request_file(editor, uri, false, true)
 }
 
 // request_snapshot can fail before after_update takes the previous retain.
 // On success the caller owns one reference to the returned snapshot.
-pub fn acquire_document_snapshot(
-    h: &Heap,
-    server: Id<lsp_server::Server>,
-    uri: Bytes,
-) -> Res<Id<project_manager::Snapshot>> {
-    let editor = match server.read(h).editor {
+pub fn acquire_document_snapshot(server: Id<lsp_server::Server>, uri: Bytes) -> Id<project_manager::Snapshot> {
+    let editor = match server.get().editor {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "lsp_server.acquire_document_snapshot",
-                h.text("Language server editor not initialized"),
-            ));
-        }
+        None => panic_at(
+            text!(537383761, "lsp_server.acquire_document_snapshot"),
+            text!(537383005, "Language server editor not initialized"),
+        ),
     };
-    let previous = lsp_server::retain_current(h, server)?;
+    let previous = lsp_server::retain_current(server);
     let mut acquired: Option<Id<project_manager::Snapshot>> = None;
     let mut transferred = false;
-    Ok({
-        let _scope2 = (|| -> Res<Jump<Id<project_manager::Snapshot>, Id<project_manager::Snapshot>>> {
-            let snapshot = lsp_server::request_snapshot(h, server, uri)?;
-            acquired = Some(snapshot);
-            lsp_server::after_update(h, server, previous)?;
-            transferred = true;
-            Ok(Jump::Next(snapshot))
-        })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            if (acquired).is_none() {
-                if (previous).is_some() {
-                    project_manager::project_manager_Manager_release(h, editor.read(h).projects, (previous).unwrap())?;
+    {
+        let mut _scope2_finish = || -> () {
+            {
+                if (acquired).is_none() {
+                    if (previous).is_some() {
+                        project_manager::project_manager_Manager_release(editor.get().projects, (previous).unwrap());
+                    }
+                } else if (!transferred) {
+                    project_manager::project_manager_Manager_release(editor.get().projects, (acquired).unwrap());
                 }
-            } else if (!transferred) {
-                project_manager::project_manager_Manager_release(h, editor.read(h).projects, (acquired).unwrap())?;
-            }
+            };
         };
-        match h.after_defer(_scope2) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        let mut _scope2_node = Scope::deferred(&mut _scope2_finish);
+        _scope2_node.enter();
+        let _scope2 = (|| -> Jump<Id<project_manager::Snapshot>, Id<project_manager::Snapshot>> {
+            let snapshot = lsp_server::request_snapshot(server, uri);
+            acquired = Some(snapshot);
+            lsp_server::after_update(server, previous);
+            transferred = true;
+            Jump::Next(snapshot)
+        })();
+        _scope2_node.finish();
+        match _scope2 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 pub fn hover_preferences(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     params: Id<options::OptionObject>,
-) -> Res<Id<options::OptionObject>> {
-    let result = api::record(h)?;
-    for entry in server.read(h).preferences.read(h).entries.walk(h) {
-        options::options_OptionObject_set(h, result, entry.read(h).key, entry.read(h).value)?;
+) -> Id<options::OptionObject> {
+    let result = api::record();
+    for entry in server.get().preferences.get().entries.walk() {
+        options::options_OptionObject_set(result, entry.get().key, entry.get().value);
     }
-    let formats = api::items(
-        h,
-        lsp_server::at(
-            h,
-            Some(pack(server.read(h).capabilities)),
-            crate::list(
-                h,
-                vec![h.bytes(b"textDocument"), h.bytes(b"hover"), h.bytes(b"contentFormat")],
-            ),
-        )?,
-    )?;
-    if (formats.length(h) == 0i64) {
-        options::options_OptionObject_set(h, result, h.bytes(b"markupKind"), Some(pack(h.bytes(b"plaintext"))))?;
+    let formats = api::items(lsp_server::at(
+        Some(pack(server.get().capabilities)),
+        crate::locals().items([
+            bytes!(537382899, b"textDocument"),
+            bytes!(537383164, b"hover"),
+            bytes!(537383768, b"contentFormat"),
+        ]),
+    ));
+    if (formats.length() == 0i64) {
+        options::options_OptionObject_set(
+            result,
+            bytes!(537383772, b"markupKind").suffix(0),
+            Some(pack(bytes!(537383776, b"plaintext"))),
+        );
     } else {
-        options::options_OptionObject_set(h, result, h.bytes(b"markupKind"), formats.item(h, 0i64))?;
+        options::options_OptionObject_set(result, bytes!(537383772, b"markupKind").suffix(0), formats.item(0i64));
     };
     options::options_OptionObject_set(
-        h,
         result,
-        h.bytes(b"verbosityLevel"),
-        match options::options_OptionObject_value(h, params, h.bytes(b"verbosityLevel"))? {
+        bytes!(537383780, b"verbosityLevel").suffix(0),
+        match options::options_OptionObject_value(params, bytes!(537383780, b"verbosityLevel").suffix(0)) {
             Some(_value1) => Some(_value1),
-            None => Some(pack(alloc(h, Big(0i128)))),
+            None => Some(pack(alloc(Big(0i128)))),
         },
-    )?;
-    if ((options::options_OptionObject_value(h, result, h.bytes(b"maximumHoverLength"))?).is_none()
+    );
+    if ((options::options_OptionObject_value(result, bytes!(537378232, b"maximumHoverLength").suffix(0))).is_none()
         || equivalent(
-            h,
-            options::options_OptionObject_value(h, result, h.bytes(b"maximumHoverLength"))?,
-            Some(pack(alloc(h, Big(0i128)))),
+            options::options_OptionObject_value(result, bytes!(537378232, b"maximumHoverLength").suffix(0)),
+            Some(pack(alloc(Big(0i128)))),
         ))
     {
         options::options_OptionObject_set(
-            h,
             result,
-            h.bytes(b"maximumHoverLength"),
-            Some(pack(alloc(h, Big(500i128)))),
-        )?;
+            bytes!(537378232, b"maximumHoverLength").suffix(0),
+            Some(pack(alloc(Big(500i128)))),
+        );
     };
     options::options_OptionObject_set(
-        h,
         result,
-        h.bytes(b"hoverVerbosityLevel"),
+        bytes!(537383784, b"hoverVerbosityLevel").suffix(0),
         lsp_server::at(
-            h,
-            Some(pack(server.read(h).capabilities)),
-            crate::list(h, vec![h.bytes(b"experimental"), h.bytes(b"hoverVerbosityLevel")]),
-        )?,
-    )?;
+            Some(pack(server.get().capabilities)),
+            crate::locals().items([
+                bytes!(537361944, b"experimental"),
+                bytes!(537383784, b"hoverVerbosityLevel"),
+            ]),
+        ),
+    );
     options::options_OptionObject_set(
-        h,
         result,
-        h.bytes(b"visualStudio"),
+        bytes!(537383789, b"visualStudio").suffix(0),
         lsp_server::at(
-            h,
-            Some(pack(server.read(h).capabilities)),
-            crate::list(h, vec![h.bytes(b"_vs_supportsVisualStudioExtensions")]),
-        )?,
-    )?;
+            Some(pack(server.get().capabilities)),
+            crate::locals().items([bytes!(537383718, b"_vs_supportsVisualStudioExtensions")]),
+        ),
+    );
     options::options_OptionObject_set(
-        h,
         result,
-        h.bytes(b"capabilities"),
-        Some(pack(server.read(h).capabilities)),
-    )?;
-    Ok(result)
+        bytes!(537382892, b"capabilities").suffix(0),
+        Some(pack(server.get().capabilities)),
+    );
+    result
 }
 
 pub fn document_hover(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     params: Id<options::OptionObject>,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Res<Option<Variant>> {
-    lsp_server::document_at_position(h, server, params, h.bytes(b"textDocument/hover"), checker_request)
+) -> Option<Variant> {
+    lsp_server::document_at_position(
+        server,
+        params,
+        bytes!(537383793, b"textDocument/hover"),
+        checker_request,
+    )
 }
 
 pub fn document_at_position(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     params: Id<options::OptionObject>,
     method: Bytes,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Res<Option<Variant>> {
-    let editor = match server.read(h).editor {
+) -> Option<Variant> {
+    let editor = match server.get().editor {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "lsp_server.document_at_position",
-                h.text("Language server editor not initialized"),
-            ));
-        }
+        None => panic_at(
+            text!(537383798, "lsp_server.document_at_position"),
+            text!(537383005, "Language server editor not initialized"),
+        ),
     };
-    let uri = lsp_server::text(
-        h,
-        lsp_server::at(
-            h,
-            Some(pack(params)),
-            crate::list(h, vec![h.bytes(b"textDocument"), h.bytes(b"uri")]),
-        )?,
-    )?;
-    let snapshot = lsp_server::acquire_document_snapshot(h, server, uri)?;
-    Ok({
-        let _scope3 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
-            let project = lsp_server::requested_default_project(h, snapshot, uri, server.read(h).request_panic_scope)?;
-            let program = project.read(h).program;
+    let uri = lsp_server::text(lsp_server::at(
+        Some(pack(params)),
+        crate::locals().items([bytes!(537382899, b"textDocument"), bytes!(536872842, b"uri")]),
+    ));
+    let snapshot = lsp_server::acquire_document_snapshot(server, uri);
+    {
+        let mut _scope3_finish = || -> () {
+            {
+                project_manager::project_manager_Manager_release(editor.get().projects, snapshot);
+            };
+        };
+        let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
+        _scope3_node.enter();
+        let _scope3 = (|| -> Jump<Option<Variant>, Option<Variant>> {
+            let project = lsp_server::requested_default_project(snapshot, uri, server.get().request_panic_scope);
+            let program = project.get().program;
             if (program).is_none() {
-                return Err(Fault::new(Reason::InvalidArgument, h.text("no project found for file")));
+                raise(Fault::new(
+                    Reason::InvalidArgument,
+                    text!(537383749, "no project found for file"),
+                ));
             };
-            let file = api::program_file(h, (program).unwrap(), document_uri::file_name(h, uri)?)?;
+            let file = api::program_file((program).unwrap(), document_uri::file_name(uri));
             if (file).is_none() {
-                return Err(Fault::new(Reason::InvalidArgument, h.text("source file not found")));
+                raise(Fault::new(
+                    Reason::InvalidArgument,
+                    text!(537382980, "source file not found"),
+                ));
             };
-            lsp_server::arm_request_panic_recovery(h, server)?;
-            let position =
-                lsp_server::decode_position(h, options::options_OptionObject_value(h, params, h.bytes(b"position"))?)?;
+            lsp_server::arm_request_panic_recovery(server);
+            let position = lsp_server::decode_position(options::options_OptionObject_value(
+                params,
+                bytes!(536872169, b"position").suffix(0),
+            ));
             let mut context: Option<Id<options::OptionObject>> = None;
-            if same_bytes(h, method, h.bytes(b"textDocument/signatureHelp")) {
-                let raw = options::options_OptionObject_value(h, params, h.bytes(b"context"))?;
+            if same_bytes(method, bytes!(537383804, b"textDocument/signatureHelp")) {
+                let raw = options::options_OptionObject_value(params, bytes!(536892274, b"context").suffix(0));
                 if (raw).is_some() {
-                    context = Some(lsp_server::object(h, Some((raw).unwrap()))?);
+                    context = Some(lsp_server::object(Some((raw).unwrap())));
                 }
             };
-            let owner = match server.read(h).owner {
+            let owner = match server.get().owner {
                 Some(_value2) => _value2,
-                None => {
-                    return Err(h.panic_at(
-                        "lsp_server.document_at_position",
-                        h.text("Missing language server resource owner"),
-                    ));
-                }
+                None => panic_at(
+                    text!(537383798, "lsp_server.document_at_position"),
+                    text!(537382992, "Missing language server resource owner"),
+                ),
             };
-            let offset = lsp_server::original_offset(h, (file).unwrap(), position, server.read(h).encoding)?;
-            let preferences = lsp_server::hover_preferences(h, server, params)?;
-            if same_bytes(h, method, h.bytes(b"textDocument/signatureHelp")) {
-                return Ok(Jump::Return(lsp_services::signature_help(
-                    h,
+            let offset = lsp_server::original_offset((file).unwrap(), position, server.get().encoding);
+            let preferences = lsp_server::hover_preferences(server, params);
+            if same_bytes(method, bytes!(537383804, b"textDocument/signatureHelp")) {
+                return Jump::Return(lsp_services::signature_help(
                     owner,
                     (program).unwrap(),
                     (file).unwrap(),
                     offset,
-                    server.read(h).encoding,
+                    server.get().encoding,
                     Some(preferences),
                     context,
                     Some(compiler::program_checker_cancellation(
-                        h,
-                        pack(alloc(
-                            h,
-                            lsp_server::RequestCancellation {
-                                server,
-                                id: server.read(h).active_id,
-                            },
-                        )),
+                        pack(alloc(lsp_server::RequestCancellation {
+                            server,
+                            id: server.get().active_id,
+                        })),
                         checker_request,
-                    )?),
+                    )),
                     checker_request,
-                    Some(snapshot.read(h).resource.read(h).host),
-                )?));
+                    Some(snapshot.get().resource.get().host),
+                ));
             };
-            if same_bytes(h, method, h.bytes(b"textDocument/hover")) {
-                return Ok(Jump::Return(lsp_services::hover(
-                    h,
+            if same_bytes(method, bytes!(537383793, b"textDocument/hover")) {
+                return Jump::Return(lsp_services::hover(
                     owner,
                     (program).unwrap(),
                     (file).unwrap(),
                     offset,
-                    server.read(h).encoding,
+                    server.get().encoding,
                     Some(preferences),
                     checker_request,
-                )?));
+                ));
             };
-            if same_bytes(h, method, h.bytes(b"textDocument/typeDefinition")) {
-                return Ok(Jump::Return(lsp_services::type_definition(
-                    h,
+            if same_bytes(method, bytes!(537383810, b"textDocument/typeDefinition")) {
+                return Jump::Return(lsp_services::type_definition(
                     owner,
                     (program).unwrap(),
                     (file).unwrap(),
                     offset,
-                    server.read(h).encoding,
+                    server.get().encoding,
                     Some(preferences),
                     checker_request,
-                )?));
+                ));
             };
-            if same_bytes(h, method, h.bytes(b"custom/textDocument/sourceDefinition")) {
-                return Ok(Jump::Return(lsp_services::source_definition(
-                    h,
+            if same_bytes(method, bytes!(537383816, b"custom/textDocument/sourceDefinition")) {
+                return Jump::Return(lsp_services::source_definition(
                     owner,
                     (program).unwrap(),
                     (file).unwrap(),
                     offset,
-                    server.read(h).encoding,
+                    server.get().encoding,
                     Some(preferences),
                     checker_request,
-                )?));
+                ));
             };
-            Ok(Jump::Next(lsp_services::definition(
-                h,
+            Jump::Next(lsp_services::definition(
                 owner,
                 (program).unwrap(),
                 (file).unwrap(),
                 offset,
-                server.read(h).encoding,
+                server.get().encoding,
                 Some(preferences),
                 checker_request,
-            )?))
+            ))
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            project_manager::project_manager_Manager_release(h, editor.read(h).projects, snapshot)?;
-        };
-        match h.after_defer(_scope3) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope3_node.finish();
+        match _scope3 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 pub fn document_folding_selection(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     params: Id<options::OptionObject>,
     selection: bool,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Res<Option<Variant>> {
-    let editor = match server.read(h).editor {
+) -> Option<Variant> {
+    let editor = match server.get().editor {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "lsp_server.document_folding_selection",
-                h.text("Language server editor not initialized"),
-            ));
-        }
+        None => panic_at(
+            text!(537383823, "lsp_server.document_folding_selection"),
+            text!(537383005, "Language server editor not initialized"),
+        ),
     };
-    let uri = lsp_server::text(
-        h,
-        lsp_server::at(
-            h,
-            Some(pack(params)),
-            crate::list(h, vec![h.bytes(b"textDocument"), h.bytes(b"uri")]),
-        )?,
-    )?;
-    let snapshot = lsp_server::acquire_document_snapshot(h, server, uri)?;
-    Ok({
-        let _scope3 = (|| -> Res<Jump<Option<Variant>, Option<Variant>>> {
-            let project = lsp_server::requested_default_project(h, snapshot, uri, server.read(h).request_panic_scope)?;
-            let program = project.read(h).program;
-            if (program).is_none() {
-                return Err(Fault::new(Reason::InvalidArgument, h.text("no project found for file")));
+    let uri = lsp_server::text(lsp_server::at(
+        Some(pack(params)),
+        crate::locals().items([bytes!(537382899, b"textDocument"), bytes!(536872842, b"uri")]),
+    ));
+    let snapshot = lsp_server::acquire_document_snapshot(server, uri);
+    {
+        let mut _scope3_finish = || -> () {
+            {
+                project_manager::project_manager_Manager_release(editor.get().projects, snapshot);
             };
-            let file = api::program_file(h, (program).unwrap(), document_uri::file_name(h, uri)?)?;
+        };
+        let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
+        _scope3_node.enter();
+        let _scope3 = (|| -> Jump<Option<Variant>, Option<Variant>> {
+            let project = lsp_server::requested_default_project(snapshot, uri, server.get().request_panic_scope);
+            let program = project.get().program;
+            if (program).is_none() {
+                raise(Fault::new(
+                    Reason::InvalidArgument,
+                    text!(537383749, "no project found for file"),
+                ));
+            };
+            let file = api::program_file((program).unwrap(), document_uri::file_name(uri));
             if (file).is_none() {
                 if selection {
-                    return Ok(Jump::Return(None));
+                    return Jump::Return(None);
                 };
-                return Err(Fault::new(Reason::InvalidArgument, h.text("source file not found")));
+                raise(Fault::new(
+                    Reason::InvalidArgument,
+                    text!(537382980, "source file not found"),
+                ));
             };
-            lsp_server::arm_request_panic_recovery(h, server)?;
-            let preferences = api::record(h)?;
+            lsp_server::arm_request_panic_recovery(server);
+            let preferences = api::record();
             options::options_OptionObject_set(
-                h,
                 preferences,
-                h.bytes(b"capabilities"),
-                Some(pack(server.read(h).capabilities)),
-            )?;
-            let owner = match server.read(h).owner {
+                bytes!(537382892, b"capabilities").suffix(0),
+                Some(pack(server.get().capabilities)),
+            );
+            let owner = match server.get().owner {
                 Some(_value2) => _value2,
-                None => {
-                    return Err(h.panic_at(
-                        "lsp_server.document_folding_selection",
-                        h.text("Missing language server resource owner"),
-                    ));
-                }
+                None => panic_at(
+                    text!(537383823, "lsp_server.document_folding_selection"),
+                    text!(537382992, "Missing language server resource owner"),
+                ),
             };
             if (!selection) {
-                return Ok(Jump::Return(lsp_services::folding_ranges(
-                    h,
+                return Jump::Return(lsp_services::folding_ranges(
                     owner,
                     (program).unwrap(),
                     (file).unwrap(),
-                    server.read(h).encoding,
+                    server.get().encoding,
                     Some(preferences),
                     Some(compiler::program_checker_cancellation(
-                        h,
-                        pack(alloc(
-                            h,
-                            lsp_server::RequestCancellation {
-                                server,
-                                id: server.read(h).active_id,
-                            },
-                        )),
+                        pack(alloc(lsp_server::RequestCancellation {
+                            server,
+                            id: server.get().active_id,
+                        })),
                         checker_request,
-                    )?),
-                )?));
+                    )),
+                ));
             };
-            let positions: List<Id<project_documents::Position>> = new_list::<Id<project_documents::Position>>(h);
-            for position in api::items(
-                h,
-                options::options_OptionObject_value(h, params, h.bytes(b"positions"))?,
-            )?
-            .walk(h)
+            let _positions_frame = crate::locals();
+            let positions: List<Id<project_documents::Position>> =
+                _positions_frame.list::<Id<project_documents::Position>>();
+            for position in api::items(options::options_OptionObject_value(
+                params,
+                bytes!(536873072, b"positions").suffix(0),
+            ))
+            .walk()
             {
-                positions.push(h, lsp_server::decode_position(h, position)?);
+                positions.push(lsp_server::decode_position(position));
             }
-            Ok(Jump::Next(lsp_services::selection_ranges(
-                h,
+            Jump::Next(lsp_services::selection_ranges(
                 owner,
                 (program).unwrap(),
                 (file).unwrap(),
                 positions,
-                server.read(h).encoding,
+                server.get().encoding,
                 Some(preferences),
-            )?))
+            ))
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            project_manager::project_manager_Manager_release(h, editor.read(h).projects, snapshot)?;
-        };
-        match h.after_defer(_scope3) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope3_node.finish();
+        match _scope3 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }
 
 pub fn dispatch(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     method: Bytes,
     params: Id<options::OptionObject>,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Res<Option<Variant>> {
-    if runtime_profiling::is_language_server_profile_method(h, method)? {
-        return runtime_profiling::language_server_profile_method(h, server, server.read(h).profiling, method, params);
+) -> Option<Variant> {
+    if runtime_profiling::is_language_server_profile_method(method) {
+        return runtime_profiling::language_server_profile_method(server, server.get().profiling, method, params);
     };
-    if same_bytes(h, method, h.bytes(b"initialize")) {
-        return Ok(Some(pack(lsp_server::initialize(h, server, params)?)));
+    if same_bytes(method, bytes!(536913271, b"initialize")) {
+        return Some(pack(lsp_server::initialize(server, params)));
     };
-    if same_bytes(h, method, h.bytes(b"initialized")) {
-        lsp_server::initialized(h, server)?;
-        return Ok(None);
+    if same_bytes(method, bytes!(537378454, b"initialized")) {
+        lsp_server::initialized(server);
+        return None;
     };
-    if same_bytes(h, method, h.bytes(b"custom/initializeAPISession")) {
-        return lsp_server::initialize_api_session(h, server, params);
+    if same_bytes(method, bytes!(537378572, b"custom/initializeAPISession")) {
+        return lsp_server::initialize_api_session(server, params);
     };
-    if same_bytes(h, method, h.bytes(b"shutdown")) {
-        lsp_server::close_session(h, server)?;
-        put!(h, server, shutdown, true);
-        put!(h, server, stage, h.text("shutdown"));
-        return Ok(None);
+    if same_bytes(method, bytes!(537378509, b"shutdown")) {
+        lsp_server::close_session(server);
+        put!(server, shutdown, true);
+        put!(server, stage, text!(536912605, "shutdown"));
+        return None;
     };
-    if same_bytes(h, method, h.bytes(b"exit")) {
-        put!(h, server, stage, h.text("exit"));
-        put!(h, server, stopped, true);
-        return Ok(None);
+    if same_bytes(method, bytes!(537361676, b"exit")) {
+        put!(server, stage, text!(537357360, "exit"));
+        put!(server, stopped, true);
+        return None;
     };
-    if (same_bytes(h, method, h.bytes(b"$/cancelRequest")) || same_bytes(h, method, h.bytes(b"$/setTrace"))) {
-        return Ok(None);
+    if (same_bytes(method, bytes!(537378667, b"$/cancelRequest"))
+        || same_bytes(method, bytes!(537378490, b"$/setTrace")))
+    {
+        return None;
     };
-    if same_bytes(h, method, h.bytes(b"custom/setLogVerbosity")) {
-        let verbosity = lsp_server::signed_integer(
-            h,
-            options::options_OptionObject_value(h, params, h.bytes(b"verbosity"))?,
-        )?;
+    if same_bytes(method, bytes!(537378494, b"custom/setLogVerbosity")) {
+        let verbosity = lsp_server::signed_integer(options::options_OptionObject_value(
+            params,
+            bytes!(537383830, b"verbosity").suffix(0),
+        ));
         if ((verbosity < 0i64) || (verbosity > 5i64)) {
-            return Err(Fault::new(Reason::InvalidArgument, h.text("invalid log verbosity")));
+            raise(Fault::new(
+                Reason::InvalidArgument,
+                text!(537383834, "invalid log verbosity"),
+            ));
         };
-        put!(h, server, verbosity, verbosity);
-        return Ok(None);
+        put!(server, verbosity, verbosity);
+        return None;
     };
-    if same_bytes(h, method, h.bytes(b"workspace/didChangeConfiguration")) {
-        let settings = options::options_OptionObject_value(h, params, h.bytes(b"settings"))?;
+    if same_bytes(method, bytes!(537378458, b"workspace/didChangeConfiguration")) {
+        let settings = options::options_OptionObject_value(params, bytes!(537383839, b"settings").suffix(0));
         match settings {
             _case1 if matches!(_case1, Some(it) if is::<Id<options::OptionObject>>(it)) => {
-                lsp_server::configure(h, server, unpack::<Id<options::OptionObject>>((settings).unwrap()))?;
+                lsp_server::configure(server, unpack::<Id<options::OptionObject>>((settings).unwrap()));
             }
             _case1 => {}
         };
-        return Ok(None);
+        return None;
     };
-    lsp_server::dispatch_service(h, server, method, params, checker_request)
+    lsp_server::dispatch_service(server, method, params, checker_request)
 }
 
 pub fn dispatch_service(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     method: Bytes,
     params: Id<options::OptionObject>,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Res<Option<Variant>> {
-    if same_bytes(h, method, h.bytes(b"textDocument/_vs_onAutoInsert")) {
-        return lsp_server::document_auto_insert(h, server, params);
+) -> Option<Variant> {
+    if same_bytes(method, bytes!(537383842, b"textDocument/_vs_onAutoInsert")) {
+        return lsp_server::document_auto_insert(server, params);
     };
-    if same_bytes(h, method, h.bytes(b"custom/projectInfo")) {
-        return lsp_server::document_project_info(h, server, params);
+    if same_bytes(method, bytes!(537378578, b"custom/projectInfo")) {
+        return lsp_server::document_project_info(server, params);
     };
-    if same_bytes(h, method, h.bytes(b"textDocument/rename")) {
-        return lsp_services::rename_server_request(h, server, params, checker_request);
+    if same_bytes(method, bytes!(537378518, b"textDocument/rename")) {
+        return lsp_services::rename_server_request(server, params, checker_request);
     };
-    if same_bytes(h, method, h.bytes(b"workspace/willRenameFiles")) {
+    if same_bytes(method, bytes!(537378512, b"workspace/willRenameFiles")) {
         return lsp_services::rename_will_files(
-            h,
             server,
-            api::items(h, options::options_OptionObject_value(h, params, h.bytes(b"files"))?)?,
+            api::items(options::options_OptionObject_value(
+                params,
+                bytes!(536872409, b"files").suffix(0),
+            )),
             false,
             checker_request,
         );
     };
-    if lsp_services::display_lsp_method(h, method)? {
-        return lsp_services::display_request(h, server, params, method, checker_request);
+    if lsp_services::display_lsp_method(method) {
+        return lsp_services::display_request(server, params, method, checker_request);
     };
-    if same_bytes(h, method, h.bytes(b"custom/setContentMapperContributions")) {
-        return lsp_server::set_content_mapper_contributions(h, server, params);
+    if same_bytes(method, bytes!(537378583, b"custom/setContentMapperContributions")) {
+        return lsp_server::set_content_mapper_contributions(server, params);
     };
-    if same_bytes(h, method, h.bytes(b"textDocument/codeAction")) {
-        return lsp_services::code_actions(h, server, params, checker_request);
+    if same_bytes(method, bytes!(537383848, b"textDocument/codeAction")) {
+        return lsp_services::code_actions(server, params, checker_request);
     };
-    if same_bytes(h, method, h.bytes(b"textDocument/completion")) {
-        return lsp_server::document_completion(h, server, params, checker_request);
+    if same_bytes(method, bytes!(537383853, b"textDocument/completion")) {
+        return lsp_server::document_completion(server, params, checker_request);
     };
-    if same_bytes(h, method, h.bytes(b"completionItem/resolve")) {
-        return lsp_server::document_completion_resolve(h, server, params, checker_request);
+    if same_bytes(method, bytes!(537378539, b"completionItem/resolve")) {
+        return lsp_server::document_completion_resolve(server, params, checker_request);
     };
-    if lsp_services::reference_lsp_method(h, method)? {
-        return lsp_services::reference_request(h, server, params, method, checker_request);
+    if lsp_services::reference_lsp_method(method) {
+        return lsp_services::reference_request(server, params, method, checker_request);
     };
-    lsp_server::dispatch_editor(h, server, method, params, checker_request)
+    lsp_server::dispatch_editor(server, method, params, checker_request)
 }
 
-pub fn document_changes(h: &Heap, params: Id<options::OptionObject>) -> Res<List<Id<project_documents::TextChange>>> {
-    let changes: List<Id<project_documents::TextChange>> = new_list::<Id<project_documents::TextChange>>(h);
-    for value in api::items(
-        h,
-        options::options_OptionObject_value(h, params, h.bytes(b"contentChanges"))?,
-    )?
-    .walk(h)
+pub fn document_changes(params: Id<options::OptionObject>) -> List<Id<project_documents::TextChange>> {
+    let changes: List<Id<project_documents::TextChange>> = list_to_push::<Id<project_documents::TextChange>>();
+    for value in api::items(options::options_OptionObject_value(
+        params,
+        bytes!(537383858, b"contentChanges").suffix(0),
+    ))
+    .walk()
     {
-        let raw = lsp_server::at(h, value, crate::list(h, vec![h.bytes(b"range")]))?;
+        let raw = lsp_server::at(value, crate::locals().items([bytes!(537352188, b"range")]));
         let range = if (raw).is_none() {
             let _: Option<()> = { None };
             None
         } else {
-            Some({ lsp_server::decode_range(h, Some((raw).unwrap()))? })
+            Some({ lsp_server::decode_range(Some((raw).unwrap())) })
         };
-        changes.push(
-            h,
-            alloc(
-                h,
-                project_documents::TextChange {
-                    range,
-                    text: lsp_server::text(h, lsp_server::at(h, value, crate::list(h, vec![h.bytes(b"text")]))?)?,
-                },
-            ),
-        );
+        changes.push(alloc(project_documents::TextChange {
+            range,
+            text: lsp_server::text(lsp_server::at(
+                value,
+                crate::locals().items([bytes!(536872339, b"text")]),
+            )),
+        }));
     }
-    Ok(changes)
+    changes
 }
 
 pub fn dispatch_editor(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     method: Bytes,
     params: Id<options::OptionObject>,
     checker_request: Option<Id<compiler::ProgramCheckerRequest>>,
-) -> Res<Option<Variant>> {
-    if (!crate::list(
-        h,
-        vec![
-            h.bytes(b"textDocument/didOpen"),
-            h.bytes(b"textDocument/didChange"),
-            h.bytes(b"textDocument/didSave"),
-            h.bytes(b"textDocument/didClose"),
-            h.bytes(b"workspace/didChangeWatchedFiles"),
-            h.bytes(b"textDocument/diagnostic"),
-            h.bytes(b"textDocument/hover"),
-            h.bytes(b"textDocument/definition"),
-            h.bytes(b"textDocument/typeDefinition"),
-            h.bytes(b"custom/textDocument/sourceDefinition"),
-            h.bytes(b"textDocument/foldingRange"),
-            h.bytes(b"textDocument/selectionRange"),
-            h.bytes(b"textDocument/signatureHelp"),
-        ],
-    )
-    .includes_bytes(h, method))
+) -> Option<Variant> {
+    if (!crate::list([
+        bytes!(537378464, b"textDocument/didOpen"),
+        bytes!(537378469, b"textDocument/didChange"),
+        bytes!(537378474, b"textDocument/didSave"),
+        bytes!(537378479, b"textDocument/didClose"),
+        bytes!(537378484, b"workspace/didChangeWatchedFiles"),
+        bytes!(537383862, b"textDocument/diagnostic"),
+        bytes!(537383793, b"textDocument/hover"),
+        bytes!(537383867, b"textDocument/definition"),
+        bytes!(537383810, b"textDocument/typeDefinition"),
+        bytes!(537383816, b"custom/textDocument/sourceDefinition"),
+        bytes!(537383872, b"textDocument/foldingRange"),
+        bytes!(537383878, b"textDocument/selectionRange"),
+        bytes!(537383804, b"textDocument/signatureHelp"),
+    ])
+    .includes_bytes(method))
     {
-        return Err(Fault::new(
+        raise(Fault::new(
             Reason::InvalidArgument,
-            h.text("unported: language server method ")
-                .plus(h, crate::display(h, method)),
+            crate::sum([
+                text!(537383884, "unported: language server method "),
+                crate::display(method),
+            ]),
         ));
     };
-    let editor = match server.read(h).editor {
+    let editor = match server.get().editor {
         Some(_value1) => _value1,
-        None => {
-            return Err(h.panic_at(
-                "lsp_server.dispatch_editor",
-                h.text("Language server editor not initialized"),
-            ));
-        }
+        None => panic_at(
+            text!(537383891, "lsp_server.dispatch_editor"),
+            text!(537383005, "Language server editor not initialized"),
+        ),
     };
-    if same_bytes(h, method, h.bytes(b"textDocument/didOpen")) {
-        let document = lsp_server::object(
-            h,
-            options::options_OptionObject_value(h, params, h.bytes(b"textDocument"))?,
-        )?;
-        let before = lsp_server::retain_current(h, server)?;
+    if same_bytes(method, bytes!(537378464, b"textDocument/didOpen")) {
+        let document = lsp_server::object(options::options_OptionObject_value(
+            params,
+            bytes!(537382899, b"textDocument").suffix(0),
+        ));
+        let before = lsp_server::retain_current(server);
         project_manager::project_manager_Editor_did_open(
-            h,
             editor,
-            lsp_server::text(h, options::options_OptionObject_value(h, document, h.bytes(b"uri"))?)?,
-            lsp_server::signed_integer(
-                h,
-                options::options_OptionObject_value(h, document, h.bytes(b"version"))?,
-            )?,
-            lsp_server::text(h, options::options_OptionObject_value(h, document, h.bytes(b"text"))?)?,
-            lsp_server::text(
-                h,
-                options::options_OptionObject_value(h, document, h.bytes(b"languageId"))?,
-            )?,
-        )?;
-        lsp_server::after_update(h, server, before)?;
-        return Ok(None);
+            lsp_server::text(options::options_OptionObject_value(
+                document,
+                bytes!(536872842, b"uri").suffix(0),
+            )),
+            lsp_server::signed_integer(options::options_OptionObject_value(
+                document,
+                bytes!(536873348, b"version").suffix(0),
+            )),
+            lsp_server::text(options::options_OptionObject_value(
+                document,
+                bytes!(536872339, b"text").suffix(0),
+            )),
+            lsp_server::text(options::options_OptionObject_value(
+                document,
+                bytes!(537383897, b"languageId").suffix(0),
+            )),
+        );
+        lsp_server::after_update(server, before);
+        return None;
     };
-    if same_bytes(h, method, h.bytes(b"textDocument/didChange")) {
-        let changes = lsp_server::document_changes(h, params)?;
+    if same_bytes(method, bytes!(537378469, b"textDocument/didChange")) {
+        let changes = lsp_server::document_changes(params);
         project_manager::project_manager_Editor_did_change(
-            h,
             editor,
-            lsp_server::text(
-                h,
-                lsp_server::at(
-                    h,
-                    Some(pack(params)),
-                    crate::list(h, vec![h.bytes(b"textDocument"), h.bytes(b"uri")]),
-                )?,
-            )?,
-            lsp_server::signed_integer(
-                h,
-                lsp_server::at(
-                    h,
-                    Some(pack(params)),
-                    crate::list(h, vec![h.bytes(b"textDocument"), h.bytes(b"version")]),
-                )?,
-            )?,
+            lsp_server::text(lsp_server::at(
+                Some(pack(params)),
+                crate::locals().items([bytes!(537382899, b"textDocument"), bytes!(536872842, b"uri")]),
+            )),
+            lsp_server::signed_integer(lsp_server::at(
+                Some(pack(params)),
+                crate::locals().items([bytes!(537382899, b"textDocument"), bytes!(536873348, b"version")]),
+            )),
             changes,
-        )?;
-        return Ok(None);
+        );
+        return None;
     };
-    if same_bytes(h, method, h.bytes(b"textDocument/didSave")) {
+    if same_bytes(method, bytes!(537378474, b"textDocument/didSave")) {
         project_manager::project_manager_Editor_did_save(
-            h,
             editor,
-            lsp_server::text(
-                h,
-                lsp_server::at(
-                    h,
-                    Some(pack(params)),
-                    crate::list(h, vec![h.bytes(b"textDocument"), h.bytes(b"uri")]),
-                )?,
-            )?,
-        )?;
-        return Ok(None);
+            lsp_server::text(lsp_server::at(
+                Some(pack(params)),
+                crate::locals().items([bytes!(537382899, b"textDocument"), bytes!(536872842, b"uri")]),
+            )),
+        );
+        return None;
     };
-    if same_bytes(h, method, h.bytes(b"textDocument/didClose")) {
+    if same_bytes(method, bytes!(537378479, b"textDocument/didClose")) {
         project_manager::project_manager_Editor_did_close(
-            h,
             editor,
-            lsp_server::text(
-                h,
-                lsp_server::at(
-                    h,
-                    Some(pack(params)),
-                    crate::list(h, vec![h.bytes(b"textDocument"), h.bytes(b"uri")]),
-                )?,
-            )?,
-        )?;
-        return Ok(None);
+            lsp_server::text(lsp_server::at(
+                Some(pack(params)),
+                crate::locals().items([bytes!(537382899, b"textDocument"), bytes!(536872842, b"uri")]),
+            )),
+        );
+        return None;
     };
-    if same_bytes(h, method, h.bytes(b"workspace/didChangeWatchedFiles")) {
+    if same_bytes(method, bytes!(537378484, b"workspace/didChangeWatchedFiles")) {
         lsp_server::watched_files_changed(
-            h,
             server,
-            api::items(h, options::options_OptionObject_value(h, params, h.bytes(b"changes"))?)?,
-        )?;
-        return Ok(None);
+            api::items(options::options_OptionObject_value(
+                params,
+                bytes!(536877356, b"changes").suffix(0),
+            )),
+        );
+        return None;
     };
-    if same_bytes(h, method, h.bytes(b"textDocument/diagnostic")) {
-        return Ok(Some(pack(lsp_server::document_diagnostics(
-            h,
+    if same_bytes(method, bytes!(537383862, b"textDocument/diagnostic")) {
+        return Some(pack(lsp_server::document_diagnostics(
             server,
-            lsp_server::text(
-                h,
-                lsp_server::at(
-                    h,
-                    Some(pack(params)),
-                    crate::list(h, vec![h.bytes(b"textDocument"), h.bytes(b"uri")]),
-                )?,
-            )?,
+            lsp_server::text(lsp_server::at(
+                Some(pack(params)),
+                crate::locals().items([bytes!(537382899, b"textDocument"), bytes!(536872842, b"uri")]),
+            )),
             checker_request,
-        )?)));
+        )));
     };
-    if same_bytes(h, method, h.bytes(b"textDocument/hover")) {
-        return lsp_server::document_hover(h, server, params, checker_request);
+    if same_bytes(method, bytes!(537383793, b"textDocument/hover")) {
+        return lsp_server::document_hover(server, params, checker_request);
     };
-    if (same_bytes(h, method, h.bytes(b"textDocument/foldingRange"))
-        || same_bytes(h, method, h.bytes(b"textDocument/selectionRange")))
+    if (same_bytes(method, bytes!(537383872, b"textDocument/foldingRange"))
+        || same_bytes(method, bytes!(537383878, b"textDocument/selectionRange")))
     {
         return lsp_server::document_folding_selection(
-            h,
             server,
             params,
-            same_bytes(h, method, h.bytes(b"textDocument/selectionRange")),
+            same_bytes(method, bytes!(537383878, b"textDocument/selectionRange")),
             checker_request,
         );
     };
-    if crate::list(
-        h,
-        vec![
-            h.bytes(b"textDocument/signatureHelp"),
-            h.bytes(b"textDocument/definition"),
-            h.bytes(b"textDocument/typeDefinition"),
-            h.bytes(b"custom/textDocument/sourceDefinition"),
-        ],
-    )
-    .includes_bytes(h, method)
+    if crate::list([
+        bytes!(537383804, b"textDocument/signatureHelp"),
+        bytes!(537383867, b"textDocument/definition"),
+        bytes!(537383810, b"textDocument/typeDefinition"),
+        bytes!(537383816, b"custom/textDocument/sourceDefinition"),
+    ])
+    .includes_bytes(method)
     {
-        return lsp_server::document_at_position(h, server, params, method, checker_request);
+        return lsp_server::document_at_position(server, params, method, checker_request);
     };
-    return Err(Fault::new(
+    raise(Fault::new(
         Reason::InvalidArgument,
-        h.text("unported: language server method ")
-            .plus(h, crate::display(h, method)),
+        crate::sum([
+            text!(537383884, "unported: language server method "),
+            crate::display(method),
+        ]),
     ));
 }
 
 // A queued request has not yet entered parameter decoding or started its timer.
 pub fn ready_for_dispatch(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     incoming: Id<lsp_protocol::IncomingMessage>,
     method: Bytes,
     id: Option<Variant>,
-) -> Res<bool> {
-    if (((server.read(h).initialized_params).is_none() && (id).is_some())
-        && !same_bytes(h, method, h.bytes(b"initialize")))
+) -> bool {
+    if (((server.get().initialized_params).is_none() && (id).is_some())
+        && !same_bytes(method, bytes!(536913271, b"initialize")))
     {
         lsp_server::send(
-            h,
             server,
             lsp_server::error_message(
-                h,
                 Some((id).unwrap()),
                 (32002i64).checked_neg().unwrap(),
-                h.bytes(b"ServerNotInitialized"),
-            )?,
-        )?;
-        return Ok(false);
+                bytes!(537378662, b"ServerNotInitialized"),
+            ),
+        );
+        return false;
     };
-    if (same_bytes(h, method, h.bytes(b"exit"))
-        && (options::options_OptionObject_get(h, incoming.read(h).value, h.bytes(b"id"))?).is_some())
+    if (same_bytes(method, bytes!(537361676, b"exit"))
+        && (options::options_OptionObject_get(incoming.get().value, bytes!(536877395, b"id").suffix(0))).is_some())
     {
         lsp_protocol::envelope_failure(
-            h,
             server,
             method,
             id,
             (32600i64).checked_neg().unwrap(),
-            h.bytes(b"InvalidRequest"),
+            bytes!(537383901, b"InvalidRequest"),
             false,
-        )?;
-        return Ok(false);
+        );
+        return false;
     };
-    if same_bytes(h, method, h.bytes(b"$/cancelRequest")) {
-        let transport = server.read(h).transport;
+    if same_bytes(method, bytes!(537378667, b"$/cancelRequest")) {
+        let transport = server.get().transport;
         match transport {
             _case1 if is::<Id<lsp_protocol::EnvelopeFacts>>(_case1) => lsp_protocol::envelope_cancel(
-                h,
-                unpack::<Id<lsp_protocol::EnvelopeFacts>>(transport).read(h).mailbox,
+                unpack::<Id<lsp_protocol::EnvelopeFacts>>(transport).get().mailbox,
                 incoming,
-            )?,
+            ),
             _case1 => {}
         };
-        return Ok(false);
+        return false;
     };
-    if (((server.read(h).stage == h.text("configuration")) || (server.read(h).stage == h.text("registration")))
-        && (!lsp_protocol::envelope_stop_message(h, server, incoming)?))
+    if (((server.get().stage == text!(537378635, "configuration"))
+        || (server.get().stage == text!(537378639, "registration")))
+        && (!lsp_protocol::envelope_stop_message(server, incoming)))
     {
-        server.read(h).queued.push(h, incoming);
-        return Ok(false);
+        server.get().queued.push(incoming);
+        return false;
     };
-    Ok(true)
+    true
 }
 
 pub fn admitted_parameters(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     incoming: Id<lsp_protocol::IncomingMessage>,
     method: Bytes,
     id: Option<Variant>,
     initial_request: bool,
-) -> Res<Option<Id<lsp_protocol::ParameterDecoded>>> {
-    if (lsp_protocol::parameter_method_type(h, method)?).is_none() {
+) -> Option<Id<lsp_protocol::ParameterDecoded>> {
+    if (lsp_protocol::parameter_method_type(method)).is_none() {
         lsp_server::log(
-            h,
             server,
             2i64,
-            h.bytes(b"unknown method '").concat(h, method).concat(h, h.bytes(b"'")),
-        )?;
+            bytes!(537383905, b"unknown method '")
+                .concat(method)
+                .concat(bytes!(536890439, b"'")),
+        );
         if (id).is_some() {
             lsp_server::send(
-                h,
                 server,
                 lsp_server::error_message(
-                    h,
                     Some((id).unwrap()),
                     (32600i64).checked_neg().unwrap(),
-                    h.bytes(b"InvalidRequest"),
-                )?,
-            )?;
+                    bytes!(537383901, b"InvalidRequest"),
+                ),
+            );
         };
-        return Ok(None);
+        return None;
     };
-    if ((((server.read(h).owner).is_none() && (!server.read(h).shutdown)) && !same_bytes(h, method, h.bytes(b"exit")))
-        && lsp_protocol::envelope_session_guard(h, method)?)
+    if ((((server.get().owner).is_none() && (!server.get().shutdown))
+        && !same_bytes(method, bytes!(537361676, b"exit")))
+        && lsp_protocol::envelope_session_guard(method))
     {
         lsp_protocol::envelope_failure(
-            h,
             server,
             method,
             id,
             (32002i64).checked_neg().unwrap(),
-            h.bytes(b"ServerNotInitialized"),
+            bytes!(537378662, b"ServerNotInitialized"),
             true,
-        )?;
-        return Ok(None);
+        );
+        return None;
     };
-    let admission = lsp_protocol::parameter_admit(h, incoming.read(h).value, incoming.read(h).raw_params)?;
-    if (admission.read(h).error).is_some() {
+    let admission = lsp_protocol::parameter_admit(incoming.get().value, incoming.get().raw_params);
+    if (admission.get().error).is_some() {
         lsp_protocol::envelope_failure(
-            h,
             server,
             method,
             id,
-            admission.read(h).code,
-            match admission.read(h).error {
+            admission.get().code,
+            match admission.get().error {
                 Some(_value1) => _value1,
-                None => h.bytes(b""),
+                None => bytes!(536871491, b""),
             },
             (!initial_request),
-        )?;
-        return Ok(None);
+        );
+        return None;
     };
-    Ok(Some(admission))
+    Some(admission)
 }
 
 pub fn accept_lifecycle(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     method: Bytes,
     id: Option<Variant>,
     params: Option<Variant>,
     started: Big,
-) -> Res<bool> {
-    if (same_bytes(h, method, h.bytes(b"initialize")) && (server.read(h).initialized_params).is_some()) {
+) -> bool {
+    if (same_bytes(method, bytes!(536913271, b"initialize")) && (server.get().initialized_params).is_some()) {
         lsp_protocol::envelope_failure(
-            h,
             server,
             method,
             id,
             (32600i64).checked_neg().unwrap(),
-            h.bytes(b"InvalidRequest"),
+            bytes!(537383901, b"InvalidRequest"),
             true,
-        )?;
-        return Ok(false);
+        );
+        return false;
     };
-    if ((same_bytes(h, method, h.bytes(b"initialized")) && (server.read(h).initialized_params).is_none())
-        || ((((server.read(h).owner).is_none() && !same_bytes(h, method, h.bytes(b"initialize")))
-            && !same_bytes(h, method, h.bytes(b"initialized")))
-            && (!lsp_protocol::envelope_session_guard(h, method)?)))
+    if ((same_bytes(method, bytes!(537378454, b"initialized")) && (server.get().initialized_params).is_none())
+        || ((((server.get().owner).is_none() && !same_bytes(method, bytes!(536913271, b"initialize")))
+            && !same_bytes(method, bytes!(537378454, b"initialized")))
+            && (!lsp_protocol::envelope_session_guard(method))))
     {
-        put!(h, server, stage, h.text("fatal-lifecycle"));
+        put!(server, stage, text!(537378624, "fatal-lifecycle"));
     };
-    if same_bytes(h, method, h.bytes(b"initialized")) {
-        lsp_protocol::envelope_initializing(h, server, started, id)?;
+    if same_bytes(method, bytes!(537378454, b"initialized")) {
+        lsp_protocol::envelope_initializing(server, started, id);
     };
-    if same_bytes(h, method, h.bytes(b"exit")) {
-        put!(h, server, stage, h.text("exit"));
-        put!(h, server, stopped, true);
-        return Ok(false);
+    if same_bytes(method, bytes!(537361676, b"exit")) {
+        put!(server, stage, text!(537357360, "exit"));
+        put!(server, stopped, true);
+        return false;
     };
-    if same_bytes(h, method, h.bytes(b"custom/setLogVerbosity")) {
-        let level = lsp_server::signed_integer(
-            h,
-            lsp_server::at(h, params, crate::list(h, vec![h.bytes(b"verbosity")]))?,
-        )?;
+    if same_bytes(method, bytes!(537378494, b"custom/setLogVerbosity")) {
+        let level = lsp_server::signed_integer(lsp_server::at(
+            params,
+            crate::locals().items([bytes!(537383830, b"verbosity")]),
+        ));
         if ((level < 0i64) || (level > 5i64)) {
             lsp_protocol::envelope_failure(
-                h,
                 server,
                 method,
                 id,
                 (32602i64).checked_neg().unwrap(),
-                h.bytes(b"InvalidParams: invalid log verbosity ")
-                    .concat(h, crate::display(h, level).to_utf8(h)),
+                bytes!(537383909, b"InvalidParams: invalid log verbosity ").concat(crate::display(level).to_utf8()),
                 true,
-            )?;
-            return Ok(false);
+            );
+            return false;
         }
     };
-    Ok(true)
+    true
 }
 
 // Return whether the caller should log successful completion. A missing
 // project can have a valid fallback response even when the service failed.
 pub fn send_document_failure(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     method: Bytes,
     id: Option<Variant>,
     checker_request: Id<compiler::ProgramCheckerRequest>,
     outcome: Id<lsp_services::DocumentServiceOutcome>,
-) -> Res<bool> {
-    let fallback = lsp_server::request_missing_project_fallback(h, server.read(h).request_panic_scope, method)?;
+) -> bool {
+    let fallback = lsp_server::request_missing_project_fallback(server.get().request_panic_scope, method);
     if (fallback).is_some() {
-        lsp_server::send(
-            h,
-            server,
-            lsp_server::result_message(h, id, (fallback).unwrap().read(h).value)?,
-        )?;
-        return Ok(true);
+        lsp_server::send(server, lsp_server::result_message(id, (fallback).unwrap().get().value));
+        return true;
     };
-    let cancelled = checker::checker_CheckerCancellation_is_canceled(
-        h,
-        compiler::program_checker_cancellation(
-            h,
-            pack(alloc(h, lsp_server::RequestCancellation { server, id })),
-            Some(checker_request),
-        )?,
-    )?;
+    let cancelled = checker::checker_CheckerCancellation_is_canceled(compiler::program_checker_cancellation(
+        pack(alloc(lsp_server::RequestCancellation { server, id })),
+        Some(checker_request),
+    ));
     lsp_protocol::envelope_failure(
-        h,
         server,
         method,
         id,
         if cancelled {
             (32800i64).checked_neg().unwrap()
         } else {
-            match outcome.read(h).code {
+            match outcome.get().code {
                 Some(_value1) => _value1,
                 None => (32603i64).checked_neg().unwrap(),
             }
         },
         if cancelled {
-            h.bytes(b"RequestCancelled")
+            bytes!(537383916, b"RequestCancelled")
         } else {
-            outcome.read(h).message
+            outcome.get().message
         },
         true,
-    )?;
-    Ok(false)
+    );
+    false
 }
 
 pub fn dispatch_response(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     method: Bytes,
     id: Option<Variant>,
     started: Big,
     params: Id<options::OptionObject>,
     checker_request: Id<compiler::ProgramCheckerRequest>,
-) -> Res<bool> {
+) -> bool {
     let mut value: Option<Variant> = None;
-    if lsp_services::document_service_method(h, method)? {
-        let outcome = lsp_services::document_service_request(h, server, method, params, Some(checker_request))?;
-        if (outcome.read(h).code).is_some() {
-            return lsp_server::send_document_failure(h, server, method, id, checker_request, outcome);
+    if lsp_services::document_service_method(method) {
+        let outcome = lsp_services::document_service_request(server, method, params, Some(checker_request));
+        if (outcome.get().code).is_some() {
+            return lsp_server::send_document_failure(server, method, id, checker_request, outcome);
         };
-        value = outcome.read(h).value;
-    } else if same_bytes(h, method, h.bytes(b"textDocument/prepareRename")) {
-        let prepared = lsp_services::rename_prepare_request(h, server, params, Some(checker_request))?;
-        if (prepared.read(h).error).is_some() {
-            lsp_protocol::envelope_success(h, server, method, id, started)?;
+        value = outcome.get().value;
+    } else if same_bytes(method, bytes!(537383920, b"textDocument/prepareRename")) {
+        let prepared = lsp_services::rename_prepare_request(server, params, Some(checker_request));
+        if (prepared.get().error).is_some() {
+            lsp_protocol::envelope_success(server, method, id, started);
             lsp_protocol::envelope_failure(
-                h,
                 server,
                 method,
                 id,
                 (32803i64).checked_neg().unwrap(),
-                match prepared.read(h).error {
+                match prepared.get().error {
                     Some(_value1) => _value1,
-                    None => h.bytes(b""),
+                    None => bytes!(536871491, b""),
                 },
                 false,
-            )?;
-            return Ok(false);
+            );
+            return false;
         };
-        value = prepared.read(h).value;
+        value = prepared.get().value;
     } else {
-        value = lsp_server::dispatch(h, server, method, params, Some(checker_request))?;
+        value = lsp_server::dispatch(server, method, params, Some(checker_request));
     };
-    if lsp_protocol::envelope_notification_method(h, method)? {
-        return Ok(true);
+    if lsp_protocol::envelope_notification_method(method) {
+        return true;
     };
-    if checker::checker_CheckerCancellation_is_canceled(
-        h,
-        compiler::program_checker_cancellation(
-            h,
-            pack(alloc(h, lsp_server::RequestCancellation { server, id })),
-            Some(checker_request),
-        )?,
-    )? {
+    if checker::checker_CheckerCancellation_is_canceled(compiler::program_checker_cancellation(
+        pack(alloc(lsp_server::RequestCancellation { server, id })),
+        Some(checker_request),
+    )) {
         lsp_server::send(
-            h,
             server,
-            lsp_server::error_message(h, id, (32800i64).checked_neg().unwrap(), h.bytes(b"RequestCancelled"))?,
-        )?;
+            lsp_server::error_message(
+                id,
+                (32800i64).checked_neg().unwrap(),
+                bytes!(537383916, b"RequestCancelled"),
+            ),
+        );
     } else {
-        lsp_server::send(h, server, lsp_server::result_message(h, id, value)?)?;
+        lsp_server::send(server, lsp_server::result_message(id, value));
     };
-    Ok(true)
+    true
 }
 
 pub fn dispatch_invalid_argument(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     method: Bytes,
     id: Option<Variant>,
     detail: Text,
-) -> Res<bool> {
-    let fallback = lsp_server::request_missing_project_fallback(h, server.read(h).request_panic_scope, method)?;
+) -> bool {
+    let fallback = lsp_server::request_missing_project_fallback(server.get().request_panic_scope, method);
     if (fallback).is_some() {
-        lsp_server::send(
-            h,
-            server,
-            lsp_server::result_message(h, id, (fallback).unwrap().read(h).value)?,
-        )?;
-        return Ok(true);
+        lsp_server::send(server, lsp_server::result_message(id, (fallback).unwrap().get().value));
+        return true;
     };
     lsp_protocol::envelope_failure(
-        h,
         server,
         method,
         id,
         (32603i64).checked_neg().unwrap(),
-        detail.to_utf8(h),
+        detail.to_utf8(),
         true,
-    )?;
-    Ok(false)
+    );
+    false
 }
 
 pub fn dispatch_with_recovery(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     method: Bytes,
     id: Option<Variant>,
     started: Big,
     params: Option<Variant>,
     checker_request: Id<compiler::ProgramCheckerRequest>,
-) -> Res<bool> {
-    Ok({
-        let _scope2 = (|| -> Res<Jump<bool, bool>> {
-            Ok(Jump::Next({
-                lsp_server::dispatch_response(
-                    h,
-                    server,
-                    method,
-                    id,
-                    started,
-                    lsp_server::object(h, params)?,
-                    checker_request,
-                )?
-            }))
-        })();
+) -> bool {
+    {
+        let _scope2 = protect(|| -> Jump<bool, bool> {
+            Jump::Next({
+                lsp_server::dispatch_response(server, method, id, started, lsp_server::object(params), checker_request)
+            })
+        });
         match _scope2 {
             Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Return(v)) => return v,
             Ok(Jump::Break) => unreachable!(),
             Ok(Jump::Continue) => unreachable!(),
             Err(error) => match error {
                 _case1 if _case1.reason == Reason::InvalidArgument => {
-                    if (server.read(h).stage == h.text("fatal-lifecycle")) {
-                        return Err(error);
+                    if (server.get().stage == text!(537378624, "fatal-lifecycle")) {
+                        raise(error);
                     };
-                    lsp_server::dispatch_invalid_argument(h, server, method, id, error.message)?
+                    lsp_server::dispatch_invalid_argument(server, method, id, error.message)
                 }
                 _case1 if _case1.reason == Reason::ParseError => {
-                    if (server.read(h).stage == h.text("fatal-lifecycle")) {
-                        return Err(error);
+                    if (server.get().stage == text!(537378624, "fatal-lifecycle")) {
+                        raise(error);
                     };
                     lsp_protocol::envelope_failure(
-                        h,
                         server,
                         method,
                         id,
                         (32603i64).checked_neg().unwrap(),
-                        error.message.to_utf8(h),
+                        error.message.to_utf8(),
                         true,
-                    )?;
+                    );
                     false
                 }
                 _case1 if _case1.reason == Reason::UserPanic => {
-                    if (server.read(h).stage == h.text("fatal-lifecycle")) {
-                        return Err(h.panic_at("lsp_server.dispatch_with_recovery", error.message));
+                    if (server.get().stage == text!(537378624, "fatal-lifecycle")) {
+                        panic_at(text!(537383926, "lsp_server.dispatch_with_recovery"), error.message);
                     };
-                    if lsp_server::request_panic_recovery_armed(h, server, method)? {
-                        lsp_server::recover_request_panic(h, server, method, id, error.message, error)?;
+                    if lsp_server::request_panic_recovery_armed(server, method) {
+                        lsp_server::recover_request_panic(server, method, id, error.message, error);
                         false
                     } else {
-                        let message = h
-                            .bytes(b"InternalError: panic handling request ")
-                            .concat(h, method)
-                            .concat(h, h.bytes(b": "))
-                            .concat(h, error.message.to_utf8(h));
+                        let message = bytes!(537383933, b"InternalError: panic handling request ")
+                            .concat(method)
+                            .concat(bytes!(536910750, b": "))
+                            .concat(error.message.to_utf8());
                         lsp_protocol::envelope_failure(
-                            h,
                             server,
                             method,
                             id,
                             (32603i64).checked_neg().unwrap(),
                             message,
                             true,
-                        )?;
+                        );
                         false
                     }
                 }
                 _case1 if _case1.reason == Reason::Cancelled => {
-                    return Err(error);
+                    raise(error);
                 }
                 _case1 if _case1.reason == Reason::Exit => {
-                    return Err(error);
+                    raise(error);
                 }
                 _case1 if _case1.is_panic() => {
-                    if ((server.read(h).stage == h.text("fatal-lifecycle"))
-                        || (!lsp_server::request_panic_recovery_armed(h, server, method)?))
+                    if ((server.get().stage == text!(537378624, "fatal-lifecycle"))
+                        || (!lsp_server::request_panic_recovery_armed(server, method)))
                     {
-                        return Err(error);
+                        raise(error);
                     };
                     lsp_server::recover_request_panic(
-                        h,
                         server,
                         method,
                         id,
-                        lsp_server::request_failure_panic_detail(h, error)?,
+                        lsp_server::request_failure_panic_detail(error),
                         error,
-                    )?;
+                    );
                     false
                 }
-                _ => return Err(error),
+                _ => raise(error),
             },
         }
-    })
+    }
 }
 
 pub fn dispatch_checker_request(
-    h: &Heap,
     server: Id<lsp_server::Server>,
     id: Option<Variant>,
     checker_completion: Id<project_checker_pool::RequestOwner>,
-) -> Res<Id<compiler::ProgramCheckerRequest>> {
+) -> Id<compiler::ProgramCheckerRequest> {
     let request = (id).is_some();
-    Ok(alloc(
-        h,
-        compiler::ProgramCheckerRequest {
-            context: project_checker_pool::request(
-                h,
-                project_checker_pool::Lifetime::Temporary,
-                if request {
-                    crate::display(h, lsp_protocol::envelope_id_text(h, id)?)
-                } else {
-                    h.text("")
-                },
-                if request { Some(pack(checker_completion)) } else { None },
-            )?,
-            completion: if request { Some(checker_completion) } else { None },
-            cancellation: Some(pack(alloc(
-                h,
-                compiler::ProgramRequestCancellation {
-                    source: pack(alloc(h, lsp_server::RequestCancellation { server, id })),
-                    completion: Some(checker_completion),
-                },
-            ))),
-        },
-    ))
+    alloc(compiler::ProgramCheckerRequest {
+        context: project_checker_pool::request(
+            project_checker_pool::Lifetime::Temporary,
+            if request {
+                crate::display(lsp_protocol::envelope_id_text(id))
+            } else {
+                text!(536871432, "")
+            },
+            if request { Some(checker_completion) } else { None },
+        ),
+        completion: if request { Some(checker_completion) } else { None },
+        cancellation: Some(pack(alloc(compiler::ProgramRequestCancellation {
+            source: pack(alloc(lsp_server::RequestCancellation { server, id })),
+            completion: Some(checker_completion),
+        }))),
+    })
 }
 
-pub fn handle(
-    h: &Heap,
-    server: Id<lsp_server::Server>,
-    message: Id<options::OptionObject>,
-    raw_params: Option<Bytes>,
-) -> Res<()> {
+pub fn handle(server: Id<lsp_server::Server>, message: Id<options::OptionObject>, raw_params: Option<Bytes>) -> () {
     let normalized = {
-        let _scope2 = (|| -> Res<Jump<(), Id<lsp_protocol::EnvelopeMessage>>> {
-            Ok(Jump::Next(lsp_protocol::envelope_admit(h, message, raw_params)?))
-        })();
+        let _scope2 = protect(|| -> Jump<(), Id<lsp_protocol::EnvelopeMessage>> {
+            Jump::Next(lsp_protocol::envelope_admit(message, raw_params))
+        });
         match _scope2 {
             Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
+            Ok(Jump::Return(v)) => return v,
             Ok(Jump::Break) => unreachable!(),
             Ok(Jump::Continue) => unreachable!(),
             Err(error) => match error {
                 _case1 if _case1.reason == Reason::InvalidArgument => {
                     lsp_server::send(
-                        h,
                         server,
-                        lsp_server::error_message(
-                            h,
-                            None,
-                            (32600i64).checked_neg().unwrap(),
-                            error.message.to_utf8(h),
-                        )?,
-                    )?;
-                    return Ok(());
+                        lsp_server::error_message(None, (32600i64).checked_neg().unwrap(), error.message.to_utf8()),
+                    );
+                    return ();
                 }
-                _ => return Err(error),
+                _ => raise(error),
             },
         }
     };
-    Ok({
-        let _scope7 = (|| -> Res<Jump<(), ()>> {
-            if (normalized.read(h).kind == 2i64) {
-                lsp_protocol::envelope_client_response(h, server, normalized)?;
-                return Ok(Jump::Return(()));
+    {
+        let mut _scope7_finish = || -> () {
+            {
+                lsp_protocol::envelope_finish_current(server);
             };
-            let incoming = normalized.read(h).incoming;
-            let method = lsp_server::text(
-                h,
-                options::options_OptionObject_value(h, incoming.read(h).value, h.bytes(b"method"))?,
-            )?;
-            let id = options::options_OptionObject_value(h, incoming.read(h).value, h.bytes(b"id"))?;
+        };
+        let mut _scope7_node = Scope::deferred(&mut _scope7_finish);
+        _scope7_node.enter();
+        let _scope7 = (|| -> Jump<(), ()> {
+            if (normalized.get().kind == 2i64) {
+                lsp_protocol::envelope_client_response(server, normalized);
+                return Jump::Return(());
+            };
+            let incoming = normalized.get().incoming;
+            let method = lsp_server::text(options::options_OptionObject_value(
+                incoming.get().value,
+                bytes!(536871488, b"method").suffix(0),
+            ));
+            let id = options::options_OptionObject_value(incoming.get().value, bytes!(536877395, b"id").suffix(0));
             let request = (id).is_some();
-            let initial_request = ((request && same_bytes(h, method, h.bytes(b"initialize")))
-                && (server.read(h).initialized_params).is_none());
-            if (!lsp_server::ready_for_dispatch(h, server, incoming, method, id)?) {
-                return Ok(Jump::Return(()));
+            let initial_request = ((request && same_bytes(method, bytes!(536913271, b"initialize")))
+                && (server.get().initialized_params).is_none());
+            if (!lsp_server::ready_for_dispatch(server, incoming, method, id)) {
+                return Jump::Return(());
             };
-            let started = lsp_server::now(h, server)?;
-            let admission = lsp_server::admitted_parameters(h, server, incoming, method, id, initial_request)?;
+            let started = lsp_server::now(server);
+            let admission = lsp_server::admitted_parameters(server, incoming, method, id, initial_request);
             if (admission).is_none() {
-                return Ok(Jump::Return(()));
+                return Jump::Return(());
             };
-            if (!lsp_server::accept_lifecycle(h, server, method, id, (admission).unwrap().read(h).value, started)?) {
-                return Ok(Jump::Return(()));
+            if (!lsp_server::accept_lifecycle(server, method, id, (admission).unwrap().get().value, started)) {
+                return Jump::Return(());
             };
-            let checker_completion = project_checker_pool::request_owner(h)?;
-            Ok(Jump::Next({
-                let _scope6 = (|| -> Res<Jump<(), ()>> {
-                    let checker_request = lsp_server::dispatch_checker_request(h, server, id, checker_completion)?;
-                    let mutex = lsp_server::api_request_project_lock(h, server, method)?;
-                    Ok(Jump::Next({
-                        let _scope5 = (|| -> Res<Jump<(), ()>> {
-                            put!(h, server, active_id, id);
-                            if request {
-                                watch_host::checked(
-                                    h,
-                                    watch_host::watch_host_IOFacts_call(
-                                        h,
-                                        server.read(h).transport,
-                                        watch_host::request(
-                                            h,
-                                            h.text("lsp_begin"),
-                                            h.bytes(b""),
-                                            api::json(h, id)?,
-                                            0i64,
-                                            Big(0i128),
-                                        )?,
-                                    )?,
-                                )?;
+            let checker_completion = project_checker_pool::request_owner();
+            Jump::Next({
+                let mut _scope6_finish = || -> () {
+                    {
+                        project_checker_pool::project_checker_pool_RequestOwner_finish(checker_completion);
+                        project_checker_pool::project_checker_pool_RequestOwner_join(checker_completion);
+                    };
+                };
+                let mut _scope6_node = Scope::deferred(&mut _scope6_finish);
+                _scope6_node.enter();
+                let _scope6 = (|| -> Jump<(), ()> {
+                    let checker_request = lsp_server::dispatch_checker_request(server, id, checker_completion);
+                    let mutex = lsp_server::api_request_project_lock(server, method);
+                    Jump::Next({
+                        let mut _scope5_finish = || -> () {
+                            {
+                                api::session_unlock_projects(mutex);
                             };
-                            Ok(Jump::Next({
-                                let _scope4 = (|| -> Res<Jump<(), ()>> {
-                                    let prior_panic_scope = server.read(h).request_panic_scope;
+                        };
+                        let mut _scope5_node = Scope::deferred(&mut _scope5_finish);
+                        _scope5_node.enter();
+                        let _scope5 = (|| -> Jump<(), ()> {
+                            put!(server, active_id, id);
+                            if request {
+                                watch_host::checked(watch_host::watch_host_IOFacts_call(
+                                    server.get().transport,
+                                    watch_host::request(
+                                        text!(537378651, "lsp_begin"),
+                                        bytes!(536871491, b""),
+                                        api::json(id),
+                                        0i64,
+                                        Big(0i128),
+                                    ),
+                                ));
+                            };
+                            Jump::Next({
+                                let mut _scope4_finish = || -> () {
+                                    {
+                                        if request {
+                                            watch_host::checked(watch_host::watch_host_IOFacts_call(
+                                                server.get().transport,
+                                                watch_host::request(
+                                                    text!(537378655, "lsp_end"),
+                                                    bytes!(536871491, b""),
+                                                    text!(536871432, ""),
+                                                    0i64,
+                                                    Big(0i128),
+                                                ),
+                                            ));
+                                        };
+                                        put!(server, active_id, None);
+                                    };
+                                };
+                                let mut _scope4_node = Scope::deferred(&mut _scope4_finish);
+                                _scope4_node.enter();
+                                let _scope4 = (|| -> Jump<(), ()> {
+                                    let prior_panic_scope = server.get().request_panic_scope;
                                     put!(
-                                        h,
                                         server,
                                         request_panic_scope,
-                                        Some(alloc(
-                                            h,
-                                            lsp_server::RequestPanicScope {
-                                                method,
-                                                armed: false,
-                                                missing_project: None
-                                            }
-                                        ))
+                                        Some(alloc(lsp_server::RequestPanicScope {
+                                            method,
+                                            armed: false,
+                                            missing_project: None
+                                        }))
                                     );
-                                    Ok(Jump::Next({
-                                        let _scope3 = (|| -> Res<Jump<(), ()>> {
+                                    Jump::Next({
+                                        let mut _scope3_finish = || -> () {
+                                            {
+                                                put!(server, request_panic_scope, prior_panic_scope);
+                                            };
+                                        };
+                                        let mut _scope3_node = Scope::deferred(&mut _scope3_finish);
+                                        _scope3_node.enter();
+                                        let _scope3 = (|| -> Jump<(), ()> {
                                             let completed = lsp_server::dispatch_with_recovery(
-                                                h,
                                                 server,
                                                 method,
                                                 id,
                                                 started,
-                                                (admission).unwrap().read(h).value,
+                                                (admission).unwrap().get().value,
                                                 checker_request,
-                                            )?;
-                                            Ok(Jump::Next(
+                                            );
+                                            Jump::Next(
                                                 if ((completed && (!initial_request))
-                                                    && !same_bytes(h, method, h.bytes(b"initialized")))
+                                                    && !same_bytes(method, bytes!(537378454, b"initialized")))
                                                 {
-                                                    lsp_protocol::envelope_success(h, server, method, id, started)?;
+                                                    lsp_protocol::envelope_success(server, method, id, started);
                                                 },
-                                            ))
+                                            )
                                         })();
-                                        {
-                                            let _cleanup = h.deferred();
-                                            let h = _cleanup.as_ref().unwrap_or(h);
-                                            put!(h, server, request_panic_scope, prior_panic_scope);
-                                        };
-                                        match h.after_defer(_scope3) {
-                                            Ok(Jump::Next(v)) => v,
-                                            Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
-                                            Ok(Jump::Break) => return Ok(Jump::Break),
-                                            Ok(Jump::Continue) => return Ok(Jump::Continue),
-                                            Err(e) => return Err(e),
+                                        _scope3_node.finish();
+                                        match _scope3 {
+                                            Jump::Next(v) => v,
+                                            Jump::Return(v) => return Jump::Return(v),
+                                            Jump::Break => return Jump::Break,
+                                            Jump::Continue => return Jump::Continue,
                                         }
-                                    }))
+                                    })
                                 })();
-                                {
-                                    let _cleanup = h.deferred();
-                                    let h = _cleanup.as_ref().unwrap_or(h);
-                                    if request {
-                                        watch_host::checked(
-                                            h,
-                                            watch_host::watch_host_IOFacts_call(
-                                                h,
-                                                server.read(h).transport,
-                                                watch_host::request(
-                                                    h,
-                                                    h.text("lsp_end"),
-                                                    h.bytes(b""),
-                                                    h.text(""),
-                                                    0i64,
-                                                    Big(0i128),
-                                                )?,
-                                            )?,
-                                        )?;
-                                    };
-                                    put!(h, server, active_id, None);
-                                };
-                                match h.after_defer(_scope4) {
-                                    Ok(Jump::Next(v)) => v,
-                                    Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
-                                    Ok(Jump::Break) => return Ok(Jump::Break),
-                                    Ok(Jump::Continue) => return Ok(Jump::Continue),
-                                    Err(e) => return Err(e),
+                                _scope4_node.finish();
+                                match _scope4 {
+                                    Jump::Next(v) => v,
+                                    Jump::Return(v) => return Jump::Return(v),
+                                    Jump::Break => return Jump::Break,
+                                    Jump::Continue => return Jump::Continue,
                                 }
-                            }))
+                            })
                         })();
-                        {
-                            let _cleanup = h.deferred();
-                            let h = _cleanup.as_ref().unwrap_or(h);
-                            api::session_unlock_projects(h, mutex)?;
-                        };
-                        match h.after_defer(_scope5) {
-                            Ok(Jump::Next(v)) => v,
-                            Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
-                            Ok(Jump::Break) => return Ok(Jump::Break),
-                            Ok(Jump::Continue) => return Ok(Jump::Continue),
-                            Err(e) => return Err(e),
+                        _scope5_node.finish();
+                        match _scope5 {
+                            Jump::Next(v) => v,
+                            Jump::Return(v) => return Jump::Return(v),
+                            Jump::Break => return Jump::Break,
+                            Jump::Continue => return Jump::Continue,
                         }
-                    }))
+                    })
                 })();
-                {
-                    let _cleanup = h.deferred();
-                    let h = _cleanup.as_ref().unwrap_or(h);
-                    project_checker_pool::project_checker_pool_RequestOwner_finish(h, checker_completion)?;
-                    project_checker_pool::project_checker_pool_RequestOwner_join(h, checker_completion)?;
-                };
-                match h.after_defer(_scope6) {
-                    Ok(Jump::Next(v)) => v,
-                    Ok(Jump::Return(v)) => return Ok(Jump::Return(v)),
-                    Ok(Jump::Break) => return Ok(Jump::Break),
-                    Ok(Jump::Continue) => return Ok(Jump::Continue),
-                    Err(e) => return Err(e),
+                _scope6_node.finish();
+                match _scope6 {
+                    Jump::Next(v) => v,
+                    Jump::Return(v) => return Jump::Return(v),
+                    Jump::Break => return Jump::Break,
+                    Jump::Continue => return Jump::Continue,
                 }
-            }))
+            })
         })();
-        {
-            let _cleanup = h.deferred();
-            let h = _cleanup.as_ref().unwrap_or(h);
-            lsp_protocol::envelope_finish_current(h, server)?;
-        };
-        match h.after_defer(_scope7) {
-            Ok(Jump::Next(v)) => v,
-            Ok(Jump::Return(v)) => return Ok(v),
-            Ok(Jump::Break) => unreachable!(),
-            Ok(Jump::Continue) => unreachable!(),
-            Err(e) => return Err(e),
+        _scope7_node.finish();
+        match _scope7 {
+            Jump::Next(v) => v,
+            Jump::Return(v) => return v,
+            Jump::Break => unreachable!(),
+            Jump::Continue => unreachable!(),
         }
-    })
+    }
 }

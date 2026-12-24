@@ -4,22 +4,17 @@ use crate::*;
 // Presentation adapted from internal/diagnosticwriter at the pinned native revision.
 // The host supplies localization and formatting policy. No filesystem, clock, or
 // terminal detection occurs here; callers write the returned raw bytes.
-pub fn diagnostics_WriterLocalizer_localize(
-    h: &Heap,
-    self_: Variant,
-    diagnostic: Id<diagnostics::Diagnostic>,
-) -> Res<Bytes> {
+#[inline(always)]
+pub fn diagnostics_WriterLocalizer_localize(self_: Variant, diagnostic: Id<diagnostics::Diagnostic>) -> Bytes {
     match self_.tag.get() {
         <diagnostic_locales::TranslatedWriter as Stored>::TAG => {
             diagnostic_locales::diagnostic_locales_TranslatedWriter_diagnostics_WriterLocalizer_localize(
-                h,
                 unpack(self_),
                 diagnostic,
             )
         }
         <diagnostics::CatalogWriterLocalizer as Stored>::TAG => {
             diagnostics::diagnostics_CatalogWriterLocalizer_diagnostics_WriterLocalizer_localize(
-                h,
                 unpack(self_),
                 diagnostic,
             )
@@ -32,11 +27,10 @@ pub struct CatalogWriterLocalizer {
     pub catalog: Id<diagnostics::MessageCatalog>,
 }
 pub fn diagnostics_CatalogWriterLocalizer_diagnostics_WriterLocalizer_localize(
-    h: &Heap,
     self_: Id<diagnostics::CatalogWriterLocalizer>,
     diagnostic: Id<diagnostics::Diagnostic>,
-) -> Res<Bytes> {
-    diagnostics::diagnostics_Diagnostic_localize(h, diagnostic, self_.read(h).catalog)
+) -> Bytes {
+    diagnostics::diagnostics_Diagnostic_localize(diagnostic, self_.get().catalog)
 }
 
 // Directory and source-file names are normalized rooted paths, as in native.
@@ -60,81 +54,74 @@ pub struct WriterLocation {
     pub end: i64,
     pub synthesized: bool,
 }
-pub fn writer_location(h: &Heap, diagnostic: Id<diagnostics::Diagnostic>) -> Res<Id<diagnostics::WriterLocation>> {
-    let start = diagnostic.read(h).location.read(h).start;
-    let end = diagnostic.read(h).location.read(h).end;
-    let file = diagnostic.read(h).file;
-    let result = alloc(
-        h,
-        diagnostics::WriterLocation {
-            file: None,
-            start,
-            end,
-            synthesized: false,
-        },
-    );
+pub fn writer_location(diagnostic: Id<diagnostics::Diagnostic>) -> Id<diagnostics::WriterLocation> {
+    let start = diagnostic.get().location.get().start;
+    let end = diagnostic.get().location.get().end;
+    let file = diagnostic.get().file;
+    let result = alloc(diagnostics::WriterLocation {
+        file: None,
+        start,
+        end,
+        synthesized: false,
+    });
     if (file).is_none() {
-        return Ok(result);
+        return result;
     };
-    let mut text = (file).unwrap().read(h).text;
-    if (diagnostic.read(h).source.length(h) != 0i64) {
-        text = ast::original_text(h, (file).unwrap())?;
+    let mut mapped_text: Option<Bytes> = None;
+    if (diagnostic.get().source.length() != 0i64) {
+        mapped_text = Some(ast::original_text((file).unwrap()));
     } else {
-        let map = ast::source_span_map(h, (file).unwrap())?;
+        let map = ast::source_span_map((file).unwrap());
         if (map).is_some() {
-            let mapped = spanmap::virtual_to_original_span(h, Some((map).unwrap()), diagnostic.read(h).location)?;
-            if (mapped.read(h).fidelity == 3i64) {
-                put!(h, result, synthesized, true);
+            let mapped = spanmap::virtual_to_original_span(Some((map).unwrap()), diagnostic.get().location);
+            if (mapped.get().fidelity == 3i64) {
+                put!(result, synthesized, true);
             } else {
-                put!(h, result, start, mapped.read(h).span.read(h).start);
-                put!(h, result, end, mapped.read(h).span.read(h).end);
-                text = ast::original_text(h, (file).unwrap())?;
+                put!(result, start, mapped.get().span.get().start);
+                put!(result, end, mapped.get().span.get().end);
+                mapped_text = Some(ast::original_text((file).unwrap()));
             }
         }
     };
     put!(
-        h,
         result,
         file,
-        Some(alloc(
-            h,
-            diagnostics::WriterFile {
-                name: ast::original_file_name(h, (file).unwrap())?,
-                text,
-                line_starts: text::compute_ecma_line_starts(h, text)?
+        Some(alloc(diagnostics::WriterFile {
+            name: ast::original_file_name((file).unwrap()),
+            text: match mapped_text {
+                Some(_value1) => _value1,
+                None => (file).unwrap().get().text,
+            },
+            line_starts: if ((mapped_text).is_none() || ((file).unwrap().get().content_mapper_info).is_none()) {
+                ast::line_starts((file).unwrap())
+            } else {
+                text::compute_ecma_line_starts((mapped_text).unwrap())
             }
-        ))
+        }))
     );
-    Ok(result)
+    result
 }
 
-pub fn writer_chain(h: &Heap, diagnostic: Id<diagnostics::Diagnostic>) -> Res<List<Id<diagnostics::Diagnostic>>> {
-    let children = diagnostics::diagnostic_items(h, diagnostic.read(h).chain)?.slice(
-        h,
-        0i64,
-        diagnostics::diagnostic_items(h, diagnostic.read(h).chain)?.length(h),
-    );
-    if diagnostics::writer_location(h, diagnostic)?.read(h).synthesized {
-        let file = diagnostic.read(h).file;
+pub fn writer_chain(diagnostic: Id<diagnostics::Diagnostic>) -> List<Id<diagnostics::Diagnostic>> {
+    let children = diagnostics::diagnostic_items(diagnostic.get().chain)
+        .slice_to_push(0i64, diagnostics::diagnostic_items(diagnostic.get().chain).length());
+    if diagnostics::writer_location(diagnostic).get().synthesized {
+        let file = diagnostic.get().file;
         if (file).is_some() {
-            let info = (file).unwrap().read(h).content_mapper_info;
-            let mut mapper = h.bytes(b"");
+            let info = (file).unwrap().get().content_mapper_info;
+            let mut mapper = bytes!(536871491, b"");
             if (info).is_some() {
-                mapper = (info).unwrap().read(h).content_mapper;
+                mapper = (info).unwrap().get().content_mapper;
             };
-            children.push(
-                h,
-                diagnostics::diagnostic_for_code(
-                    h,
-                    None,
-                    text::undefined_text_range(h)?,
-                    18074i64,
-                    Some(crate::list(h, vec![pack(mapper)])),
-                )?,
-            );
+            children.push(diagnostics::diagnostic_for_code(
+                None,
+                text::undefined_text_range(),
+                18074i64,
+                Some(crate::locals().items([pack(mapper)])),
+            ));
         }
     };
-    Ok(children)
+    children
 }
 
 #[derive(Clone, Copy)]
@@ -142,357 +129,289 @@ pub struct WriterChainFrame {
     pub diagnostic: Id<diagnostics::Diagnostic>,
     pub level: i64,
 }
-pub fn writer_repeat(h: &Heap, byte: i64, count: i64) -> Res<Bytes> {
+pub fn writer_repeat(byte: i64, count: i64) -> Bytes {
     if (count < 0i64) {
-        return Err(h.panic_at("diagnostics.writer_repeat", h.text("strings: negative Repeat count")));
+        panic_at(
+            text!(537346848, "diagnostics.writer_repeat"),
+            text!(537346854, "strings: negative Repeat count"),
+        );
     };
-    let result: List<i64> = new_list::<i64>(h);
+    let result: List<i64> = list_to_push::<i64>();
     {
         let mut i = 0i64;
         while (i < count) {
             {
-                result.push(h, byte);
+                result.push(byte);
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    bytes::pack(h, result)
+    bytes::pack(result)
 }
 
 pub fn flatten_diagnostic_message(
-    h: &Heap,
     diagnostic: Id<diagnostics::Diagnostic>,
     new_line: Bytes,
     localizer: Variant,
-) -> Res<Bytes> {
-    let mut output = h.bytes(b"");
-    let stack = crate::list(
-        h,
-        vec![alloc(
-            h,
-            diagnostics::WriterChainFrame {
-                diagnostic,
-                level: 0i64,
-            },
-        )],
-    );
-    while (stack.length(h) != 0i64) {
+) -> Bytes {
+    let mut output = bytes!(536871491, b"").suffix(0);
+    let _stack_frame = crate::locals();
+    let stack = _stack_frame.items([alloc(diagnostics::WriterChainFrame {
+        diagnostic,
+        level: 0i64,
+    })]);
+    while (stack.length() != 0i64) {
         {
-            let frame = stack.item(h, (stack.length(h)).checked_sub(1i64).unwrap());
-            stack.pop(h);
-            if (frame.read(h).level != 0i64) {
-                output = output.concat(h, new_line).concat(
-                    h,
-                    diagnostics::writer_repeat(h, 32i64, (frame.read(h).level).checked_mul(2i64).unwrap())?,
-                );
+            let frame = stack.item((stack.length()).checked_sub(1i64).unwrap());
+            stack.pop();
+            if (frame.get().level != 0i64) {
+                output = output.concat(new_line).concat(diagnostics::writer_repeat(
+                    32i64,
+                    (frame.get().level).checked_mul(2i64).unwrap(),
+                ));
             };
-            output = output.concat(
-                h,
-                diagnostics::diagnostics_WriterLocalizer_localize(h, localizer, frame.read(h).diagnostic)?,
-            );
-            let children = diagnostics::writer_chain(h, frame.read(h).diagnostic)?;
+            output = output.concat(diagnostics::diagnostics_WriterLocalizer_localize(
+                localizer,
+                frame.get().diagnostic,
+            ));
+            let children = diagnostics::writer_chain(frame.get().diagnostic);
             {
-                let mut i = (children.length(h)).checked_sub(1i64).unwrap();
+                let mut i = (children.length()).checked_sub(1i64).unwrap();
                 while (i >= 0i64) {
                     {
-                        stack.push(
-                            h,
-                            alloc(
-                                h,
-                                diagnostics::WriterChainFrame {
-                                    diagnostic: children.item(h, i),
-                                    level: (frame.read(h).level).checked_add(1i64).unwrap(),
-                                },
-                            ),
-                        );
+                        stack.push(alloc(diagnostics::WriterChainFrame {
+                            diagnostic: children.item(i),
+                            level: (frame.get().level).checked_add(1i64).unwrap(),
+                        }));
                     };
                     i = (i).checked_sub(1i64).unwrap();
                 }
             }
         };
     }
-    Ok(output)
+    output
 }
 
-pub fn writer_relative_name(
-    h: &Heap,
-    file: Id<diagnostics::WriterFile>,
-    options: Id<diagnostics::FormattingOptions>,
-) -> Res<Bytes> {
-    Ok(
-        match path::try_relative_from_rooted_directory(
-            h,
-            options.read(h).current_directory,
-            file.read(h).name,
-            options.read(h).case_sensitivity,
-        )? {
-            Some(_value1) => _value1,
-            None => file.read(h).name,
-        },
-    )
+pub fn writer_relative_name(file: Id<diagnostics::WriterFile>, options: Id<diagnostics::FormattingOptions>) -> Bytes {
+    match path::try_relative_from_rooted_directory(
+        options.get().current_directory,
+        file.get().name,
+        options.get().case_sensitivity,
+    ) {
+        Some(_value1) => _value1,
+        None => file.get().name,
+    }
 }
 
-pub fn writer_style(h: &Heap, text: Bytes, style: Bytes, color: bool) -> Res<Bytes> {
-    Ok(if color {
-        style.concat(h, text).concat(h, h.bytes(b"\x1b[0m"))
+pub fn writer_style(text: Bytes, style: Bytes, color: bool) -> Bytes {
+    if color {
+        style.concat(text).concat(bytes!(536887821, b"\x1b[0m"))
     } else {
         text
-    })
+    }
 }
 
-pub fn writer_category_style(h: &Heap, category: i64) -> Res<Bytes> {
-    Ok(match category {
-        _case1 if (_case1 == 0i64) => h.bytes(b"\x1b[93m"),
-        _case1 if (_case1 == 1i64) => h.bytes(b"\x1b[91m"),
-        _case1 if (_case1 == 2i64) => h.bytes(b"\x1b[90m"),
-        _case1 if (_case1 == 3i64) => h.bytes(b"\x1b[94m"),
-        _case1 => {
-            return Err(h.panic_at(
-                "diagnostics.writer_category_style",
-                h.text("Unhandled diagnostic category"),
-            ));
-        }
-    })
+pub fn writer_category_style(category: i64) -> Bytes {
+    match category {
+        _case1 if (_case1 == 0i64) => bytes!(537346860, b"\x1b[93m"),
+        _case1 if (_case1 == 1i64) => bytes!(537346863, b"\x1b[91m"),
+        _case1 if (_case1 == 2i64) => bytes!(537346866, b"\x1b[90m"),
+        _case1 if (_case1 == 3i64) => bytes!(536910990, b"\x1b[94m"),
+        _case1 => panic_at(
+            text!(537346869, "diagnostics.writer_category_style"),
+            text!(537298886, "Unhandled diagnostic category"),
+        ),
+    }
 }
 
 pub fn format_location(
-    h: &Heap,
     file: Id<diagnostics::WriterFile>,
     position: i64,
     options: Option<Id<diagnostics::FormattingOptions>>,
     color: bool,
-) -> Res<Bytes> {
-    let point = text::line_and_utf16_character(h, file.read(h).text, file.read(h).line_starts, position)?;
+) -> Bytes {
+    let point = text::line_and_utf16_character(file.get().text, file.get().line_starts, position);
     let name = if (options).is_none() {
-        file.read(h).name
+        file.get().name
     } else {
-        diagnostics::writer_relative_name(h, file, (options).unwrap())?
+        diagnostics::writer_relative_name(file, (options).unwrap())
     };
-    Ok(diagnostics::writer_style(h, name, h.bytes(b"\x1b[96m"), color)?
-        .concat(h, h.bytes(b":"))
-        .concat(
-            h,
-            diagnostics::writer_style(
-                h,
-                crate::display(h, (point.read(h).line).checked_add(1i64).unwrap()).to_utf8(h),
-                h.bytes(b"\x1b[93m"),
-                color,
-            )?,
-        )
-        .concat(h, h.bytes(b":"))
-        .concat(
-            h,
-            diagnostics::writer_style(
-                h,
-                crate::display(h, (point.read(h).character).checked_add(1i64).unwrap()).to_utf8(h),
-                h.bytes(b"\x1b[93m"),
-                color,
-            )?,
+    diagnostics::writer_style(name, bytes!(537346876, b"\x1b[96m"), color)
+        .concat(bytes!(536878516, b":"))
+        .concat(diagnostics::writer_style(
+            crate::display((point.get().line).checked_add(1i64).unwrap()).to_utf8(),
+            bytes!(537346860, b"\x1b[93m"),
+            color,
+        ))
+        .concat(bytes!(536878516, b":"))
+        .concat(diagnostics::writer_style(
+            crate::display((point.get().character).checked_add(1i64).unwrap()).to_utf8(),
+            bytes!(537346860, b"\x1b[93m"),
+            color,
         ))
 }
 
-pub fn writer_prefix(h: &Heap, diagnostic: Id<diagnostics::Diagnostic>) -> Res<Bytes> {
-    if (diagnostic.read(h).source.length(h) == 0i64) {
-        return Ok(h.bytes(b"TS"));
+pub fn writer_prefix(diagnostic: Id<diagnostics::Diagnostic>) -> Bytes {
+    if (diagnostic.get().source.length() == 0i64) {
+        return bytes!(537346879, b"TS");
     };
-    Ok(diagnostic.read(h).source)
+    diagnostic.get().source
 }
 
 pub fn format_diagnostic(
-    h: &Heap,
     diagnostic: Id<diagnostics::Diagnostic>,
     options: Id<diagnostics::FormattingOptions>,
-) -> Res<Bytes> {
-    let location = diagnostics::writer_location(h, diagnostic)?;
-    let file = location.read(h).file;
-    let mut output = h.bytes(b"");
+) -> Bytes {
+    let location = diagnostics::writer_location(diagnostic);
+    let file = location.get().file;
+    let mut output = bytes!(536871491, b"").suffix(0);
     if (file).is_some() {
         let position = text::line_and_utf16_character(
-            h,
-            (file).unwrap().read(h).text,
-            (file).unwrap().read(h).line_starts,
-            location.read(h).start,
-        )?;
-        output = diagnostics::writer_relative_name(h, (file).unwrap(), options)?
-            .concat(h, h.bytes(b"("))
-            .concat(
-                h,
-                crate::display(h, (position.read(h).line).checked_add(1i64).unwrap()).to_utf8(h),
-            )
-            .concat(h, h.bytes(b","))
-            .concat(
-                h,
-                crate::display(h, (position.read(h).character).checked_add(1i64).unwrap()).to_utf8(h),
-            )
-            .concat(h, h.bytes(b"): "));
+            (file).unwrap().get().text,
+            (file).unwrap().get().line_starts,
+            location.get().start,
+        );
+        output = diagnostics::writer_relative_name((file).unwrap(), options)
+            .concat(bytes!(536893488, b"("))
+            .concat(crate::display((position.get().line).checked_add(1i64).unwrap()).to_utf8())
+            .concat(bytes!(536871548, b","))
+            .concat(crate::display((position.get().character).checked_add(1i64).unwrap()).to_utf8())
+            .concat(bytes!(537346882, b"): "));
     };
-    Ok(output
-        .concat(
-            h,
-            diagnostics::category_name(h, diagnostic.read(h).category)?.to_utf8(h),
-        )
-        .concat(h, h.bytes(b" "))
-        .concat(h, diagnostics::writer_prefix(h, diagnostic)?)
-        .concat(h, crate::display(h, diagnostic.read(h).code).to_utf8(h))
-        .concat(h, h.bytes(b": "))
-        .concat(
-            h,
-            diagnostics::flatten_diagnostic_message(
-                h,
-                diagnostic,
-                options.read(h).new_line,
-                options.read(h).localizer,
-            )?,
-        )
-        .concat(h, options.read(h).new_line))
+    output
+        .concat(diagnostics::category_name(diagnostic.get().category).to_utf8())
+        .concat(bytes!(536911065, b" "))
+        .concat(diagnostics::writer_prefix(diagnostic))
+        .concat(crate::display(diagnostic.get().code).to_utf8())
+        .concat(bytes!(536910750, b": "))
+        .concat(diagnostics::flatten_diagnostic_message(
+            diagnostic,
+            options.get().new_line,
+            options.get().localizer,
+        ))
+        .concat(options.get().new_line)
 }
 
 pub fn format_diagnostic_with_color_and_context(
-    h: &Heap,
     diagnostic: Id<diagnostics::Diagnostic>,
     options: Id<diagnostics::FormattingOptions>,
-) -> Res<Bytes> {
-    let location = diagnostics::writer_location(h, diagnostic)?;
-    let file = location.read(h).file;
-    let mut output = h.bytes(b"");
+) -> Bytes {
+    let location = diagnostics::writer_location(diagnostic);
+    let file = location.get().file;
+    let mut output = bytes!(536871491, b"").suffix(0);
     if (file).is_some() {
-        output = diagnostics::format_location(h, (file).unwrap(), location.read(h).start, Some(options), true)?
-            .concat(h, h.bytes(b" - "));
+        output = diagnostics::format_location((file).unwrap(), location.get().start, Some(options), true)
+            .concat(bytes!(536910915, b" - "));
     };
-    let style = diagnostics::writer_category_style(h, diagnostic.read(h).category)?;
+    let style = diagnostics::writer_category_style(diagnostic.get().category);
     output = output
-        .concat(
-            h,
-            diagnostics::writer_style(
-                h,
-                diagnostics::category_name(h, diagnostic.read(h).category)?.to_utf8(h),
-                style,
-                true,
-            )?,
-        )
-        .concat(h, h.bytes(b"\x1b[90m "))
-        .concat(h, diagnostics::writer_prefix(h, diagnostic)?)
-        .concat(h, crate::display(h, diagnostic.read(h).code).to_utf8(h))
-        .concat(h, h.bytes(b": \x1b[0m"))
-        .concat(
-            h,
-            diagnostics::flatten_diagnostic_message(
-                h,
-                diagnostic,
-                options.read(h).new_line,
-                options.read(h).localizer,
-            )?,
-        );
-    if ((file).is_some() && (diagnostic.read(h).code != 1490i64)) {
+        .concat(diagnostics::writer_style(
+            diagnostics::category_name(diagnostic.get().category).to_utf8(),
+            style,
+            true,
+        ))
+        .concat(bytes!(537346885, b"\x1b[90m "))
+        .concat(diagnostics::writer_prefix(diagnostic))
+        .concat(crate::display(diagnostic.get().code).to_utf8())
+        .concat(bytes!(537346888, b": \x1b[0m"))
+        .concat(diagnostics::flatten_diagnostic_message(
+            diagnostic,
+            options.get().new_line,
+            options.get().localizer,
+        ));
+    if ((file).is_some() && (diagnostic.get().code != 1490i64)) {
         output = output
-            .concat(h, options.read(h).new_line)
-            .concat(
-                h,
-                diagnostics::writer_code_snippet(
-                    h,
-                    (file).unwrap(),
-                    location.read(h).start,
-                    (location.read(h).end).checked_sub(location.read(h).start).unwrap(),
-                    style,
-                    h.bytes(b""),
-                    options,
-                )?,
-            )
-            .concat(h, options.read(h).new_line);
+            .concat(options.get().new_line)
+            .concat(diagnostics::writer_code_snippet(
+                (file).unwrap(),
+                location.get().start,
+                (location.get().end).checked_sub(location.get().start).unwrap(),
+                style,
+                bytes!(536871491, b""),
+                options,
+            ))
+            .concat(options.get().new_line);
     };
-    for related in diagnostics::diagnostic_items(h, diagnostic.read(h).related)?.walk(h) {
-        let related_location = diagnostics::writer_location(h, related)?;
-        let related_file = related_location.read(h).file;
+    for related in diagnostics::diagnostic_items(diagnostic.get().related).walk() {
+        let related_location = diagnostics::writer_location(related);
+        let related_file = related_location.get().file;
         if (related_file).is_some() {
             output = output
-                .concat(h, options.read(h).new_line)
-                .concat(h, h.bytes(b"  "))
-                .concat(
-                    h,
-                    diagnostics::format_location(
-                        h,
-                        (related_file).unwrap(),
-                        related_location.read(h).start,
-                        Some(options),
-                        true,
-                    )?,
-                )
-                .concat(h, h.bytes(b" - "))
-                .concat(
-                    h,
-                    diagnostics::flatten_diagnostic_message(
-                        h,
-                        related,
-                        options.read(h).new_line,
-                        options.read(h).localizer,
-                    )?,
-                )
-                .concat(
-                    h,
-                    diagnostics::writer_code_snippet(
-                        h,
-                        (related_file).unwrap(),
-                        related_location.read(h).start,
-                        (related_location.read(h).end)
-                            .checked_sub(related_location.read(h).start)
-                            .unwrap(),
-                        h.bytes(b"\x1b[96m"),
-                        h.bytes(b"    "),
-                        options,
-                    )?,
-                );
+                .concat(options.get().new_line)
+                .concat(bytes!(536887824, b"  "))
+                .concat(diagnostics::format_location(
+                    (related_file).unwrap(),
+                    related_location.get().start,
+                    Some(options),
+                    true,
+                ))
+                .concat(bytes!(536910915, b" - "))
+                .concat(diagnostics::flatten_diagnostic_message(
+                    related,
+                    options.get().new_line,
+                    options.get().localizer,
+                ))
+                .concat(diagnostics::writer_code_snippet(
+                    (related_file).unwrap(),
+                    related_location.get().start,
+                    (related_location.get().end)
+                        .checked_sub(related_location.get().start)
+                        .unwrap(),
+                    bytes!(537346876, b"\x1b[96m"),
+                    bytes!(537346891, b"    "),
+                    options,
+                ));
         };
-        output = output.concat(h, options.read(h).new_line);
+        output = output.concat(options.get().new_line);
     }
-    Ok(output)
+    output
 }
 
 pub fn format_diagnostics(
-    h: &Heap,
     diagnostics: List<Id<diagnostics::Diagnostic>>,
     options: Id<diagnostics::FormattingOptions>,
     color_and_context: bool,
-) -> Res<Bytes> {
-    let mut output = h.bytes(b"");
+) -> Bytes {
+    let mut output = bytes!(536871491, b"").suffix(0);
     {
         let mut i = 0i64;
-        while (i < diagnostics.length(h)) {
+        while (i < diagnostics.length()) {
             {
                 if color_and_context {
                     if (i > 0i64) {
-                        output = output.concat(h, options.read(h).new_line);
+                        output = output.concat(options.get().new_line);
                     };
-                    output = output.concat(
-                        h,
-                        diagnostics::format_diagnostic_with_color_and_context(h, diagnostics.item(h, i), options)?,
-                    );
+                    output = output.concat(diagnostics::format_diagnostic_with_color_and_context(
+                        diagnostics.item(i),
+                        options,
+                    ));
                 } else {
-                    output = output.concat(h, diagnostics::format_diagnostic(h, diagnostics.item(h, i), options)?);
+                    output = output.concat(diagnostics::format_diagnostic(diagnostics.item(i), options));
                 }
             };
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    Ok(output)
+    output
 }
 
 // Time is supplied by the caller, matching native's already-formatted time input.
 pub fn format_diagnostic_status(
-    h: &Heap,
     time: Bytes,
     diagnostic: Id<diagnostics::Diagnostic>,
     options: Id<diagnostics::FormattingOptions>,
     color: bool,
-) -> Res<Bytes> {
+) -> Bytes {
     let prefix = if color {
-        h.bytes(b"[")
-            .concat(h, diagnostics::writer_style(h, time, h.bytes(b"\x1b[90m"), true)?)
-            .concat(h, h.bytes(b"] "))
+        bytes!(536895981, b"[")
+            .concat(diagnostics::writer_style(time, bytes!(537346866, b"\x1b[90m"), true))
+            .concat(bytes!(536913379, b"] "))
     } else {
-        time.concat(h, h.bytes(b" - "))
+        time.concat(bytes!(536910915, b" - "))
     };
-    Ok(prefix.concat(
-        h,
-        diagnostics::flatten_diagnostic_message(h, diagnostic, options.read(h).new_line, options.read(h).localizer)?,
+    prefix.concat(diagnostics::flatten_diagnostic_message(
+        diagnostic,
+        options.get().new_line,
+        options.get().localizer,
     ))
 }
