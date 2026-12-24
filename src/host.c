@@ -432,7 +432,7 @@ static struct { struct pages *heap; int end; pid_t id; } helper;
 
 static int stay_ahead(void *stack) {
     (void)stack;
-    enum { AHEAD = 4 << 20, STEP = 512 << 10 };
+    enum { AHEAD = 1 << 20, STEP = 256 << 10 };
     // It holds nothing open but the pipe that ends with the compiler.
     struct pollfd end = { .fd = 0 };
     dup2(helper.end, 0);
