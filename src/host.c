@@ -289,39 +289,58 @@ void ts_exec(char *const args[], const char *self) {
     execvp(args[0], args);
 }
 
-// Continue in a copy of this process too. Returns 0 there. The copy writes its results to the
-// memory at this place, and the first process sees them there. A page that the first process
-// changes is its own from then on. The channel goes both ways, and ends with the copy.
-int ts_start_worker(size_t at, size_t size, int *channel) {
-    int ends[2], memory = memfd_create("ts-rattle", MFD_CLOEXEC);
-    if (memory < 0) return -1;
-    if (ftruncate(memory, size)
-        || mmap((void *)at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_NORESERVE | MAP_FIXED, memory, 0)
-            != (void *)at
-        || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) {
-        close(memory);
-        return -1;
+// Continue in copies of this process too, and return the number of each: 0 in the first one,
+// or -1 if it stays alone. A copy writes its results to a room of its own, and the first process
+// sees them there. A page that the first process changes is its own from then on. A channel goes
+// both ways between the first process and a copy, and ends with the copy. The first process makes
+// a few itself. It only makes one of many, which makes the others with their help.
+int ts_start_workers(size_t at, size_t size, int count, int *channels) {
+    int memories[count], ends[count][2], number = 0, ready = 0, started = 0;
+    for (int i = 1; i < count; i++, ready++) {
+        void *room = (void *)(at + (i - 1) * size);
+        if ((memories[i] = memfd_create("ts-rattle", MFD_CLOEXEC)) < 0) break;
+        if (ftruncate(memories[i], size)
+            || mmap(room, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_NORESERVE | MAP_FIXED, memories[i], 0) != room
+            || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends[i])) {
+            close(memories[i]);
+            break;
+        }
     }
-    int first = getpid(), pid = fork();
-    // It ends with the first process, whatever happens to that one.
-    if (!pid && (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != first)) _exit(1);
-    if (!pid
-        && mmap((void *)at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE | MAP_FIXED, memory, 0)
-            != (void *)at) _exit(1);
-    close(memory);
-    if (pid < 0) {
-        close(ends[0]);
-        close(ends[1]);
-        return -1;
+    // This process still has to start those before number + left.
+    for (int left = ready + 1 == count ? count : 1; left > 1;) {
+        int theirs = number ? left / 2 : count > 4 ? left - 1 : 1, parent = getpid(), pid = fork();
+        if (pid) {
+            left -= theirs;
+            started |= pid > 0;
+            continue;
+        }
+        // It ends with its parent, whatever happens to that one.
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(1);
+        number += left - theirs;
+        left = theirs;
+        started = 0;
     }
-    close(ends[pid ? 1 : 0]);
-    *channel = ends[pid ? 0 : 1];
-    if (!pid) {
+    for (int i = 1; i <= ready; i++) {
+        void *room = (void *)(at + (i - 1) * size);
+        if (i == number
+            && mmap(room, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE | MAP_FIXED, memories[i], 0) != room) {
+            _exit(1);
+        }
+        close(memories[i]);
+        // The one of the first process, and the one of the worker.
+        if (number) close(ends[i][0]);
+        if (i != number) close(ends[i][1]);
+        channels[i - 1] = ends[i][number != 0];
+    }
+    if (number) {
         // The first process does the work of a worker that fails, and then reports the failure.
         int none = open("/dev/null", O_RDWR | O_CLOEXEC);
         for (int i = 0; i < 3; i++) dup2(none, i);
+    } else if (!started) {
+        for (int i = 1; i <= ready; i++) close(ends[i][0]);
+        return -1;
     }
-    return pid;
+    return number;
 }
 
 // Whether the other end of a worker's channel is gone.
@@ -366,6 +385,8 @@ void ts_wake(uint32_t *word) { syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, NUL
 // Nothing that somebody may wait for stays open while the kernel takes the memory apart.
 void ts_end_worker(void) {
     syscall(SYS_close_range, 0, ~0U, 0);
+    // Those that it started would end with it.
+    while (wait(NULL) > 0 || errno == EINTR) {}
     _exit(0);
 }
 

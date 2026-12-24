@@ -27,6 +27,7 @@ pub struct CheckedPart {
 #[derive(Clone, Copy)]
 pub struct EmittedPart {
     pub result: Id<incremental::ProgramEmitResult>,
+    pub taken: List<Id<ast::SourceFile>>,
     pub counts: Id<compiler::CheckerCounts>,
 }
 // What the statistics add up over all checkers.
@@ -66,6 +67,12 @@ pub fn post_no_more_tasks() -> () {
 #[inline(always)]
 pub fn next_task() -> i64 {
     crate::next_task()
+}
+
+// Whether no process has taken the one with that number yet. This one has it then.
+#[inline(always)]
+pub fn take(number: i64) -> bool {
+    crate::take(number)
 }
 
 // What a worker makes from now on is for the first process, until it hands that over.
@@ -110,13 +117,14 @@ pub fn copied_bytes(value: Bytes) -> Bytes {
     crate::copied_bytes(value)
 }
 
-// Only returns in the first process. Null if it is alone.
+// Each worker starts with a task. Only returns in the first process. Null if it is alone.
 pub fn program_workers(
     state: Id<compiler::ProgramFileState>,
     characters: Id<scanner::CharacterTables>,
     emission: Option<Id<compiler::ProgramEmission>>,
     owners: List<i64>,
     count: i64,
+    mut task: i64,
 ) -> Option<Id<compiler::ProgramWorkers>> {
     let number = compiler::start_workers(count);
     if (number).is_none() {
@@ -125,11 +133,10 @@ pub fn program_workers(
     let workers = alloc(compiler::ProgramWorkers {
         count,
         owners,
-        emitting: false,
+        emitting: (task == 3i64),
     });
     while ((number).unwrap() != 0i64) {
         {
-            let task = compiler::next_task();
             if (task == 1i64) {
                 let part = compiler::checked_part(state, characters, owners, (number).unwrap());
                 compiler::use_own_room();
@@ -142,7 +149,8 @@ pub fn program_workers(
                 let part = compiler::emitted_part(state, characters, emission, owners, (number).unwrap());
                 compiler::use_own_room();
                 compiler::hand_over_72(compiler::copied_emitted_part(part));
-            }
+            };
+            task = compiler::next_task();
         };
     }
     put!(state, workers, Some(workers));
@@ -162,11 +170,10 @@ pub fn checked_by_workers(
         return None;
     };
     let owners = compiler::checker_associations(state, count);
-    let workers = compiler::program_workers(state, characters, emission, owners, count);
+    let workers = compiler::program_workers(state, characters, emission, owners, count, 1i64);
     if (workers).is_none() {
         return None;
     };
-    compiler::post_task(1i64);
     // Errors only matter to what follows if there is nothing to emit then.
     if ((options.get().no_emit != 2i64) && (options.get().no_emit_on_error != 2i64)) {
         compiler::post_emit((workers).unwrap());
@@ -274,7 +281,11 @@ pub fn emitted_by_workers(
     if (workers).is_none() {
         return None;
     };
-    compiler::post_emit((workers).unwrap());
+    if (!(workers).unwrap().get().emitting) {
+        compiler::post_emit((workers).unwrap());
+    } else {
+        compiler::post_no_more_tasks();
+    };
     let _parts_frame = crate::locals();
     let parts = _parts_frame.items([compiler::emitted_part(
         state,
@@ -285,18 +296,47 @@ pub fn emitted_by_workers(
     )]);
     let _counts_frame = crate::locals();
     let counts: List<Id<compiler::CheckerCounts>> = _counts_frame.list::<Id<compiler::CheckerCounts>>();
+    let _failed_frame = crate::locals();
+    let failed: List<i64> = _failed_frame.list::<i64>();
     {
         let mut i = 1i64;
         while (i < (workers).unwrap().get().count) {
             {
-                let part = match compiler::handed_over_75(i) {
-                    Some(_value2) => _value2,
-                    None => {
-                        compiler::emitted_part(state, characters, Some(emission), (workers).unwrap().get().owners, i)
-                    }
-                };
-                counts.push(part.get().counts);
-                parts.push(part);
+                let part = compiler::handed_over_75(i);
+                if (part).is_none() {
+                    failed.push(i);
+                } else {
+                    parts.push((part).unwrap());
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    if ((failed.length() != 0i64) && ((workers).unwrap().get().owners.length() == 0i64)) {
+        parts.push(compiler::emitted_files_part(
+            state,
+            emission,
+            compiler::files_without_part(state, parts),
+            None,
+        ));
+    } else {
+        parts.expect(failed.length());
+        for mut i in failed.walk() {
+            parts.push(compiler::emitted_part(
+                state,
+                characters,
+                Some(emission),
+                (workers).unwrap().get().owners,
+                i,
+            ));
+        }
+    };
+    {
+        let mut i = 1i64;
+        counts.expect(parts.length());
+        while (i < parts.length()) {
+            {
+                counts.push(parts.item(i).get().counts);
             };
             i = (i).checked_add(1i64).unwrap();
         }
@@ -304,7 +344,7 @@ pub fn emitted_by_workers(
     put!(state, worker_counts, Some(compiler::checker_counts_sum(counts)));
     let result = incremental::empty_program_emit_result();
     let _names_frame = crate::locals();
-    let names: Map<Text, List<Bytes>> = _names_frame.map::<Text, List<Bytes>>();
+    let names: Map<i64, List<Bytes>> = _names_frame.map::<i64, List<Bytes>>();
     for part in parts.walk() {
         let emitted = part.get().result;
         put!(result, outputs, result.get().outputs.concat(emitted.get().outputs));
@@ -326,7 +366,7 @@ pub fn emitted_by_workers(
             if (source).is_none() {
                 continue;
             };
-            let key = (source).unwrap().get().path_key.to_hex();
+            let key = ((source).unwrap().slot() as i64);
             let known = names.lookup(key);
             if (known).is_none() {
                 names.insert(key, crate::list([output.get().file_name]));
@@ -336,8 +376,8 @@ pub fn emitted_by_workers(
         }
     }
     for file in state.get().includes.get().files.get().files.walk() {
-        for name in match names.lookup(file.get().path_key.to_hex()) {
-            Some(_value3) => _value3,
+        for name in match names.lookup((file.slot() as i64)) {
+            Some(_value2) => _value2,
             None => no_items::<Bytes>(),
         }
         .walk()
@@ -349,9 +389,6 @@ pub fn emitted_by_workers(
 }
 
 pub fn post_emit(workers: Id<compiler::ProgramWorkers>) -> () {
-    if workers.get().emitting {
-        return ();
-    };
     put!(workers, emitting, true);
     compiler::post_task(3i64);
     compiler::post_no_more_tasks();
@@ -383,6 +420,7 @@ pub fn emit_workers(
             Some(emission),
             compiler::checker_associations(state, count),
             count,
+            3i64,
         );
     };
     // Without declarations it doesn't matter which checker emits a file.
@@ -393,16 +431,59 @@ pub fn emit_workers(
     if (((compiler::checker_limit(state) < 2i64) || (count < 2i64)) || (text < 400000i64)) {
         return None;
     };
-    let owners: List<i64> = list_to_push::<i64>();
-    let mut done = 0i64;
-    owners.expect(state.get().includes.get().files.get().files.length());
+    compiler::program_workers(state, characters, Some(emission), new_list::<i64>(), count, 3i64)
+}
+
+// The largest is last, where an emit starts.
+#[derive(Clone, Copy)]
+pub struct FilesBySize {
+    pub files: List<Id<ast::SourceFile>>,
+}
+pub fn compiler_FilesBySize_sort_Data_length(self_: Id<compiler::FilesBySize>) -> i64 {
+    self_.get().files.length()
+}
+
+pub fn compiler_FilesBySize_sort_Data_compare(self_: Id<compiler::FilesBySize>, a: i64, b: i64) -> i64 {
+    (self_.get().files.item(a).get().text.length())
+        .checked_sub(self_.get().files.item(b).get().text.length())
+        .unwrap()
+}
+
+pub fn compiler_FilesBySize_sort_Data_swap(self_: Id<compiler::FilesBySize>, a: i64, b: i64) -> () {
+    let file = self_.get().files.item(a);
+    self_.get().files.replace(a, self_.get().files.item(b));
+    self_.get().files.replace(b, file);
+    ()
+}
+
+pub fn files_by_size(state: Id<compiler::ProgramFileState>) -> List<Id<ast::SourceFile>> {
+    let files: List<Id<ast::SourceFile>> = list_to_push::<Id<ast::SourceFile>>();
     for file in state.get().includes.get().files.get().files.walk() {
-        owners.push(((done).checked_mul(count).unwrap()).checked_div(text).unwrap());
         if (!file.get().is_declaration_file) {
-            done = (done).checked_add(file.get().text.length()).unwrap();
+            files.push(file);
         }
     }
-    compiler::program_workers(state, characters, Some(emission), owners, count)
+    sort::sort(pack(crate::locals().hold(compiler::FilesBySize { files })));
+    files
+}
+
+pub fn files_without_part(
+    state: Id<compiler::ProgramFileState>,
+    parts: List<Id<compiler::EmittedPart>>,
+) -> List<Id<ast::SourceFile>> {
+    let left: List<Id<ast::SourceFile>> = list_to_push::<Id<ast::SourceFile>>();
+    for file in state.get().includes.get().files.get().files.walk() {
+        let mut taken = file.get().is_declaration_file;
+        for part in parts.walk() {
+            for other in part.get().taken.walk() {
+                taken = (taken || (file == other));
+            }
+        }
+        if (!taken) {
+            left.push(file);
+        }
+    }
+    left
 }
 
 // As in Go, but 1 where the program has to stay in one process.
@@ -533,9 +614,17 @@ pub fn emitted_part(
     let emission = match emission {
         Some(_value1) => _value1,
         None => panic_at(
-            text!(537432691, "compiler.emitted_part"),
-            text!(537432696, "Nothing to emit with"),
+            text!(537432591, "compiler.emitted_part"),
+            text!(537432596, "Nothing to emit with"),
         ),
+    };
+    if (owners.length() == 0i64) {
+        return compiler::emitted_files_part(
+            state,
+            emission,
+            compiler::files_by_size(state),
+            Some(new_list::<Id<ast::SourceFile>>()),
+        );
     };
     let files = state.get().includes.get().files.get().files;
     let own: List<Id<ast::SourceFile>> = list_to_push::<Id<ast::SourceFile>>();
@@ -550,10 +639,25 @@ pub fn emitted_part(
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    let result = compiler::compiler_incremental_base_emit(emission.get().program, Some(own), 0i64, false, None, None);
+    compiler::emitted_files_part(state, emission, own, None)
+}
+
+// With a list to put them in, only the files that no other process takes.
+pub fn emitted_files_part(
+    state: Id<compiler::ProgramFileState>,
+    emission: Id<compiler::ProgramEmission>,
+    files: List<Id<ast::SourceFile>>,
+    taken: Option<List<Id<ast::SourceFile>>>,
+) -> Id<compiler::EmittedPart> {
+    let result =
+        compiler::compiler_incremental_base_emit(emission.get().program, Some(files), 0i64, false, None, None, taken);
     incremental::write_program_outputs(result, emission.get().writer, None);
     alloc(compiler::EmittedPart {
         result,
+        taken: match taken {
+            Some(_value1) => _value1,
+            None => new_list::<Id<ast::SourceFile>>(),
+        },
         counts: compiler::checker_counts(state),
     })
 }
@@ -630,8 +734,13 @@ pub fn copied_emitted_part(part: Id<compiler::EmittedPart>) -> Id<compiler::Emit
     if (part.get().result.get().unsupported).is_some() {
         compiler::end_worker();
     };
+    let taken: List<Id<ast::SourceFile>> = crate::list_for::<Id<ast::SourceFile>>(part.get().taken.length());
+    for file in part.get().taken.walk() {
+        taken.push(file);
+    }
     alloc(compiler::EmittedPart {
         result,
+        taken,
         counts: compiler::copied_counts(part.get().counts),
     })
 }

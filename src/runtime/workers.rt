@@ -7,7 +7,7 @@ use std::mem::offset_of;
 use std::lang::rust::sync::Mutex;
 
 unsafe extern "C" {
-    fn ts_start_worker(at: usize, size: usize, channel: *mut i32) -> i32;
+    fn ts_start_workers(at: usize, size: usize, count: i32, channels: *mut i32) -> i32;
     fn ts_end_worker() -> !;
     fn ts_ended(channel: i32) -> i32;
     fn ts_process() -> u32;
@@ -27,6 +27,8 @@ const PARSED_SIZE: usize = 6 << 30;
 const RESULTS: usize = PARSED + PARSED_SIZE;
 const RESULTS_SIZE: usize = 2 << 30;
 const BOARD: usize = RESULTS + RESULTS_SIZE;
+const TAKEN: usize = BOARD + BOARD_SIZE;
+const TAKEN_SIZE: usize = 1 << 20;
 
 #[derive(Clone, Copy, Drop)]
 struct Room {
@@ -72,26 +74,23 @@ fn start(count: usize, at: usize, size: usize) -> Option<usize> {
         return None;
     }
     let size = size / (count - 1) & !4095;
-    let mut channels = Vec::new();
+    let mut channels = vec![-1; count - 1];
     skip_ready();
-    PROCESS.store(unsafe { ts_process() }, Ordering::Relaxed);
-    for number in 1..count {
-        let at = at + (number - 1) * size;
-        let mut channel = -1;
-        let started = unsafe { ts_start_worker(at, size, &mut channel) };
-        if started == 0 {
-            PROCESS.store(unsafe { ts_process() }, Ordering::Relaxed);
-            WORKERS.lock().unwrap().own = Some(Room { at, end: at + size, channel, rest: 0 });
-            without_helper(Helper::None);
-            return Some(number);
-        }
-        if started < 0 && number == 1 {
-            return None;
-        }
-        channels.push(channel);
+    let number = unsafe { ts_start_workers(at, size, count as i32, channels.as_mut_ptr()) };
+    if number < 0 {
+        return None;
     }
-    WORKERS.lock().unwrap().channels = channels;
-    Some(0)
+    PROCESS.store(unsafe { ts_process() }, Ordering::Relaxed);
+    let number = number as usize;
+    if number == 0 {
+        WORKERS.lock().unwrap().channels = channels;
+        return Some(0);
+    }
+    let at = at + (number - 1) * size;
+    WORKERS.lock().unwrap().own = Some(Room { at, end: at + size, channel: channels[number - 1], rest: 0 });
+    // A helper of its own is only worth it on a processor of its own.
+    without_helper(if 2 * count > processor_count() as usize { Helper::Never } else { Helper::None });
+    Some(number)
 }
 
 fn own_room() -> Room {
@@ -99,6 +98,9 @@ fn own_room() -> Room {
 }
 
 pub fn start_workers(count: i64) -> Option<i64> {
+    if unsafe { ts_share(TAKEN, 0, TAKEN_SIZE) } == 0 {
+        return None;
+    }
     start(count as usize, RESULTS, RESULTS_SIZE).map(|number| number as i64)
 }
 
@@ -122,6 +124,11 @@ pub fn next_task() -> i64 {
         end_worker();
     }
     task as i64
+}
+
+pub fn take(number: i64) -> bool {
+    assert!((number as usize) < TAKEN_SIZE);
+    !unsafe { &*((TAKEN + number as usize) as *const AtomicBool) }.swap(true, Ordering::Relaxed)
 }
 
 pub fn use_own_room() {
@@ -184,7 +191,7 @@ struct Board {
 }
 const MOST: usize = 1 << 16;
 const BOARD_SIZE: usize = size_of::<Board>() + 4095 & !4095;
-const _: () = assert!(BOARD + BOARD_SIZE <= LOCALS);
+const _: () = assert!(TAKEN + TAKEN_SIZE <= LOCALS);
 
 #[repr(C)]
 struct PostedFile {
