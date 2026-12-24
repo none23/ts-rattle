@@ -461,6 +461,12 @@ pub struct CheckerMemos {
     pub contextual_elements: Lines<Id<checker::Type>>,
     pub unrelated: Lines<Id<checker::Type>>,
 }
+// The global that a missing name is closest to.
+#[derive(Clone, Copy)]
+pub struct CheckerGlobalSuggestion {
+    pub meaning: i64,
+    pub symbol: Option<Id<ast::Symbol>>,
+}
 #[derive(Clone, Copy)]
 pub struct Checker {
     pub memos: Id<checker::CheckerMemos>,
@@ -552,6 +558,8 @@ pub struct Checker {
     pub names: Option<Id<binder::NameResolver>>,
     pub known_names: Map<Bytes, i64>,
     pub name_scope_changes: Map<Text, i64>,
+    pub access_symbols: Map<i64, Id<ast::Symbol>>,
+    pub global_suggestions: Map<Bytes, Id<checker::CheckerGlobalSuggestion>>,
     pub relations: Id<checker::SimpleTypeRelations>,
     pub assignable_relation: Id<checker::Relation>,
     pub subtype_relation: Id<checker::Relation>,
@@ -798,17 +806,35 @@ pub fn checker_Checker_suggestion_for_symbol_name_lookup(
     if (symbol).is_some() {
         return Some((symbol).unwrap());
     };
+    if ((meaning & 1073741824i64) == 0i64) {
+        return checker::checker_Checker_spelling_suggestion_for_name(
+            self_,
+            name,
+            symbols.get().entries.values(),
+            meaning,
+        );
+    };
+    // A program without the types of its platform misses the same names in many places.
+    let known = self_.get().global_suggestions.lookup(name);
+    if ((known).is_some() && ((known).unwrap().get().meaning == meaning)) {
+        return (known).unwrap().get().symbol;
+    };
     let _candidates_frame = crate::locals();
     let candidates = _candidates_frame.values(symbols.get().entries);
-    if ((meaning & 1073741824i64) == 0i64) {
-        return checker::checker_Checker_spelling_suggestion_for_name(self_, name, candidates, meaning);
-    };
     for alias in checker::primitive_type_alias_suggestions().walk() {
         if (ast::ast_SymbolTable_get(symbols, alias.get().builtin)).is_some() {
             candidates.push(alias.get().symbol);
         }
     }
-    checker::checker_Checker_spelling_suggestion_for_name(self_, name, candidates, meaning)
+    let suggestion = checker::checker_Checker_spelling_suggestion_for_name(self_, name, candidates, meaning);
+    self_.get().global_suggestions.insert(
+        name,
+        alloc(checker::CheckerGlobalSuggestion {
+            meaning,
+            symbol: suggestion,
+        }),
+    );
+    suggestion
 }
 
 pub fn checker_Checker_spelling_suggestion_for_name(
@@ -825,6 +851,16 @@ pub fn checker_Checker_spelling_suggestion_for_name(
     let letters = text::spelling_letters(name);
     let mut best: Option<Id<ast::Symbol>> = None;
     for candidate in candidates.walk() {
+        // Most names are too long or too short. An alias has to be resolved all the same,
+        // and a private member has another name.
+        if ((((candidate.get().name.length()).checked_sub(points.length()).unwrap())
+            .checked_abs()
+            .unwrap()
+            > difference)
+            && (((candidate.get().flags as i64) & (2097152i64 | 106500i64)) == 0i64))
+        {
+            continue;
+        };
         let candidate_name = checker::checker_Checker_candidate_name(self_, candidate, meaning);
         // Native compares the candidate's byte length with the name's rune count.
         if (((candidate_name.length() == 0i64)
@@ -1819,6 +1855,8 @@ pub fn new_checker(
         names: None,
         known_names: checker::known_name_messages(),
         name_scope_changes: new_map::<Text, i64>(),
+        access_symbols: new_map::<i64, Id<ast::Symbol>>(),
+        global_suggestions: new_map::<Bytes, Id<checker::CheckerGlobalSuggestion>>(),
         type_services: None,
         declared_type_parameters: new_lines::<Id<checker::Type>>(),
         declared_enum_types: new_map::<Text, Id<checker::Type>>(),

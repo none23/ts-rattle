@@ -73,20 +73,18 @@ pub fn resolver_signature_local_visible(
 pub fn resolver_lookup_local(
     resolver: Id<binder::NameResolver>,
     scope: Id<ast::Node>,
+    locals: Id<ast::SymbolTable>,
     last: Option<Id<ast::Node>>,
     name: Bytes,
     meaning: i64,
     module_attributes: bool,
-    data: Variant,
 ) -> Option<Id<ast::Symbol>> {
-    let locals = scope.get().rare.and_then(|rare| rare.get().locals);
-    if ((locals).is_none()
-        || ((scope.get().kind == ast::Kind::SourceFile)
-            && (!binder::external_or_commonjs(binder::resolver_source_file(scope)))))
+    if ((scope.get().kind == ast::Kind::SourceFile)
+        && (!binder::external_or_commonjs(binder::resolver_source_file(scope))))
     {
         return None;
     };
-    let symbol = binder::binder_NameResolver_lookup(resolver, Some((locals).unwrap()), name, meaning);
+    let symbol = binder::binder_NameResolver_lookup(resolver, Some(locals), name, meaning);
     if ((symbol).is_none() || module_attributes) {
         return None;
     };
@@ -101,6 +99,7 @@ pub fn resolver_lookup_local(
         };
     };
     if (scope.get().kind == ast::Kind::ConditionalType) {
+        let data = scope.get().data.variant();
         let when_true = match data {
             _case1 if is::<Id<ast::ConditionalType>>(_case1) => {
                 unpack::<Id<ast::ConditionalType>>(data).get().when_true
@@ -372,21 +371,6 @@ pub fn resolver_type_reference_error(
     if heritage { Some(2562i64) } else { Some(2467i64) }
 }
 
-pub fn resolver_function_binding(
-    resolver: Id<binder::NameResolver>,
-    scope: Id<ast::Node>,
-    name: Bytes,
-    meaning: i64,
-) -> Option<Variant> {
-    if (((meaning & 3i64) != 0i64) && same_bytes(name, bytes!(536878990, b"arguments"))) {
-        return Some(pack(binder::binder_NameResolver_get_arguments_symbol(resolver)));
-    };
-    if ((scope.get().kind == ast::Kind::FunctionExpression) && ((meaning & 16i64) != 0i64)) {
-        return (binder::resolver_named_declaration(scope, name)).map(|it| pack(it));
-    };
-    None
-}
-
 pub fn resolver_infer_binding(data: Variant, name: Bytes, meaning: i64) -> Option<Id<ast::Node>> {
     if ((meaning & 262144i64) == 0i64) {
         return None;
@@ -482,7 +466,7 @@ pub fn resolver_require_reference(location: Option<Id<ast::Node>>) -> bool {
     ((parent).is_some() && ast::is_require_call(Some((parent).unwrap()), false))
 }
 
-// Keep the scope walk and its diagnostic context local to one lookup.
+// What the arms of search_scope need from a lookup, and what they leave for its report.
 #[derive(Clone, Copy)]
 pub struct NameLookup {
     pub resolver: Id<binder::NameResolver>,
@@ -490,34 +474,33 @@ pub struct NameLookup {
     pub name: Bytes,
     pub meaning: i32,
     pub message: Option<i32>,
+    pub scope: Option<Id<ast::Node>>,
     pub last: Option<Id<ast::Node>>,
-    pub next_scope: Option<Id<ast::Node>>,
-    pub self_reference: Option<Id<ast::Node>>,
     pub invalid_initializer: Option<Id<ast::Node>>,
     pub associated: Option<Id<ast::Node>>,
     pub deferred: bool,
 }
 
-pub fn binder_NameLookup_search_scope(self_: Id<binder::NameLookup>, mut scope: Id<ast::Node>) -> Option<Variant> {
+pub fn binder_NameLookup_search_scope(
+    self_: Id<binder::NameLookup>,
+    scope: Id<ast::Node>,
+    last: Option<Id<ast::Node>>,
+    module_attributes: bool,
+) -> Option<Variant> {
     let resolver = self_.get().resolver;
     let name = self_.get().name;
     let meaning = (self_.get().meaning as i64);
-    let last = self_.get().last;
-    let scope_data = scope.get().data.variant();
-    let module_attributes = binder::resolver_in_module_attributes(scope, scope_data, last);
-    let local = binder::resolver_lookup_local(resolver, scope, last, name, meaning, module_attributes, scope_data);
-    if (local).is_some() {
-        return Some(pack((local).unwrap()));
-    };
-    put!(
-        self_,
-        deferred,
-        (self_.get().deferred || binder::resolver_deferred_context(scope, last))
-    );
-    let binding: Option<Variant> = match scope.get().kind {
+    match scope.get().kind {
         _case1 if (_case1 == ast::Kind::ModuleDeclaration) || (_case1 == ast::Kind::SourceFile) => {
-            (binder::resolver_module_export(resolver, scope, scope_data, name, meaning, module_attributes))
-                .map(|it| pack(it))
+            (binder::resolver_module_export(
+                resolver,
+                scope,
+                scope.get().data.variant(),
+                name,
+                meaning,
+                module_attributes,
+            ))
+            .map(|it| pack(it))
         }
         _case1 if (_case1 == ast::Kind::EnumDeclaration) => (binder::resolver_enum_member(
             resolver,
@@ -538,18 +521,14 @@ pub fn binder_NameLookup_search_scope(self_: Id<binder::NameLookup>, mut scope: 
         _case1 if (_case1 == ast::Kind::ExpressionWithTypeArguments) || (_case1 == ast::Kind::ComputedPropertyName) => {
             (binder::resolver_type_reference_error(resolver, scope, last, name, meaning)).map(|it| pack(it))
         }
-        _case1
-            if (_case1 == ast::Kind::MethodDeclaration)
-                || (_case1 == ast::Kind::Constructor)
-                || (_case1 == ast::Kind::GetAccessor)
-                || (_case1 == ast::Kind::SetAccessor)
-                || (_case1 == ast::Kind::FunctionDeclaration)
-                || (_case1 == ast::Kind::FunctionExpression) =>
-        {
-            binder::resolver_function_binding(resolver, scope, name, meaning)
+        _case1 if (_case1 == ast::Kind::FunctionExpression) => {
+            if ((meaning & 16i64) != 0i64) {
+                return (binder::resolver_named_declaration(scope, name)).map(|it| pack(it));
+            };
+            None
         }
         _case1 if (_case1 == ast::Kind::InferType) => {
-            (binder::resolver_infer_binding(scope_data, name, meaning)).map(|it| pack(it))
+            (binder::resolver_infer_binding(scope.get().data.variant(), name, meaning)).map(|it| pack(it))
         }
         _case1 if (_case1 == ast::Kind::PropertyDeclaration) => {
             if binder::resolver_constructor_has_local(resolver, scope, name, meaning) {
@@ -564,23 +543,23 @@ pub fn binder_NameLookup_search_scope(self_: Id<binder::NameLookup>, mut scope: 
             None
         }
         _case1 if (_case1 == ast::Kind::Decorator) => {
-            scope = binder::resolver_decorator_scope(scope);
+            put!(self_, scope, Some(binder::resolver_decorator_scope(scope)));
             None
         }
         _case1 if (_case1 == ast::Kind::ExportSpecifier) => {
-            scope = binder::resolver_export_specifier_scope(scope, last, scope_data);
+            put!(
+                self_,
+                scope,
+                Some(binder::resolver_export_specifier_scope(
+                    scope,
+                    last,
+                    scope.get().data.variant()
+                ))
+            );
             None
         }
         _case1 => None,
-    };
-    if (binding).is_none() {
-        if binder::resolver_is_self_reference(scope, last) {
-            put!(self_, self_reference, Some(scope));
-        };
-        put!(self_, last, Some(scope));
-        put!(self_, next_scope, scope.get().parent);
-    };
-    binding
+    }
 }
 
 pub fn binder_NameLookup_report(
@@ -623,67 +602,19 @@ pub fn binder_NameLookup_report(
     result
 }
 
-pub fn binder_NameLookup_finish(
-    self_: Id<binder::NameLookup>,
-    mut result: Option<Id<ast::Symbol>>,
-    is_use: bool,
-    exclude_globals: bool,
-) -> Option<Id<ast::Symbol>> {
-    let host = self_.get().resolver.get().host;
-    let reference = self_.get().self_reference;
-    if ((((host).is_some() && is_use) && (result).is_some())
-        && ((reference).is_none() || (!ast::same_symbol(Some((result).unwrap()), (reference).unwrap().get().symbol))))
-    {
-        checker::checker_CheckerNameHost_binder_NameResolutionHost_referenced(
-            (host).unwrap(),
-            (result).unwrap(),
-            (self_.get().meaning as i64),
-        );
-    };
-    if ((result).is_none() && (!exclude_globals)) {
-        result = binder::binder_NameResolver_lookup(
-            self_.get().resolver,
-            self_.get().resolver.get().globals,
-            self_.get().name,
-            ((self_.get().meaning as i64) | 1073741824i64),
-        );
-    };
-    if ((result).is_none() && binder::resolver_require_reference(self_.get().location)) {
-        return self_.get().resolver.get().require_symbol;
-    };
-    let message = self_.get().message.map(|it| it as i64);
-    if ((message).is_some() && (host).is_some()) {
-        return binder::binder_NameLookup_report(self_, (host).unwrap(), (message).unwrap(), result);
-    };
-    result
-}
-
-// The kinds that search_scope does more for than look at their locals.
 #[inline(always)]
-pub fn resolver_is_scope(kind: ast::Kind) -> bool {
-    static TABLE: [bool; 352] = [
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, true, false, true, true, false, true, false,
-        true, false, true, true, true, false, false, false, false, false, false, false, true, false, false, false,
-        false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false,
-        false, false, true, false, false, false, false, false, false, false, false, false, true, true, false, false,
-        false, false, false, false, false, false, false, false, false, true, false, true, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, true, true, true, true, true, true, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false,
+pub fn resolver_scope_step(kind: ast::Kind) -> i64 {
+    static TABLE: [i64; 352] = [
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 9, 0, 25, 25, 0, 11, 1, 7, 1, 7, 7, 7, 1, 1, 1,
+        1, 0, 1, 1, 3, 0, 0, 0, 1, 1, 0, 0, 1, 9, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 9, 0, 0, 0, 0, 0, 0, 1, 65, 0,
+        15, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 1, 9, 65, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0,
+        1, 0, 1, 0, 0, 1, 0, 0, 23, 25, 25, 17, 57, 57, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 25, 1, 1, 0, 0, 0, 1, 0,
+        1, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 9, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 17, 1, 1, 1, 1, 1,
     ];
     TABLE[kind as usize]
 }
@@ -707,73 +638,126 @@ pub fn resolve_name(
             name,
             meaning: to_i32(meaning),
             message: (message).map(to_i32),
+            scope: None,
             last: None,
-            next_scope: location,
-            self_reference: None,
             invalid_initializer: None,
             associated: None,
             deferred: false,
         },
     );
     let mut result: Option<Id<ast::Symbol>> = None;
-    let is_const = same_bytes(name, bytes!(536882880, b"const"));
-    let mut current = lookup.get().next_scope;
+    let mut self_reference: Option<Id<ast::Node>> = None;
+    let mut deferred = false;
+    let mut last: Option<Id<ast::Node>> = None;
+    let mut current = location;
     while (current).is_some() {
         {
             let mut scope = (current).unwrap();
-            if ((!is_const) && (!binder::resolver_is_scope(scope.get().kind))) {
-                if (scope.get().rare.and_then(|rare| rare.get().locals)).is_some() {
-                    result = binder::resolver_lookup_local(
-                        resolver,
-                        scope,
-                        lookup.get().last,
-                        name,
-                        meaning,
-                        false,
-                        scope.get().data.variant(),
-                    );
-                    if (result).is_some() {
-                        break;
-                    }
-                };
-                put!(lookup, last, Some(scope));
+            let mut step = binder::resolver_scope_step(scope.get().kind);
+            if (step == 0i64) {
+                last = Some(scope);
                 current = scope.get().parent;
                 continue;
             };
-            if (is_const && binder::resolver_is_const_assertion(scope)) {
+            if ((((step & 64i64) != 0i64) && same_bytes(name, bytes!(536882880, b"const")))
+                && binder::resolver_is_const_assertion(scope))
+            {
                 return None;
             };
-            if binder::is_module_or_enum_name(Some(scope), lookup.get().last) {
-                put!(lookup, last, Some(scope));
-                scope = binder::required_parent(scope);
+            let mut module_attributes = false;
+            if ((step & 32i64) != 0i64) {
+                if binder::is_module_or_enum_name(Some(scope), last) {
+                    last = Some(scope);
+                    scope = binder::required_parent(scope);
+                    step = binder::resolver_scope_step(scope.get().kind);
+                };
+                module_attributes = binder::resolver_in_module_attributes(scope, scope.get().data.variant(), last);
             };
-            let binding = binder::binder_NameLookup_search_scope(lookup, scope);
-            match binding {
-                _case1 if matches!(_case1, Some(it) if is::<Id<ast::Symbol>>(it)) => {
-                    result = Some(unpack::<Id<ast::Symbol>>((binding).unwrap()));
+            let locals = scope.get().rare.and_then(|rare| rare.get().locals);
+            if (locals).is_some() {
+                result = binder::resolver_lookup_local(
+                    resolver,
+                    scope,
+                    (locals).unwrap(),
+                    last,
+                    name,
+                    meaning,
+                    module_attributes,
+                );
+                if (result).is_some() {
                     break;
                 }
-                _case1 if matches!(_case1, Some(it) if is::<Id<ast::Node>>(it)) => {
-                    result = unpack::<Id<ast::Node>>((binding).unwrap()).get().symbol;
+            };
+            if (step != 1i64) {
+                if (((step & 2i64) != 0i64) && (!deferred)) {
+                    deferred = binder::resolver_deferred_context(scope, last);
+                };
+                if ((((step & 4i64) != 0i64) && ((meaning & 3i64) != 0i64))
+                    && same_bytes(name, bytes!(536878990, b"arguments")))
+                {
+                    result = Some(binder::binder_NameResolver_get_arguments_symbol(resolver));
                     break;
-                }
-                _case1 if matches!(_case1, Some(it) if is::<i64>(it)) => {
-                    if (message).is_some() {
-                        binder::binder_NameResolver_error(
-                            resolver,
-                            location,
-                            unpack::<i64>((binding).unwrap()),
-                            crate::locals().list::<Variant>(),
-                        );
+                };
+                if ((step & 8i64) != 0i64) {
+                    put!(lookup, scope, Some(scope));
+                    let binding = binder::binder_NameLookup_search_scope(lookup, scope, last, module_attributes);
+                    match binding {
+                        _case1 if matches!(_case1, Some(it) if is::<Id<ast::Symbol>>(it)) => {
+                            result = Some(unpack::<Id<ast::Symbol>>((binding).unwrap()));
+                            break;
+                        }
+                        _case1 if matches!(_case1, Some(it) if is::<Id<ast::Node>>(it)) => {
+                            result = unpack::<Id<ast::Node>>((binding).unwrap()).get().symbol;
+                            break;
+                        }
+                        _case1 if matches!(_case1, Some(it) if is::<i64>(it)) => {
+                            if (message).is_some() {
+                                binder::binder_NameResolver_error(
+                                    resolver,
+                                    location,
+                                    unpack::<i64>((binding).unwrap()),
+                                    crate::locals().list::<Variant>(),
+                                );
+                            };
+                            return None;
+                        }
+                        _case1 if (_case1).is_none() => {}
+                        _ => unreachable!("non-exhaustive match"),
                     };
-                    return None;
+                    scope = match lookup.get().scope {
+                        Some(_value2) => _value2,
+                        None => scope,
+                    };
+                };
+                if (((step & 16i64) != 0i64) && binder::resolver_is_self_reference(scope, last)) {
+                    self_reference = Some(scope);
                 }
-                _case1 if (_case1).is_none() => {
-                    current = lookup.get().next_scope;
-                }
-                _ => unreachable!("non-exhaustive match"),
-            }
+            };
+            last = Some(scope);
+            current = scope.get().parent;
         };
     }
-    binder::binder_NameLookup_finish(lookup, result, is_use, exclude_globals)
+    let host = resolver.get().host;
+    if ((((host).is_some() && is_use) && (result).is_some())
+        && ((self_reference).is_none()
+            || (!ast::same_symbol(Some((result).unwrap()), (self_reference).unwrap().get().symbol))))
+    {
+        checker::checker_CheckerNameHost_binder_NameResolutionHost_referenced(
+            (host).unwrap(),
+            (result).unwrap(),
+            meaning,
+        );
+    };
+    if ((result).is_none() && (!exclude_globals)) {
+        result = binder::binder_NameResolver_lookup(resolver, resolver.get().globals, name, (meaning | 1073741824i64));
+    };
+    if ((result).is_none() && binder::resolver_require_reference(location)) {
+        return resolver.get().require_symbol;
+    };
+    if ((message).is_some() && (host).is_some()) {
+        put!(lookup, last, last);
+        put!(lookup, deferred, deferred);
+        return binder::binder_NameLookup_report(lookup, (host).unwrap(), (message).unwrap(), result);
+    };
+    result
 }

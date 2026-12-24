@@ -67,7 +67,7 @@ index 6b28e01..2065fa5 100644
          symbols.push(table.entries[key]);
      }
 diff --git a/ns_api_encoder/encode.baml b/ns_api_encoder/encode.baml
-index 2f21d89..3606118 100644
+index 2f21d89..8c265f5 100644
 --- a/ns_api_encoder/encode.baml
 +++ b/ns_api_encoder/encode.baml
 @@ -7,7 +7,7 @@ class WalkFrame {
@@ -75,7 +75,7 @@ index 2f21d89..3606118 100644
          let data = node_data(encoder, node, layout);
          for (let word in [root.ast.kind_value(node.kind), encoder.positions.utf16(node.start), encoder.positions.utf16(node.end),
 -            0, self.parent, data, node.flags]) { append_u32(encoder.records, word); }
-+            0, self.parent, data, node.flags & ~root.ast.node_bit(root.ast.NodeFlag.InTrueOrMappedType)]) { append_u32(encoder.records, word); }
++            0, self.parent, data, node.flags & ~(root.ast.node_bit(root.ast.NodeFlag.InTrueOrMappedType) | root.ast.node_bit(root.ast.NodeFlag.HasLateMember))]) { append_u32(encoder.records, word); }
          encoder.record_index(node, self.index);
      }
      function begin_list(self, list: root.ast.NodeList, encoder: Encoder?) -> void throws never {
@@ -645,24 +645,27 @@ index 9d7ae8f..7fdc097 100644
  function cached_jsdoc_info_unlocked(file: SourceFile, node: Node) -> JSDocInfo? throws never {
      for (let info in file.jsdoc_cache.get(node.id.to_string()) ?? []) {
 diff --git a/ns_ast/kinds_generated.baml b/ns_ast/kinds_generated.baml
-index 7272606..ee42a55 100644
+index 7272606..fff68b6 100644
 --- a/ns_ast/kinds_generated.baml
 +++ b/ns_ast/kinds_generated.baml
-@@ -745,6 +745,9 @@ enum NodeFlag {
+@@ -745,6 +745,11 @@ enum NodeFlag {
      PossiblyContainsDeprecatedTag,
      Unreachable,
      ReparserTransformedLiteral,
 +    // Not in Native: some conditional type has this node in its true branch, or some mapped
 +    // type in its template.
 +    InTrueOrMappedType,
++    // Not in Native: the name of some member needs the checker, as in [Symbol.iterator].
++    HasLateMember,
      BlockScoped,
      Constant,
      AwaitUsing,
-@@ -790,6 +793,7 @@ function node_bit(flag: NodeFlag) -> int throws never {
+@@ -790,6 +795,8 @@ function node_bit(flag: NodeFlag) -> int throws never {
          NodeFlag.PossiblyContainsDeprecatedTag => 67108864,
          NodeFlag.Unreachable => 134217728,
          NodeFlag.ReparserTransformedLiteral => 268435456,
 +        NodeFlag.InTrueOrMappedType => 536870912,
++        NodeFlag.HasLateMember => 1073741824,
          NodeFlag.BlockScoped => 7,
          NodeFlag.Constant => 6,
          NodeFlag.AwaitUsing => 6,
@@ -1609,7 +1612,7 @@ index 34b5cb1..26aefbd 100644
 -    evaluate_subtree_facts(node, SubtreeFactsMode.ObjectRest) != 0
 -}
 diff --git a/ns_ast/symbols.baml b/ns_ast/symbols.baml
-index 051619a..1ff4273 100644
+index 051619a..f94b268 100644
 --- a/ns_ast/symbols.baml
 +++ b/ns_ast/symbols.baml
 @@ -1,13 +1,13 @@
@@ -1630,21 +1633,22 @@ index 051619a..1ff4273 100644
      }
  }
  
-@@ -15,14 +15,18 @@ function symbol_table() -> SymbolTable throws never {
+@@ -15,14 +15,20 @@ function symbol_table() -> SymbolTable throws never {
      SymbolTable { entries: {} }
  }
  
 -// Empty tokens compare by reference and retain no Checker state.
 -class SymbolIdentityOwner {}
-+// A Checker keeps its links on the symbol itself. When another Checker needs that
-+// place, the links move here, under the identity of the symbol.
-+class SymbolIdentityOwner { displaced: map<int, root.checker.CheckerSymbolLinks> }
- 
+-
 -class SymbolIdentityMemo {
 -    owner: SymbolIdentityOwner,
 -    key: int,
 -    bucket: string,
 -}
++// A Checker keeps its links on the symbol itself. When another Checker needs that
++// place, the links move here, under the identity of the symbol.
++class SymbolIdentityOwner { displaced: map<int, root.checker.CheckerSymbolLinks> }
++
 +// Not one of native's check flags. The symbol has no accessors, and its value declaration has
 +// no modifiers. The checker sets this when it has looked.
 +const PLAIN_SYMBOL = 1 << 30;
@@ -1652,11 +1656,13 @@ index 051619a..1ff4273 100644
 +const READONLY_SYMBOL = 1 << 29;
 +// The symbol is not deprecated.
 +const CURRENT_SYMBOL = 1 << 28;
-+const KNOWN_FACTS = PLAIN_SYMBOL | READONLY_SYMBOL | CURRENT_SYMBOL;
++// None of the type declarations of the symbol is deprecated.
++const CURRENT_TYPE = 1 << 27;
++const KNOWN_FACTS = PLAIN_SYMBOL | READONLY_SYMBOL | CURRENT_SYMBOL | CURRENT_TYPE;
  
  class Symbol {
      flags: int,
-@@ -37,12 +41,12 @@ class Symbol {
+@@ -37,12 +43,12 @@ class Symbol {
      // Optional symbol id. Checker caches own reference identities separately so
      // repeated checkers can share bound ASTs without changing each other's keys.
      id: int,
@@ -1672,7 +1678,7 @@ index 051619a..1ff4273 100644
  
      function combined_local_and_export_flags(self) -> int throws never {
          let exported = self.export_symbol;
-@@ -71,9 +75,9 @@ function symbol(flags: int, name: uint8array) -> Symbol throws never {
+@@ -71,9 +77,9 @@ function symbol(flags: int, name: uint8array) -> Symbol throws never {
          parent: null,
          export_symbol: null,
          id: 0,
@@ -1685,7 +1691,7 @@ index 051619a..1ff4273 100644
      }
  }
  
-@@ -114,18 +118,6 @@ function escape_internal_symbol_name(name: uint8array) -> uint8array throws neve
+@@ -114,18 +120,6 @@ function escape_internal_symbol_name(name: uint8array) -> uint8array throws neve
      name
  }
  
@@ -1704,7 +1710,7 @@ index 051619a..1ff4273 100644
  function escape_symbol_name(name: uint8array) -> uint8array throws never {
      if (name.length() > 0 && name[0] == 254) {
          return b"__".concat(name.slice(1, name.length()));
-@@ -169,3 +161,15 @@ function declaration_of_kind(symbol: Symbol, kind: Kind) -> Node? throws never {
+@@ -169,3 +163,15 @@ function declaration_of_kind(symbol: Symbol, kind: Kind) -> Node? throws never {
      }
      null
  }
@@ -2466,6 +2472,18 @@ index 0000000..9cd2472
 +        _ => {},
 +    };
 +}
+diff --git a/ns_binder/declarations.baml b/ns_binder/declarations.baml
+index c6da3de..698bb59 100644
+--- a/ns_binder/declarations.baml
++++ b/ns_binder/declarations.baml
+@@ -14,6 +14,7 @@ function bind_property_or_method(b: Binder, node: Node, flags: int, excludes: in
+         set_flow_node(node, b.current_flow);
+     }
+     if (root.ast.has_dynamic_name(node)) {
++        required_parent(node).flags |= root.ast.node_bit(root.ast.NodeFlag.HasLateMember);
+         bind_anonymous_declaration(b, node, flags, root.ast.internal_symbol_name(root.ast.InternalSymbolName.Computed));
+     } else {
+         declare_in_container(b, node, flags, excludes);
 diff --git a/ns_binder/flow_nodes.baml b/ns_binder/flow_nodes.baml
 index f8ce1ab..25609ab 100644
 --- a/ns_binder/flow_nodes.baml
@@ -2487,73 +2505,436 @@ index f8ce1ab..25609ab 100644
  
  function reference_flow(flow: root.ast.FlowNode) -> void throws never {
 diff --git a/ns_binder/nameresolver.baml b/ns_binder/nameresolver.baml
-index 2fb1f4d..e5a9805 100644
+index 2fb1f4d..2ed3c37 100644
 --- a/ns_binder/nameresolver.baml
 +++ b/ns_binder/nameresolver.baml
-@@ -620,6 +620,37 @@ class NameLookup {
+@@ -69,19 +69,14 @@ function resolver_signature_local_visible(
+ function resolver_lookup_local(
+     resolver: NameResolver,
+     scope: Node,
++    locals: SymbolTable,
+     last: Node?,
+     name: uint8array,
+     meaning: int,
+     module_attributes: bool,
+-    data: root.ast.NodeData,
+ ) -> Symbol? {
+-    let locals = scope.locals;
+     if (
+-        locals == null
+-            || (
+-                scope.kind == root.ast.Kind.SourceFile
+-                    && !external_or_commonjs(resolver_source_file(scope))
+-            )
++        scope.kind == root.ast.Kind.SourceFile && !external_or_commonjs(resolver_source_file(scope))
+     ) {
+         return null;
+     }
+@@ -101,6 +96,7 @@ function resolver_lookup_local(
+         };
+     }
+     if (scope.kind == root.ast.Kind.ConditionalType) {
++        let data = scope.data;
+         let when_true = match (data) {
+             root.ast.ConditionalType => data.when_true,
+             _ => baml.sys.panic("Conditional type has no payload"),
+@@ -383,26 +379,6 @@ function resolver_type_reference_error(
      }
  }
  
-+// The kinds that search_scope does more for than look at their locals.
-+function resolver_is_scope(kind: root.ast.Kind) -> bool throws never {
-+    match (kind) {
-+        root.ast.Kind.SourceFile
-+        | root.ast.Kind.ModuleDeclaration
-+        | root.ast.Kind.EnumDeclaration
-+        | root.ast.Kind.ClassDeclaration
-+        | root.ast.Kind.ClassExpression
-+        | root.ast.Kind.InterfaceDeclaration
-+        | root.ast.Kind.TypeAliasDeclaration
-+        | root.ast.Kind.JSTypeAliasDeclaration
-+        | root.ast.Kind.ExpressionWithTypeArguments
-+        | root.ast.Kind.ComputedPropertyName
-+        | root.ast.Kind.MethodDeclaration
-+        | root.ast.Kind.Constructor
-+        | root.ast.Kind.GetAccessor
-+        | root.ast.Kind.SetAccessor
-+        | root.ast.Kind.FunctionDeclaration
-+        | root.ast.Kind.FunctionExpression
-+        | root.ast.Kind.ArrowFunction
-+        | root.ast.Kind.InferType
-+        | root.ast.Kind.TypeQuery
-+        | root.ast.Kind.PropertyDeclaration
-+        | root.ast.Kind.Parameter
-+        | root.ast.Kind.BindingElement
-+        | root.ast.Kind.Decorator
-+        | root.ast.Kind.ExportSpecifier => true,
-+        _ => false,
-+    }
-+}
-+
- function resolve_name(
+-function resolver_function_binding(
+-    resolver: NameResolver,
+-    scope: Node,
+-    name: uint8array,
+-    meaning: int,
+-) -> Symbol | Node | null {
+-    if (
+-        (meaning & root.ast.symbol_bit(root.ast.SymbolFlag.Variable)) != 0 && name == b"arguments"
+-    ) {
+-        return resolver.get_arguments_symbol();
+-    }
+-    if (
+-        scope.kind == root.ast.Kind.FunctionExpression
+-            && (meaning & root.ast.symbol_bit(root.ast.SymbolFlag.Function)) != 0
+-    ) {
+-        return resolver_named_declaration(scope, name);
+-    }
+-    null
+-}
+-
+ function resolver_infer_binding(data: root.ast.NodeData, name: uint8array, meaning: int) -> Node?
+     throws never
+ {
+@@ -487,45 +463,29 @@ function resolver_require_reference(location: Node?) -> bool throws never {
+     parent != null && root.ast.is_require_call(parent, false)
+ }
+ 
+-// Keep the scope walk and its diagnostic context local to one lookup.
++// What the arms of search_scope need from a lookup, and what they leave for its report.
+ class NameLookup {
      resolver: NameResolver,
      location: Node?,
-@@ -647,6 +678,25 @@ function resolve_name(
-     let current = lookup.next_scope;
+     name: uint8array,
+     meaning: int,
+     message: int?,
++    // An arm can go on from another node.
++    scope: Node?,
+     last: Node?,
+-    next_scope: Node?,
+-    self_reference: Node?,
+     invalid_initializer: Node?,
+     associated: Node?,
+     deferred: bool,
+ 
+-    function search_scope(self, scope: Node) -> ResolverScopeBinding {
++    function search_scope(self, scope: Node, last: Node?, module_attributes: bool) -> ResolverScopeBinding {
+         let resolver = self.resolver;
+         let name = self.name;
+         let meaning = self.meaning;
+-        let last = self.last;
+-        let scope_data = scope.data;
+-        let module_attributes = resolver_in_module_attributes(scope, scope_data, last);
+-        let local = resolver_lookup_local(
+-            resolver,
+-            scope,
+-            last,
+-            name,
+-            meaning,
+-            module_attributes,
+-            scope_data,
+-        );
+-        if (local != null) {
+-            return local;
+-        }
+-        self.deferred = self.deferred || resolver_deferred_context(scope, last);
+-        let binding: ResolverScopeBinding = match (scope.kind) {
++        match (scope.kind) {
+             root.ast.Kind.ModuleDeclaration | root.ast.Kind.SourceFile => resolver_module_export(
+                 resolver,
+                 scope,
+-                scope_data,
++                scope.data,
+                 name,
+                 meaning,
+                 module_attributes,
+@@ -538,14 +498,13 @@ class NameLookup {
+                 resolver_class_binding(resolver, scope, last, name, meaning),
+             root.ast.Kind.ExpressionWithTypeArguments | root.ast.Kind.ComputedPropertyName =>
+                 resolver_type_reference_error(resolver, scope, last, name, meaning),
+-            root.ast.Kind.MethodDeclaration
+-            | root.ast.Kind.Constructor
+-            | root.ast.Kind.GetAccessor
+-            | root.ast.Kind.SetAccessor
+-            | root.ast.Kind.FunctionDeclaration
+-            | root.ast.Kind.FunctionExpression =>
+-                resolver_function_binding(resolver, scope, name, meaning),
+-            root.ast.Kind.InferType => resolver_infer_binding(scope_data, name, meaning),
++            root.ast.Kind.FunctionExpression => {
++                if ((meaning & root.ast.symbol_bit(root.ast.SymbolFlag.Function)) != 0) {
++                    return resolver_named_declaration(scope, name);
++                }
++                null
++            },
++            root.ast.Kind.InferType => resolver_infer_binding(scope.data, name, meaning),
+             root.ast.Kind.PropertyDeclaration => {
+                 if (resolver_constructor_has_local(resolver, scope, name, meaning)) {
+                     self.invalid_initializer = scope;
+@@ -559,23 +518,15 @@ class NameLookup {
+                 null
+             },
+             root.ast.Kind.Decorator => {
+-                scope = resolver_decorator_scope(scope);
++                self.scope = resolver_decorator_scope(scope);
+                 null
+             },
+             root.ast.Kind.ExportSpecifier => {
+-                scope = resolver_export_specifier_scope(scope, last, scope_data);
++                self.scope = resolver_export_specifier_scope(scope, last, scope.data);
+                 null
+             },
+             _ => null,
+-        };
+-        if (binding == null) {
+-            if (resolver_is_self_reference(scope, last)) {
+-                self.self_reference = scope;
+-            }
+-            self.last = scope;
+-            self.next_scope = scope.parent;
+         }
+-        binding
+     }
+ 
+     function report(self, host: NameResolutionHost, message: int, result: Symbol?) -> Symbol? {
+@@ -590,33 +541,109 @@ class NameLookup {
+         }
+         result
+     }
++}
+ 
+-    function finish(self, result: Symbol?, is_use: bool, exclude_globals: bool) -> Symbol? {
+-        let host = self.resolver.host;
+-        let reference = self.self_reference;
+-        if (
+-            host != null
+-                && is_use
+-                && result != null
+-                && (reference == null || !root.ast.same_symbol(result, reference.symbol))
+-        ) {
+-            host.referenced(result, self.meaning);
+-        }
+-        if (result == null && !exclude_globals) {
+-            result = self.resolver.lookup(
+-                self.resolver.globals,
+-                self.name,
+-                self.meaning | root.ast.symbol_bit(root.ast.SymbolFlag.GlobalLookup),
+-            );
+-        }
+-        if (result == null && resolver_require_reference(self.location)) {
+-            return self.resolver.require_symbol;
+-        }
+-        let message = self.message;
+-        if (message != null && host != null) {
+-            return self.report(host, message, result);
+-        }
+-        result
++// What a kind of node needs from a lookup that comes by.
++// It can have locals.
++const SCOPE_LOCALS = 1;
++// References from inside it can run later.
++const SCOPE_DEFERS = 2;
++// It has its own `arguments`.
++const SCOPE_ARGUMENTS = 4;
++// search_scope has an arm for it.
++const SCOPE_BINDS = 8;
++// A reference from inside it can be to itself.
++const SCOPE_SELF = 16;
++// A module or an enum. Its name isn't inside it.
++const SCOPE_NAMED = 32;
++// It can be an `as const`.
++const SCOPE_ASSERTION = 64;
++
++function resolver_scope_step(kind: root.ast.Kind) -> int throws never {
++    match (kind) {
++        // The binder gives these no locals.
++        root.ast.Kind.QualifiedName
++        | root.ast.Kind.TypeReference
++        | root.ast.Kind.ArrayType
++        | root.ast.Kind.TupleType
++        | root.ast.Kind.UnionType
++        | root.ast.Kind.IntersectionType
++        | root.ast.Kind.ParenthesizedType
++        | root.ast.Kind.IndexedAccessType
++        | root.ast.Kind.TypeOperator
++        | root.ast.Kind.TypeLiteral
++        | root.ast.Kind.PropertySignature
++        | root.ast.Kind.TypeParameter
++        | root.ast.Kind.HeritageClause
++        | root.ast.Kind.ArrayLiteralExpression
++        | root.ast.Kind.ObjectLiteralExpression
++        | root.ast.Kind.PropertyAccessExpression
++        | root.ast.Kind.ElementAccessExpression
++        | root.ast.Kind.CallExpression
++        | root.ast.Kind.NewExpression
++        | root.ast.Kind.ParenthesizedExpression
++        | root.ast.Kind.TypeOfExpression
++        | root.ast.Kind.VoidExpression
++        | root.ast.Kind.DeleteExpression
++        | root.ast.Kind.AwaitExpression
++        | root.ast.Kind.PrefixUnaryExpression
++        | root.ast.Kind.PostfixUnaryExpression
++        | root.ast.Kind.BinaryExpression
++        | root.ast.Kind.ConditionalExpression
++        | root.ast.Kind.TemplateExpression
++        | root.ast.Kind.TemplateSpan
++        | root.ast.Kind.YieldExpression
++        | root.ast.Kind.SpreadElement
++        | root.ast.Kind.NonNullExpression
++        | root.ast.Kind.SatisfiesExpression
++        | root.ast.Kind.PropertyAssignment
++        | root.ast.Kind.ShorthandPropertyAssignment
++        | root.ast.Kind.SpreadAssignment
++        | root.ast.Kind.VariableStatement
++        | root.ast.Kind.VariableDeclarationList
++        | root.ast.Kind.VariableDeclaration
++        | root.ast.Kind.ExpressionStatement
++        | root.ast.Kind.IfStatement
++        | root.ast.Kind.DoStatement
++        | root.ast.Kind.WhileStatement
++        | root.ast.Kind.ReturnStatement
++        | root.ast.Kind.SwitchStatement
++        | root.ast.Kind.CaseClause
++        | root.ast.Kind.DefaultClause
++        | root.ast.Kind.ThrowStatement
++        | root.ast.Kind.TryStatement
++        | root.ast.Kind.ModuleBlock
++        | root.ast.Kind.ExportAssignment
++        | root.ast.Kind.JsxElement
++        | root.ast.Kind.JsxSelfClosingElement
++        | root.ast.Kind.JsxOpeningElement
++        | root.ast.Kind.JsxFragment
++        | root.ast.Kind.JsxAttributes
++        | root.ast.Kind.JsxAttribute
++        | root.ast.Kind.JsxExpression => 0,
++        root.ast.Kind.SourceFile
++        | root.ast.Kind.ClassExpression
++        | root.ast.Kind.ExpressionWithTypeArguments
++        | root.ast.Kind.ComputedPropertyName
++        | root.ast.Kind.InferType
++        | root.ast.Kind.BindingElement => 9,
++        root.ast.Kind.ModuleDeclaration | root.ast.Kind.EnumDeclaration => 57,
++        root.ast.Kind.ClassDeclaration
++        | root.ast.Kind.InterfaceDeclaration
++        | root.ast.Kind.Parameter
++        | root.ast.Kind.Decorator
++        | root.ast.Kind.ExportSpecifier => 25,
++        root.ast.Kind.TypeAliasDeclaration | root.ast.Kind.JSTypeAliasDeclaration => 17,
++        root.ast.Kind.MethodDeclaration
++        | root.ast.Kind.Constructor
++        | root.ast.Kind.GetAccessor
++        | root.ast.Kind.SetAccessor => 7,
++        root.ast.Kind.FunctionDeclaration => 23,
++        root.ast.Kind.FunctionExpression => 15,
++        root.ast.Kind.ArrowFunction | root.ast.Kind.TypeQuery => 3,
++        root.ast.Kind.PropertyDeclaration => 11,
++        root.ast.Kind.AsExpression | root.ast.Kind.TypeAssertionExpression => 65,
++        _ => 1,
+     }
+ }
+ 
+@@ -635,45 +662,108 @@ function resolve_name(
+         name,
+         meaning,
+         message,
++        scope: null,
+         last: null,
+-        next_scope: location,
+-        self_reference: null,
+         invalid_initializer: null,
+         associated: null,
+         deferred: false,
+     };
+     let result: Symbol? = null;
+-    let is_const = name == b"const";
+-    let current = lookup.next_scope;
++    let self_reference: Node? = null;
++    let deferred = false;
++    let last: Node? = null;
++    let current = location;
      while (current != null) {
          let scope = current;
-+        if (!is_const && !resolver_is_scope(scope.kind)) {
-+            if (scope.locals != null) {
-+                result = resolver_lookup_local(
-+                    resolver,
-+                    scope,
-+                    lookup.last,
-+                    name,
-+                    meaning,
-+                    false,
-+                    scope.data,
-+                );
-+                if (result != null) {
-+                    break;
-+                }
-+            }
-+            lookup.last = scope;
+-        if (is_const && resolver_is_const_assertion(scope)) {
++        let step = resolver_scope_step(scope.kind);
++        if (step == 0) {
++            last = scope;
 +            current = scope.parent;
 +            continue;
 +        }
-         if (is_const && resolver_is_const_assertion(scope)) {
++        if ((step & SCOPE_ASSERTION) != 0 && name == b"const" && resolver_is_const_assertion(scope)) {
              return null;
          }
+-        if (is_module_or_enum_name(scope, lookup.last)) {
+-            lookup.last = scope;
+-            scope = required_parent(scope);
++        let module_attributes = false;
++        if ((step & SCOPE_NAMED) != 0) {
++            if (is_module_or_enum_name(scope, last)) {
++                last = scope;
++                scope = required_parent(scope);
++                step = resolver_scope_step(scope.kind);
++            }
++            module_attributes = resolver_in_module_attributes(scope, scope.data, last);
+         }
+-        let binding = lookup.search_scope(scope);
+-        match (binding) {
+-            Symbol => {
+-                result = binding;
++        let locals = scope.locals;
++        if (locals != null) {
++            result = resolver_lookup_local(resolver, scope, locals, last, name, meaning, module_attributes);
++            if (result != null) {
+                 break;
+-            },
+-            Node => {
+-                result = binding.symbol;
++            }
++        }
++        if (step != SCOPE_LOCALS) {
++            if ((step & SCOPE_DEFERS) != 0 && !deferred) {
++                deferred = resolver_deferred_context(scope, last);
++            }
++            if (
++                (step & SCOPE_ARGUMENTS) != 0
++                    && (meaning & root.ast.symbol_bit(root.ast.SymbolFlag.Variable)) != 0
++                    && name == b"arguments"
++            ) {
++                result = resolver.get_arguments_symbol();
+                 break;
+-            },
+-            int => {
+-                if (message != null) {
+-                    resolver.error(location, binding);
++            }
++            if ((step & SCOPE_BINDS) != 0) {
++                lookup.scope = scope;
++                let binding = lookup.search_scope(scope, last, module_attributes);
++                match (binding) {
++                    Symbol => {
++                        result = binding;
++                        break;
++                    },
++                    Node => {
++                        result = binding.symbol;
++                        break;
++                    },
++                    int => {
++                        if (message != null) {
++                            resolver.error(location, binding);
++                        }
++                        return null;
++                    },
++                    null => {},
+                 }
+-                return null;
+-            },
+-            null => {
+-                current = lookup.next_scope;
+-            },
++                scope = lookup.scope ?? scope;
++            }
++            if ((step & SCOPE_SELF) != 0 && resolver_is_self_reference(scope, last)) {
++                self_reference = scope;
++            }
+         }
++        last = scope;
++        current = scope.parent;
++    }
++    let host = resolver.host;
++    if (
++        host != null
++            && is_use
++            && result != null
++            && (self_reference == null || !root.ast.same_symbol(result, self_reference.symbol))
++    ) {
++        host.referenced(result, meaning);
++    }
++    if (result == null && !exclude_globals) {
++        result = resolver.lookup(
++            resolver.globals,
++            name,
++            meaning | root.ast.symbol_bit(root.ast.SymbolFlag.GlobalLookup),
++        );
++    }
++    if (result == null && resolver_require_reference(location)) {
++        return resolver.require_symbol;
++    }
++    if (message != null && host != null) {
++        lookup.last = last;
++        lookup.deferred = deferred;
++        return lookup.report(host, message, result);
+     }
+-    lookup.finish(result, is_use, exclude_globals)
++    result
+ }
 diff --git a/ns_binder/state.baml b/ns_binder/state.baml
 index f570e1e..5abbe27 100644
 --- a/ns_binder/state.baml
@@ -4051,7 +4432,7 @@ index 9e27650..a859977 100644
 +    signature.id * 8 + marker
  }
 diff --git a/ns_checker/checker.baml b/ns_checker/checker.baml
-index f0c112e..fa87122 100644
+index f0c112e..ab0ba00 100644
 --- a/ns_checker/checker.baml
 +++ b/ns_checker/checker.baml
 @@ -93,13 +93,14 @@ class CheckerHost {
@@ -4160,7 +4541,7 @@ index f0c112e..fa87122 100644
                  };
                  links != null && links.declared_type != null
              },
-@@ -314,7 +274,25 @@ implement EnumTypeRelationResolver for CheckerHost {
+@@ -314,7 +274,31 @@ implement EnumTypeRelationResolver for CheckerHost {
      }
  }
  
@@ -4181,12 +4562,18 @@ index f0c112e..fa87122 100644
 +    unrelated: map<int, Type>,
 +}
 +
++// The global that a missing name is closest to.
++class CheckerGlobalSuggestion {
++    meaning: int,
++    symbol: root.ast.Symbol?,
++}
++
  class Checker {
 +    memos: CheckerMemos,
      effect_hooks: CheckerEffectHooks?,
      effect_links: root.effect_typeparser.EffectLinks?,
      tracing: root.runtime_profiling.TypeTracer?,
-@@ -325,13 +303,18 @@ class Checker {
+@@ -325,13 +309,18 @@ class Checker {
      serialization_level: int,
      variance_type_parameter: Type?,
      skip_direct_inference_nodes: map<string, bool>,
@@ -4207,7 +4594,7 @@ index f0c112e..fa87122 100644
      files: root.ast.SourceFile[],
      options: root.options.CompilerOptions,
      language_version: int,
-@@ -359,12 +342,12 @@ class Checker {
+@@ -359,12 +348,12 @@ class Checker {
      globals: root.ast.SymbolTable,
      // Keyed by symbol_key; native keys these maps by pointer.
      merged_symbols: map<string, root.ast.Symbol>,
@@ -4223,7 +4610,7 @@ index f0c112e..fa87122 100644
      unique_es_symbol_types: map<string, Type>,
      late_bound_symbols: map<string, root.ast.Symbol>,
      // Native cachedTypes DefaultOnlyType/SyntheticType entries and exportTypeLinks.
-@@ -384,11 +367,10 @@ class Checker {
+@@ -384,11 +373,10 @@ class Checker {
      global_this_symbol: root.ast.Symbol,
      types: IntrinsicTypes,
      global: GlobalTypes?,
@@ -4237,7 +4624,7 @@ index f0c112e..fa87122 100644
      // Native signatureLinks.decoratorSignature and cached decorator-context overrides.
      decorator_state: CheckerDecoratorState,
      jsx: CheckerJsxState,
-@@ -403,7 +385,8 @@ class Checker {
+@@ -403,7 +391,8 @@ class Checker {
      // Native contextFreeTypes cache, independent of ordinary expression results.
      context_free_types: map<string, Type>,
      // Native DiscriminatedContextualTypeKey: node identity and contextual type identity.
@@ -4247,7 +4634,7 @@ index f0c112e..fa87122 100644
      // Native InstantiationExpressionKey: node identity and source type identity.
      instantiation_expression_types: map<string, Type>,
      nil_inference_context_infos: CheckerArgumentNilInferenceInfo[],
-@@ -412,8 +395,10 @@ class Checker {
+@@ -412,9 +401,14 @@ class Checker {
      inference_widened_types: map<string, Type>,
      undefined_properties: map<string, root.ast.Symbol>,
      // getResolvedSymbol results, keyed by CheckerHost.node_id.
@@ -4258,9 +4645,13 @@ index f0c112e..fa87122 100644
 +    // The names that have a message of their own when they aren't found.
 +    known_names: map<uint8array, int>,
      name_scope_changes: map<string, int>,
++    // The symbols of the names in keys, as in a[b.c]. The unknown one stands for none.
++    access_symbols: map<int, root.ast.Symbol>,
++    global_suggestions: map<uint8array, CheckerGlobalSuggestion>,
      relations: SimpleTypeRelations,
      assignable_relation: Relation,
-@@ -428,19 +413,19 @@ class Checker {
+     subtype_relation: Relation,
+@@ -428,19 +422,19 @@ class Checker {
      evolving_array_types: TypeIdentityMap,
      type_services: CheckerTypeServices?,
      // Native declaredTypeLinks for type parameters, separate from typeAliasLinks.
@@ -4284,7 +4675,7 @@ index f0c112e..fa87122 100644
      unresolved_symbols: map<string, root.ast.Symbol>,
      reference_error_types: map<string, Type>,
      // Native typeNodeLinks.outerTypeParameters for object instantiation.
-@@ -474,32 +459,24 @@ class Checker {
+@@ -474,32 +468,24 @@ class Checker {
          }
      }
  
@@ -4325,7 +4716,7 @@ index f0c112e..fa87122 100644
          }
      }
  
-@@ -538,7 +515,7 @@ class Checker {
+@@ -538,7 +524,7 @@ class Checker {
      }
  
      function get_merged_symbol(self, symbol: root.ast.Symbol?) -> root.ast.Symbol? throws never {
@@ -4334,15 +4725,62 @@ index f0c112e..fa87122 100644
              return symbol;
          }
          let key = self.existing_key(symbol);
-@@ -680,6 +657,7 @@ class Checker {
+@@ -655,16 +641,27 @@ class Checker {
+         if (symbol != null) {
+             return symbol;
+         }
+-        let candidates = symbols.entries.values().collect();
+         if ((meaning & root.ast.symbol_bit(root.ast.SymbolFlag.GlobalLookup)) == 0) {
+-            return self.spelling_suggestion_for_name(name, candidates, meaning);
++            return self.spelling_suggestion_for_name(
++                name,
++                symbols.entries.values().collect(),
++                meaning,
++            );
++        }
++        // A program without the types of its platform misses the same names in many places.
++        let known = self.global_suggestions.get(name);
++        if (known != null && known.meaning == meaning) {
++            return known.symbol;
+         }
++        let candidates = symbols.entries.values().collect();
+         for (let alias in primitive_type_alias_suggestions()) {
+             if (symbols.get(alias.builtin) != null) {
+                 candidates.push(alias.symbol);
+             }
+         }
+-        self.spelling_suggestion_for_name(name, candidates, meaning)
++        let suggestion = self.spelling_suggestion_for_name(name, candidates, meaning);
++        self.global_suggestions[name] = CheckerGlobalSuggestion { meaning, symbol: suggestion };
++        suggestion
+     }
+ 
+     // Native iterates a Go map, so its result is the compareSymbols minimum among
+@@ -680,8 +677,23 @@ class Checker {
          let difference = (length * 0.34).itrunc().max(2);
          let best_distance = (length * 0.4).floor() + 0.9;
          let cases = root.text.case_tables();
 +        let letters = root.text.spelling_letters(name);
          let best: root.ast.Symbol? = null;
          for (let candidate in candidates) {
++            // Most names are too long or too short. An alias has to be resolved all the same,
++            // and a private member has another name.
++            if (
++                (candidate.name.length() - points.length()).abs() > difference
++                    && (
++                        candidate.flags
++                            & (
++                                root.ast.symbol_bit(root.ast.SymbolFlag.Alias)
++                                    | root.ast.symbol_bit(root.ast.SymbolFlag.ClassMember)
++                            )
++                    ) == 0
++            ) {
++                continue;
++            }
              let candidate_name = self.candidate_name(candidate, meaning);
-@@ -691,6 +669,11 @@ class Checker {
+             // Native compares the candidate's byte length with the name's rune count.
+             if (
+@@ -691,6 +703,11 @@ class Checker {
              ) {
                  continue;
              }
@@ -4354,7 +4792,7 @@ index f0c112e..fa87122 100644
              let candidate_points = root.text.code_points(candidate_name);
              if (candidate_name.length() < 3 && !cases.equal_fold(candidate_points, points)) {
                  continue;
-@@ -759,7 +742,7 @@ class Checker {
+@@ -759,7 +776,7 @@ class Checker {
          let type = checker_declared_class_or_interface_type(self, symbol);
          let data =
              type.as_interface_type() ?? baml.sys.panic("Global target has no interface payload");
@@ -4363,7 +4801,7 @@ index f0c112e..fa87122 100644
              return type;
          }
          if (report_errors) {
-@@ -850,11 +833,11 @@ class Checker {
+@@ -850,11 +867,11 @@ class Checker {
  
      function initialize_global_types(self) -> void {
          self.add_undefined_to_globals_or_error_on_redeclaration();
@@ -4379,7 +4817,7 @@ index f0c112e..fa87122 100644
              self.factory.new_object_type(object_bit(ObjectFlag.Anonymous), self.global_this_symbol);
          let array_type = self.get_global_type(b"Array", 1, true);
          let object_type = self.get_global_type(b"Object", 0, true);
-@@ -1049,13 +1032,10 @@ function new_checker(
+@@ -1049,13 +1066,10 @@ function new_checker(
      }
      let host = CheckerHost {
          checker: null,
@@ -4395,7 +4833,7 @@ index f0c112e..fa87122 100644
          files: orders,
      };
      let strict_null_checks = root.options.strict_option_value(options, options.strict_null_checks);
-@@ -1140,6 +1120,17 @@ function new_checker(
+@@ -1140,6 +1154,17 @@ function new_checker(
          data: IntrinsicType {
              intrinsic_name: b"never",
          },
@@ -4413,7 +4851,7 @@ index f0c112e..fa87122 100644
      };
      let unions = UnionTypeConstructor {
          cache: union_type_cache(factory, ordering, never_placeholder),
-@@ -1154,7 +1145,7 @@ function new_checker(
+@@ -1154,7 +1179,7 @@ function new_checker(
          missing_type,
          null_type,
          null_widening_type,
@@ -4422,7 +4860,7 @@ index f0c112e..fa87122 100644
      };
      let boolean_type = unions.get_union_type([regular_false_type, regular_true_type]);
      let es_symbol_type = factory.new_intrinsic_type(type_bit(TypeFlag.ESSymbol), b"symbol");
-@@ -1211,9 +1202,6 @@ function new_checker(
+@@ -1211,9 +1236,6 @@ function new_checker(
          unknown_type
      };
      let empty_generic_type = anonymous_type(factory, null);
@@ -4432,7 +4870,7 @@ index f0c112e..fa87122 100644
      let any_function_type = anonymous_type(factory, null);
      any_function_type.object_flags =
          any_function_type.object_flags | object_bit(ObjectFlag.NonInferrableType);
-@@ -1336,8 +1324,12 @@ function new_checker(
+@@ -1336,8 +1358,12 @@ function new_checker(
          serialization_level: 0,
          variance_type_parameter: null,
          skip_direct_inference_nodes: {},
@@ -4446,7 +4884,7 @@ index f0c112e..fa87122 100644
          referenced_alias_symbols: {},
          import_export_emit_links: {},
          global_abstract_module_source_type: null,
-@@ -1373,13 +1365,14 @@ function new_checker(
+@@ -1373,13 +1399,14 @@ function new_checker(
          suggestion_diagnostics: root.diagnostics.collection(),
          globals,
          merged_symbols: {},
@@ -4462,7 +4900,7 @@ index f0c112e..fa87122 100644
          module_value_type_cache: {},
          array_literal_type_cache: {},
          literal_union_base_types: {},
-@@ -1394,14 +1387,14 @@ function new_checker(
+@@ -1394,14 +1421,14 @@ function new_checker(
          global_this_symbol,
          types,
          global: null,
@@ -4480,7 +4918,7 @@ index f0c112e..fa87122 100644
          decorator_state: checker_decorator_state(),
          jsx: checker_jsx_state(),
          call_resolution_stack: [],
-@@ -1424,8 +1417,8 @@ function new_checker(
+@@ -1424,9 +1451,11 @@ function new_checker(
          constructor_flow: checker_constructor_flow_state(),
          flow_condition_inline_level: 0,
          evolving_array_types: TypeIdentityMap { entries: {} },
@@ -4489,9 +4927,12 @@ index f0c112e..fa87122 100644
 +        names: null,
 +        known_names: known_name_messages(),
          name_scope_changes: {},
++        access_symbols: {},
++        global_suggestions: {},
          type_services: null,
          declared_type_parameters: {},
-@@ -1456,9 +1449,9 @@ function new_checker(
+         declared_enum_types: {},
+@@ -1456,9 +1485,9 @@ function new_checker(
          enum_evaluation: checker_enum_evaluation_state(),
          global_symbol_constructor_type_symbol: null,
          global_symbol_constructor_type_symbol_resolved: false,
@@ -5108,6 +5549,64 @@ index 7bcfb59..e8cfe7d 100644
              ?? baml.sys.panic("Instantiated symbol has no target");
      }
      symbol
+diff --git a/ns_checker/checker_class_checks_members.baml b/ns_checker/checker_class_checks_members.baml
+index a926faa..396c387 100644
+--- a/ns_checker/checker_class_checks_members.baml
++++ b/ns_checker/checker_class_checks_members.baml
+@@ -82,11 +82,36 @@ function checker_class_parameter_properties(constructor: root.ast.Node) -> root.
+     result
+ }
+ 
++// Members of an interface or type literal that share a name also share a symbol, unless the
++// checker has yet to find the name of one.
++function checker_members_are_unique(node: root.ast.Node) -> bool throws never {
++    if ((node.flags & root.ast.node_bit(root.ast.NodeFlag.HasLateMember)) != 0) {
++        return false;
++    }
++    for (let member in checker_structured_members_of_declaration(node)) {
++        let symbol = member.symbol;
++        // Only the name `prototype` can be wrong by itself.
++        if (symbol == null || symbol.name == b"prototype") {
++            return false;
++        }
++        if (
++            checker_class_duplicate_member_kind(member) != 0
++                && (symbol.has_merge_entry != null || (symbol.declarations ?? []).length() > 1)
++        ) {
++            return false;
++        }
++    }
++    true
++}
++
+ function checker_check_object_type_for_duplicate_declarations(
+     checker: Checker,
+     node: root.ast.Node,
+     check_private_names: bool,
+ ) -> void {
++    if (!check_private_names && checker_members_are_unique(node)) {
++        return;
++    }
+     let instance: map<string, int> = {};
+     let statics: map<string, int> = {};
+     let private_names: map<string, int> = {};
+diff --git a/ns_checker/checker_completion_constraints.baml b/ns_checker/checker_completion_constraints.baml
+index 52a1534..025ede7 100644
+--- a/ns_checker/checker_completion_constraints.baml
++++ b/ns_checker/checker_completion_constraints.baml
+@@ -95,7 +95,11 @@ function checker_completion_type_argument_constraint(
+             return null;
+         },
+     };
+-    let parameters = checker_type_declaration_reference_parameters(checker, parent);
++    let parameters = checker_type_declaration_reference_parameters(
++        checker,
++        checker_host_type_from_node(checker, parent),
++        checker.host.node_links(parent).resolved_symbol,
++    );
+     if (position >= parameters.length()) {
+         return null;
+     }
 diff --git a/ns_checker/checker_completion_scopes.baml b/ns_checker/checker_completion_scopes.baml
 index d0411fe..17554fc 100644
 --- a/ns_checker/checker_completion_scopes.baml
@@ -8447,7 +8946,7 @@ index df29f15..52742b6 100644
  }
  function checker_jsx_effective_first_argument(checker: Checker, signature: Signature, node: root.ast.Node) -> Type {
 diff --git a/ns_checker/checker_late_bound_members.baml b/ns_checker/checker_late_bound_members.baml
-index 3204c1d..395f181 100644
+index 3204c1d..4c167b9 100644
 --- a/ns_checker/checker_late_bound_members.baml
 +++ b/ns_checker/checker_late_bound_members.baml
 @@ -6,7 +6,7 @@ function checker_get_resolved_members_or_exports(
@@ -8459,7 +8958,17 @@ index 3204c1d..395f181 100644
      let links = checker.members_and_exports_links.get(key);
      if (links == null) {
          links = CheckerMembersAndExportsLinks {
-@@ -129,13 +129,12 @@ function checker_late_bind_member(
+@@ -31,6 +31,9 @@ function checker_get_resolved_members_or_exports(
+     }
+     let late: root.ast.SymbolTable? = null;
+     for (let declaration in symbol.declarations ?? []) {
++        if ((declaration.flags & root.ast.node_bit(root.ast.NodeFlag.HasLateMember)) == 0) {
++            continue;
++        }
+         late = checker_late_bind_declaration_members(
+             checker,
+             symbol,
+@@ -129,13 +132,12 @@ function checker_late_bind_member(
      declaration: root.ast.Node,
  ) -> root.ast.Symbol {
      let declared = declaration.symbol ?? baml.sys.panic("Late member has no bound symbol");
@@ -8475,7 +8984,7 @@ index 3204c1d..395f181 100644
      let name = checker_late_bound_declaration_name(declaration)
          ?? baml.sys.panic("Late member has no name");
      let type = checker_late_bound_name_type(checker, name);
-@@ -180,12 +179,12 @@ function checker_late_bind_member(
+@@ -180,12 +182,12 @@ function checker_late_bind_member(
              check_flags = root.ast.check_bit(root.ast.CheckFlag.Late),
          );
      }
@@ -19168,7 +19677,7 @@ index e0c3ddc..3b9ba59 100644
      }
  }
 diff --git a/ns_checker/checker_type_declaration_checks_references.baml b/ns_checker/checker_type_declaration_checks_references.baml
-index 0be5a08..6fd5b70 100644
+index 0be5a08..714c2de 100644
 --- a/ns_checker/checker_type_declaration_checks_references.baml
 +++ b/ns_checker/checker_type_declaration_checks_references.baml
 @@ -33,6 +33,10 @@ function checker_check_type_argument_separator(
@@ -19182,24 +19691,47 @@ index 0be5a08..6fd5b70 100644
      if (
          root.scanner.scanner_for_source_file(file, start, checker.characters).state.kind
              == root.ast.Kind.DotToken
-@@ -58,7 +62,7 @@ function checker_check_type_reference_or_import(checker: Checker, node: root.ast
+@@ -52,14 +56,14 @@ function checker_check_type_reference_or_import(checker: Checker, node: root.ast
+     if (is_error_type(type, checker.types.error_type)) {
+         return;
+     }
++    let symbol = checker.host.node_links(node).resolved_symbol;
+     if (root.ast.type_declaration_arguments(node).length() != 0) {
+-        let parameters = checker_type_declaration_reference_parameters(checker, node);
++        let parameters = checker_type_declaration_reference_parameters(checker, type, symbol);
+         if (parameters.length() != 0) {
              checker_check_type_argument_constraints(checker, node, parameters);
          }
      }
 -    let symbol = checker.resolved_symbols.get(checker.host.node_key(node));
-+    let symbol = checker.host.node_links(node).resolved_symbol;
-     if (symbol == null) {
+-    if (symbol == null) {
++    if (symbol == null || (symbol.check_flags & root.ast.CURRENT_TYPE) != 0) {
          return;
      }
-@@ -85,7 +89,7 @@ function checker_type_declaration_reference_parameters(
-     if (is_error_type(type, checker.types.error_type)) {
-         return [];
+     for (let declaration in symbol.declarations ?? []) {
+@@ -75,18 +79,15 @@ function checker_check_type_reference_or_import(checker: Checker, node: root.ast
+             return;
+         }
      }
++    symbol.check_flags |= root.ast.CURRENT_TYPE;
+ }
+ 
+ function checker_type_declaration_reference_parameters(
+     checker: Checker,
+-    node: root.ast.Node,
++    type: Type,
++    symbol: root.ast.Symbol?,
+ ) -> Type[] {
+-    let type = checker_host_type_from_node(checker, node);
+-    if (is_error_type(type, checker.types.error_type)) {
+-        return [];
+-    }
 -    let symbol = checker.resolved_symbols.get(checker.host.node_key(node));
-+    let symbol = checker.host.node_links(node).resolved_symbol;
-     if (symbol == null) {
+-    if (symbol == null) {
++    if (symbol == null || is_error_type(type, checker.types.error_type)) {
          return [];
      }
+     if ((symbol.flags & root.ast.symbol_bit(root.ast.SymbolFlag.TypeAlias)) != 0) {
 diff --git a/ns_checker/checker_type_normalization.baml b/ns_checker/checker_type_normalization.baml
 index e988779..fcaf416 100644
 --- a/ns_checker/checker_type_normalization.baml
@@ -19649,7 +20181,7 @@ index 6c95197..abad3fd 100644
  
  function checker_type_parameter_possibly_referenced(
 diff --git a/ns_checker/checker_type_references_worker.baml b/ns_checker/checker_type_references_worker.baml
-index 305269d..aa06bb9 100644
+index 305269d..8f2f6f8 100644
 --- a/ns_checker/checker_type_references_worker.baml
 +++ b/ns_checker/checker_type_references_worker.baml
 @@ -1,303 +1,18 @@
@@ -20011,7 +20543,7 @@ index 305269d..aa06bb9 100644
 -        root.ast.Kind.TypeOperator =>
 -            checker_host_start_type_operator(checker, frame, frames, current),
 +        root.ast.Kind.TypeReference | root.ast.Kind.ExpressionWithTypeArguments =>
-+            checker_get_type_from_type_reference(checker, current),
++            checker_type_of_new_reference(checker, current),
 +        root.ast.Kind.UnionType | root.ast.Kind.IntersectionType =>
 +            checker_host_type_sequence(checker, current),
 +        root.ast.Kind.TypeOperator => checker_host_type_operator(checker, current),
@@ -20202,7 +20734,7 @@ index 305269d..aa06bb9 100644
      };
      cached_type_node_type(checker, current, type)
  }
-@@ -529,74 +250,8 @@ function checker_host_intersection_flags(checker: Checker, members: Type[]) -> i
+@@ -529,77 +250,11 @@ function checker_host_intersection_flags(checker: Checker, members: Type[]) -> i
      0
  }
  
@@ -20230,8 +20762,10 @@ index 305269d..aa06bb9 100644
 -    frame.links = links;
 -    frame.stage = CheckerHostTypeStage.DeclaredAliasRhs;
 -    frame.push_child(frames, rhs)
--}
--
++function checker_get_type_from_type_reference(checker: Checker, node: root.ast.Node) -> Type {
++    checker.host.node_links(node).type ?? checker_type_of_new_reference(checker, node)
+ }
+ 
 -function checker_host_finish_declared_alias(
 -    checker: Checker,
 -    frame: CheckerHostTypeFrame,
@@ -20274,11 +20808,13 @@ index 305269d..aa06bb9 100644
 -    frame.cache_reference = true;
 -    let node = frame.node ?? baml.sys.panic("Missing reference node");
 -    let cached = checker.node_types.get(checker.host.node_key(node));
-+function checker_get_type_from_type_reference(checker: Checker, node: root.ast.Node) -> Type {
-+    let cached = checker.host.node_links(node).type;
-     if (cached != null) {
-         return cached;
-     }
+-    if (cached != null) {
+-        return cached;
+-    }
++function checker_type_of_new_reference(checker: Checker, node: root.ast.Node) -> Type {
+     let name = checker_type_reference_name(node);
+     let parent = node.parent;
+     let is_const = node.kind == root.ast.Kind.TypeReference
 @@ -628,19 +283,16 @@ function checker_host_start_reference(
      if (intended != null) {
          return cached_type_node_type(checker, node, intended);
@@ -20534,11 +21070,11 @@ index 305269d..aa06bb9 100644
 -        type.alias = alias;
 -        checker.reference_error_types[key] = type;
 -        return type;
--    }
+     }
 -    if (frame.class_reference) {
 -        frame.stage = CheckerHostTypeStage.FillArguments;
 -        return frame;
-     }
+-    }
 -    let type = frame.type ?? baml.sys.panic("Missing alias declared type");
 -    let symbol = frame.symbol ?? baml.sys.panic("Missing alias symbol");
 -    let supplied = frame.types ?? [];
@@ -20632,14 +21168,20 @@ index 305269d..aa06bb9 100644
 +            arguments = [checker_merge_symbol_display_name(checker, symbol)],
 +        );
 +        type = checker.types.error_type;
-+    }
+     }
+-    frame
 +    let declared = links.declared_type ?? type;
 +    links.declared_type = declared;
 +    declared
-+}
-+
+ }
+ 
+-function checker_host_apply_default(
 +function checker_fill_missing_type_arguments(
-+    checker: Checker,
+     checker: Checker,
+-    frame: CheckerHostTypeFrame,
+-) -> CheckerHostTypeFrame {
+-    let actual = frame.types ?? baml.sys.panic("Missing actual arguments");
+-    let default_type = frame.child;
 +    arguments: Type[]?,
 +    parameters: Type[],
 +    minimum: int,
@@ -20657,8 +21199,7 @@ index 305269d..aa06bb9 100644
 +    let result = (arguments ?? []).slice(0, supplied.min(count));
 +    while (result.length() < count) {
 +        result.push(checker.types.error_type);
-     }
--    frame
++    }
 +    for (let i = supplied; i < count; i += 1) {
 +        result[i] = checker_host_default_argument(
 +            checker,
@@ -20668,15 +21209,10 @@ index 305269d..aa06bb9 100644
 +        );
 +    }
 +    result
- }
- 
--function checker_host_apply_default(
++}
++
 +function checker_host_default_argument(
-     checker: Checker,
--    frame: CheckerHostTypeFrame,
--) -> CheckerHostTypeFrame {
--    let actual = frame.types ?? baml.sys.panic("Missing actual arguments");
--    let default_type = frame.child;
++    checker: Checker,
 +    parameter: Type,
 +    mapper: TypeMapper,
 +    is_js: bool,
@@ -22821,6 +23357,42 @@ index c89db72..cf26800 100644
          result.push(list.flow);
          list = list.next;
      }
+diff --git a/ns_checker/flow_references.baml b/ns_checker/flow_references.baml
+index ceb3480..22f1d2c 100644
+--- a/ns_checker/flow_references.baml
++++ b/ns_checker/flow_references.baml
+@@ -283,7 +283,13 @@ function flow_name_from_type(type: Type) -> uint8array? {
+     null
+ }
+ 
+-function flow_name_from_entity_expression(checker: Checker, node: root.ast.Node) -> uint8array? {
++// Each condition in a function can ask for the key of the same access again.
++function flow_access_symbol(checker: Checker, node: root.ast.Node) -> root.ast.Symbol? {
++    let key = checker.host.node_id(node);
++    let known = checker.access_symbols.get(key);
++    if (known != null) {
++        return known;
++    }
+     let symbol = checker_resolve_entity_name(
+         checker,
+         node,
+@@ -291,6 +297,16 @@ function flow_name_from_entity_expression(checker: Checker, node: root.ast.Node)
+         true,
+         false,
+     );
++    // An alias can be unknown because it is being resolved. Without a symbol the key has no
++    // name, and neither has the unknown one.
++    if (symbol == null || !root.ast.same_symbol(symbol, checker.unknown_symbol)) {
++        checker.access_symbols[key] = symbol ?? checker.unknown_symbol;
++    }
++    symbol
++}
++
++function flow_name_from_entity_expression(checker: Checker, node: root.ast.Node) -> uint8array? {
++    let symbol = flow_access_symbol(checker, node);
+     if (
+         symbol == null
+             || !checker_identifier_constant_variable(symbol)
 diff --git a/ns_checker/generic_types.baml b/ns_checker/generic_types.baml
 index d96b961..2a4a615 100644
 --- a/ns_checker/generic_types.baml
@@ -43735,7 +44307,7 @@ index 5757bd8..8498bef 100644
  /// end may split a sequence, matching Go's decoding of a sliced string.
  function utf8_width(text: uint8array, pos: int, end: int) -> int throws never {
 diff --git a/ns_text/spelling.baml b/ns_text/spelling.baml
-index 05e48b9..988af73 100644
+index 05e48b9..0f9bb14 100644
 --- a/ns_text/spelling.baml
 +++ b/ns_text/spelling.baml
 @@ -44,6 +44,29 @@ function spelling_distance(a: int[], b: int[], limit: float, cases: CaseTables)
@@ -43748,7 +44320,7 @@ index 05e48b9..988af73 100644
 +    for (let byte in name) {
 +        if (byte >= 128) { return null; }
 +        let lower = if (byte >= 65 && byte <= 90) { byte + 32 } else { byte };
-+        letters = letters | (1 << (lower % 61));
++        letters = letters | (1 << (lower & 63));
 +    }
 +    letters
 +}
