@@ -9,7 +9,9 @@ use crate::*;
 pub struct ProgramWorkers {
     pub count: i64,
     pub owners: List<i64>,
+    pub finding_declaration_errors: bool,
     pub emitting: bool,
+    pub declaration_errors: Option<List<Id<diagnostics::Diagnostic>>>,
     pub emitted: Option<Id<compiler::EmittedPart>>,
 }
 // How a command emits its program.
@@ -22,9 +24,20 @@ pub struct ProgramEmission {
 pub struct CheckedPart {
     pub places: List<i64>,
     pub diagnostics: List<List<Id<diagnostics::Diagnostic>>>,
+    pub shared: List<Id<diagnostics::Diagnostic>>,
     pub globals: List<Id<diagnostics::Diagnostic>>,
     pub counts: Id<compiler::CheckerCounts>,
 }
+
+pub fn compiler_CheckedPart_has_errors(self_: Id<compiler::CheckedPart>) -> bool {
+    (((self_.get().places.length())
+        .checked_add(self_.get().shared.length())
+        .unwrap())
+    .checked_add(self_.get().globals.length())
+    .unwrap()
+        != 0i64)
+}
+
 #[derive(Clone, Copy)]
 pub struct EmittedPart {
     pub result: Id<incremental::ProgramEmitResult>,
@@ -134,17 +147,27 @@ pub fn program_workers(
     let workers = alloc(compiler::ProgramWorkers {
         count,
         owners,
+        finding_declaration_errors: (task == 2i64),
         emitting: (task == 3i64),
+        declaration_errors: None,
         emitted: None,
     });
+    let mut checked: Option<Id<compiler::CheckedPart>> = None;
     while ((number).unwrap() != 0i64) {
         {
             if (task == 1i64) {
                 let part = compiler::checked_part(state, characters, owners, (number).unwrap());
+                checked = Some(part);
                 compiler::use_own_room();
                 compiler::hand_over_70(compiler::copied_part(part));
             } else if (task == 2i64) {
-                let part = compiler::declaration_errors(state, characters, owners, (number).unwrap());
+                // Nobody wants them after another error.
+                let part = if ((checked).is_none() || (!compiler::compiler_CheckedPart_has_errors((checked).unwrap())))
+                {
+                    compiler::declaration_errors(state, characters, owners, (number).unwrap())
+                } else {
+                    new_list::<Id<diagnostics::Diagnostic>>()
+                };
                 compiler::use_own_room();
                 compiler::hand_over_71(compiler::copied_diagnostics(part));
             } else {
@@ -172,14 +195,19 @@ pub fn checked_by_workers(
         return None;
     };
     let owners = compiler::checker_associations(state, count);
+    compiler::share_library_files(state, owners);
     let workers = compiler::program_workers(state, characters, emission, owners, count, 1i64);
     if (workers).is_none() {
+        compiler::check_library_files_alone(state, owners);
         return None;
     };
-    // Errors only matter to what follows if there is nothing to emit then.
+    // Each goes on with what follows when it has checked its files. Of that, an error only
+    // prevents an emit that waits for it, and makes the errors in declarations useless.
     if ((options.get().no_emit != 2i64) && (options.get().no_emit_on_error != 2i64)) {
         compiler::post_emit((workers).unwrap());
-    } else if ((options.get().no_emit == 2i64) && (!options::emit_declarations(options))) {
+    } else if options::emit_declarations(options) {
+        compiler::post_declaration_errors(state, (workers).unwrap());
+    } else if (options.get().no_emit == 2i64) {
         compiler::post_no_more_tasks();
     };
     let _parts_frame = crate::locals();
@@ -191,6 +219,15 @@ pub fn checked_by_workers(
             Some(compiler::emitted_part(state, characters, emission, owners, 0i64))
         );
     };
+    if ((workers).unwrap().get().finding_declaration_errors
+        && (!compiler::compiler_CheckedPart_has_errors(parts.item(0i64))))
+    {
+        put!(
+            (workers).unwrap(),
+            declaration_errors,
+            Some(compiler::declaration_errors(state, characters, owners, 0i64))
+        );
+    };
     let _counts_frame = crate::locals();
     let counts: List<Id<compiler::CheckerCounts>> = _counts_frame.list::<Id<compiler::CheckerCounts>>();
     {
@@ -199,7 +236,10 @@ pub fn checked_by_workers(
             {
                 let part = match compiler::handed_over_73(i) {
                     Some(_value1) => _value1,
-                    None => compiler::checked_part(state, characters, owners, i),
+                    None => {
+                        compiler::check_library_files_alone(state, owners);
+                        compiler::checked_part(state, characters, owners, i)
+                    }
                 };
                 counts.push(part.get().counts);
                 parts.push(part);
@@ -220,6 +260,12 @@ pub fn checked_by_workers(
         let mut i = 0i64;
         while (i < owners.length()) {
             {
+                if (owners.item(i) == (1i64).checked_neg().unwrap()) {
+                    {
+                        i = (i).checked_add(1i64).unwrap();
+                        continue;
+                    };
+                };
                 let part = parts.item(owners.item(i));
                 let place = next.item(owners.item(i));
                 if ((place < part.get().places.length()) && (part.get().places.item(place) == i)) {
@@ -233,6 +279,10 @@ pub fn checked_by_workers(
         }
     }
     for part in parts.walk() {
+        result.expect(part.get().shared.length());
+        for diagnostic in part.get().shared.walk() {
+            result.push(diagnostic);
+        }
         result.expect(part.get().globals.length());
         for diagnostic in part.get().globals.walk() {
             result.push(diagnostic);
@@ -241,30 +291,51 @@ pub fn checked_by_workers(
     Some(result)
 }
 
-// The errors that emitting declarations would report, if there are workers.
+// The errors that emitting declarations would report. Null where one process finds them as well.
 pub fn declaration_errors_by_workers(
     state: Id<compiler::ProgramFileState>,
     characters: Id<scanner::CharacterTables>,
+    emission: Option<Id<compiler::ProgramEmission>>,
 ) -> Option<List<Id<diagnostics::Diagnostic>>> {
-    let workers = state.get().workers;
+    let mut workers = state.get().workers;
     if (workers).is_none() {
-        return None;
+        // Nothing was checked, or one process had little to do.
+        if ((emission).is_none() || (compiler::own_text_length(state) < 200000i64)) {
+            return None;
+        };
+        let count = compiler::checker_limit(state);
+        if (count < 2i64) {
+            return None;
+        };
+        workers = compiler::program_workers(
+            state,
+            characters,
+            Some((emission).unwrap()),
+            compiler::checker_associations(state, count),
+            count,
+            2i64,
+        );
+        if (workers).is_none() {
+            return None;
+        };
+        if (compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(state)
+            .get()
+            .no_emit
+            == 2i64)
+        {
+            compiler::post_no_more_tasks();
+        }
     };
-    compiler::post_task(2i64);
-    if (compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(state)
-        .get()
-        .no_emit
-        == 2i64)
-    {
-        compiler::post_no_more_tasks();
+    let mut result = match (workers).unwrap().get().declaration_errors {
+        Some(_value1) => _value1,
+        None => compiler::declaration_errors(state, characters, (workers).unwrap().get().owners, 0i64),
     };
-    let mut result = compiler::declaration_errors(state, characters, (workers).unwrap().get().owners, 0i64);
     {
         let mut i = 1i64;
         while (i < (workers).unwrap().get().count) {
             {
                 result = result.concat(match compiler::handed_over_74(i) {
-                    Some(_value1) => _value1,
+                    Some(_value2) => _value2,
                     None => compiler::declaration_errors(state, characters, (workers).unwrap().get().owners, i),
                 });
             };
@@ -272,7 +343,7 @@ pub fn declaration_errors_by_workers(
         }
     }
     match diagnostics::sort_and_deduplicate(Some(result)) {
-        Some(_value2) => Some(_value2),
+        Some(_value3) => Some(_value3),
         None => Some(new_list::<Id<diagnostics::Diagnostic>>()),
     }
 }
@@ -394,11 +465,34 @@ pub fn emitted_by_workers(
     Some(result)
 }
 
+pub fn post_declaration_errors(state: Id<compiler::ProgramFileState>, workers: Id<compiler::ProgramWorkers>) -> () {
+    put!(workers, finding_declaration_errors, true);
+    compiler::post_task(2i64);
+    if (compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(state)
+        .get()
+        .no_emit
+        == 2i64)
+    {
+        compiler::post_no_more_tasks();
+    }
+}
+
 pub fn post_emit(workers: Id<compiler::ProgramWorkers>) -> () {
     put!(workers, emitting, true);
     compiler::post_task(3i64);
     compiler::post_no_more_tasks();
     ()
+}
+
+// Of the files that are not declarations.
+pub fn own_text_length(state: Id<compiler::ProgramFileState>) -> i64 {
+    let mut text = 0i64;
+    for file in state.get().includes.get().files.get().files.walk() {
+        if (!file.get().is_declaration_file) {
+            text = (text).checked_add(file.get().text.length()).unwrap();
+        }
+    }
+    text
 }
 
 // For a program that is emitted without a check.
@@ -407,12 +501,7 @@ pub fn emit_workers(
     characters: Id<scanner::CharacterTables>,
     emission: Id<compiler::ProgramEmission>,
 ) -> Option<Id<compiler::ProgramWorkers>> {
-    let mut text = 0i64;
-    for file in state.get().includes.get().files.get().files.walk() {
-        if (!file.get().is_declaration_file) {
-            text = (text).checked_add(file.get().text.length()).unwrap();
-        }
-    }
+    let text = compiler::own_text_length(state);
     if options::emit_declarations(
         compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(state),
     ) {
@@ -567,20 +656,106 @@ pub fn checked_part(
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    let globals = if (number == 0i64) {
-        new_list::<Id<diagnostics::Diagnostic>>()
-    } else {
-        match compiler::program_global_diagnostics(state, characters) {
-            Some(_value3) => _value3,
-            None => new_list::<Id<diagnostics::Diagnostic>>(),
+    let shared: List<Id<diagnostics::Diagnostic>> = list_to_push::<Id<diagnostics::Diagnostic>>();
+    {
+        let mut i = 0i64;
+        while (i < files.length()) {
+            {
+                if (owners.item(i) != (1i64).checked_neg().unwrap()) {
+                    {
+                        i = (i).checked_add(1i64).unwrap();
+                        continue;
+                    };
+                };
+                for diagnostic in
+                    match compiler::program_semantic_diagnostics(state, files.item(i), characters, None, None) {
+                        Some(_value2) => _value2,
+                        None => no_items::<Id<diagnostics::Diagnostic>>(),
+                    }
+                    .walk()
+                {
+                    shared.push(diagnostic);
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
         }
+    }
+    let globals = match compiler::program_global_diagnostics(state, characters) {
+        Some(_value3) => _value3,
+        None => new_list::<Id<diagnostics::Diagnostic>>(),
     };
     alloc(compiler::CheckedPart {
         places,
         diagnostics,
+        shared,
         globals,
         counts: compiler::checker_counts(state),
     })
+}
+
+// In Go one checker has all of lib.dom.d.ts. The others often wait for it. What a declaration
+// in there has to say does not depend on who checks it.
+pub fn share_library_files(state: Id<compiler::ProgramFileState>, owners: List<i64>) -> () {
+    let files = state.get().includes.get().files.get().files;
+    let mut part = 0i64;
+    {
+        let mut i = 0i64;
+        while (i < files.length()) {
+            {
+                if (state
+                    .get()
+                    .includes
+                    .get()
+                    .files
+                    .get()
+                    .lib_files
+                    .has(files.item(i).get().path_key.to_hex())
+                    && (!compiler::compiler_ProgramFileState_skip_type_checking(state, files.item(i), false)))
+                {
+                    owners.replace(i, (1i64).checked_neg().unwrap());
+                    put!(files.item(i), first_part, Some(part));
+                    part = (part).checked_add(compiler::library_file_parts(files.item(i))).unwrap();
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    ()
+}
+
+pub fn library_file_parts(file: Id<ast::SourceFile>) -> i64 {
+    ((file.get().text.length()).checked_div(40000i64).unwrap())
+        .checked_add(1i64)
+        .unwrap()
+}
+
+// For a process that has no help, or that has lost some: nobody knows then which parts are done.
+pub fn check_library_files_alone(state: Id<compiler::ProgramFileState>, owners: List<i64>) -> () {
+    let files = state.get().includes.get().files.get().files;
+    let checker = state.get().checker;
+    {
+        let mut i = 0i64;
+        while (i < files.length()) {
+            {
+                if (owners.item(i) != (1i64).checked_neg().unwrap()) {
+                    {
+                        i = (i).checked_add(1i64).unwrap();
+                        continue;
+                    };
+                };
+                put!(files.item(i), first_part, None);
+                if (checker).is_some() {
+                    put!(
+                        checker::source_file_check_record((checker).unwrap(), files.item(i)),
+                        type_checked,
+                        false
+                    );
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    ()
 }
 
 pub fn declaration_errors(
@@ -620,8 +795,8 @@ pub fn emitted_part(
     let emission = match emission {
         Some(_value1) => _value1,
         None => panic_at(
-            text!(537432591, "compiler.emitted_part"),
-            text!(537432596, "Nothing to emit with"),
+            text!(537432592, "compiler.emitted_part"),
+            text!(537432597, "Nothing to emit with"),
         ),
     };
     if (owners.length() == 0i64) {
@@ -767,6 +942,7 @@ pub fn copied_part(part: Id<compiler::CheckedPart>) -> Id<compiler::CheckedPart>
     alloc(compiler::CheckedPart {
         places,
         diagnostics,
+        shared: compiler::copied_diagnostics(part.get().shared),
         globals: compiler::copied_diagnostics(part.get().globals),
         counts: compiler::copied_counts(part.get().counts),
     })

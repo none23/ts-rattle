@@ -548,6 +548,18 @@ index 0000000..c05a3d4
 +        _ => {},
 +    };
 +}
+diff --git a/ns_ast/clone.baml b/ns_ast/clone.baml
+index 414b9e2..551e96d 100644
+--- a/ns_ast/clone.baml
++++ b/ns_ast/clone.baml
+@@ -89,6 +89,7 @@ function clone_source_file_data(factory: Factory, file: SourceFile, mode: CloneM
+     result.type_references = file.type_references;
+     result.lib_references = file.lib_references;
+     result.commonjs_module_indicator = file.commonjs_module_indicator;
++    result.has_expando_assignments = file.has_expando_assignments;
+     result.external_module_indicator = file.external_module_indicator;
+     let mapper_info = file.content_mapper_info;
+     if (mapper_info != null) {
 diff --git a/ns_ast/declaration_names.baml b/ns_ast/declaration_names.baml
 index 4f167cb..efbd91d 100644
 --- a/ns_ast/declaration_names.baml
@@ -690,22 +702,29 @@ index 3aa639f..78bc7b6 100644
          match (data) {
              SourceFile => {
 diff --git a/ns_ast/source_file.baml b/ns_ast/source_file.baml
-index bcd60d1..b45b0cc 100644
+index bcd60d1..90d93c2 100644
 --- a/ns_ast/source_file.baml
 +++ b/ns_ast/source_file.baml
-@@ -3,6 +3,11 @@ class SourceFile {
+@@ -3,15 +3,27 @@ class SourceFile {
      hash: SourceFileHash,
      content_mapper_info: ContentMapperSourceFileInfo?,
      is_bound: bool,
 +    // The build of the program or the loader bound this file; is_bound follows when a compile
 +    // asks for it.
 +    is_prebound: bool,
++    // The processes that check the program take the parts of this file one by one. The number
++    // of the first of them.
++    first_part: int?,
 +    // The loader left the binding for bind_deferred. Until then the file has no symbol.
 +    deferred_binding: root.binder.BindingContext?,
      symbol_count: int,
      bind_diagnostics: root.diagnostics.Diagnostic[]?,
      commonjs_module_indicator: Node?,
-@@ -12,6 +17,8 @@ class SourceFile {
++    // The binder met an assignment to a property that may declare a member of a function.
++    has_expando_assignments: bool,
+     global_exports: SymbolTable?,
+     pattern_ambient_modules: PatternAmbientModule[],
+     file_name: uint8array,
      path_key: uint8array,
      module_options: ExternalModuleIndicatorOptions,
      text: uint8array,
@@ -714,7 +733,7 @@ index bcd60d1..b45b0cc 100644
      statements: NodeList,
      eof: Node,
      script_kind: int,
-@@ -25,6 +32,10 @@ class SourceFile {
+@@ -25,6 +37,10 @@ class SourceFile {
      jsdoc_diagnostics: root.diagnostics.Diagnostic[]?,
      jsdoc_infos: JSDocInfo[],
      jsdoc_cache: map<string, JSDocInfo[]>,
@@ -725,7 +744,7 @@ index bcd60d1..b45b0cc 100644
      jsdoc_admission: baml.sync.Semaphore,
      reparsed_clones: Node[],
      has_lazy_jsdoc: bool,
-@@ -41,6 +52,12 @@ class SourceFile {
+@@ -41,6 +57,12 @@ class SourceFile {
      uses_uri_style_node_core_modules: int,
  }
  
@@ -738,16 +757,20 @@ index bcd60d1..b45b0cc 100644
  // Two unsigned 64-bit words supplied by the parse-cache host.
  class SourceFileHash {
      high: bigint,
-@@ -95,6 +112,8 @@ function source_file_data(
+@@ -95,15 +117,20 @@ function source_file_data(
          hash: SourceFileHash { high: 0n, low: 0n },
          content_mapper_info: null,
          is_bound: false,
 +        is_prebound: false,
++        first_part: null,
 +        deferred_binding: null,
          symbol_count: 0,
          bind_diagnostics: null,
          commonjs_module_indicator: null,
-@@ -104,6 +123,7 @@ function source_file_data(
++        has_expando_assignments: false,
+         global_exports: null,
+         pattern_ambient_modules: [],
+         file_name: options.file_name,
          path_key: options.path_key,
          module_options: options.module_options,
          text: source,
@@ -755,7 +778,7 @@ index bcd60d1..b45b0cc 100644
          statements,
          eof,
          script_kind: 0,
-@@ -117,6 +137,8 @@ function source_file_data(
+@@ -117,6 +144,8 @@ function source_file_data(
          jsdoc_diagnostics: null,
          jsdoc_infos: [],
          jsdoc_cache: {},
@@ -1702,6 +1725,18 @@ index 2cd3eba..e9aeeea 100644
          if (links != null) {
              let type = links.containing_type ?? baml.sys.panic("Mapped property value links have no containing type");
              let mapped = root.checker.first_declaration(type.symbol);
+diff --git a/ns_binder/assignments.baml b/ns_binder/assignments.baml
+index 130641c..62d68ee 100644
+--- a/ns_binder/assignments.baml
++++ b/ns_binder/assignments.baml
+@@ -301,6 +301,7 @@ function parent_of_property_assignment(node: Node) -> Node throws never {
+ }
+ 
+ function bind_deferred_expando_assignments(b: Binder) -> void {
++    b.file.has_expando_assignments = b.expando_assignments.length() != 0;
+     for (let info in b.expando_assignments) {
+         b.container = info.container;
+         b.block_scope_container = info.block_scope_container;
 diff --git a/ns_binder/bind.baml b/ns_binder/bind.baml
 index 05bdea2..7f1bb5b 100644
 --- a/ns_binder/bind.baml
@@ -7788,41 +7823,124 @@ index f7898fe..32e0596 100644
          return checker_get_instantiation_expression_type(
              checker,
 diff --git a/ns_checker/checker_interface_checks.baml b/ns_checker/checker_interface_checks.baml
-index 0013311..40d7125 100644
+index 0013311..7ddd2af 100644
 --- a/ns_checker/checker_interface_checks.baml
 +++ b/ns_checker/checker_interface_checks.baml
-@@ -80,13 +80,13 @@ function checker_check_inherited_properties_are_identical(
+@@ -66,11 +66,8 @@ function checker_check_interface_inheritance(checker: Checker, symbol: root.ast.
+     checker_class_check_index_constraints(checker, type, symbol, false);
+ }
+ 
+-class CheckerInterfaceInheritanceInfo {
+-    property: root.ast.Symbol,
+-    containing_type: Type,
+-}
+-
++// Whether no two bases have a different member with a name that the interface does not
++// declare itself.
+ function checker_check_inherited_properties_are_identical(
+     checker: Checker,
+     type: Type,
+@@ -80,63 +77,63 @@ function checker_check_inherited_properties_are_identical(
      if (bases.length() < 2) {
          return true;
      }
 -    let seen: map<string, CheckerInterfaceInheritanceInfo> = {};
 -    let members = checker_resolve_declared_members(checker, type).declared_members;
 -    let entries: map<string, root.ast.Symbol> = members?.entries ?? {};
-+    let seen: map<uint8array, CheckerInterfaceInheritanceInfo> = {};
-+    let members = checker_resolve_declared_members(checker, type).declared_members?.table;
-+    let entries: map<uint8array, root.ast.Symbol> = members?.entries ?? {};
-     for (let id in entries.keys().collect()) {
-         let property = entries.get(id) ?? baml.sys.panic("Missing declared member");
-         if (checker_structured_is_named_member(checker, property, id)) {
+-    for (let id in entries.keys().collect()) {
+-        let property = entries.get(id) ?? baml.sys.panic("Missing declared member");
+-        if (checker_structured_is_named_member(checker, property, id)) {
 -            seen[property.name.to_hex()] = CheckerInterfaceInheritanceInfo {
-+            seen[property.name] = CheckerInterfaceInheritanceInfo {
-                 property,
-                 containing_type: type,
-             };
-@@ -110,11 +110,11 @@ function checker_check_base_property(
+-                property,
+-                containing_type: type,
+-            };
+-        }
+-    }
++    let declared = checker_resolve_declared_members(checker, type).declared_members;
++    let own = member_positions(checker_member_shape(checker, declared ?? checker.no_members));
+     let identical = true;
+     let this_type = (
+         type.as_interface_type() ?? baml.sys.panic("Interface has no interface payload")
+     ).this_type;
++    let earlier: TypeMembers[] = [];
+     for (let base in bases) {
+         let inherited = checker_structured_with_this(checker, base, this_type, false);
+-        for (let property in checker_get_properties_of_type(checker, inherited) ?? []) {
+-            let valid = checker_check_base_property(checker, type, type_node, seen, base, property);
+-            identical = identical && valid;
++        let members = checker_base_members(checker, inherited) ?? checker.no_members;
++        let symbols = if (earlier.length() == 0) { [] } else { checker_member_shape(checker, members).symbols };
++        for (let position = 0; position < symbols.length(); position += 1) {
++            let name = symbols[position].name;
++            if (own.get(name) != null) {
++                continue;
++            }
++            let other = checker_first_base_with_member(checker, earlier, name);
++            if (other == null) {
++                continue;
++            }
++            let existing = checker_member(checker, earlier[other], name)
++                ?? baml.sys.panic("Base has no member of its shape");
++            let property = checker_member_at(checker, members, position);
++            if (!checker_is_property_identical_to(checker, existing, property)) {
++                checker_report_different_members(checker, type, type_node, bases[other], base, property);
++                identical = false;
++            }
+         }
++        earlier.push(members);
+     }
+     identical
+ }
+ 
+-function checker_check_base_property(
++function checker_first_base_with_member(checker: Checker, bases: TypeMembers[], name: uint8array) -> int? {
++    for (let i = 0; i < bases.length(); i += 1) {
++        if (member_positions(checker_member_shape(checker, bases[i])).get(name) != null) {
++            return i;
++        }
++    }
++    null
++}
++
++function checker_report_different_members(
      checker: Checker,
      type: Type,
      type_node: root.ast.Node,
 -    seen: map<string, CheckerInterfaceInheritanceInfo>,
-+    seen: map<uint8array, CheckerInterfaceInheritanceInfo>,
-     base: Type,
+-    base: Type,
++    first: Type,
++    second: Type,
      property: root.ast.Symbol,
- ) -> bool {
+-) -> bool {
 -    let key = property.name.to_hex();
-+    let key = property.name;
-     let existing = seen.get(key);
-     if (existing == null) {
-         seen[key] = CheckerInterfaceInheritanceInfo {
+-    let existing = seen.get(key);
+-    if (existing == null) {
+-        seen[key] = CheckerInterfaceInheritanceInfo {
+-            property,
+-            containing_type: base,
+-        };
+-        return true;
+-    }
+-    if (
+-        same_type(existing.containing_type, type)
+-            || checker_is_property_identical_to(checker, existing.property, property)
+-    ) {
+-        return true;
+-    }
+-    let left = type_to_string(checker, existing.containing_type);
+-    let right = type_to_string(checker, base);
++) -> void {
++    let left = type_to_string(checker, first);
++    let right = type_to_string(checker, second);
+     let name = checker_merge_symbol_display_name(checker, property);
+     let child = checker.diagnostic_for_node(type_node, 2319, [name, left, right]);
+     let target = type_to_string(checker, type);
+     let parent = checker.diagnostic_for_node(type_node, 2320, [target, left, right]);
+     checker_add_diagnostic(checker, parent.add_chain(child));
+-    false
+ }
+ 
+ function checker_is_property_identical_to(
 diff --git a/ns_checker/checker_intersection_members_helpers.baml b/ns_checker/checker_intersection_members_helpers.baml
 index 9137d17..5948682 100644
 --- a/ns_checker/checker_intersection_members_helpers.baml
@@ -10630,7 +10748,7 @@ index a5390cf..2e7972e 100644
  
  function checker_property_access_self_reference(
 diff --git a/ns_checker/checker_property_relations.baml b/ns_checker/checker_property_relations.baml
-index 5ae025f..b185aeb 100644
+index 5ae025f..ebc571e 100644
 --- a/ns_checker/checker_property_relations.baml
 +++ b/ns_checker/checker_property_relations.baml
 @@ -1,129 +1,181 @@
@@ -11192,7 +11310,7 @@ index 5ae025f..b185aeb 100644
              checker_property_relation_report_unmatched(
                  r,
                  source,
-@@ -391,39 +339,117 @@ function checker_property_relation_structural_init(
+@@ -391,39 +339,120 @@ function checker_property_relation_structural_init(
      }
      if (
          is_object_literal_type(target)
@@ -11225,7 +11343,10 @@ index 5ae025f..b185aeb 100644
 +            checker_get_properties_of_type(checker, target) ?? [],
 +            excluded,
 +        );
-+    for (let index = 0; index < properties.length(); index += 1) {
++    let different = if (matched == null) { null } else { checker_different_members(matched) };
++    let count = different?.length() ?? properties.length();
++    for (let next = 0; next < count; next += 1) {
++        let index = if (different == null) { next } else { different[next] };
 +        let property = properties[index];
 +        if (
 +            (property.flags & skipped) != 0
@@ -11326,7 +11447,7 @@ index 5ae025f..b185aeb 100644
                  ],
              });
          }
-@@ -432,30 +458,47 @@ function checker_property_relation_has_extra_source_property(
+@@ -432,30 +461,47 @@ function checker_property_relation_has_extra_source_property(
      false
  }
  
@@ -11390,7 +11511,7 @@ index 5ae025f..b185aeb 100644
  }
  
  function checker_property_relation_identical_modifiers(
-@@ -488,43 +531,3 @@ function checker_property_relation_identical_modifiers(
+@@ -488,43 +534,3 @@ function checker_property_relation_identical_modifiers(
      checker_identifier_readonly_symbol(checker, source)
          == checker_identifier_readonly_symbol(checker, target)
  }
@@ -11670,7 +11791,7 @@ index e74ffec..e0366dd 100644
          checker.options.exact_optional_property_types != 2
              && (type.flags & type_bit(TypeFlag.Undefined)) == 0
 diff --git a/ns_checker/checker_property_relations_lookup.baml b/ns_checker/checker_property_relations_lookup.baml
-index fd0980a..8fb03bb 100644
+index fd0980a..812b2df 100644
 --- a/ns_checker/checker_property_relations_lookup.baml
 +++ b/ns_checker/checker_property_relations_lookup.baml
 @@ -1,15 +1,15 @@
@@ -11734,7 +11855,7 @@ index fd0980a..8fb03bb 100644
          ) {
              continue;
          }
-@@ -76,6 +55,128 @@ function checker_property_relation_unmatched(
+@@ -76,6 +55,170 @@ function checker_property_relation_unmatched(
      result
  }
  
@@ -11779,6 +11900,45 @@ index fd0980a..8fb03bb 100644
 +    }
 +}
 +
++// The only positions of the target where the types may have different members, if the
++// source is the same type or inherits from it. Null if it takes a look at each member.
++function checker_different_members(found: MatchedMembers) -> int[]? throws never {
++    let match_ = found.match_;
++    let path = match_.path;
++    if (path == null) {
++        return null;
++    }
++    let base = found.source;
++    for (let step in path) {
++        base = (base.bases ?? {
++            return null;
++        })[step];
++    }
++    if (root.identity.same(base, found.target)) {
++        return match_.replaced;
++    }
++    if (!same_members_but_this(base, found.target)) {
++        return null;
++    }
++    let known = match_.replaced_or_with_this;
++    if (known != null) {
++        return known;
++    }
++    let result: int[] = [];
++    let next = 0;
++    for (let i = 0; i < match_.positions.length(); i += 1) {
++        let replaced = next < match_.replaced.length() && match_.replaced[next] == i;
++        if (replaced) {
++            next += 1;
++        }
++        if (replaced || !checker_structured_symbol_is_thisless(found.shape.symbols[i])) {
++            result.push(i);
++        }
++    }
++    match_.replaced_or_with_this = result;
++    result
++}
++
 +function checker_matched_members_are_plain(found: MatchedMembers) -> bool throws never {
 +    let match_ = found.match_;
 +    let known = match_.plain;
@@ -11796,7 +11956,8 @@ index fd0980a..8fb03bb 100644
 +    plain
 +}
 +
-+// Whether the search above would find anything, from how the two member lists line up.
++// Whether the search above would find anything, from how the two member lists line up. If
++// not, they are matched to the end.
 +function checker_property_relation_has_unmatched(
 +    checker: Checker,
 +    found: MatchedMembers?,
@@ -11816,7 +11977,9 @@ index fd0980a..8fb03bb 100644
 +        ).length() != 0;
 +    }
 +    let shape = found.shape;
-+    for (let position in found.match_.missing) {
++    let missing = found.match_.missing;
++    for (let i = 0; i < missing.length() || match_next_missing(shape, found.match_); i += 1) {
++        let position = missing[i];
 +        let symbol = shape.symbols[position];
 +        if (!require_optional && !checker_required_member(symbol)) {
 +            continue;
@@ -11863,7 +12026,7 @@ index fd0980a..8fb03bb 100644
  function checker_matches_property_discriminant(
      checker: Checker,
      source: root.ast.Symbol,
-@@ -105,7 +206,7 @@ function checker_property_relation_should_report_unmatched(
+@@ -105,7 +248,7 @@ function checker_property_relation_should_report_unmatched(
      let calls = data.call_signatures() ?? [];
      let constructors = data.construct_signatures() ?? [];
      if (
@@ -11872,7 +12035,7 @@ index fd0980a..8fb03bb 100644
      ) {
          return (checker_get_signatures_of_type(checker, target, SignatureKind.Call) ?? []).length()
              != 0
-@@ -226,10 +327,10 @@ function checker_property_relation_subset(checker: Checker, source: Type, target
+@@ -226,10 +369,10 @@ function checker_property_relation_subset(checker: Checker, source: Type, target
      if (!source.is_union()) {
          return (source.flags & type_bit(TypeFlag.EnumLike)) != 0
              && same_type(checker_base_type_of_enum_like_type(checker, source), target)
@@ -11885,7 +12048,7 @@ index fd0980a..8fb03bb 100644
              return false;
          }
      }
-@@ -335,10 +436,7 @@ function checker_property_relation_matching_discriminant(
+@@ -335,10 +478,7 @@ function checker_property_relation_matching_discriminant(
          r.checker,
          source,
          target,
@@ -14743,7 +14906,7 @@ index 90c25bc..851ec9e 100644
          let data: root.ast.JSDoc = doc.data else {
              baml.sys.panic("JSDoc has no payload")
 diff --git a/ns_checker/checker_source_files.baml b/ns_checker/checker_source_files.baml
-index 80e20cd..6dcf307 100644
+index 80e20cd..14fdbd7 100644
 --- a/ns_checker/checker_source_files.baml
 +++ b/ns_checker/checker_source_files.baml
 @@ -37,7 +37,7 @@ function checker_check_source_file(
@@ -14755,7 +14918,42 @@ index 80e20cd..6dcf307 100644
      }
      let previous_context = checker.context;
      // Native installs a context even when cancellation is disabled. Effect's
-@@ -160,7 +160,7 @@ function checker_check_deferred_node(checker: Checker, node: root.ast.Node) -> v
+@@ -62,7 +62,12 @@ function checker_check_source_file(
+             links.relation_errors = [];
+             check_grammar_source_file(checker, file);
+             checker.renamed_binding_elements_in_types = [];
+-            checker_check_source_elements(checker, file.statements.nodes);
++            let first_part = file.first_part;
++            if (first_part == null) {
++                checker_check_source_elements(checker, file.statements.nodes);
++            } else {
++                checker_check_free_parts(checker, file, first_part);
++            }
+             drain_deferred_void(checker, links);
+             if (root.binder.external_or_commonjs(file)) {
+                 let node = file.node ?? baml.sys.panic("Source file has no node");
+@@ -94,6 +99,20 @@ function checker_check_source_file(
+     };
+ }
+ 
++// Each part has the same number of statements.
++function checker_check_free_parts(checker: Checker, file: root.ast.SourceFile, first: int) -> void {
++    let nodes = file.statements.nodes;
++    let count = root.compiler.library_file_parts(file);
++    for (let i = 0; i < count; i += 1) {
++        if (root.compiler.take(first + i)) {
++            checker_check_source_elements(
++                checker,
++                nodes.slice(nodes.length() * i / count, nodes.length() * (i + 1) / count),
++            );
++        }
++    }
++}
++
+ function checker_check_source_elements(checker: Checker, nodes: root.ast.Node[]) -> void {
+     for (let node in nodes) {
+         if (checker_is_canceled(checker)) {
+@@ -160,7 +179,7 @@ function checker_check_deferred_node(checker: Checker, node: root.ast.Node) -> v
      let trace = root.runtime_profiling
          .trace_node_push(checker.tracing, node, b"check", b"checkDeferredNode");
      defer {
@@ -18035,7 +18233,7 @@ index 7982430..4e39b9d 100644
              checker,
              arguments,
 diff --git a/ns_checker/checker_structured_types_members.baml b/ns_checker/checker_structured_types_members.baml
-index 4d9ceb2..7fa489b 100644
+index 4d9ceb2..2e0ec9f 100644
 --- a/ns_checker/checker_structured_types_members.baml
 +++ b/ns_checker/checker_structured_types_members.baml
 @@ -48,7 +48,7 @@ function checker_resolve_declared_members(checker: Checker, type: Type) -> Inter
@@ -18060,7 +18258,7 @@ index 4d9ceb2..7fa489b 100644
          && checker_structured_symbol_is_value(checker, symbol, false)
  }
  
-@@ -80,77 +80,176 @@ function checker_structured_declaration_contained_by(symbol: root.ast.Symbol, co
+@@ -80,77 +80,180 @@ function checker_structured_declaration_contained_by(symbol: root.ast.Symbol, co
      false
  }
  
@@ -18211,6 +18409,10 @@ index 4d9ceb2..7fa489b 100644
 +    parent != null
 +}
 +
++// Written in Rattle: the positions of the places from the lowest to the highest. Null if two
++// places are the same.
++function rising_positions(places: int[]) -> int[]? throws never { null }
++
 +class CheckerSymbolOrder {
 +    // Null if the symbols are in order already.
 +    positions: int[]?,
@@ -18248,28 +18450,28 @@ index 4d9ceb2..7fa489b 100644
 +        ascending = ascending && place > last;
 +        last = place;
 +        places.push(place);
-+    }
+     }
+-    if (sources.length() > 1) {
+-        for (let source in sources) { source.index = checker.ordering.file_index(source.file); }
 +    let ambiguous = false;
 +    for (let i = 1; i < sources.length(); i += 1) {
 +        for (let j = 0; j < i; j += 1) { ambiguous = ambiguous || sources[i].index == sources[j].index; }
      }
--    if (sources.length() > 1) {
--        for (let source in sources) { source.index = checker.ordering.file_index(source.file); }
-+    if (ascending && !ambiguous) { return CheckerSymbolOrder { positions: null, by_declaration: true }; }
+-    root.sort.sort(CheckerSymbolSort { ordering: checker.ordering, symbols, declaration_files })
++    if (!ambiguous) {
++        if (ascending) { return CheckerSymbolOrder { positions: null, by_declaration: true }; }
++        let positions = rising_positions(places);
++        if (positions != null) { return CheckerSymbolOrder { positions, by_declaration: true }; }
++    }
 +    let positions: int[] = [];
 +    for (let i = 0; i < symbols.length(); i += 1) { positions.push(i); }
 +    let data = CheckerSymbolSort { ordering: checker.ordering, symbols, places, ambiguous, positions };
 +    for (let i = 1; i < symbols.length(); i += 1) {
 +        if (data.compare(i - 1, i) > 0) {
 +            root.sort.sort(data);
-+            let distinct = true;
-+            for (let j = 1; j < positions.length(); j += 1) {
-+                distinct = distinct && places[positions[j - 1]] != places[positions[j]];
-+            }
-+            return CheckerSymbolOrder { positions, by_declaration: distinct && !ambiguous };
++            return CheckerSymbolOrder { positions, by_declaration: false };
 +        }
-     }
--    root.sort.sort(CheckerSymbolSort { ordering: checker.ordering, symbols, declaration_files })
++    }
 +    CheckerSymbolOrder { positions: null, by_declaration: false }
 +}
 +
@@ -18280,7 +18482,7 @@ index 4d9ceb2..7fa489b 100644
  }
  
  function checker_structured_signatures_of_symbol(checker: Checker, symbol: root.ast.Symbol?) -> Signature[]? {
-@@ -168,44 +267,33 @@ function checker_structured_signatures_of_symbol(checker: Checker, symbol: root.
+@@ -168,44 +271,33 @@ function checker_structured_signatures_of_symbol(checker: Checker, symbol: root.
      result
  }
  
@@ -27396,10 +27598,10 @@ index 9c0607f..b881caa 100644
              first,
 diff --git a/ns_checker/type_members.baml b/ns_checker/type_members.baml
 new file mode 100644
-index 0000000..66d2d45
+index 0000000..dfc87f9
 --- /dev/null
 +++ b/ns_checker/type_members.baml
-@@ -0,0 +1,654 @@
+@@ -0,0 +1,776 @@
 +// Microsoft TypeScript, Apache-2.0; see third_party/.
 +// Members of resolved structured types, from resolveObjectTypeMembers and
 +// resolveAnonymousTypeMembers in checker.go at fed0bf24149fb1ed36039212648bafdafc1ea10e.
@@ -27458,9 +27660,16 @@ index 0000000..66d2d45
 +
 +class MemberMatch {
 +    other: MemberShape,
-+    // For each member the position of the same name in the other shape, or -1.
++    // For each member the position of the same name in the other shape, or -1. Goes as far
++    // as something has asked for a missing one.
 +    positions: int[],
 +    missing: int[],
++    // If the other shape inherits all of these members: the base to go to in each step from
++    // there to here, and the members that it declares itself or gets from an earlier base.
++    path: int[]?,
++    replaced: int[],
++    // Once something asked: these and the ones that are not the same for every type of `this`.
++    replaced_or_with_this: int[]?,
 +    // Whether checker_plain_member holds for both sides of every pair, once something asked.
 +    plain: bool?,
 +}
@@ -27666,6 +27875,33 @@ index 0000000..66d2d45
 +    let mapper = members.mapper;
 +    members.mapped == null
 +        && (mapper == null || mapper.maps_this_only() && checker_structured_symbol_is_thisless(symbol))
++}
++
++// Whether two types are the same but for the type of `this`.
++function same_members_but_this(left: TypeMembers, right: TypeMembers) -> bool throws never {
++    if (root.identity.same(left, right)) {
++        return true;
++    }
++    let source = left.source;
++    let other = right.source;
++    if (
++        source == null
++            || other == null
++            || !root.identity.same(source, other)
++            || left.mapped != null
++            || right.mapped != null
++            || !(left.mapper?.maps_this_only() ?? true)
++            || !(right.mapper?.maps_this_only() ?? true)
++    ) {
++        return false;
++    }
++    let bases = left.bases ?? [];
++    let others = right.bases ?? [];
++    let same = bases.length() == others.length();
++    for (let i = 0; same && i < bases.length(); i += 1) {
++        same = same_members_but_this(bases[i], others[i]);
++    }
++    same
 +}
 +
 +// The type of a member. An instantiated or mapped member needs no symbol for it.
@@ -27892,27 +28128,115 @@ index 0000000..66d2d45
 +        shape.last_match = known;
 +        return known;
 +    }
-+    let places = member_positions(other);
-+    let missing: int[] = [];
-+    let positions: int[] = [];
-+    root.identity.make_room(positions, shape.symbols.length());
-+    for (let i = 0; i < shape.symbols.length(); i += 1) {
-+        let symbol = shape.symbols[i];
-+        let position = places.get(symbol.name) ?? -1;
-+        positions.push(position);
-+        if (position < 0 && !checker_static_private_member(symbol)) {
-+            missing.push(i);
-+        }
-+    }
-+    let match_ = MemberMatch { other, positions, missing, plain: null };
-+    if (last != null) {
++    let path = path_to_base(other, shape);
++    let match_ = if (path == null) {
++        match_by_name(shape, other)
++    } else {
++        match_inherited(shape, other, path)
++    };
++    let previous = shape.last_match;
++    if (previous != null) {
 +        let matches = shape.matches ?? {};
 +        shape.matches = matches;
-+        matches[root.identity.key_of(last.other)] = last;
++        matches[root.identity.key_of(previous.other)] = previous;
 +        matches[root.identity.key_of(other)] = match_;
 +    }
 +    shape.last_match = match_;
 +    match_
++}
++
++function match_by_name(shape: MemberShape, other: MemberShape) -> MemberMatch throws never {
++    let positions: int[] = [];
++    root.identity.make_room(positions, shape.symbols.length());
++    MemberMatch { other, positions, missing: [], path: null, replaced: [], replaced_or_with_this: null, plain: null }
++}
++
++// Whether another member is missing. Two types that have little in common differ in one of
++// the first members, so the match only goes that far at first.
++function match_next_missing(shape: MemberShape, match_: MemberMatch) -> bool throws never {
++    let places = member_positions(match_.other);
++    for (let i = match_.positions.length(); i < shape.symbols.length(); i += 1) {
++        let symbol = shape.symbols[i];
++        let position = places.get(symbol.name) ?? -1;
++        match_.positions.push(position);
++        if (position < 0 && !checker_static_private_member(symbol)) {
++            match_.missing.push(i);
++            return true;
++        }
++    }
++    false
++}
++
++// Only asks for the names that do not have the member of the base in the other shape.
++function match_inherited(shape: MemberShape, other: MemberShape, path: int[]) -> MemberMatch
++    throws never
++{
++    let missing: int[] = [];
++    let positions: int[] = [];
++    let replaced: int[] = [];
++    let count = shape.symbols.length();
++    root.identity.make_room(positions, count);
++    if (path.length() == 0) {
++        for (let i = 0; i < count; i += 1) {
++            positions.push(i);
++        }
++    } else {
++        let base = (other.bases ?? [])[path[0]];
++        let first = member_match(shape, base);
++        let inherited = inherited_positions(other, path[0], base.symbols.length());
++        let next = 0;
++        for (let i = 0; i < count; i += 1) {
++            let replaced_there = next < first.replaced.length() && first.replaced[next] == i;
++            if (replaced_there) {
++                next += 1;
++            }
++            let position = if (first.positions[i] < 0) { -1 } else { inherited[first.positions[i]] };
++            if (position < 0 || replaced_there) {
++                replaced.push(i);
++            }
++            if (position < 0) {
++                let symbol = shape.symbols[i];
++                position = member_positions(other).get(symbol.name) ?? -1;
++                if (position < 0 && !checker_static_private_member(symbol)) {
++                    missing.push(i);
++                }
++            }
++            positions.push(position);
++        }
++    }
++    MemberMatch { other, positions, missing, path, replaced, replaced_or_with_this: null, plain: null }
++}
++
++function path_to_base(shape: MemberShape, base: MemberShape) -> int[]? throws never {
++    if (root.identity.same(shape, base)) {
++        return [];
++    }
++    let bases = shape.bases ?? [];
++    for (let i = 0; i < bases.length(); i += 1) {
++        let rest = path_to_base(bases[i], base);
++        if (rest != null) {
++            return [i].concat(rest);
++        }
++    }
++    null
++}
++
++// Where a shape has each of the members of one of its bases, or -1 if they do not come from
++// there.
++function inherited_positions(shape: MemberShape, base: int, count: int) -> int[] throws never {
++    let positions: int[] = [];
++    root.identity.make_room(positions, count);
++    for (let i = 0; i < count; i += 1) {
++        positions.push(-1);
++    }
++    let origins = shape.origins ?? [];
++    let places = shape.places ?? [];
++    for (let i = 0; i < origins.length(); i += 1) {
++        if (origins[i] == base) {
++            positions[places[i]] = i;
++        }
++    }
++    positions
 +}
 +
 +// Static private names never reach a derived class.
@@ -29890,7 +30214,7 @@ index ecf246c..3a89c7e 100644
  }
  
 diff --git a/ns_checker/union_construction.baml b/ns_checker/union_construction.baml
-index 6e2adce..f854f83 100644
+index 6e2adce..1d018ef 100644
 --- a/ns_checker/union_construction.baml
 +++ b/ns_checker/union_construction.baml
 @@ -35,7 +35,8 @@ class UnionTypeConstructor {
@@ -30012,7 +30336,20 @@ index 6e2adce..f854f83 100644
                  return true;
              }
          }
-@@ -325,10 +331,10 @@ class UnionTypeConstructor {
+@@ -275,10 +281,12 @@ class UnionTypeConstructor {
+         if (patterns.length() == 0) {
+             return result;
+         }
++        let starts = pattern_starts(patterns);
+         for (let i = result.length() - 1; i >= 0; i -= 1) {
+             let type = result[i];
+             if (
+                 (type.flags & type_bit(TypeFlag.StringLiteral)) != 0
++                    && (starts == null || starts_with_any(string_literal_value(type), starts))
+                     && self.matches_any_pattern(type, patterns)
+             ) {
+                 result = delete_union_member(result, i);
+@@ -325,10 +333,10 @@ class UnionTypeConstructor {
              return baml.sys.panic("Constrained type variable has no base constraint");
          }
          if (!constraint.is_union()) {
@@ -30025,7 +30362,7 @@ index 6e2adce..f854f83 100644
                  return false;
              }
          }
-@@ -343,7 +349,7 @@ class UnionTypeConstructor {
+@@ -343,7 +351,7 @@ class UnionTypeConstructor {
      ) -> Type[] throws never {
          for (let i = types.length() - 1; i >= 0; i -= 1) {
              let primitive = constrained_primitive_for(types[i], variable);
@@ -30034,6 +30371,37 @@ index 6e2adce..f854f83 100644
                  types = delete_union_member(types, i);
              }
          }
+@@ -417,3 +425,30 @@ function delete_union_member(types: Type[], index: int) -> Type[] throws never {
+     }
+     result
+ }
++
++// The texts that the patterns begin with. Null if one of them is not a template.
++function pattern_starts(patterns: Type[]) -> uint8array[]? throws never {
++    let starts: uint8array[] = [];
++    for (let pattern in patterns) {
++        let data = pattern.data;
++        let texts = match (data) {
++            TemplateLiteralType => data.texts ?? [b""],
++            _ => {
++                return null;
++            },
++        };
++        if (starts.length() == 0 || starts[starts.length() - 1] != texts[0]) {
++            starts.push(texts[0]);
++        }
++    }
++    starts
++}
++
++function starts_with_any(text: uint8array, starts: uint8array[]) -> bool throws never {
++    for (let start in starts) {
++        if (root.path.starts_with(text, start)) {
++            return true;
++        }
++    }
++    false
++}
 diff --git a/ns_checker/union_mapping.baml b/ns_checker/union_mapping.baml
 index dfacca0..29b7617 100644
 --- a/ns_checker/union_mapping.baml
@@ -30497,7 +30865,7 @@ index e760f01..d8b8a14 100644
 +    plan.output = root.bytes.join(output, b"");
  }
 diff --git a/ns_cli/compile.baml b/ns_cli/compile.baml
-index a0de577..49e9f07 100644
+index a0de577..de1d6a4 100644
 --- a/ns_cli/compile.baml
 +++ b/ns_cli/compile.baml
 @@ -41,7 +41,7 @@ function append_diagnostics(
@@ -30547,7 +30915,7 @@ index a0de577..49e9f07 100644
  ) -> root.diagnostics.Diagnostic[] {
      let diagnostics = state.get_config_file_parsing_diagnostics() ?? [];
      let config_count = diagnostics.length();
-@@ -310,7 +305,7 @@ function compilation_diagnostics(
+@@ -310,42 +305,49 @@ function compilation_diagnostics(
      if (options.list_files_only == 2) { return root.diagnostics.sort_and_deduplicate(diagnostics) ?? []; }
      diagnostics = diagnostics.concat(root.compiler.program_global_diagnostics(state, characters) ?? []);
      if (diagnostics.length() == config_count) {
@@ -30556,7 +30924,11 @@ index a0de577..49e9f07 100644
      }
      if ((options.no_emit == 2 || options.no_emit_on_error == 2)
          && root.options.emit_declarations(options) && diagnostics.length() == config_count) {
-@@ -321,9 +316,10 @@ function compilation_diagnostics(
+-        diagnostics = diagnostics.concat(compilation_declaration_diagnostics(state, characters, incremental));
++        diagnostics = diagnostics.concat(compilation_declaration_diagnostics(state, characters, incremental, emission = emission));
+     }
+     root.diagnostics.sort_and_deduplicate(diagnostics) ?? []
+ }
  
  function checked_program_diagnostics(state: root.compiler.ProgramFileState,
      characters: root.scanner.CharacterTables, incremental: root.incremental.Program?,
@@ -30569,7 +30941,10 @@ index a0de577..49e9f07 100644
      if (check_phase != null) {
          check_phase.end();
          if (incremental != null) { root.runtime_profiling.compilation_nested_charge(check_phase.measure, root.runtime_profiling.take_nested_emit_time(incremental.nested_emit)); }
-@@ -334,7 +330,9 @@ function checked_program_diagnostics(state: root.compiler.ProgramFileState,
+     }
+-    if (incremental == null) { diagnostics = diagnostics.concat(root.compiler.program_global_diagnostics(state, characters) ?? []); }
+     diagnostics
+ }
  
  function compilation_semantic_diagnostics(state: root.compiler.ProgramFileState,
      characters: root.scanner.CharacterTables, incremental: root.incremental.Program?,
@@ -30580,13 +30955,19 @@ index a0de577..49e9f07 100644
      for (let file in state.includes.files.files) {
          diagnostics = diagnostics.concat(if (incremental == null) {
              root.compiler.program_semantic_diagnostics(state, file, characters) ?? []
-@@ -345,7 +343,10 @@ function compilation_semantic_diagnostics(state: root.compiler.ProgramFileState,
+         } else { root.compiler.incremental_semantic_diagnostics(incremental, file = file) ?? [] });
+     }
++    if (incremental == null) { diagnostics = diagnostics.concat(root.compiler.program_global_diagnostics(state, characters) ?? []); }
+     diagnostics
+ }
  
  function compilation_declaration_diagnostics(state: root.compiler.ProgramFileState,
-     characters: root.scanner.CharacterTables, incremental: root.incremental.Program?) -> root.diagnostics.Diagnostic[] {
+-    characters: root.scanner.CharacterTables, incremental: root.incremental.Program?) -> root.diagnostics.Diagnostic[] {
 -    if (incremental == null) { return root.transformers.declaration_get_diagnostics(state, null, characters); }
++    characters: root.scanner.CharacterTables, incremental: root.incremental.Program?,
++    emission: root.compiler.ProgramEmission? = null) -> root.diagnostics.Diagnostic[] {
 +    if (incremental == null) {
-+        return root.compiler.declaration_errors_by_workers(state, characters)
++        return root.compiler.declaration_errors_by_workers(state, characters, emission)
 +            ?? root.transformers.declaration_get_diagnostics(state, null, characters);
 +    }
      root.incremental.emit_program_files(incremental, request_emit_options(), declaration_errors_only = true).diagnostics
@@ -31919,20 +32300,34 @@ index 0000000..d0bf36f
 +}
 diff --git a/ns_compiler/prebuilt.baml b/ns_compiler/prebuilt.baml
 new file mode 100644
-index 0000000..15b7a6e
+index 0000000..6ae05ad
 --- /dev/null
 +++ b/ns_compiler/prebuilt.baml
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,73 @@
 +// Library files that the build of the program has parsed and bound. They come with its
 +// initial memory, so a compile only has to see that the text on disk is the same.
 +class PrebuiltFile {
 +    text: uint8array,
 +    // Null once a program has taken it. It may change the file from then on.
 +    file: root.ast.SourceFile?,
++    // Where its syntax and its symbols are in memory.
++    start: int,
++    end: int,
 +}
 +
 +// Written in Rattle: by base name, and empty in a program built without them.
 +function prebuilt_files() -> map<uint8array, PrebuiltFile> throws never { {} }
++// Where the next object goes.
++function memory_position() -> int throws never { 0 }
++// Copies this part of the initial memory for the process, as far as that pays.
++function own_memory(start: int, end: int) -> void throws never {}
++
++// A check changes something on nearly every page of a file. For a large one it is faster to
++// copy all of them at once than each at its first change.
++function own_prebuilt_file(file: root.ast.SourceFile) -> void throws never {
++    let known = prebuilt_files().get(root.path.base_file_name(file.file_name));
++    if (known != null && file.first_part == null && !has_threads()) { own_memory(known.start, known.end); }
++}
 +
 +function prebuild_files(names: uint8array[], texts: uint8array[]) -> void {
 +    let characters = root.scanner.character_tables();
@@ -31944,6 +32339,7 @@ index 0000000..15b7a6e
 +            path_key: names[i],
 +            module_options: root.ast.ExternalModuleIndicatorOptions { jsx: false, force: false },
 +        };
++        let start = memory_position();
 +        let file = root.contentmapper.parse_mapped_source(options, texts[i], 3, characters, cases);
 +        let context = root.binder.binding_context();
 +        let node = file.node ?? baml.sys.panic("Library file has no node");
@@ -31952,7 +32348,7 @@ index 0000000..15b7a6e
 +        if (context.private_symbols.length() == 0 && context.pattern_nodes.length() == 0) {
 +            file.is_bound = false;
 +            file.is_prebound = true;
-+            known[names[i]] = PrebuiltFile { text: texts[i], file };
++            known[names[i]] = PrebuiltFile { text: texts[i], file, start, end: memory_position() };
 +        }
 +    }
 +}
@@ -31995,7 +32391,7 @@ index 20c363d..3ca052e 100644
              return baml.sys.panic("loaded task missing from parser");
          }
 diff --git a/ns_compiler/program_check.baml b/ns_compiler/program_check.baml
-index 698cc9c..c870e05 100644
+index 698cc9c..1fe7e08 100644
 --- a/ns_compiler/program_check.baml
 +++ b/ns_compiler/program_check.baml
 @@ -1,5 +1,5 @@
@@ -32005,6 +32401,14 @@ index 698cc9c..c870e05 100644
  
  // GetTypeChecker: checker creation binds every file first.
  function program_type_checker(
+@@ -46,6 +46,7 @@ function program_semantic_diagnostics(
+     if (state.skip_type_checking(file, false)) {
+         return null;
+     }
++    own_prebuilt_file(file);
+     let checker_slot = root.compiler.program_checker_slot(); defer { checker_slot.release(); }
+     let checker = root.compiler.program_acquire_checker(state, characters, root.compiler.program_checker_context(checker_request), checker_slot, file = file);
+     semantic_diagnostics_with_checker(
 diff --git a/ns_compiler/program_diagnostics.baml b/ns_compiler/program_diagnostics.baml
 index 36c908a..c8377d1 100644
 --- a/ns_compiler/program_diagnostics.baml
@@ -32072,23 +32476,29 @@ index eccf083..e113fa1 100644
          return baml.sys.panic("SourceFile node is missing");
 diff --git a/ns_compiler/program_workers.baml b/ns_compiler/program_workers.baml
 new file mode 100644
-index 0000000..cb71c20
+index 0000000..a820e4a
 --- /dev/null
 +++ b/ns_compiler/program_workers.baml
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,552 @@
 +// Several processes check and emit one program. Each has a checker of its own for its files. A
 +// worker starts as a copy of the first process, so it has the bound program, and nothing that it
 +// changes is visible to another one. It does the tasks that the first process posts, one after
 +// the other, and hands back copies of what it finds.
 +class ProgramWorkers {
 +    count: int,
-+    // The number of the process for each file. Empty if each takes the next one when it has time.
++    // The number of the process for each file, or EVERYBODY. Empty if each takes the next one
++    // when it has time.
 +    owners: int[],
-+    // Whether they have that task already.
++    // Whether they have these tasks already.
++    finding_declaration_errors: bool,
 +    emitting: bool,
-+    // What the first process emitted before it waited for the others.
++    // What the first process did of them before it waited for the others.
++    declaration_errors: root.diagnostics.Diagnostic[]?,
 +    emitted: EmittedPart?,
 +}
++
++// The owner of a library file: each process checks a part of it after its own files.
++const EVERYBODY = -1;
 +
 +const TASK_CHECK = 1;
 +const TASK_FIND_DECLARATION_ERRORS = 2;
@@ -32104,8 +32514,14 @@ index 0000000..cb71c20
 +    // By the place of the file in the program.
 +    places: int[],
 +    diagnostics: root.diagnostics.Diagnostic[][],
++    // Of the library files.
++    shared: root.diagnostics.Diagnostic[],
 +    globals: root.diagnostics.Diagnostic[],
 +    counts: CheckerCounts,
++
++    function has_errors(self) -> bool throws never {
++        self.places.length() + self.shared.length() + self.globals.length() != 0
++    }
 +}
 +
 +class EmittedPart {
@@ -32155,14 +32571,23 @@ index 0000000..cb71c20
 +) -> ProgramWorkers? {
 +    let number = start_workers(count);
 +    if (number == null) { return null; }
-+    let workers = ProgramWorkers { count, owners, emitting: task == TASK_EMIT, emitted: null };
++    let workers = ProgramWorkers {
++        count, owners,
++        finding_declaration_errors: task == TASK_FIND_DECLARATION_ERRORS, emitting: task == TASK_EMIT,
++        declaration_errors: null, emitted: null,
++    };
++    let checked: CheckedPart? = null;
 +    while (number != 0) {
 +        if (task == TASK_CHECK) {
 +            let part = checked_part(state, characters, owners, number);
++            checked = part;
 +            use_own_room();
 +            hand_over(copied_part(part));
 +        } else if (task == TASK_FIND_DECLARATION_ERRORS) {
-+            let part = declaration_errors(state, characters, owners, number);
++            // Nobody wants them after another error.
++            let part = if (checked == null || !checked.has_errors()) {
++                declaration_errors(state, characters, owners, number)
++            } else { [] };
 +            use_own_room();
 +            hand_over(copied_diagnostics(part));
 +        } else {
@@ -32187,16 +32612,28 @@ index 0000000..cb71c20
 +    let count = checker_count(state, emission);
 +    if (count < 2) { return null; }
 +    let owners = checker_associations(state, count);
++    share_library_files(state, owners);
 +    let workers = program_workers(state, characters, emission, owners, count, TASK_CHECK);
-+    if (workers == null) { return null; }
-+    // Errors only matter to what follows if there is nothing to emit then.
++    if (workers == null) {
++        check_library_files_alone(state, owners);
++        return null;
++    }
++    // Each goes on with what follows when it has checked its files. Of that, an error only
++    // prevents an emit that waits for it, and makes the errors in declarations useless.
 +    if (options.no_emit != 2 && options.no_emit_on_error != 2) { post_emit(workers); }
-+    else if (options.no_emit == 2 && !root.options.emit_declarations(options)) { post_no_more_tasks(); }
++    else if (root.options.emit_declarations(options)) { post_declaration_errors(state, workers); }
++    else if (options.no_emit == 2) { post_no_more_tasks(); }
 +    let parts = [checked_part(state, characters, owners, 0)];
 +    if (workers.emitting) { workers.emitted = emitted_part(state, characters, emission, owners, 0); }
++    if (workers.finding_declaration_errors && !parts[0].has_errors()) {
++        workers.declaration_errors = declaration_errors(state, characters, owners, 0);
++    }
 +    let counts: CheckerCounts[] = [];
 +    for (let i = 1; i < count; i += 1) {
-+        let part = handed_over<CheckedPart>(i) ?? checked_part(state, characters, owners, i);
++        let part = handed_over<CheckedPart>(i) ?? {
++            check_library_files_alone(state, owners);
++            checked_part(state, characters, owners, i)
++        };
 +        counts.push(part.counts);
 +        parts.push(part);
 +    }
@@ -32206,6 +32643,7 @@ index 0000000..cb71c20
 +    let next: int[] = [];
 +    for (let part in parts) { next.push(0); }
 +    for (let i = 0; i < owners.length(); i += 1) {
++        if (owners[i] == EVERYBODY) { continue; }
 +        let part = parts[owners[i]];
 +        let place = next[owners[i]];
 +        if (place < part.places.length() && part.places[place] == i) {
@@ -32214,21 +32652,30 @@ index 0000000..cb71c20
 +        }
 +    }
 +    for (let part in parts) {
++        for (let diagnostic in part.shared) { result.push(diagnostic); }
 +        for (let diagnostic in part.globals) { result.push(diagnostic); }
 +    }
 +    result
 +}
 +
-+// The errors that emitting declarations would report, if there are workers.
++// The errors that emitting declarations would report. Null where one process finds them as well.
 +function declaration_errors_by_workers(
 +    state: ProgramFileState,
 +    characters: root.scanner.CharacterTables,
++    emission: ProgramEmission?,
 +) -> root.diagnostics.Diagnostic[]? {
 +    let workers = state.workers;
-+    if (workers == null) { return null; }
-+    post_task(TASK_FIND_DECLARATION_ERRORS);
-+    if (state.options().no_emit == 2) { post_no_more_tasks(); }
-+    let result = declaration_errors(state, characters, workers.owners, 0);
++    if (workers == null) {
++        // Nothing was checked, or one process had little to do.
++        if (emission == null || own_text_length(state) < 200000) { return null; }
++        let count = checker_limit(state);
++        if (count < 2) { return null; }
++        workers = program_workers(state, characters, emission, checker_associations(state, count), count,
++            TASK_FIND_DECLARATION_ERRORS);
++        if (workers == null) { return null; }
++        if (state.options().no_emit == 2) { post_no_more_tasks(); }
++    }
++    let result = workers.declaration_errors ?? declaration_errors(state, characters, workers.owners, 0);
 +    for (let i = 1; i < workers.count; i += 1) {
 +        result = result.concat(handed_over<root.diagnostics.Diagnostic[]>(i)
 +            ?? declaration_errors(state, characters, workers.owners, i));
@@ -32281,10 +32728,25 @@ index 0000000..cb71c20
 +    result
 +}
 +
++function post_declaration_errors(state: ProgramFileState, workers: ProgramWorkers) -> void throws never {
++    workers.finding_declaration_errors = true;
++    post_task(TASK_FIND_DECLARATION_ERRORS);
++    if (state.options().no_emit == 2) { post_no_more_tasks(); }
++}
++
 +function post_emit(workers: ProgramWorkers) -> void throws never {
 +    workers.emitting = true;
 +    post_task(TASK_EMIT);
 +    post_no_more_tasks();
++}
++
++// Of the files that are not declarations.
++function own_text_length(state: ProgramFileState) -> int throws never {
++    let text = 0;
++    for (let file in state.includes.files.files) {
++        if (!file.is_declaration_file) { text += file.text.length(); }
++    }
++    text
 +}
 +
 +// For a program that is emitted without a check.
@@ -32293,10 +32755,7 @@ index 0000000..cb71c20
 +    characters: root.scanner.CharacterTables,
 +    emission: ProgramEmission,
 +) -> ProgramWorkers? {
-+    let text = 0;
-+    for (let file in state.includes.files.files) {
-+        if (!file.is_declaration_file) { text += file.text.length(); }
-+    }
++    let text = own_text_length(state);
 +    if (root.options.emit_declarations(state.options())) {
 +        let count = checker_limit(state);
 +        if (count < 2 || text < 200000) { return null; }
@@ -32387,8 +32846,43 @@ index 0000000..cb71c20
 +            diagnostics.push(found);
 +        }
 +    }
-+    let globals = if (number == 0) { [] } else { program_global_diagnostics(state, characters) ?? [] };
-+    CheckedPart { places, diagnostics, globals, counts: checker_counts(state) }
++    let shared: root.diagnostics.Diagnostic[] = [];
++    for (let i = 0; i < files.length(); i += 1) {
++        if (owners[i] != EVERYBODY) { continue; }
++        for (let diagnostic in program_semantic_diagnostics(state, files[i], characters) ?? []) { shared.push(diagnostic); }
++    }
++    let globals = program_global_diagnostics(state, characters) ?? [];
++    CheckedPart { places, diagnostics, shared, globals, counts: checker_counts(state) }
++}
++
++// In Go one checker has all of lib.dom.d.ts. The others often wait for it. What a declaration
++// in there has to say does not depend on who checks it.
++function share_library_files(state: ProgramFileState, owners: int[]) -> void throws never {
++    let files = state.includes.files.files;
++    let part = 0;
++    for (let i = 0; i < files.length(); i += 1) {
++        if (
++            state.includes.files.lib_files.has(files[i].path_key.to_hex())
++                && !state.skip_type_checking(files[i], false)
++        ) {
++            owners[i] = EVERYBODY;
++            files[i].first_part = part;
++            part += library_file_parts(files[i]);
++        }
++    }
++}
++
++function library_file_parts(file: root.ast.SourceFile) -> int throws never { file.text.length() / 40000 + 1 }
++
++// For a process that has no help, or that has lost some: nobody knows then which parts are done.
++function check_library_files_alone(state: ProgramFileState, owners: int[]) -> void throws never {
++    let files = state.includes.files.files;
++    let checker = state.checker;
++    for (let i = 0; i < files.length(); i += 1) {
++        if (owners[i] != EVERYBODY) { continue; }
++        files[i].first_part = null;
++        if (checker != null) { root.checker.source_file_check_record(checker, files[i]).type_checked = false; }
++    }
 +}
 +
 +function declaration_errors(
@@ -32485,7 +32979,7 @@ index 0000000..cb71c20
 +        diagnostics.push(copied_diagnostics(part.diagnostics[i]));
 +    }
 +    CheckedPart {
-+        places, diagnostics, globals: copied_diagnostics(part.globals),
++        places, diagnostics, shared: copied_diagnostics(part.shared), globals: copied_diagnostics(part.globals),
 +        counts: copied_counts(part.counts),
 +    }
 +}
@@ -42932,10 +43426,63 @@ index 9124155..20dd6e7 100644
          state: DeclarationSharedState { diagnostics: [], late_marked_statements: [], selector: null, error_name: null,
              source: null, isolated: options.isolated_declarations == 2, strip_internal: options.strip_internal == 2 },
 diff --git a/ns_transformers/declaration_subtrees.baml b/ns_transformers/declaration_subtrees.baml
-index 086715c..455744e 100644
+index 086715c..f28313d 100644
 --- a/ns_transformers/declaration_subtrees.baml
 +++ b/ns_transformers/declaration_subtrees.baml
-@@ -155,8 +155,8 @@ function declaration_transform_tuple_type(tx: DeclarationTransformer, node: root
+@@ -1,19 +1,24 @@
+ // Microsoft TypeScript, Apache-2.0; declarations/transform.go545-734,791-807,2680-2726.
+ class DeclarationSavedContext { selector: DeclarationDiagnosticSelector?, error_name: root.ast.Node?, suppress: bool, }
+ function declaration_can_diagnose(node: root.ast.Node) -> bool throws never {
+-    let kinds: root.ast.Kind[] = [root.ast.Kind.VariableDeclaration, root.ast.Kind.PropertyDeclaration, root.ast.Kind.PropertySignature, root.ast.Kind.BindingElement,
+-        root.ast.Kind.SetAccessor, root.ast.Kind.GetAccessor, root.ast.Kind.ConstructSignature, root.ast.Kind.CallSignature,
+-        root.ast.Kind.MethodDeclaration, root.ast.Kind.MethodSignature, root.ast.Kind.FunctionDeclaration, root.ast.Kind.Parameter,
+-        root.ast.Kind.TypeParameter, root.ast.Kind.ExpressionWithTypeArguments, root.ast.Kind.ImportEqualsDeclaration,
+-        root.ast.Kind.TypeAliasDeclaration, root.ast.Kind.JSTypeAliasDeclaration, root.ast.Kind.Constructor, root.ast.Kind.IndexSignature,
+-        root.ast.Kind.PropertyAccessExpression, root.ast.Kind.ElementAccessExpression, root.ast.Kind.BinaryExpression, root.ast.Kind.CallExpression];
+-    kinds.includes(node.kind)
++    match (node.kind) {
++        root.ast.Kind.VariableDeclaration | root.ast.Kind.PropertyDeclaration | root.ast.Kind.PropertySignature | root.ast.Kind.BindingElement
++        | root.ast.Kind.SetAccessor | root.ast.Kind.GetAccessor | root.ast.Kind.ConstructSignature | root.ast.Kind.CallSignature
++        | root.ast.Kind.MethodDeclaration | root.ast.Kind.MethodSignature | root.ast.Kind.FunctionDeclaration | root.ast.Kind.Parameter
++        | root.ast.Kind.TypeParameter | root.ast.Kind.ExpressionWithTypeArguments | root.ast.Kind.ImportEqualsDeclaration
++        | root.ast.Kind.TypeAliasDeclaration | root.ast.Kind.JSTypeAliasDeclaration | root.ast.Kind.Constructor | root.ast.Kind.IndexSignature
++        | root.ast.Kind.PropertyAccessExpression | root.ast.Kind.ElementAccessExpression | root.ast.Kind.BinaryExpression
++        | root.ast.Kind.CallExpression => true,
++        _ => false,
++    }
+ }
+ function declaration_is_enclosing(node: root.ast.Node) -> bool throws never {
+-    let kinds: root.ast.Kind[] = [root.ast.Kind.SourceFile, root.ast.Kind.TypeAliasDeclaration, root.ast.Kind.JSTypeAliasDeclaration,
+-        root.ast.Kind.ModuleDeclaration, root.ast.Kind.ClassDeclaration, root.ast.Kind.InterfaceDeclaration,
+-        root.ast.Kind.IndexSignature, root.ast.Kind.MappedType, root.ast.Kind.VariableDeclaration];
+-    root.ast.is_function_like(node) || kinds.includes(node.kind)
++    match (node.kind) {
++        root.ast.Kind.SourceFile | root.ast.Kind.TypeAliasDeclaration | root.ast.Kind.JSTypeAliasDeclaration
++        | root.ast.Kind.ModuleDeclaration | root.ast.Kind.ClassDeclaration | root.ast.Kind.InterfaceDeclaration
++        | root.ast.Kind.IndexSignature | root.ast.Kind.MappedType | root.ast.Kind.VariableDeclaration => true,
++        _ => root.ast.is_function_like(node),
++    }
+ }
+ function declaration_setup_context(tx: DeclarationTransformer, node: root.ast.Node) -> DeclarationSavedContext {
+     let saved = DeclarationSavedContext { selector: tx.state.selector, error_name: tx.state.error_name, suppress: tx.suppress_context };
+@@ -27,9 +32,13 @@ function declaration_setup_context(tx: DeclarationTransformer, node: root.ast.No
+ function declaration_restore_context(tx: DeclarationTransformer, saved: DeclarationSavedContext) -> void throws never {
+     tx.state.selector = saved.selector; tx.state.error_name = saved.error_name; tx.suppress_context = saved.suppress;
+ }
+-function declaration_previsit(tx: DeclarationTransformer, node: root.ast.Node, cjs: bool) -> void {
+-    if (cjs) { declaration_visit_cjs_export_assignments(tx, node); }
+-    else { declaration_visit_nested_expression(tx, node); }
++// Native walks the whole file twice before it visits the statements: for assignments to
++// module.exports, and for the other exports of a CommonJS module and the members given to
++// functions. The binder knows which files have any.
++function declaration_previsit(tx: DeclarationTransformer, source: root.ast.SourceFile, node: root.ast.Node) -> void {
++    let commonjs = source.commonjs_module_indicator != null;
++    if (commonjs) { declaration_visit_cjs_export_assignments(tx, node); }
++    if (commonjs || source.has_expando_assignments) { declaration_visit_nested_expression(tx, node); }
+ }
+ function declaration_not_visible(tx: DeclarationTransformer, node: root.ast.Node) -> bool {
+     let parsed = tx.emit.parse_node(node) ?? baml.sys.panic("Declaration visibility has no parse node");
+@@ -155,8 +164,8 @@ function declaration_transform_tuple_type(tx: DeclarationTransformer, node: root
      if (file == null) { return updated; }
      let syntax = file.data;
      let source = match (syntax) { root.ast.SourceFile => syntax, _ => baml.sys.panic("Tuple source has no payload") };
@@ -42946,6 +43493,19 @@ index 086715c..455744e 100644
          tx.emit.add_emit_flags(updated, root.printer.EF_SINGLE_LINE);
      }
      updated
+diff --git a/ns_transformers/declaration_transformer.baml b/ns_transformers/declaration_transformer.baml
+index 065dbf2..df6d9da 100644
+--- a/ns_transformers/declaration_transformer.baml
++++ b/ns_transformers/declaration_transformer.baml
+@@ -48,7 +48,7 @@ function declaration_transform_source_file(tx: DeclarationTransformer, source: r
+     root.checker.checker_declaration_emit_precalculate(tx.resolver, source);
+     tx.cjs_assignment = null; tx.cjs_assignment_name = null; tx.cjs_members = [];
+     defer { tx.cjs_assignment = null; tx.cjs_assignment_name = null; tx.cjs_members = []; }
+-    declaration_previsit(tx, node, true); declaration_previsit(tx, node, false);
++    declaration_previsit(tx, source, node);
+     let statements = declaration_visit_nodes(tx, source.statements) ?? baml.sys.panic("Declaration statements missing");
+     let combined = declaration_replace_late(tx, statements);
+     let cjs: root.ast.Node[] = [];
 diff --git a/ns_transformers/declaration_variables.baml b/ns_transformers/declaration_variables.baml
 index 2867892..5ef0e2c 100644
 --- a/ns_transformers/declaration_variables.baml

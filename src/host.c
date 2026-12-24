@@ -70,6 +70,15 @@ int ts_child_finish(int pid, int terminate) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
+static int ts_read_text(const char *path, char *text, size_t size) {
+    int file = open(path, O_RDONLY | O_CLOEXEC);
+    if (file < 0) return -1;
+    ssize_t count = read(file, text, size - 1);
+    close(file);
+    text[count > 0 ? count : 0] = 0;
+    return count > 0 ? 0 : -1;
+}
+
 // The compiler heap has a fixed address so a handle needs no base. It
 // reserves address space only. Pages arrive as they are first written.
 int ts_map(size_t at, size_t size) {
@@ -78,13 +87,8 @@ int ts_map(size_t at, size_t size) {
     if (p != (void *)at) return 1;
     // Where huge pages are for everyone, asking for them again only makes the kernel stop
     // and move memory for each one when there are none left.
-    char modes[32] = "";
-    int file = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
-    if (file >= 0) {
-        ssize_t n = read(file, modes, sizeof modes - 1);
-        (void)n;
-        close(file);
-    }
+    static char modes[32];
+    if (!modes[0]) ts_read_text("/sys/kernel/mm/transparent_hugepage/enabled", modes, sizeof modes);
     if (!strstr(modes, "[always]")) madvise(p, size, MADV_HUGEPAGE);
     return 0;
 }
@@ -102,6 +106,21 @@ void ts_fill(size_t at, size_t size) {
 #ifdef MADV_POPULATE_WRITE
     madvise((void *)at, size, MADV_POPULATE_WRITE);
 #endif
+}
+
+// Put a copy of these pages in their place, in huge pages.
+void ts_own(size_t from, size_t to) {
+    size_t size = to - from, huge = 2 << 20;
+    char *room = mmap(NULL, size + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (room == MAP_FAILED) return;
+    size_t before = -(size_t)room & (huge - 1);
+    char *copy = room + before;
+    madvise(copy, size, MADV_HUGEPAGE);
+    memcpy(copy, (void *)from, size);
+    // The old pages may be gone if this fails.
+    if (mremap(copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)from) != (void *)from) _exit(1);
+    if (before) munmap(room, before);
+    munmap(copy + size, huge - before);
 }
 
 // The build appends a first heap to the program: its pages, those with its names, a mark
@@ -289,15 +308,6 @@ void ts_exec(char *const args[], const char *self) {
     execvp(args[0], args);
 }
 
-static int ts_read_text(const char *path, char *text, size_t size) {
-    int file = open(path, O_RDONLY | O_CLOEXEC);
-    if (file < 0) return -1;
-    ssize_t count = read(file, text, size - 1);
-    close(file);
-    text[count > 0 ? count : 0] = 0;
-    return count > 0 ? 0 : -1;
-}
-
 // Some machines have cores that are much slower than others, and Linux runs a process on any of
 // them. Stay on the fast ones while they have room for this many more, and also what starts from
 // here. When the machine is busy, all others are of use too.
@@ -328,7 +338,9 @@ void ts_prefer_fast_cores(int count) {
 // sees them there. A page that the first process changes is its own from then on. A channel goes
 // both ways between the first process and a copy, and ends with the copy. The first process makes
 // a few itself. It only makes one of many, which makes the others with their help.
-int ts_start_workers(size_t at, size_t size, int count, int *channels) {
+// The heap has nothing from `free` to `end` yet, but there may be pages. They stay with the first
+// process, and a copy gets new ones: to change a page that both have takes a copy of it.
+int ts_start_workers(size_t at, size_t size, int count, int *channels, size_t free, size_t end) {
     int memories[count], ends[count][2], number = 0, ready = 0, started = 0;
     for (int i = 1; i < count; i++, ready++) {
         void *room = (void *)(at + (i - 1) * size);
@@ -341,6 +353,7 @@ int ts_start_workers(size_t at, size_t size, int count, int *channels) {
         }
     }
     ts_prefer_fast_cores(count);
+    madvise((void *)free, end - free, MADV_DONTFORK);
     // This process still has to start those before number + left.
     for (int left = ready + 1 == count ? count : 1; left > 1;) {
         int theirs = number ? left / 2 : count > 4 ? left - 1 : 1, parent = getpid(), pid = fork();
@@ -350,11 +363,12 @@ int ts_start_workers(size_t at, size_t size, int count, int *channels) {
             continue;
         }
         // It ends with its parent, whatever happens to that one.
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(1);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent || (!number && ts_map(free, end - free))) _exit(1);
         number += left - theirs;
         left = theirs;
         started = 0;
     }
+    if (!number) madvise((void *)free, end - free, MADV_DOFORK);
     for (int i = 1; i <= ready; i++) {
         void *room = (void *)(at + (i - 1) * size);
         if (i == number

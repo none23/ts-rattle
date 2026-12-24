@@ -224,6 +224,7 @@ unsafe extern "C" {
     fn ts_literals(at: usize) -> usize;
     fn ts_image(at: usize, names: usize) -> i32;
     fn ts_fill(at: usize, size: usize);
+    fn ts_own(from: usize, to: usize);
     fn ts_start_helper(top: *mut AtomicUsize) -> i32;
 }
 
@@ -254,6 +255,23 @@ pub fn prebuilt_files() -> Map<Bytes, Id<crate::compiler::PrebuiltFile>> {
             *files = Some(new_map());
         }
         (*files).unwrap()
+    }
+}
+
+pub fn memory_position() -> i64 {
+    unsafe { (*root()).top.load(Ordering::Relaxed) as i64 }
+}
+
+// The huge pages around this part of the image become this process's own. The image ends on
+// a page that also has what came later.
+pub fn own_memory(start: i64, end: i64) {
+    const HUGE: usize = 2 << 20;
+    unsafe {
+        let (from, to) = (start as usize & !(HUGE - 1), (end as usize).next_multiple_of(HUGE));
+        let to = to.min((*root()).image_end & !(HUGE - 1));
+        if from >= BASE && from < to && to - from >= 2 * HUGE {
+            ts_own(from, to);
+        }
     }
 }
 
@@ -320,25 +338,30 @@ pub fn move_heap(to: usize) {
             root.filled = to;
             root.ready.store(to, Ordering::Relaxed);
         }
+    }
+    start_page();
+}
+
+// What comes next goes on a new page, which this gives. Nothing goes in between what is there.
+pub fn start_page() -> usize {
+    let page = (heap_end() + 4095) & !4095;
+    unsafe {
+        let root = &mut *root();
+        root.top.store(page, Ordering::Relaxed);
         root.spare = [0; SPARE];
         root.outgrown = Outgrown { at: 0, size: 0 };
         (root.line, root.line_end) = (0, 0);
         (root.joined_end, root.joined_limit) = (0, 0);
     }
-}
-
-// Go on after the pages that are there already. Another process has them too, and a write to
-// one would cost a copy.
-pub fn skip_ready() {
-    unsafe {
-        let ready = (*root()).ready.load(Ordering::Relaxed).max((heap_end() + 4095) & !4095);
-        (*root()).top.store(ready, Ordering::Relaxed);
-    }
+    page
 }
 
 // This process is a copy of one that may have a helper. It has none.
 pub fn without_helper(helper: Helper) {
-    unsafe { ((*root()).helper, (*root()).filled) = (helper, heap_end()) };
+    unsafe {
+        ((*root()).helper, (*root()).filled) = (helper, heap_end());
+        (*root()).ready.store(heap_end(), Ordering::Relaxed);
+    }
 }
 
 pub fn heap_end() -> usize {
