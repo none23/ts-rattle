@@ -4,10 +4,15 @@ use crate::*;
 // What an emit knows about a node, which Native keeps in emitNode and in the links beside it.
 #[derive(Clone, Copy)]
 pub struct EmitNode {
+    pub owner: Id<printer::EmitNodes>,
     pub original: Option<Id<ast::Node>>,
     pub flags: u32,
     pub comment_range: Option<Id<text::TextRange>>,
     pub source_map_range: Option<Id<text::TextRange>>,
+    pub rare: Option<Id<printer::EmitNodeRare>>,
+}
+#[derive(Clone, Copy, Default)]
+pub struct EmitNodeRare {
     pub type_node: Option<Id<ast::Node>>,
     pub text_source: Option<Id<ast::Node>>,
     pub helpers: Option<List<Id<printer::EmitHelper>>>,
@@ -19,41 +24,53 @@ pub struct EmitNode {
 pub fn printer_EmitNode_has_emit_node(self_: Id<printer::EmitNode>) -> bool {
     ((((((((self_.get().flags as i64) != 0i64) || (self_.get().comment_range).is_some())
         || (self_.get().source_map_range).is_some())
-        || (self_.get().type_node).is_some())
-        || (self_.get().helpers).is_some())
-        || (self_.get().external_helpers_module_name).is_some())
-        || (self_.get().snippet).is_some())
+        || (self_.get().rare.and_then(|rare| rare.get().type_node)).is_some())
+        || (self_.get().rare.and_then(|rare| rare.get().helpers)).is_some())
+        || (self_
+            .get()
+            .rare
+            .and_then(|rare| rare.get().external_helpers_module_name))
+        .is_some())
+        || (self_.get().rare.and_then(|rare| rare.get().snippet)).is_some())
 }
 
-// One table for an emit, which its transforms, its generated names and its printer share.
-// Node IDs are unique in the whole program: port/emit.py makes them the nodes' addresses.
+// The records of an emit, which its transforms, its generated names and its printer share.
+// A node that a transform made has its record itself. Other emits can work on a file's nodes
+// at the same time, so their records are in a table. Node IDs are unique in the whole
+// program: port/emit.py makes them the nodes' addresses.
 #[derive(Clone, Copy)]
 pub struct EmitNodes {
     pub table: Lines<Id<printer::EmitNode>>,
 }
 
 pub fn printer_EmitNodes_find(self_: Id<printer::EmitNodes>, node: Id<ast::Node>) -> Option<Id<printer::EmitNode>> {
+    let own = node.get().rare.and_then(|rare| rare.get().emit);
+    if ((own).is_some() && ((own).unwrap().get().owner == self_)) {
+        return Some((own).unwrap());
+    };
     self_.get().table.lookup(crate::place_number(node))
 }
 
 pub fn printer_EmitNodes_at(self_: Id<printer::EmitNodes>, node: Id<ast::Node>) -> Id<printer::EmitNode> {
-    let found = self_.get().table.lookup(crate::place_number(node));
+    let found = printer::printer_EmitNodes_find(self_, node);
     if (found).is_some() {
         return (found).unwrap();
     };
     let created = alloc(printer::EmitNode {
+        owner: self_,
         original: None,
         flags: 0,
         comment_range: None,
         source_map_range: None,
-        type_node: None,
-        text_source: None,
-        helpers: None,
-        external_helpers_module_name: None,
-        snippet: None,
-        auto_generate: None,
+        rare: None,
     });
-    self_.get().table.insert(crate::place_number(node), created);
+    if (((node.get().rare.and_then(|rare| rare.get().emit)).is_none() && (node.get().parent).is_none())
+        && (node.get().kind != ast::Kind::SourceFile))
+    {
+        put_rare!(node, emit, Some(created), ast::NodeRare);
+    } else {
+        self_.get().table.insert(crate::place_number(node), created);
+    };
     created
 }
 
@@ -187,40 +204,48 @@ pub fn printer_EmitNodes_set_original(
         }
     );
     if copy_type_node {
-        put!(
+        put_rare!(
             target,
             type_node,
-            match (source).unwrap().get().type_node {
+            match (source).unwrap().get().rare.and_then(|rare| rare.get().type_node) {
                 Some(_value3) => Some(_value3),
-                None => target.get().type_node,
-            }
+                None => target.get().rare.and_then(|rare| rare.get().type_node),
+            },
+            printer::EmitNodeRare
         );
     };
-    let snippet = (source).unwrap().get().snippet;
+    let snippet = (source).unwrap().get().rare.and_then(|rare| rare.get().snippet);
     if (snippet).is_some() {
-        put!(
+        put_rare!(
             target,
             snippet,
             Some(alloc(printer::SnippetElement {
                 kind: (snippet).unwrap().get().kind,
                 order: (snippet).unwrap().get().order
-            }))
+            })),
+            printer::EmitNodeRare
         );
     };
-    let helpers = (source).unwrap().get().helpers;
-    put!(
+    let helpers = (source).unwrap().get().rare.and_then(|rare| rare.get().helpers);
+    put_rare!(
         target,
         helpers,
         if (helpers).is_none() {
             None
         } else {
             Some((helpers).unwrap().slice(0i64, (helpers).unwrap().length()))
-        }
+        },
+        printer::EmitNodeRare
     );
-    put!(
+    put_rare!(
         target,
         external_helpers_module_name,
-        (source).unwrap().get().external_helpers_module_name
+        (source)
+            .unwrap()
+            .get()
+            .rare
+            .and_then(|rare| rare.get().external_helpers_module_name),
+        printer::EmitNodeRare
     );
     ()
 }
@@ -235,10 +260,10 @@ pub fn printer_EmitNodes_copy_generated_name(
         let _: Option<()> = { None };
         None
     } else {
-        (source).unwrap().get().auto_generate
+        (source).unwrap().get().rare.and_then(|rare| rare.get().auto_generate)
     };
     if (info).is_some() {
-        put!(
+        put_rare!(
             printer::printer_EmitNodes_at(self_, node),
             auto_generate,
             Some(alloc(printer::AutoGenerateInfo {
@@ -247,7 +272,8 @@ pub fn printer_EmitNodes_copy_generated_name(
                 prefix: (info).unwrap().get().prefix,
                 suffix: (info).unwrap().get().suffix,
                 node: (info).unwrap().get().node
-            }))
+            })),
+            printer::EmitNodeRare
         );
     }
 }

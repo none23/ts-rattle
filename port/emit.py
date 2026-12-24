@@ -363,7 +363,10 @@ UNSIGNED = {"flags", "check_flags", "object_flags", "id", "recursion_key", "cach
 RARE = {
     "ast.Node": {
         "local_symbol", "locals", "next_container", "end_flow_node", "return_flow_node",
-        "fallthrough_flow_node", "cached_subtree_facts",
+        "fallthrough_flow_node", "cached_subtree_facts", "emit",
+    },
+    "printer.EmitNode": {
+        "type_node", "text_source", "helpers", "external_helpers_module_name", "snippet", "auto_generate",
     },
     "ast.Symbol": {"export_symbol", "api_id", "has_merge_entry"},
     "checker.CheckerSymbolLinks": {
