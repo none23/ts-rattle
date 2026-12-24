@@ -43,17 +43,16 @@ The runner requests ordinary 4 KiB pages for every compiler, which removes a sou
 python3 -B bench/instructions.py ours target/ts-rattle --cpu 4
 ```
 
-### Effect's own source
+### Eleven projects
 
-The second project is the whole `src` folder of the same Effect archive, unpacked by itself, with this `tsconfig.json`. It loads TypeScript's own libraries.
+[projects.py](projects.py) times whole commands with every core available, as a user runs them. It adds Effect's own source to the benchmark project, with TypeScript's own libraries, and the nine npm packages that [our profile](../scripts/profile) was recorded on. It downloads what is missing and checks the hashes.
 
-```json
-{"compilerOptions": {"strict": true, "module": "nodenext", "target": "esnext", "noEmit": true,
-  "exactOptionalPropertyTypes": true, "noUnusedLocals": true, "noImplicitOverride": true,
-  "declaration": true, "skipLibCheck": false}, "include": ["src"]}
+```sh
+python3 -B bench/projects.py ours=target/ts-rattle theo=.tools/theo/build/ts-rattle
+python3 -B bench/projects.py ours=target/ts-rattle theo=.tools/theo/build/ts-rattle --cpus 0-11
 ```
 
-Theo's port and ours print different diagnostics here, so the runner's checks don't apply. We timed `--singleThreaded --pretty false` on one pinned core and compared our output with Go's.
+`--cpus` restricts every compiler to some logical CPUs. On our machine 0-11 are the fast cores. To time Theo's `--fast`, wrap his program in a script that adds the flag. The projects differ in whether they have errors, so this runner doesn't look at the output. [The results](RESULTS.md#the-output) say how it compares.
 
 ## Check the output
 

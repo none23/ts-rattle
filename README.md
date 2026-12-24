@@ -1,6 +1,6 @@
 # ts-rattle
 
-An independent port of [Nick's refactored BAML compiler](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68) to [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). It targets TypeScript **7.1.0-dev.20261008.1**. It checks [our benchmark project](bench/RESULTS.md) faster than [Theo's Rust-derived port](https://github.com/pingdotgg/ts-rattle), and slower on Effect's own source.
+An independent port of [Nick's refactored BAML compiler](https://github.com/none23/ts-baml/tree/ee21f18d6ba65140c28d6db0c9d1dec782c93a68) to [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). It targets TypeScript **7.1.0-dev.20261008.1**. It checks [our benchmark project](bench/RESULTS.md) in 108 ms. [Theo's Rust-derived port](https://github.com/pingdotgg/ts-rattle) takes 155 ms, or 80 ms with its optional `--fast` mode.
 
 ## Build and run
 
@@ -23,7 +23,7 @@ A release consists of two programs, `target/ts-rattle` for batch commands and `t
 
 The programs include the scanner, parser, binder, type checker, emitters, build planner, incremental and watch code, native API, language services and Effect extensions. No BAML runtime, Go or Rust compiler, or external TypeScript implementation runs when compiling a project.
 
-For everyday use, prefer short-lived commands. Memory is reclaimed at exit. In a [one-file watch test](bench/RESULTS.md#watch-mode), 500 edits added 169 MiB of anonymous memory.
+For everyday use, prefer short-lived commands. Memory is reclaimed at exit. In a [one-file watch test](bench/RESULTS.md#watch-mode), 500 edits added 165 MiB of anonymous memory.
 
 To move the build to another x86-64 Linux machine, run `scripts/package` with the same Rattle checkout. Extract `target/ts-rattle-linux-x86_64.tar.gz` and run `sha256sum -c SHA256SUMS` inside the extracted directory. The package includes the launcher, both programs, Python host, declarations and notices. It needs AVX2 at runtime, and Python 3.12+ for sessions. Packaging normalizes timestamps, ownership and permissions so identical inputs on the same toolchain produce the same archive.
 

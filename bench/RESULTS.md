@@ -1,216 +1,93 @@
-# Starting a Rattle port from BAML
+# How fast this port is
 
-**I'd start from Rust for a new Rattle implementation.** Rattle can compile much of the Rust source directly. With the same TypeScript revision and [matching rustc settings](#how-much-work-happens-inside-the-compiler), our BAML translation still executed 9.8 times as many instructions on a full check.
+A normal run checks [the benchmark project](README.md#workload) in 108 ms. [Theo's Rattle port](https://github.com/pingdotgg/ts-rattle/tree/7816fdbcce30d89ebb68157f62fccedd50874434) takes 155 ms. The first version of this port took 9.86 s on one core, and that number is now 0.198 s.
 
-**I'd start from BAML to keep maintaining this compiler.** The translator preserved its structure and tests. The refactor cut the number of generated functions over 200 lines from 352 to 77. When a BAML file stayed unchanged, its generated Rattle usually did too.
+Theo's is still ahead in some setups. His optional `--fast` mode checks the same project in 80 ms, and [other cases](#where-theos-port-is-faster) are below.
 
-## What carried across
+All times come from an Intel Core i7-12700H with 6 fast cores and 8 slow ones, running Linux, on December 24, 2026. They are medians.
 
-Rattle accepts a Rust dialect. Both ports used that dialect first, then moved to plain Rattle. [We measured](results/lineage.json) how much of each starting tree survived each step by looking for [five consecutive lines](README.md#measurements-outside-the-timer) of the earlier code in the later tree.
+## Eleven projects
 
-| Earlier tree → later tree | Theo, starting from Rust | This port, starting from BAML |
-| --- | ---: | ---: |
-| Original → Rust dialect | 94.0% | 0.5% |
-| Rust dialect → plain Rattle | 85.5% | 95.9% |
-| Original → plain Rattle | 79.6% | 0.5% |
+Each compiler ran 24 times per project with every core available, as it would from a shell. Times are in ms, and lower is better.
 
-The large advantage for Rust is at the start. Theo could compile much of [his Rust code](https://github.com/pingdotgg/ts-rust/tree/c816e7c52171bf8da40db6a4e0e3febcfe086288) in [Rattle's Rust dialect](https://github.com/pingdotgg/ts-rattle/tree/8b3c3541572c84c2cc52c5ad210a009c75c7e3d9) directly. Translating BAML changes even a simple function signature and field access. Its 1,526 matching runs include multiline lists of arguments, such as `checker`, `left`, `operator_token`, `right`, `left_type`. These percentages measure textual similarity. They can't tell us how many hours either port took.
+| Project | Ours | Theo | Theo `--fast` | Ours, one thread | Theo, one thread | Ours, `--noCheck` | Theo, `--noCheck` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| T3 Code contracts | 108 | 155 | **80** | **170** | 324 | **19** | 24 |
+| Effect's own source | 496 | 504 | **326** | **1,148** | 1,597 | **248** | 280 |
+| arktype | **146** | 162 | 160 | **229** | 345 | **10.8** | 11.6 |
+| drizzle-orm | **104** | 150 | 151 | **179** | 289 | **13.0** | 14.5 |
+| kysely | 38.7 | **37.5** | 39.6 | **67** | 107 | **8.7** | 10.1 |
+| query-core | **22.8** | 35.0 | 24.5 | **44** | 72 | **8.0** | 9.7 |
+| rxjs | 30.0 | 33.4 | **23.7** | **57** | 91 | **12.6** | 12.7 |
+| ts-pattern | **18.7** | 34.1 | 28.1 | **35** | 59 | **4.8** | 8.1 |
+| type-fest | **146** | 168 | 176 | **329** | 528 | **8.2** | 10.5 |
+| typebox | **29.0** | 29.1 | 30.0 | **53** | 90 | **8.0** | 10.4 |
+| zod | **94** | 101 | 109 | **173** | 270 | 25.2 | **24.1** |
 
-Could repeated boilerplate explain that gap? We counted only five-line runs that occur **once** within the source checker or parser and looked for them in the corresponding Rattle component. In the first port, Theo kept **94.3% of the checker** and **96.2% of the parser** by this measure. We kept 0.6% and 0.4%. Even in plain Rattle, 91,111 of the Rust checker's 112,324 unique runs survived (81.1%).
+In the geometric mean, Theo's port takes 1.22 times as long as ours by default, 1.61 times with `--singleThreaded` and 1.18 times with `--noCheck`. His `--fast` takes 1.04 times as long as our default.
 
-The second step was much more local for us. Between [our dialect build](https://github.com/none23/ts-rattle/tree/f0178c65a63bf75e57137dc0c3b3eb3c2ddb24eb) and [plain Rattle](https://github.com/none23/ts-rattle/tree/1477befca0fe1acda6570890b6e5ba1b1167cd39), 862 of 1,739 translated source modules stayed byte-identical. We regenerated the other 877 from shared rules. Even there, most lines were unchanged. Both builds use the same BAML snapshot. [Theo's later tree](https://github.com/pingdotgg/ts-rattle/tree/7816fdbcce30d89ebb68157f62fccedd50874434) also includes other development. The second row measures all of that change.
+Much of that comes from where the processes run. Ours asks for the fast cores, and Theo's takes what Linux gives it. With both limited to the 6 fast cores, the default modes are about even:
 
-For the BAML source the reusable part was the compiler's structure. We could keep its parser, work stacks, caches, interfaces and ordered diagnostic checks. One [translator](../port) handles all 1,740 production files and the older snapshot. It also translates the original internal test functions and two observers used to run Microsoft's build and watch scenarios.
+| Limited to the fast cores | Ours | Theo | Theo `--fast` | Ours, one thread | Theo, one thread | Ours, `--noCheck` | Theo, `--noCheck` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| T3 Code contracts | 105 | 117 | **64** | **169** | 191 | **18** | 21 |
+| Effect's own source | 486 | 379 | **373** | 1,135 | **974** | 241 | **203** |
+| arktype | 145 | **137** | 138 | 226 | **217** | 10.3 | **8.4** |
+| drizzle-orm | **101** | 116 | 115 | 178 | **170** | 12.5 | **10.1** |
+| kysely | 37.5 | **33.1** | **33.1** | 66 | **65** | 8.3 | **7.2** |
+| query-core | 21.8 | 23.7 | **20.8** | 42.9 | **42.8** | **7.3** | 7.6 |
+| rxjs | 29.2 | 27.1 | **19.6** | 56 | **54** | 12.1 | **9.1** |
+| ts-pattern | **17.7** | 23.3 | 23.4 | **33** | 35 | **4.2** | 6.0 |
+| type-fest | **143** | 150 | 151 | **323** | 343 | 7.6 | **6.8** |
+| typebox | 28.1 | **25.1** | 25.4 | **53** | 55 | 7.6 | **7.3** |
+| zod | 92 | **70** | 97 | 171 | **160** | 23.8 | **17.1** |
 
-The [module check](../tests/translation.py) gives a second way to measure reuse. It pairs each source function with the public definitions in the corresponding Rattle module by owner and name. It checks which functions have separate definitions, which were specialized and which implement reference identity. It also accounts for the generated interface dispatchers. A matching definition establishes coverage. The behavioral tests check its meaning.
+Here Theo's port takes 0.98 times as long as ours by default, 0.99 times with one thread and 0.92 times with `--noCheck`.
 
-| How the translator handled the source | [Before](results/translation-before.json) | [Refactored](results/translation-after.json) |
-| --- | ---: | ---: |
-| Source function and method bodies | 13,444 | 17,376 |
-| One named Rattle function per body | 13,438 | 17,363 |
-| Generic bodies → concrete functions | 2 → 7 | 9 → 70 |
-| Identity helpers implemented at call sites | 4 | 4 |
-| Total translated definitions | 13,445 | 17,433 |
-| Additional interface dispatchers | 486 | 486 |
+Two things tilt these tables. The nine projects below Effect are the ones [our profile](../scripts/profile) was recorded on, so our build is tuned to them. The benchmark project and Effect's source are not among them. Theo's port also follows a later TypeScript revision.
 
-The cost was implementing behavior the BAML VM supplied. For example, two mutable records can have equal fields while still denoting distinct syntax nodes. [Typed handles](../src/runtime.rt) keep identity stable when a pool grows. [Generated comparisons](../src/equality.rt) can also follow record contents. This design works under both Rattle and rustc. It retains temporary records for the life of the process.
+## Against Go and Rust
 
-### If we keep editing BAML
+One process on one fast core, 20 rounds, with [the runner's checks](README.md#workload) that all four read the same 395 files.
 
-The translator gives us a way to take later changes from BAML. We ran the same translator on either side of the refactor. Of 1,738 source paths with a Rattle module in both builds, 511 BAML files were unchanged. **505 of those 511 generated byte-identical Rattle modules.** This kept most changes local to the files we edited. Shared runtime and storage definitions are outside this count.
-
-The [six exceptions](results/lineage.json) show where looking at one BAML file in isolation falls short. Three modules dispatch interface calls to implementations defined elsewhere. The checker gained a [formatter for type flags](../src/checker/unit_flags_generated.rt#L395), and the content mapper's [generic specializations](../src/contentmapper/unit_fixture_transport.rt#L145) got new numbers. In the last case, [the printer](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/baml_src/ns_printer/generated_name_context.baml#L62-L68) added three optional parameters. The [unchanged caller](../src/transformers/unit_es_optional_catch.rt#L49) now passes all three defaults explicitly in Rattle.
-
-### Moving from the Rust dialect to plain Rattle
-
-The runtime became useful once we needed explicit checks. All BAML list reads already went through [one implementation](../src/runtime/collections.rt). Adding checked negative indexing there covered the compiler. [One arithmetic rule](../port/emit.py#L830) handles integer overflow, intentional wrapping and shifts. JavaScript needs NaN for expressions such as `0 / 0`. [The floating-point helpers](../src/runtime/floats.rt) use Rattle's `MaybeNan`. We compare the folded values in JavaScript and declarations against Go, including invalid roots, negative shifts and signed zero.
-
-One cost appeared only when generating machine code. Our 3,102 storage pools are grouped by type. Deriving `Drop` added a constraint for every associated cell type and exceeded Rattle's limit for a single function. A small program that only constructed and released the two heaps reproduced it. [Deriving from the existing bounds](../port/generate.py#L178) let both heaps compile without changing the layout. This problem followed from our choice of storage for the port.
-
-The original Python transport also carried over, including a [race in mapper cleanup](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/scripts/ts_baml_mapper_process.py#L151-L160). An editor request could succeed while a worker lost a final diagnostic. In a test with 561 lines of stderr followed by a reply, the port lost diagnostics in 7 of 24 runs. [Waiting for the readers before closing their pipes](../host/mapper.py#L182-L190) fixed all 24. [Live editor comparisons](../README.md#editor-behavior) now check for worker errors too.
-
-### A difference in scheduling
-
-BAML launches an API writer and then saves its handle. A native thread can answer before its parent gets to that second step. The reader can then wait for the previous writer and block on input while the next request sits in its queue. In four of 30 translated sessions, a checker cleanup timer happened to wake the reader about 30 seconds later. This occurred with both BAML snapshots under Rattle and with the refactored code under rustc. Five runs of the packed BAML program and ten of Go had no such pause. The sample is too small to estimate how often this happens.
-
-[Forcing that order](../tests/writer.py) before a timer existed caused a 45-second timeout. We made the worker wait for the parent to release its existing semaphore. All 30 sessions with forced timing then passed. The normal release completed 120 sessions on one CPU and 120 with seven logical CPUs available. Each made 23 real API calls. The longest request after initialization took 76 ms or less across both sets. These were stress checks under load.
-
-This is where the refactor helped most directly. The new source separates the code that sends a response from the code that schedules it. That made it easier to see what the two tasks expected of one another. [The translation rule](../port/emit.py#L1535) works on both snapshots because they share the same receipt registration function.
-
-## What the refactor bought us
-
-**We found no change in accuracy on the Microsoft corpus.** We ran both snapshots through the same translator and compared each [result](../tests/results/corpus.json) with the same Go compiler. Both matched all 15,205 normal emit variants and all 14,215 available type and symbol baselines. In both builds `--noCheck` had the [same two diagnostic differences](../README.md#the-two-differences-with-checking-disabled), with byte-identical records. The reference rejected 29 cases and explicitly skipped 990 type baselines in each run.
-
-This comparison includes all changes between the two commits. The [earlier test renderer](README.md#check-the-earlier-compiler-against-microsoft) needed a repair to compile. All 1,741 of that snapshot's production inputs stayed unchanged. The results tell us that the refactored source preserved the behavior tested here, even though the translator had to handle more BAML syntax.
-
-The newer code is easier to audit locally. In [13,109 functions with matching names and owners](results/lineage.json), the 95th percentile of branch points fell from 24 to 12. The total across the program fell only 5.5%. Some work moved into the 4,267 new functions. For example, [option validation](../src/compiler/unit_option_validation.rt#L4) now reads as a guard and eleven ordered calls. The [source comparison](README.md#what-the-refactor-changed) explains how we counted branches, moves and renames.
-
-The change is visible in the generated Rattle too. The main option validation function went from 721 lines to 23. Across **all** generated public functions, including the new helpers, the median grew slightly from 23 lines to 25. The benefit shows up in the longest functions.
-
-| Generated Rattle function size | [Before](results/translation-before.json) | [Refactored](results/translation-after.json) |
-| --- | ---: | ---: |
-| 95th percentile, lines | 144 | 89 |
-| 99th percentile, lines | 318 | 145 |
-| Functions over 200 lines | 352 | 77 |
-| Lines across all functions | 639,946 | 646,010 |
-
-Adding short helpers can lower a percentile. The absolute count over 200 lines also fell by **78%** while the total line count rose by about 1%. That is the clearest benefit of starting with the refactored BAML tree.
-
-The new source also introduced language features that the older compiler didn't exercise, including guarded arms and function-valued parameters. Implementing one shared decoder in BAML meant generating eleven concrete methods with our current lowering. A different translator could retain a generic method.
-
-## How the compilers ran on the same project
-
-The refactored port checked [T3 contracts and Effect](README.md#workload) in **9.86 seconds**. The earlier port took **9.96 seconds**. The refactored build was slower in four of six rounds, ranging from 5.3% faster to 6.8% slower. That small difference in medians gives us no reliable speed win. Peak memory was more consistent. It went up by 2.3% to 2.4% in every pair.
-
-All 22 configurations saw the same 395 files in the same order and passed an [inference check](results/probes.jsonl) and [two output comparisons](README.md#verify-project-output). The frontend column uses `--noCheck`. A full check includes that frontend work. The table gives medians of six fresh processes, after one warmup, on logical CPU 4 of an Intel Core i7-12700H running Linux. The first two time columns measure elapsed time. The last two measure [CPU time and peak RSS](README.md#count-the-compilers-worker) for a full check.
-
-| Implementation | Frontend s | Check s | Check CPU s | Check MiB |
-| --- | ---: | ---: | ---: | ---: |
-| Earlier BAML → plain Rattle | 1.870 | 9.956 | 9.886 | 2,601.1 |
-| Refactored BAML → plain Rattle | 1.835 | 9.859 | 9.760 | 2,660.9 |
-| Refactored BAML in its VM | 18.161 | 127.371 | 126.101 | 5,813.7 |
-| Microsoft Go 7.1 | 0.271 | 1.811 | 1.782 | 439.7 |
-| Rust at the same TypeScript 7.1 revision | 0.158 | 0.829 | 0.818 | 283.5 |
-| Theo’s Rust input, TypeScript 7.2 | 0.077 | 0.320 | 0.298 | 139.8 |
-| Theo’s plain Rattle port, TypeScript 7.2 | 0.055 | 0.230 | 0.226 | 136.0 |
-
-The original VM took **12.9 times** as long as our port. Our port took **43 times** as long as Theo's Rattle port. The [raw measurements](results/samples.jsonl) support those ratios on this workload. The two ports differ in upstream revision, how they represent TypeScript values, their OS interfaces and build options. Our numbers include the Python host. Theo's CLI is standalone.
-
-Three controls narrow the explanation.
-
-- **The difference already exists under rustc.** Our compiler built with rustc checked the project in 10.05 seconds. The Rust port at the same Microsoft revision took 0.83 seconds. The rustc build adapts our runtime to Rust and keeps the translated compiler modules intact.
-- **Thread safety costs time in our representation.** Selecting synchronized storage for a single batch with the same Rattle executable took 20.66 seconds, about twice the usual time. Both ports can run threaded sessions. This control only changes storage in our own batch compiler.
-- **The profile helps Theo's build.** Without its optimization profile and code layout, his plain Rattle build took 0.31 seconds. It still finished about 32 times faster than ours. His release also does work such as preparing library data at build time.
-
-<details>
-<summary>Other 15 configurations with the same measurement settings</summary>
-
-| Implementation | Frontend s | Check s | Check CPU s | Check MiB |
-| --- | ---: | ---: | ---: | ---: |
-| Earlier BAML in its VM | 18.230 | 125.987 | 124.031 | 5,949.9 |
-| Earlier BAML → plain Rattle via rustc | 2.221 | 11.063 | 10.965 | 2,858.6 |
-| Refactored BAML → plain Rattle via rustc | 2.061 | 10.046 | 9.918 | 2,936.6 |
-| Earlier BAML → Rust dialect | 1.895 | 10.121 | 10.041 | 2,604.2 |
-| Refactored BAML → Rust dialect | 1.780 | 9.985 | 9.876 | 2,659.3 |
-| Earlier BAML → Rust dialect via rustc | 2.084 | 10.557 | 10.198 | 2,860.1 |
-| Refactored BAML → Rust dialect via rustc | 2.115 | 10.828 | 10.721 | 2,932.7 |
-| Earlier parser module restored | 1.862 | 10.157 | 10.056 | 2,635.1 |
-| Earlier checker module restored | 1.809 | 9.893 | 9.534 | 2,601.5 |
-| Both earlier modules restored | 1.899 | 10.500 | 10.414 | 2,577.4 |
-| Refactored port with synchronized storage | 4.287 | 20.660 | 20.532 | 2,665.1 |
-| Theo’s initial Rattle port via rustc | 0.079 | 0.324 | 0.303 | 136.7 |
-| Theo’s initial Rattle port | 0.062 | 0.253 | 0.245 | 136.3 |
-| Theo’s initial port without profile or layout | 0.067 | 0.311 | 0.299 | 136.3 |
-| Theo’s plain port without profile or layout | 0.068 | 0.309 | 0.296 | 135.8 |
-
-The rustc controls use the [adapted runtime](../scripts/build-rust) with the same translated compiler modules. The three experiments with restored modules are described below. The [reproduction guide](README.md#reproduce) maps each build to a name in the raw records.
-
-</details>
-
-### How much work happens inside the compiler?
-
-We counted [user-space instructions](README.md#count-instructions-in-the-compiler) with the Python host outside the measurement. The table shows billions of instructions, using the median of [three runs per mode](results/instructions.jsonl).
-
-| Implementation | Frontend | Full check |
-| --- | ---: | ---: |
-| Earlier BAML → plain Rattle | 12.415 | 62.914 |
-| Refactored BAML → plain Rattle | 12.119 | 62.891 |
-| Refactored BAML → plain Rattle via rustc | 14.829 | 75.104 |
-| Rust at the same TypeScript 7.1 revision | 1.395 | 7.480 |
-| Theo's Rust input, TypeScript 7.2 | 0.639 | 2.303 |
-| Theo's plain Rattle port, TypeScript 7.2 | 0.447 | 1.757 |
-
-The refactored frontend executed 2.38% fewer instructions. The full check saved only 0.04%. The three full-check counts for each BAML-derived Rattle build in the first two rows varied by less than 0.005%.
-
-**The closest comparison uses rustc for both compilers at the same Microsoft revision.** Our translation executed 10.0 times as many instructions as the Rust implementation in the table. We also [matched optimization, code generation and panic settings](README.md#match-rustc-settings). The Rust count rose from 7.48 to 7.68 billion, leaving a **9.8×** difference. This still includes the costs of our value representation, protocol and runtime. A different port could make different choices.
-
-For example, BAML uses hex strings for [host messages](../src/watch_host/unit_transport.rt#L57) and [map keys](../src/cli/unit_compile.rt#L665). In three [profiles of the refactored port](README.md#where-the-instructions-went), **4.0–4.4%** of samples landed inside [two hex conversion functions](../src/runtime/strings.rt#L276). That's roughly 2.5–2.8 billion instructions on its own. For scale, Theo's entire 7.2 check took 1.76 billion. The earlier BAML port also spent 3.7–4.2% of samples there. Removing the conversion would still require another way to represent those bytes.
-
-## Which changes cost memory
-
-Both snapshots target the same Microsoft revision. The following builds all use our Rattle backend and the same [395-file project](README.md#reproduce). For the last three rows we copied one or two complete earlier modules into the **refactored** compiler. No other Rattle source changed. The project still produced the same [clean and partial output](results/contracts-emit.jsonl), and each build rejected the same invalid schema assignment.
-
-| BAML source used by the port | Frontend entries | Full check entries | Full check slot MiB |
+| Compiler | `--noCheck` | Check | Peak memory |
 | --- | ---: | ---: | ---: |
-| Before refactoring | 10,389,493 | 53,043,409 | 1,540.9 |
-| Refactored | 11,202,403 | 54,534,836 | 1,589.0 |
-| Earlier module reference scan | 10,153,400 | 53,485,833 | 1,565.0 |
-| Earlier recursion identity helper | 11,202,403 | 53,021,411 | 1,554.3 |
-| Both earlier modules | 10,153,400 | 51,972,408 | 1,530.3 |
+| This port | 44 ms | 198 ms | 175 MiB |
+| Theo's Rattle port, TypeScript 7.2 | 52 ms | 205 ms | 137 MiB |
+| Rust port at our TypeScript revision | 139 ms | 695 ms | 285 MiB |
+| Microsoft Go at our TypeScript revision | 217 ms | 1,502 ms | 432 MiB |
 
-The full check includes the frontend. An entry is one value appended to a typed pool. Slot size includes the header of a vector and excludes its separately allocated buffer. [Recorded counts](results/pools.json) include all pool differences for each module swap and sites with more than 10,000 allocations in the two modules. [Reproduction steps](README.md#isolate-two-changes-to-the-baml-source) describe how to get the complete per-type and per-line reports.
+This port was ahead of Theo's in all 20 rounds. A check executes 1.64 billion instructions in ours and 1.76 billion in his.
 
-- The [parser](../src/parser/unit_references.rt#L341) selects a spelling for each byte it examines. A byte other than `i` or `r` produces an empty byte buffer. The old scan used a numeric miss. Restoring it removes **1,049,003 buffers** in both modes. All other pool counts stay fixed.
-- The [checker](../src/checker/unit_recursion_identity.rt#L208) puts the initial type on a work list before it knows whether there is an intersection to traverse. The old helper handled simple types directly. Work lists created at this site went from 15,345 to 1,528,770. Restoring the old helper removes **1,513,425 type lists** in the full check. All other pool counts stay fixed.
+Writing files gives a similar picture. With every core, JavaScript takes us 145 ms and Theo 154 ms. With declarations and source maps it is 367 ms and 457 ms. On one fast core, declarations take us 648 ms and Theo 607 ms.
 
-Together the changes add **2,562,428 entries**. With both old modules, the rest of the newer snapshot saves **1,071,001 entries** relative to the older snapshot. That explains the observed net increase of 1,491,427. The intervening history includes functional changes too. Only the module swaps isolate these particular edits.
+## Where Theo's port is faster
 
-Fewer entries can cost more work. Restoring the earlier parser added 119 million frontend instructions despite saving over a million buffers. Restoring the earlier checker saved 509 million instructions in the full check. These are [whole-module comparisons](results/instructions.jsonl), so the changes include control flow as well as allocation.
+- **`--fast`.** His threads share one store of types, so none of them works out a type that another already has. Our checkers are processes and can't share types. This helps most where files use the same large types, as contracts and Effect do.
+- **Effect's own source.** With one thread ours executes 22% more instructions there.
+- **Many compilers at once.** Two at a time take ours 175 ms and Theo's 200 ms. Four take 286 ms and 246 ms, and eight take 587 ms and 443 ms. Four processes cost more memory and more page faults than four threads.
+- **Memory.** One process of ours peaks at 175 MiB on the benchmark project, against 137 MiB.
+- **Watch mode**, [below](#watch-mode).
 
-### The same operations on the Rust path
+## The output
 
-The 12 lines of `has_matching_recursion_identity` are byte-identical in [Theo's Rust source](https://github.com/pingdotgg/ts-rust/blob/c816e7c52171bf8da40db6a4e0e3febcfe086288/crates/ts_goport/src/checker/relater_p1.rs#L2668-L2679), [his first Rattle port](https://github.com/pingdotgg/ts-rattle/blob/8b3c3541572c84c2cc52c5ad210a009c75c7e3d9/crates/goport_core/src/checker/relater_p1.rs#L2738-L2749) and [his plain Rattle port](https://github.com/pingdotgg/ts-rattle/blob/7816fdbcce30d89ebb68157f62fccedd50874434/crates/goport_core/src/checker/relater_p1.rt#L2802-L2813). It visits intersection members recursively and compares other types directly. [Our source](https://github.com/none23/ts-baml/blob/ee21f18d6ba65140c28d6db0c9d1dec782c93a68/baml_src/ns_checker/recursion_identity.baml#L130-L163) keeps the traversal on an explicit stack. That avoids a native call for each level of nesting, but a single-element stack costs a whole list even for a simple type.
+Ours matches Go on all eleven projects, including the 4,721 lines of diagnostics for Effect's source. Theo's prints different diagnostics for Effect and drizzle-orm. His later TypeScript revision may explain that, and we didn't look into it. [The README](../README.md#verification) covers the corpus and the other tests.
 
-The module scan shows the same advantage for Rust. [The original](https://github.com/pingdotgg/ts-rust/blob/c816e7c52171bf8da40db6a4e0e3febcfe086288/crates/ts_goport/src/ast/utilities_p3.rs#L1618-L1646) and [the plain Rattle version](https://github.com/pingdotgg/ts-rattle/blob/7816fdbcce30d89ebb68157f62fccedd50874434/crates/goport_core/src/ast/utilities_p3.rt#L1631-L1659) search for either initial byte and compare borrowed slices. Neither needs to construct a buffer for a miss. Both choices were already present in Rust before the port.
+## What made it faster
 
-These examples explain a fraction of the cost. In the refactored port, the full check stored 6,173,039 explicit frame records occupying 389.7 MiB, about a quarter of its typed pool space. The older port used 393.3 MiB for frames. This larger cost is shared by the two BAML versions and depends on how our runtime represents them.
+- **Memory.** Every object is at a fixed address and a reference is four bytes. Facts about nodes, symbols and types that the BAML source keeps in maps are fields here.
+- **Recursion.** The BAML source walks trees and types with work stacks. This port uses plain recursive functions.
+- **Work done at build time.** The release holds TypeScript's own libraries already parsed and bound. Theo's does this too.
+- **Several processes.** Large programs are parsed, checked and written by several processes. User files are divided the way Go divides them. The library files are shared out, and a checker that is done takes files from a busy one.
+- **Doing less.** The checker remembers questions it gets asked again, and creates members of types when a comparison reaches them.
+- **Machine code.** The compiler inlines by a recorded profile. [Theo's layout tool](../third_party/README.md#build-tool) then puts the code that runs side by side.
 
-### Can we keep the refactor and avoid those allocations?
+[port/changes.patch](../port/changes.patch) has the changes to the BAML source. Nothing is kept between two runs.
 
-**Yes.** In a [copy of the BAML source](README.md#keep-the-helpers-and-change-when-they-allocate), we used `null` for a scan miss and checked a simple type directly before creating a work list. Intersections still use the iterative helper. The [patch](defer.patch) adds 21 lines of BAML and removes 12. It needed no changes to the translator. Regeneration changed exactly two Rattle modules.
+## Watch mode
 
-On the 395-file project, the edited port used **2,562,428 fewer entries** than the release, saving **58.65 MiB** of pool slots. All per-type counts and sizes matched the build that restored both old modules. The full check executed 62.30 billion instructions, 0.95% fewer than the release.
+[One file, edited 500 times](README.md#memory-across-watch-edits), adds 165 MiB of anonymous memory to our session, which starts at 14 MiB. Theo's goes from 5 to 8 MiB. Ours frees memory only when it exits, so restart a session that runs for days.
 
-The edited port matched Go on the inference probe, both project emits and [696 focused variants](results/deferred.json). The harness rejected four cases with obsolete settings, just as it did for the release. The BAML VM also matched all 11 variants we selected from that set. The full corpus comparison above uses the unedited compiler.
+## The first version
 
-This is the practical advantage of BAML as a continuing source of changes. We could fix both allocation patterns in the language where they arose and keep the smaller helpers in Rattle. The release remains a translation of the unedited snapshot.
-
-## What happens in watch mode
-
-**Long-lived sessions are the main limitation of this port.** In a [one-file watch project](README.md#memory-across-watch-edits) we alternated between valid and invalid assignments. All 6,303 initial builds and edits across the two experiments gave the expected diagnostic count.
-
-The port started smaller than the original BAML VM. With the refactored source, the port went from **29.5 to 290.5 MiB** over 500 edits. The VM went from **698.9 to 716.8 MiB**. During the last 250 edits the VM grew by 44 KiB and the port grew by 130.8 MiB. Both ran the same BAML logic behind our Python host. The port's arenas keep temporary records, strings and buffers until exit.
-
-The table shows **growth** in anonymous memory since the initial compile, in MiB. The first column is the median of [three independent sessions](results/watch.jsonl) per build. The last two columns come from [a separate longer session](results/watch-long.jsonl) on eight builds.
-
-| Implementation | 50 edits | 250 edits | 500 edits |
-| --- | ---: | ---: | ---: |
-| Refactored BAML → plain Rattle | 26.0 | 130.2 | 261.0 |
-| Earlier BAML → plain Rattle | 25.9 | 130.4 | 260.6 |
-| Refactored BAML in its VM | 22.8 | 17.8 | 17.8 |
-| Earlier BAML in its VM | 12.0 | 13.6 | 13.7 |
-| Theo's plain Rattle port | 2.2 | 3.1 | 3.3 |
-| Microsoft Go, same TypeScript revision | 5.3 | 5.2 | 5.4 |
-| Rust, same TypeScript revision | 4.7 | 6.3 | 8.3 |
-| Refactored BAML → Rattle, before caching | 37.5 | 180.7 | 357.6 |
-| Earlier BAML → Rattle, before caching | 37.5 | — | — |
-| Refactored BAML → Rattle, after caching | 25.8 | — | — |
-| Refactored BAML → rustc, before caching | 35.9 | — | — |
-| Earlier BAML → rustc, before caching | 35.9 | — | — |
-| Theo's later Rust starting point | 1.9 | — | — |
-| Theo's initial Rattle port, rustc | 1.8 | — | — |
-| Theo's initial Rattle port, Rattle | 2.2 | — | — |
-
-Changing the BAML snapshot barely moved the Rattle result. Changing the way we store one table did. Each checker used to decode three integer arrays and a byte buffer from generated Unicode data. The arrays alone occupied about 8.8 MB more after 50 edits. In the earlier dialect build, [sharing the data per heap](../src/text/unit_js_case.rt#L106) while allocating a fresh table record for each checker cut median growth **31%**. The plain Rattle compiler also uses that cache.
-
-For an editor or a watch service, I would prioritize reclaiming that storage over further changes to the BAML helpers. These growth rates apply to this project and edit sequence.
+[An earlier study](https://github.com/none23/ts-rattle/blob/a45ba73975d9e3a6dc3c3eb42b7088ba03de719a/bench/RESULTS.md) compared the unchanged BAML source, translated to Rattle, with its BAML original and with Theo's ports. It covers what carried over from BAML and what the refactor of the BAML source changed.
