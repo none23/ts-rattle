@@ -32,7 +32,8 @@ def stage_port(dest):
     for pattern in (
         "port/*.py",
         "port/changes.patch",
-        "scripts/build*",
+        "scripts/*.py",
+        "scripts/build",
         "src/host.c",
         "src/driver.rt",
         "src/native.rt",

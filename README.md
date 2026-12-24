@@ -82,6 +82,17 @@ python3 -B tests/corpus.py target/controls/target/ts-rattle --lane types \
 
 The [recorded hashes](tests/results/corpus.json) identify the executables and raw result logs. The order in which Go rejects settings can vary when one case supplies two obsolete options. Elapsed times in harness errors can vary too. To compare runs, use the case, variant and outcome, and compare rejections against the listed settings.
 
+### Several checkers
+
+Without `--singleThreaded` a program with enough files is checked by four processes, each with a copy of the parsed program. User files are divided the way Go divides them, so diagnostics come out the same. The library files are shared out, and a checker that is done takes files from one that isn't. Workers also emit. [The test](tests/parallel.py) compares output, exit status and written files of [the benchmark project](bench/README.md#workload) with Go's and with a run in one process, for nine sets of options. Then it kills a random process in 40 more runs, and nothing may change.
+
+```sh
+python3 -B bench/prepare.py  # once
+python3 -B tests/parallel.py
+```
+
+`--extendedDiagnostics` adds up what each checker made. Those counts can vary from run to run, and they differ from Go's.
+
 ### The two differences with checking disabled
 
 Two cases discover missing globals during emission with checking disabled. `importSource18.ts` reports TS2318 for `AbstractModuleSource`. `importCallExpressionNoModuleKindSpecified.ts` reports TS2468 for `Promise`. The Go [test harness](https://github.com/microsoft/TypeScript/blob/fed0bf24149fb1ed36039212648bafdafc1ea10e/tsc/internal/testutil/harnessutil/harnessutil.go#L666-L693) runs two programs and wraps each diagnostic in a message about their different error counts. The BAML harness runs one program and reports each diagnostic directly.
@@ -127,7 +138,7 @@ Another 22 pipelined requests test simultaneous acquisition, independent leases,
 
 ### Internal tests and inferred types
 
-The original BAML fixtures live in a separate build under `target/controls`. This adds a dispatcher and a test-only walker for the native type and symbol baselines. [All 318 suites](tests/results/controls.jsonl) pass, covering 1,136 calls and 5,572 expected labels in order. [A patch](tests/cases/controls.patch) adapts the fixtures to structures that the port changed, such as maps that numbers key instead of strings. It removes assertions about details that are gone, for example that numbers of nodes from different files collide. Seven more suites test only such details and are [left out by name](tests/controls.py). Run the reference setup above first.
+The original BAML fixtures live in a separate build under `target/controls`. This adds a dispatcher and a test-only walker for the native type and symbol baselines. [All 317 suites](tests/results/controls.jsonl) pass, covering 1,135 calls and 5,566 expected labels in order. [A patch](tests/cases/controls.patch) adapts the fixtures to structures that the port changed, such as maps that numbers key instead of strings. It removes assertions about details that are gone, for example that numbers of nodes from different files collide. Eight more suites test only such details and are [left out by name](tests/controls.py). Run the reference setup above first.
 
 ```sh
 python3 -B tests/controls.py prepare

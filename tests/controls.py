@@ -20,6 +20,7 @@ CASES = TOOLS / "source"
 # Suites that inspect structures which the port replaced, so they have nothing to check here.
 LEFT_OUT = {
     "flow_cache_keys",  # 128-bit reference keys; strings now
+    "generated_name_identity",  # registering each node with a naming context; records on nodes now
     "indexed_instantiation_reentry",  # resumable instantiation frames; plain recursion now
     "nodebuilder_factory_seed",  # counted node numbers; addresses now
     "runtime_profiling",  # trace blocks of the BAML runtime
