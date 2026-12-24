@@ -77,9 +77,9 @@ pub fn post_no_more_tasks() -> () {
     crate::post_no_more_tasks()
 }
 
-// For a worker, which ends here if there are no more.
+// For a worker. Null if there are no more.
 #[inline(always)]
-pub fn next_task() -> i64 {
+pub fn next_task() -> Option<i64> {
     crate::next_task()
 }
 
@@ -87,6 +87,11 @@ pub fn next_task() -> i64 {
 #[inline(always)]
 pub fn take(number: i64) -> bool {
     crate::take(number)
+}
+
+#[inline(always)]
+pub fn is_taken(number: i64) -> bool {
+    crate::is_taken(number)
 }
 
 // What a worker makes from now on is for the first process, until it hands that over.
@@ -175,7 +180,15 @@ pub fn program_workers(
                 compiler::use_own_room();
                 compiler::hand_over_72(compiler::copied_emitted_part(part));
             };
-            task = compiler::next_task();
+            let next = compiler::next_task();
+            if (next).is_none() {
+                compiler::help_others(state, characters, owners);
+                compiler::end_worker();
+            };
+            task = match next {
+                Some(_value1) => _value1,
+                None => 0i64,
+            };
         };
     }
     put!(state, workers, Some(workers));
@@ -631,14 +644,24 @@ pub fn checked_part(
     owners: List<i64>,
     number: i64,
 ) -> Id<compiler::CheckedPart> {
-    let places: List<i64> = list_to_push::<i64>();
-    let diagnostics: List<List<Id<diagnostics::Diagnostic>>> = list_to_push::<List<Id<diagnostics::Diagnostic>>>();
+    let mut places: List<i64> = list_to_push::<i64>();
+    let mut diagnostics: List<List<Id<diagnostics::Diagnostic>>> = list_to_push::<List<Id<diagnostics::Diagnostic>>>();
     let files = state.get().includes.get().files.get().files;
+    // Files of this part that another process has begun with.
+    let _left_frame = crate::locals();
+    let left: List<i64> = _left_frame.list::<i64>();
     {
         let mut i = 0i64;
         while (i < files.length()) {
             {
                 if (owners.item(i) != number) {
+                    {
+                        i = (i).checked_add(1i64).unwrap();
+                        continue;
+                    };
+                };
+                if (!compiler::take(i)) {
+                    left.push(i);
                     {
                         i = (i).checked_add(1i64).unwrap();
                         continue;
@@ -680,8 +703,49 @@ pub fn checked_part(
             i = (i).checked_add(1i64).unwrap();
         }
     }
+    let _late_frame = crate::locals();
+    let late: Map<i64, List<Id<diagnostics::Diagnostic>>> = _late_frame.map::<i64, List<Id<diagnostics::Diagnostic>>>();
+    for mut i in left.walk() {
+        // With the types that are here by now, this can be faster than to wait for the other one.
+        if compiler::is_taken((files.length()).checked_add(i).unwrap()) {
+            continue;
+        };
+        let found = match compiler::program_semantic_diagnostics(state, files.item(i), characters, None, None) {
+            Some(_value3) => _value3,
+            None => new_list::<Id<diagnostics::Diagnostic>>(),
+        };
+        if (found.length() != 0i64) {
+            late.insert(i, found);
+        }
+    }
+    if (late.length() != 0i64) {
+        {
+            let mut i = 0i64;
+            while (i < places.length()) {
+                {
+                    late.insert(places.item(i), diagnostics.item(i));
+                };
+                i = (i).checked_add(1i64).unwrap();
+            }
+        }
+        places = new_list::<i64>();
+        diagnostics = new_list::<List<Id<diagnostics::Diagnostic>>>();
+        {
+            let mut i = 0i64;
+            while (i < files.length()) {
+                {
+                    let found = late.lookup(i);
+                    if (found).is_some() {
+                        places.push(i);
+                        diagnostics.push((found).unwrap());
+                    }
+                };
+                i = (i).checked_add(1i64).unwrap();
+            }
+        }
+    };
     let globals = match compiler::program_global_diagnostics(state, characters) {
-        Some(_value3) => _value3,
+        Some(_value4) => _value4,
         None => new_list::<Id<diagnostics::Diagnostic>>(),
     };
     alloc(compiler::CheckedPart {
@@ -693,11 +757,105 @@ pub fn checked_part(
     })
 }
 
+// A worker that has done all of its tasks checks files that nobody has begun with, and tells
+// their owners which of them have no errors. Nobody waits for it. The words of an error can
+// depend on what the same checker had to do before, so the owner looks for all others itself.
+pub fn help_others(
+    state: Id<compiler::ProgramFileState>,
+    characters: Id<scanner::CharacterTables>,
+    owners: List<i64>,
+) -> () {
+    let checker = state.get().checker;
+    let files = state.get().includes.get().files.get().files;
+    while (checker).is_some() {
+        {
+            let reported = (checker).unwrap().get().diagnostics.get().reported;
+            let place = compiler::file_of_busiest(state, owners);
+            if (place).is_none() {
+                return ();
+            };
+            if (!compiler::take((place).unwrap())) {
+                continue;
+            };
+            let found = match compiler::program_semantic_diagnostics(
+                state,
+                files.item((place).unwrap()),
+                characters,
+                None,
+                None,
+            ) {
+                Some(_value1) => _value1,
+                None => no_items::<Id<diagnostics::Diagnostic>>(),
+            };
+            if ((found.length() == 0i64) && ((checker).unwrap().get().diagnostics.get().reported == reported)) {
+                compiler::take((files.length()).checked_add((place).unwrap()).unwrap());
+            }
+        };
+    }
+    ()
+}
+
+// The last file that the process with the most left has not come to yet. Null if nobody has
+// enough left for another checker to make the types for it.
+pub fn file_of_busiest(state: Id<compiler::ProgramFileState>, owners: List<i64>) -> Option<i64> {
+    let files = state.get().includes.get().files.get().files;
+    let _left_frame = crate::locals();
+    let left: List<i64> = _left_frame.list::<i64>();
+    let _last_frame = crate::locals();
+    let last: List<i64> = _last_frame.list::<i64>();
+    {
+        let mut i = 0i64;
+        while (i < owners.length()) {
+            {
+                let owner = owners.item(i);
+                if (((owner == (1i64).checked_neg().unwrap()) || compiler::is_taken(i))
+                    || compiler::compiler_ProgramFileState_skip_type_checking(state, files.item(i), false))
+                {
+                    {
+                        i = (i).checked_add(1i64).unwrap();
+                        continue;
+                    };
+                };
+                while (left.length() <= owner) {
+                    {
+                        left.push(0i64);
+                        last.push(0i64);
+                    };
+                }
+                left.replace(
+                    owner,
+                    (left.item(owner))
+                        .checked_add(files.item(i).get().text.length())
+                        .unwrap(),
+                );
+                last.replace(owner, i);
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    let mut most = 20000i64;
+    let mut result: Option<i64> = None;
+    {
+        let mut i = 0i64;
+        while (i < left.length()) {
+            {
+                if (left.item(i) > most) {
+                    most = left.item(i);
+                    result = Some(last.item(i));
+                }
+            };
+            i = (i).checked_add(1i64).unwrap();
+        }
+    }
+    result
+}
+
 // In Go one checker has all of lib.dom.d.ts. The others often wait for it. What a declaration
 // in there has to say does not depend on who checks it.
 pub fn share_library_files(state: Id<compiler::ProgramFileState>, owners: List<i64>) -> () {
     let files = state.get().includes.get().files.get().files;
-    let mut part = 0i64;
+    // After the numbers for the files, and for those that others have found no errors in.
+    let mut part = (2i64).checked_mul(files.length()).unwrap();
     {
         let mut i = 0i64;
         while (i < files.length()) {

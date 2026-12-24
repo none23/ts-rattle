@@ -172,12 +172,10 @@ NATIVE = {
     "checker.type_list_prefix": "list_prefix",
     "ast.taken": "taken",
     "compiler.prebuilt_files": "prebuilt_files",
-    "compiler.memory_position": "memory_position",
     "ast.jsdoc_admission": "jsdoc_admission",
     "binder.own_symbol_number": "own_number",
     "binder.own_node_number": "own_number",
     "compiler.as_name": "as_name",
-    "compiler.own_memory": "own_memory",
     "compiler.processor_count": "processor_count",
     "compiler.start_workers": "start_workers",
     "compiler.use_own_room": "use_own_room",
@@ -185,6 +183,7 @@ NATIVE = {
     "compiler.post_no_more_tasks": "post_no_more_tasks",
     "compiler.next_task": "next_task",
     "compiler.take": "take",
+    "compiler.is_taken": "is_taken",
     "compiler.hand_over": "hand_over",
     "compiler.handed_over": "handed_over",
     "compiler.copied_bytes": "copied_bytes",
@@ -386,6 +385,9 @@ RARE = {
         "write_type", "name_type", "containing_type", "deferred_type", "key_type", "alias", "second_origin",
     },
 }
+# What a checker writes to objects that may come with the program. Those have a table for it
+# (`aside`).
+ASIDE = {("ast.Node", "links"), ("ast.Symbol", "links")}
 # Numbers that only tell the objects of a class apart and say which of two is older. The address
 # does that too, so these fields don't exist.
 PLACES = {
@@ -1004,6 +1006,8 @@ class Lower:
                 code = f"{value}.rare.and_then(|rare| rare.get().{rust(key)})"
             if (r.ty, key) in PLACES:
                 return Expr("int", f"crate::place_number({r.code})")
+            if (r.ty, key) in ASIDE:
+                return Expr(fields[key], f"crate::aside({r.code}, &{code})")
             if (r.ty, key) in SMALL:
                 return Expr(fields[key], f"{code}.variant()")
             if r.ty == "checker.TypeMapper" and key == "data":
@@ -1573,6 +1577,8 @@ class Lower:
             def write(val):
                 if (obj.ty, key) == ("checker.TypeMapper", "serial"):
                     return f"crate::set_serial({obj.code}, {val});"
+                if (obj.ty, key) in ASIDE:
+                    return f"set_aside!({obj.code}, {rust(key)}, {val});"
                 val = self.port.storing(obj.ty, key, val)
                 if key in RARE.get(obj.ty, ()):
                     return f"put_rare!({obj.code}, {rust(key)}, {val}, {path(obj.ty)}Rare);"

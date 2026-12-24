@@ -70,8 +70,8 @@ pub struct Root {
     // Who gets past this has to ask for more pages.
     filled: usize,
     helper: Helper,
-    // Where the heap that comes with the program ends.
-    image_end: usize,
+    // What this run has loaded starts here.
+    loaded_from: usize,
     // How much of the program is in the room of workers.
     elsewhere: usize,
     // The last key that a map with an index did not have.
@@ -233,25 +233,51 @@ unsafe extern "C" {
     fn ts_literals(at: usize) -> usize;
     fn ts_image(at: usize, names: usize) -> i32;
     fn ts_fill(at: usize, size: usize);
-    fn ts_own(from: usize, to: usize);
     fn ts_start_helper(top: *mut AtomicUsize) -> i32;
+}
+
+// The first write to a page of the objects that come with the program takes a copy of it, in each
+// process. A field that checkers write to many of them has a place in a table instead, for each
+// 32 bytes of the objects. All later objects start after IMAGE_LIMIT and have it themselves.
+const IMAGE_LIMIT: usize = BASE + (64 << 20);
+const ASIDE: usize = BASE + (28 << 30);
+
+#[inline(always)]
+pub fn aside_place<T, F: Copy>(object: Id<T>, field: *const F) -> *mut F {
+    assert!(size_of::<T>() >= 32 && size_of::<F>() == 4);
+    if object.slot() < (IMAGE_LIMIT >> 3) as u32 {
+        return (ASIDE - (BASE >> 3) + (object.slot() & !3) as usize) as *mut F;
+    }
+    field as *mut F
+}
+#[inline(always)]
+pub fn aside<T, F: Copy>(object: Id<T>, field: &F) -> F {
+    unsafe { *aside_place(object, field) }
+}
+macro_rules! set_aside {
+    ($id:expr, $key:ident, $value:expr) => {{
+        let target = $id;
+        let new_value = $value;
+        unsafe { *crate::aside_place(target, &raw const (*target.ptr()).$key) = new_value };
+    }};
 }
 
 pub fn start_heap() {
     unsafe {
-        if ts_map(BASE, SIZE) != 0 {
+        if ts_map(BASE, SIZE) != 0 || ts_map(ASIDE, (IMAGE_LIMIT - BASE) >> 3) != 0 {
             eprintln!("ts-rattle: could not reserve the compiler heap");
             std::process::exit(1);
         }
         if ts_image(BASE, strings::NAMES) != 0 {
-            (*root()).filled = (*root()).top.load(Ordering::Relaxed);
-            (*root()).image_end = (*root()).filled;
+            (*root()).loaded_from = IMAGE_LIMIT;
+            assert!(heap_end() <= IMAGE_LIMIT);
             (*root()).helper = Helper::None;
+            move_heap(IMAGE_LIMIT);
             return;
         }
         let end = LITERALS + ts_literals(LITERALS);
         (*root()).top.store((end + 15) & !15, Ordering::Relaxed);
-        (*root()).image_end = end;
+        (*root()).loaded_from = end;
         (*root()).locals = LOCALS;
         strings::more_names();
     }
@@ -272,26 +298,9 @@ pub fn own_number<T>(object: Id<T>) -> Option<i64> {
     if SERVER { None } else { Some(object.slot() as i64) }
 }
 
-pub fn memory_position() -> i64 {
-    unsafe { (*root()).top.load(Ordering::Relaxed) as i64 }
-}
-
-// The huge pages around this part of the image become this process's own. The image ends on
-// a page that also has what came later.
-pub fn own_memory(start: i64, end: i64) {
-    const HUGE: usize = 2 << 20;
-    unsafe {
-        let (from, to) = (start as usize & !(HUGE - 1), (end as usize).next_multiple_of(HUGE));
-        let to = to.min((*root()).image_end & !(HUGE - 1));
-        if from >= BASE && from < to && to - from >= 2 * HUGE {
-            ts_own(from, to);
-        }
-    }
-}
-
 // How many bytes the program takes that this run has loaded.
 pub fn loaded() -> usize {
-    unsafe { heap_end() - (*root()).image_end + (*root()).elsewhere }
+    unsafe { heap_end() - (*root()).loaded_from + (*root()).elsewhere }
 }
 
 // The heap as it is now, for later runs of this program to start with. It holds no address

@@ -108,21 +108,6 @@ void ts_fill(size_t at, size_t size) {
 #endif
 }
 
-// Put a copy of these pages in their place, in huge pages.
-void ts_own(size_t from, size_t to) {
-    size_t size = to - from, huge = 2 << 20;
-    char *room = mmap(NULL, size + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (room == MAP_FAILED) return;
-    size_t before = -(size_t)room & (huge - 1);
-    char *copy = room + before;
-    madvise(copy, size, MADV_HUGEPAGE);
-    memcpy(copy, (void *)from, size);
-    // The old pages may be gone if this fails.
-    if (mremap(copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)from) != (void *)from) _exit(1);
-    if (before) munmap(room, before);
-    munmap(copy + size, huge - before);
-}
-
 // The build appends a first heap to the program: its pages, those with its names, a mark
 // and both sizes. Every process gets its own copy of the pages that it changes.
 int ts_image(size_t at, size_t names_at) {

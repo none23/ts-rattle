@@ -549,14 +549,15 @@ index 0000000..c05a3d4
 +    };
 +}
 diff --git a/ns_ast/clone.baml b/ns_ast/clone.baml
-index 414b9e2..551e96d 100644
+index 414b9e2..d26c168 100644
 --- a/ns_ast/clone.baml
 +++ b/ns_ast/clone.baml
-@@ -89,6 +89,7 @@ function clone_source_file_data(factory: Factory, file: SourceFile, mode: CloneM
+@@ -89,6 +89,8 @@ function clone_source_file_data(factory: Factory, file: SourceFile, mode: CloneM
      result.type_references = file.type_references;
      result.lib_references = file.lib_references;
      result.commonjs_module_indicator = file.commonjs_module_indicator;
-+    result.has_expando_assignments = file.has_expando_assignments;
++    result.expando_assignments = file.expando_assignments;
++    result.exported_names = file.exported_names;
      result.external_module_indicator = file.external_module_indicator;
      let mapper_info = file.content_mapper_info;
      if (mapper_info != null) {
@@ -710,10 +711,10 @@ index 3aa639f..78bc7b6 100644
          match (data) {
              SourceFile => {
 diff --git a/ns_ast/source_file.baml b/ns_ast/source_file.baml
-index bcd60d1..90d93c2 100644
+index bcd60d1..4ac5274 100644
 --- a/ns_ast/source_file.baml
 +++ b/ns_ast/source_file.baml
-@@ -3,15 +3,27 @@ class SourceFile {
+@@ -3,15 +3,29 @@ class SourceFile {
      hash: SourceFileHash,
      content_mapper_info: ContentMapperSourceFileInfo?,
      is_bound: bool,
@@ -728,8 +729,10 @@ index bcd60d1..90d93c2 100644
      symbol_count: int,
      bind_diagnostics: root.diagnostics.Diagnostic[]?,
      commonjs_module_indicator: Node?,
-+    // The binder met an assignment to a property that may declare a member of a function.
-+    has_expando_assignments: bool,
++    // What the binder met of these unless this is a declaration file: assignments to a property
++    // that may declare a member of a function, and export specifiers and assignments.
++    expando_assignments: Node[],
++    exported_names: Node[],
      global_exports: SymbolTable?,
      pattern_ambient_modules: PatternAmbientModule[],
      file_name: uint8array,
@@ -741,7 +744,7 @@ index bcd60d1..90d93c2 100644
      statements: NodeList,
      eof: Node,
      script_kind: int,
-@@ -25,6 +37,10 @@ class SourceFile {
+@@ -25,6 +39,10 @@ class SourceFile {
      jsdoc_diagnostics: root.diagnostics.Diagnostic[]?,
      jsdoc_infos: JSDocInfo[],
      jsdoc_cache: map<string, JSDocInfo[]>,
@@ -752,7 +755,7 @@ index bcd60d1..90d93c2 100644
      jsdoc_admission: baml.sync.Semaphore,
      reparsed_clones: Node[],
      has_lazy_jsdoc: bool,
-@@ -41,6 +57,12 @@ class SourceFile {
+@@ -41,6 +59,12 @@ class SourceFile {
      uses_uri_style_node_core_modules: int,
  }
  
@@ -765,7 +768,7 @@ index bcd60d1..90d93c2 100644
  // Two unsigned 64-bit words supplied by the parse-cache host.
  class SourceFileHash {
      high: bigint,
-@@ -95,15 +117,20 @@ function source_file_data(
+@@ -95,15 +119,21 @@ function source_file_data(
          hash: SourceFileHash { high: 0n, low: 0n },
          content_mapper_info: null,
          is_bound: false,
@@ -775,7 +778,8 @@ index bcd60d1..90d93c2 100644
          symbol_count: 0,
          bind_diagnostics: null,
          commonjs_module_indicator: null,
-+        has_expando_assignments: false,
++        expando_assignments: [],
++        exported_names: [],
          global_exports: null,
          pattern_ambient_modules: [],
          file_name: options.file_name,
@@ -786,7 +790,7 @@ index bcd60d1..90d93c2 100644
          statements,
          eof,
          script_kind: 0,
-@@ -117,6 +144,8 @@ function source_file_data(
+@@ -117,6 +147,8 @@ function source_file_data(
          jsdoc_diagnostics: null,
          jsdoc_infos: [],
          jsdoc_cache: {},
@@ -795,6 +799,30 @@ index bcd60d1..90d93c2 100644
          jsdoc_admission: jsdoc_admission(),
          reparsed_clones: [],
          has_lazy_jsdoc: false,
+@@ -139,3 +171,23 @@ class PatternAmbientModule {
+     star_index: int,
+     symbol: Symbol,
+ }
++
++class NodesByPosition {
++    nodes: Node[],
++}
++
++implement root.sort.Data for NodesByPosition {
++    function length(self) -> int throws never { self.nodes.length() }
++    function compare(self, a: int, b: int) -> int throws never { self.nodes[a].start - self.nodes[b].start }
++    function swap(self, a: int, b: int) -> void throws never {
++        let node = self.nodes[a];
++        self.nodes[a] = self.nodes[b];
++        self.nodes[b] = node;
++    }
++}
++
++// The binder visits functions first.
++function in_file_order(nodes: Node[]) -> Node[] throws never {
++    if (nodes.length() > 1) { root.sort.sort(NodesByPosition { nodes }); }
++    nodes
++}
 diff --git a/ns_ast/subtree_facts.baml b/ns_ast/subtree_facts.baml
 index 34b5cb1..26aefbd 100644
 --- a/ns_ast/subtree_facts.baml
@@ -1734,19 +1762,19 @@ index 2cd3eba..e9aeeea 100644
              let type = links.containing_type ?? baml.sys.panic("Mapped property value links have no containing type");
              let mapped = root.checker.first_declaration(type.symbol);
 diff --git a/ns_binder/assignments.baml b/ns_binder/assignments.baml
-index 130641c..62d68ee 100644
+index 130641c..6f28b8a 100644
 --- a/ns_binder/assignments.baml
 +++ b/ns_binder/assignments.baml
-@@ -301,6 +301,7 @@ function parent_of_property_assignment(node: Node) -> Node throws never {
- }
+@@ -302,6 +302,7 @@ function parent_of_property_assignment(node: Node) -> Node throws never {
  
  function bind_deferred_expando_assignments(b: Binder) -> void {
-+    b.file.has_expando_assignments = b.expando_assignments.length() != 0;
      for (let info in b.expando_assignments) {
++        if (!b.file.is_declaration_file) { b.file.expando_assignments.push(info.node); }
          b.container = info.container;
          b.block_scope_container = info.block_scope_container;
+         let node = info.node;
 diff --git a/ns_binder/bind.baml b/ns_binder/bind.baml
-index 05bdea2..7f1bb5b 100644
+index 05bdea2..33da0d1 100644
 --- a/ns_binder/bind.baml
 +++ b/ns_binder/bind.baml
 @@ -11,10 +11,10 @@ function bind_source_file(
@@ -1839,7 +1867,7 @@ index 05bdea2..7f1bb5b 100644
          }
          if (b.seen_parse_error) {
              subtree_has_error = true;
-@@ -52,6 +95,43 @@ function bind(b: Binder, node: Node?) -> void {
+@@ -52,6 +95,47 @@ function bind(b: Binder, node: Node?) -> void {
      }
  }
  
@@ -1880,10 +1908,30 @@ index 05bdea2..7f1bb5b 100644
 +    }
 +}
 +
++function note_exported_name(b: Binder, node: Node) -> void throws never {
++    if (!b.file.is_declaration_file) { b.file.exported_names.push(node); }
++}
++
  function bind_binary_expression(b: Binder, node: Node) -> void {
      match (root.ast.assignment_declaration_kind(node)) {
          1 => {
-@@ -359,10 +439,6 @@ function bind_each(b: Binder, nodes: Node[]) -> void {
+@@ -304,6 +388,7 @@ function bind_worker(b: Binder, node: Node) -> void {
+             | root.ast.Kind.ImportSpecifier
+             | root.ast.Kind.ExportSpecifier =>
+         {
++            if (node.kind == root.ast.Kind.ExportSpecifier) { note_exported_name(b, node); }
+             declare_in_container(
+                 b,
+                 node,
+@@ -328,6 +413,7 @@ function bind_worker(b: Binder, node: Node) -> void {
+             bind_export_declaration(b, node);
+         },
+         root.ast.Kind.ExportAssignment => {
++            note_exported_name(b, node);
+             bind_export_assignment(b, node);
+         },
+         root.ast.Kind.SourceFile => {
+@@ -359,10 +445,6 @@ function bind_each(b: Binder, nodes: Node[]) -> void {
      }
  }
  
@@ -5789,6 +5837,51 @@ index 0237589..84d94ef 100644
          }
      }
  }
+diff --git a/ns_checker/checker_declaration_emit.baml b/ns_checker/checker_declaration_emit.baml
+index f2e0f84..bf80d21 100644
+--- a/ns_checker/checker_declaration_emit.baml
++++ b/ns_checker/checker_declaration_emit.baml
+@@ -34,6 +34,13 @@ function checker_declaration_emit_precalculate(
+         return;
+     }
+     checker.declaration_emit_visibility_marked[key] = true;
++    // Native walks the whole file for these. Only CommonJS exports can be anywhere else.
++    if (file.commonjs_module_indicator == null) {
++        for (let name in root.ast.in_file_order(file.exported_names)) {
++            checker_declaration_emit_mark_name(resolver, name);
++        }
++        return;
++    }
+     for (let child in node.children()) {
+         checker_declaration_emit_alias_visit(resolver, child);
+     }
+@@ -42,6 +49,16 @@ function checker_declaration_emit_precalculate(
+ function checker_declaration_emit_alias_visit(
+     resolver: CheckerDeclarationEmitResolver,
+     node: root.ast.Node,
++) -> void {
++    checker_declaration_emit_mark_name(resolver, node);
++    for (let child in node.children()) {
++        checker_declaration_emit_alias_visit(resolver, child);
++    }
++}
++
++function checker_declaration_emit_mark_name(
++    resolver: CheckerDeclarationEmitResolver,
++    node: root.ast.Node,
+ ) -> void {
+     let expression: root.ast.Node? = null;
+     if (
+@@ -63,9 +80,6 @@ function checker_declaration_emit_alias_visit(
+     if (expression != null && expression.kind == root.ast.Kind.Identifier) {
+         checker_declaration_emit_mark_aliases(resolver, expression);
+     }
+-    for (let child in node.children()) {
+-        checker_declaration_emit_alias_visit(resolver, child);
+-    }
+ }
+ 
+ function checker_declaration_emit_mark_aliases(
 diff --git a/ns_checker/checker_declaration_names_collisions.baml b/ns_checker/checker_declaration_names_collisions.baml
 index 5bc90a6..e5f1c3d 100644
 --- a/ns_checker/checker_declaration_names_collisions.baml
@@ -32492,34 +32585,20 @@ index 0000000..75d7c31
 +}
 diff --git a/ns_compiler/prebuilt.baml b/ns_compiler/prebuilt.baml
 new file mode 100644
-index 0000000..6ae05ad
+index 0000000..15b7a6e
 --- /dev/null
 +++ b/ns_compiler/prebuilt.baml
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,58 @@
 +// Library files that the build of the program has parsed and bound. They come with its
 +// initial memory, so a compile only has to see that the text on disk is the same.
 +class PrebuiltFile {
 +    text: uint8array,
 +    // Null once a program has taken it. It may change the file from then on.
 +    file: root.ast.SourceFile?,
-+    // Where its syntax and its symbols are in memory.
-+    start: int,
-+    end: int,
 +}
 +
 +// Written in Rattle: by base name, and empty in a program built without them.
 +function prebuilt_files() -> map<uint8array, PrebuiltFile> throws never { {} }
-+// Where the next object goes.
-+function memory_position() -> int throws never { 0 }
-+// Copies this part of the initial memory for the process, as far as that pays.
-+function own_memory(start: int, end: int) -> void throws never {}
-+
-+// A check changes something on nearly every page of a file. For a large one it is faster to
-+// copy all of them at once than each at its first change.
-+function own_prebuilt_file(file: root.ast.SourceFile) -> void throws never {
-+    let known = prebuilt_files().get(root.path.base_file_name(file.file_name));
-+    if (known != null && file.first_part == null && !has_threads()) { own_memory(known.start, known.end); }
-+}
 +
 +function prebuild_files(names: uint8array[], texts: uint8array[]) -> void {
 +    let characters = root.scanner.character_tables();
@@ -32531,7 +32610,6 @@ index 0000000..6ae05ad
 +            path_key: names[i],
 +            module_options: root.ast.ExternalModuleIndicatorOptions { jsx: false, force: false },
 +        };
-+        let start = memory_position();
 +        let file = root.contentmapper.parse_mapped_source(options, texts[i], 3, characters, cases);
 +        let context = root.binder.binding_context();
 +        let node = file.node ?? baml.sys.panic("Library file has no node");
@@ -32540,7 +32618,7 @@ index 0000000..6ae05ad
 +        if (context.private_symbols.length() == 0 && context.pattern_nodes.length() == 0) {
 +            file.is_bound = false;
 +            file.is_prebound = true;
-+            known[names[i]] = PrebuiltFile { text: texts[i], file, start, end: memory_position() };
++            known[names[i]] = PrebuiltFile { text: texts[i], file };
 +        }
 +    }
 +}
@@ -32598,7 +32676,7 @@ index 20c363d..751991e 100644
      if (redirects != null) {
          for (let key in redirects.keys().collect()) {
 diff --git a/ns_compiler/program_check.baml b/ns_compiler/program_check.baml
-index 698cc9c..1fe7e08 100644
+index 698cc9c..c870e05 100644
 --- a/ns_compiler/program_check.baml
 +++ b/ns_compiler/program_check.baml
 @@ -1,5 +1,5 @@
@@ -32608,14 +32686,6 @@ index 698cc9c..1fe7e08 100644
  
  // GetTypeChecker: checker creation binds every file first.
  function program_type_checker(
-@@ -46,6 +46,7 @@ function program_semantic_diagnostics(
-     if (state.skip_type_checking(file, false)) {
-         return null;
-     }
-+    own_prebuilt_file(file);
-     let checker_slot = root.compiler.program_checker_slot(); defer { checker_slot.release(); }
-     let checker = root.compiler.program_acquire_checker(state, characters, root.compiler.program_checker_context(checker_request), checker_slot, file = file);
-     semantic_diagnostics_with_checker(
 diff --git a/ns_compiler/program_diagnostics.baml b/ns_compiler/program_diagnostics.baml
 index 36c908a..c8377d1 100644
 --- a/ns_compiler/program_diagnostics.baml
@@ -32683,10 +32753,10 @@ index eccf083..e113fa1 100644
          return baml.sys.panic("SourceFile node is missing");
 diff --git a/ns_compiler/program_workers.baml b/ns_compiler/program_workers.baml
 new file mode 100644
-index 0000000..a820e4a
+index 0000000..8a53e8b
 --- /dev/null
 +++ b/ns_compiler/program_workers.baml
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,620 @@
 +// Several processes check and emit one program. Each has a checker of its own for its files. A
 +// worker starts as a copy of the first process, so it has the bound program, and nothing that it
 +// changes is visible to another one. It does the tasks that the first process posts, one after
@@ -32756,10 +32826,11 @@ index 0000000..a820e4a
 +function post_task(task: int) -> void throws never {}
 +// Each worker ends when it has done its tasks.
 +function post_no_more_tasks() -> void throws never {}
-+// For a worker, which ends here if there are no more.
-+function next_task() -> int throws never { 0 }
++// For a worker. Null if there are no more.
++function next_task() -> int? throws never { null }
 +// Whether no process has taken the one with that number yet. This one has it then.
 +function take(number: int) -> bool throws never { true }
++function is_taken(number: int) -> bool throws never { false }
 +// What a worker makes from now on is for the first process, until it hands that over.
 +function use_own_room() -> void throws never {}
 +function hand_over<T>(part: T) -> void throws never {}
@@ -32802,7 +32873,12 @@ index 0000000..a820e4a
 +            use_own_room();
 +            hand_over(copied_emitted_part(part));
 +        }
-+        task = next_task();
++        let next = next_task();
++        if (next == null) {
++            help_others(state, characters, owners);
++            end_worker();
++        }
++        task = next ?? 0;
 +    }
 +    state.workers = workers;
 +    workers
@@ -33045,8 +33121,11 @@ index 0000000..a820e4a
 +    let places: int[] = [];
 +    let diagnostics: root.diagnostics.Diagnostic[][] = [];
 +    let files = state.includes.files.files;
++    // Files of this part that another process has begun with.
++    let left: int[] = [];
 +    for (let i = 0; i < files.length(); i += 1) {
 +        if (owners[i] != number) { continue; }
++        if (!take(i)) { left.push(i); continue; }
 +        let found = program_semantic_diagnostics(state, files[i], characters) ?? [];
 +        if (found.length() != 0) {
 +            places.push(i);
@@ -33058,15 +33137,74 @@ index 0000000..a820e4a
 +        if (owners[i] != EVERYBODY) { continue; }
 +        for (let diagnostic in program_semantic_diagnostics(state, files[i], characters) ?? []) { shared.push(diagnostic); }
 +    }
++    let late: map<int, root.diagnostics.Diagnostic[]> = {};
++    for (let i in left) {
++        // With the types that are here by now, this can be faster than to wait for the other one.
++        if (is_taken(files.length() + i)) { continue; }
++        let found = program_semantic_diagnostics(state, files[i], characters) ?? [];
++        if (found.length() != 0) { late[i] = found; }
++    }
++    if (late.length() != 0) {
++        for (let i = 0; i < places.length(); i += 1) { late[places[i]] = diagnostics[i]; }
++        places = [];
++        diagnostics = [];
++        for (let i = 0; i < files.length(); i += 1) {
++            let found = late.get(i);
++            if (found != null) { places.push(i); diagnostics.push(found); }
++        }
++    }
 +    let globals = program_global_diagnostics(state, characters) ?? [];
 +    CheckedPart { places, diagnostics, shared, globals, counts: checker_counts(state) }
 +}
++
++// A worker that has done all of its tasks checks files that nobody has begun with, and tells
++// their owners which of them have no errors. Nobody waits for it. The words of an error can
++// depend on what the same checker had to do before, so the owner looks for all others itself.
++function help_others(state: ProgramFileState, characters: root.scanner.CharacterTables, owners: int[]) -> void {
++    let checker = state.checker;
++    let files = state.includes.files.files;
++    while (checker != null) {
++        let reported = checker.diagnostics.reported;
++        let place = file_of_busiest(state, owners);
++        if (place == null) { return; }
++        if (!take(place)) { continue; }
++        let found = program_semantic_diagnostics(state, files[place], characters) ?? [];
++        if (found.length() == 0 && checker.diagnostics.reported == reported) { take(files.length() + place); }
++    }
++}
++
++// The last file that the process with the most left has not come to yet. Null if nobody has
++// enough left for another checker to make the types for it.
++function file_of_busiest(state: ProgramFileState, owners: int[]) -> int? throws never {
++    let files = state.includes.files.files;
++    let left: int[] = [];
++    let last: int[] = [];
++    for (let i = 0; i < owners.length(); i += 1) {
++        let owner = owners[i];
++        if (owner == EVERYBODY || is_taken(i) || state.skip_type_checking(files[i], false)) { continue; }
++        while (left.length() <= owner) { left.push(0); last.push(0); }
++        left[owner] += files[i].text.length();
++        last[owner] = i;
++    }
++    let most = HELP_FROM;
++    let result: int? = null;
++    for (let i = 0; i < left.length(); i += 1) {
++        if (left[i] > most) {
++            most = left[i];
++            result = last[i];
++        }
++    }
++    result
++}
++
++const HELP_FROM = 20000;
 +
 +// In Go one checker has all of lib.dom.d.ts. The others often wait for it. What a declaration
 +// in there has to say does not depend on who checks it.
 +function share_library_files(state: ProgramFileState, owners: int[]) -> void throws never {
 +    let files = state.includes.files.files;
-+    let part = 0;
++    // After the numbers for the files, and for those that others have found no errors in.
++    let part = 2 * files.length();
 +    for (let i = 0; i < files.length(); i += 1) {
 +        if (
 +            state.includes.files.lib_files.has(files[i].path_key.to_hex())
@@ -33253,10 +33391,10 @@ index 8b21976..ff0f02b 100644
                  task.name,
                  root.path.path_key(task.name, self.builder.host.case_sensitivity()),
 diff --git a/ns_diagnostics/collection.baml b/ns_diagnostics/collection.baml
-index eba3ec3..7fd12d7 100644
+index eba3ec3..15fa22a 100644
 --- a/ns_diagnostics/collection.baml
 +++ b/ns_diagnostics/collection.baml
-@@ -43,29 +43,33 @@ function clone_items(items: Diagnostic[]?) -> Diagnostic[]? throws never {
+@@ -43,29 +43,36 @@ function clone_items(items: Diagnostic[]?) -> Diagnostic[]? throws never {
  class DiagnosticBucket {
      items: Diagnostic[],
      sorted: bool,
@@ -33270,6 +33408,8 @@ index eba3ec3..7fd12d7 100644
  
  class Collection {
      count: int,
++    // With those that it had already.
++    reported: int,
      global: DiagnosticBucket,
 -    files: map<string, DiagnosticBucket>,
 -    index: map<string, Diagnostic[]>,
@@ -33277,6 +33417,7 @@ index eba3ec3..7fd12d7 100644
 +    files: map<uint8array, DiagnosticBucket>,
  
      function add(self, diagnostic: Diagnostic) -> Diagnostic throws never {
++        self.reported += 1;
          let file = diagnostic.file;
 -        let path = if (file == null) {
 -            ""
@@ -33305,7 +33446,7 @@ index eba3ec3..7fd12d7 100644
          if (existing != null) {
              for (let item in existing) {
                  if (equal(item, diagnostic)) {
-@@ -74,18 +78,9 @@ class Collection {
+@@ -74,18 +81,9 @@ class Collection {
              }
              existing.push(diagnostic);
          } else {
@@ -33325,7 +33466,7 @@ index eba3ec3..7fd12d7 100644
          bucket.items.push(diagnostic);
          bucket.sorted = false;
          diagnostic
-@@ -97,7 +92,7 @@ class Collection {
+@@ -97,7 +95,7 @@ class Collection {
          sorted_bucket(self.global)
      }
      function file_diagnostics(self, file: root.ast.SourceFile) -> Diagnostic[]? throws never {
@@ -33334,11 +33475,13 @@ index eba3ec3..7fd12d7 100644
          if (bucket == null) {
              null
          } else {
-@@ -155,9 +150,8 @@ function sorted_bucket(bucket: DiagnosticBucket) -> Diagnostic[]? throws never {
+@@ -154,10 +152,9 @@ function sorted_bucket(bucket: DiagnosticBucket) -> Diagnostic[]? throws never {
+ 
  function collection() -> Collection throws never {
      Collection {
-         count: 0,
+-        count: 0,
 -        global: DiagnosticBucket { items: [], sorted: false },
++        count: 0, reported: 0,
 +        global: new_bucket(),
          files: {},
 -        index: {},
@@ -43667,7 +43810,7 @@ index 9124155..20dd6e7 100644
          state: DeclarationSharedState { diagnostics: [], late_marked_statements: [], selector: null, error_name: null,
              source: null, isolated: options.isolated_declarations == 2, strip_internal: options.strip_internal == 2 },
 diff --git a/ns_transformers/declaration_subtrees.baml b/ns_transformers/declaration_subtrees.baml
-index 086715c..f28313d 100644
+index 086715c..b2595df 100644
 --- a/ns_transformers/declaration_subtrees.baml
 +++ b/ns_transformers/declaration_subtrees.baml
 @@ -1,19 +1,24 @@
@@ -43706,7 +43849,7 @@ index 086715c..f28313d 100644
  }
  function declaration_setup_context(tx: DeclarationTransformer, node: root.ast.Node) -> DeclarationSavedContext {
      let saved = DeclarationSavedContext { selector: tx.state.selector, error_name: tx.state.error_name, suppress: tx.suppress_context };
-@@ -27,9 +32,13 @@ function declaration_setup_context(tx: DeclarationTransformer, node: root.ast.No
+@@ -27,9 +32,21 @@ function declaration_setup_context(tx: DeclarationTransformer, node: root.ast.No
  function declaration_restore_context(tx: DeclarationTransformer, saved: DeclarationSavedContext) -> void throws never {
      tx.state.selector = saved.selector; tx.state.error_name = saved.error_name; tx.suppress_context = saved.suppress;
  }
@@ -43715,15 +43858,23 @@ index 086715c..f28313d 100644
 -    else { declaration_visit_nested_expression(tx, node); }
 +// Native walks the whole file twice before it visits the statements: for assignments to
 +// module.exports, and for the other exports of a CommonJS module and the members given to
-+// functions. The binder knows which files have any.
++// functions. The binder knows where the last ones are.
 +function declaration_previsit(tx: DeclarationTransformer, source: root.ast.SourceFile, node: root.ast.Node) -> void {
-+    let commonjs = source.commonjs_module_indicator != null;
-+    if (commonjs) { declaration_visit_cjs_export_assignments(tx, node); }
-+    if (commonjs || source.has_expando_assignments) { declaration_visit_nested_expression(tx, node); }
++    if (source.commonjs_module_indicator != null) {
++        declaration_visit_cjs_export_assignments(tx, node);
++        declaration_visit_nested_expression(tx, node);
++        return;
++    }
++    for (let assignment in root.ast.in_file_order(source.expando_assignments)) {
++        if (root.ast.assignment_declaration_kind(assignment) != 4) { continue; }
++        let saved = declaration_setup_context(tx, assignment);
++        declaration_transform_expando_assignment(tx, assignment);
++        declaration_restore_context(tx, saved);
++    }
  }
  function declaration_not_visible(tx: DeclarationTransformer, node: root.ast.Node) -> bool {
      let parsed = tx.emit.parse_node(node) ?? baml.sys.panic("Declaration visibility has no parse node");
-@@ -155,8 +164,8 @@ function declaration_transform_tuple_type(tx: DeclarationTransformer, node: root
+@@ -155,8 +172,8 @@ function declaration_transform_tuple_type(tx: DeclarationTransformer, node: root
      if (file == null) { return updated; }
      let syntax = file.data;
      let source = match (syntax) { root.ast.SourceFile => syntax, _ => baml.sys.panic("Tuple source has no payload") };
