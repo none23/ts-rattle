@@ -1,8 +1,8 @@
 # How fast this port is
 
-A normal run checks [the benchmark project](README.md#workload) in 105 ms. Microsoft's Go compiler at the same TypeScript revision takes 902 ms. The first version of this port took 9.86 s on one core, and that number is now 0.198 s.
+A normal run checks [the benchmark project](README.md#workload) in 105 ms. Microsoft's Go compiler at the same TypeScript revision takes 902 ms. The first version of this port took 9.86 s on one core, and that number is now 0.193 s.
 
-All times come from an Intel Core i7-12700H with 6 fast cores and 8 slow ones, running Linux, on December 25, 2026. They are medians. The [single-process times](#one-process) and the CPU time below are a day older.
+All times come from an Intel Core i7-12700H with 6 fast cores and 8 slow ones, running Linux, on December 25, 2026. They are medians.
 
 ## Eleven projects
 
@@ -32,13 +32,13 @@ One process on one fast core, 20 rounds, with [the runner's checks](README.md#wo
 
 | Compiler | `--noCheck` | Check | Peak memory |
 | --- | ---: | ---: | ---: |
-| This port | 44 ms | 198 ms | 175 MiB |
-| Microsoft Go | 217 ms | 1,502 ms | 432 MiB |
+| This port | 44 ms | 193 ms | 175 MiB |
+| Microsoft Go | 215 ms | 1,455 ms | 431 MiB |
 
 ## Weak spots
 
 - **Many compilers at once.** One run on the benchmark project takes about 105 ms. Two at a time take 164 ms, four take 236 ms and eight take 504 ms, since each starts four processes.
-- **Types that many files share.** The checkers are processes and share almost nothing they find out about types, so each works out the ones it needs. On the benchmark project four of them use 2.3 times the CPU time of one.
+- **Types that many files share.** The checkers are processes and share almost nothing they find out about types, so each works out the ones it needs. On the benchmark project a normal run uses 2.2 times the CPU time of a single process.
 - **Watch mode**, [below](#watch-mode).
 
 ## The output
