@@ -1,4 +1,4 @@
-# ts-rattle
+# <img src="logo.svg" width="48" height="48" align="middle" alt=""> ts-rattle
 
 A TypeScript 7 compiler in [Rattle](https://github.com/anthropics/rattle), for x86-64 Linux. It has the command line, project builds, watch mode, the language server and the native API. It also has the diagnostics and editor features of [Effect's TypeScript extension](https://github.com/Effect-TS/tsgo).
 
