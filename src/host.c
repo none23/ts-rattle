@@ -341,7 +341,7 @@ int ts_start_workers(size_t at, size_t size, int count, int *channels, size_t fr
     madvise((void *)free, end - free, MADV_DONTFORK);
     // This process still has to start those before number + left.
     for (int left = ready + 1 == count ? count : 1; left > 1;) {
-        int theirs = number ? left / 2 : count > 4 ? left - 1 : 1, parent = getpid(), pid = fork();
+        int theirs = number ? left / 2 : count > 6 ? left - 1 : 1, parent = getpid(), pid = fork();
         if (pid) {
             left -= theirs;
             started |= pid > 0;

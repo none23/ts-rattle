@@ -137,6 +137,7 @@ pub fn copied_bytes(value: Bytes) -> Bytes {
 }
 
 // Each worker starts with a task. Only returns in the first process. Null if it is alone.
+// Library checkers come after the others, have no files of their own, and end after their check.
 pub fn program_workers(
     state: Id<compiler::ProgramFileState>,
     characters: Id<scanner::CharacterTables>,
@@ -144,8 +145,9 @@ pub fn program_workers(
     owners: List<i64>,
     count: i64,
     mut task: i64,
+    library_checkers: i64,
 ) -> Option<Id<compiler::ProgramWorkers>> {
-    let number = compiler::start_workers(count);
+    let number = compiler::start_workers((count).checked_add(library_checkers).unwrap());
     if (number).is_none() {
         return None;
     };
@@ -165,6 +167,9 @@ pub fn program_workers(
                 checked = Some(part);
                 compiler::use_own_room();
                 compiler::hand_over_70(compiler::copied_part(part));
+                if ((number).unwrap() >= count) {
+                    compiler::end_worker();
+                }
             } else if (task == 2i64) {
                 // Nobody wants them after another error.
                 let part = if ((checked).is_none() || (!compiler::compiler_CheckedPart_has_errors((checked).unwrap())))
@@ -208,8 +213,13 @@ pub fn checked_by_workers(
         return None;
     };
     let owners = compiler::checker_associations(state, count);
-    compiler::share_library_files(state, owners);
-    let workers = compiler::program_workers(state, characters, emission, owners, count, 1i64);
+    let parts_of_library = compiler::share_library_files(state, owners);
+    let library_checkers = if (parts_of_library == 0i64) {
+        0i64
+    } else {
+        compiler::library_checker_count(state, count)
+    };
+    let workers = compiler::program_workers(state, characters, emission, owners, count, 1i64, library_checkers);
     if (workers).is_none() {
         compiler::check_library_files_alone(state, owners);
         return None;
@@ -245,7 +255,7 @@ pub fn checked_by_workers(
     let counts: List<Id<compiler::CheckerCounts>> = _counts_frame.list::<Id<compiler::CheckerCounts>>();
     {
         let mut i = 1i64;
-        while (i < count) {
+        while (i < (count).checked_add(library_checkers).unwrap()) {
             {
                 let part = match compiler::handed_over_73(i) {
                     Some(_value1) => _value1,
@@ -327,6 +337,7 @@ pub fn declaration_errors_by_workers(
             compiler::checker_associations(state, count),
             count,
             2i64,
+            0i64,
         );
         if (workers).is_none() {
             return None;
@@ -529,6 +540,7 @@ pub fn emit_workers(
             compiler::checker_associations(state, count),
             count,
             3i64,
+            0i64,
         );
     };
     // Without declarations it doesn't matter which checker emits a file.
@@ -539,7 +551,7 @@ pub fn emit_workers(
     if (((compiler::checker_limit(state) < 2i64) || (count < 2i64)) || (text < 400000i64)) {
         return None;
     };
-    compiler::program_workers(state, characters, Some(emission), new_list::<i64>(), count, 3i64)
+    compiler::program_workers(state, characters, Some(emission), new_list::<i64>(), count, 3i64, 0i64)
 }
 
 // The largest is last, where an emit starts.
@@ -636,6 +648,29 @@ pub fn checker_count(state: Id<compiler::ProgramFileState>, emission: Option<Id<
     }
     // Starting a process and making its types costs about as much as checking this.
     if (text < 200000i64) { 1i64 } else { count }
+}
+
+// In a small program most of the work is in the library files, and the checkers of its own
+// files share them only when they have checked those. Others start with the library files, if
+// that leaves half of the processors free and nobody has chosen the number of checkers.
+pub fn library_checker_count(state: Id<compiler::ProgramFileState>, count: i64) -> i64 {
+    if (compiler::compiler_ProgramFileState_compiler_SourceFileMayBeEmittedHost_options(state)
+        .get()
+        .checkers)
+        .is_some()
+    {
+        return 0i64;
+    };
+    let free = ((compiler::processor_count()).checked_div(2i64).unwrap())
+        .checked_sub(count)
+        .unwrap();
+    if (free < 0i64) {
+        0i64
+    } else if (free > 2i64) {
+        2i64
+    } else {
+        free
+    }
 }
 
 pub fn checked_part(
@@ -851,8 +886,8 @@ pub fn file_of_busiest(state: Id<compiler::ProgramFileState>, owners: List<i64>)
 }
 
 // In Go one checker has all of lib.dom.d.ts. The others often wait for it. What a declaration
-// in there has to say does not depend on who checks it.
-pub fn share_library_files(state: Id<compiler::ProgramFileState>, owners: List<i64>) -> () {
+// in there has to say does not depend on who checks it. Returns the number of parts to check.
+pub fn share_library_files(state: Id<compiler::ProgramFileState>, owners: List<i64>) -> i64 {
     let files = state.get().includes.get().files.get().files;
     // After the numbers for the files, and for those that others have found no errors in.
     let mut part = (2i64).checked_mul(files.length()).unwrap();
@@ -878,7 +913,7 @@ pub fn share_library_files(state: Id<compiler::ProgramFileState>, owners: List<i
             i = (i).checked_add(1i64).unwrap();
         }
     }
-    ()
+    (part).checked_sub((2i64).checked_mul(files.length()).unwrap()).unwrap()
 }
 
 pub fn library_file_parts(file: Id<ast::SourceFile>) -> i64 {
