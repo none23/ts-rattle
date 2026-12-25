@@ -12,12 +12,12 @@ Times for a type check with every core available, in ms. [The benchmark page](be
 
 | Project | This port | Microsoft's Go compiler |
 | --- | ---: | ---: |
-| T3 Code contracts | 112 | 1,014 |
-| Effect's own source | 434 | 1,836 |
-| type-fest | 141 | 968 |
-| zod | 94 | 570 |
+| T3 Code contracts | 105 | 902 |
+| Effect's own source | 411 | 1,957 |
+| type-fest | 141 | 1,001 |
+| zod | 77 | 580 |
 
-Over all eleven, Go takes 6.8 times as long.
+Over all eleven, Go takes 7.6 times as long.
 
 ## Build and run
 
