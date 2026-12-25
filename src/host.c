@@ -296,26 +296,38 @@ void ts_exec(char *const args[], const char *self) {
 // Some machines have cores that are much slower than others, and Linux runs a process on any of
 // them. Stay on the fast ones while they have room for this many more, and also what starts from
 // here. When the machine is busy, all others are of use too.
+static cpu_set_t all_cores, fast_cores;
+// How many of them are fast. 0 if all are the same, and -1 before anybody has looked.
+static int fast_count = -1;
+// Whether this process stays on them.
+static int on_fast_cores;
 void ts_prefer_fast_cores(int count) {
-    static cpu_set_t all, fast;
-    static int found = -1;
     char text[1024];
-    if (found < 0) {
-        found = 0;
+    if (fast_count < 0) {
+        fast_count = 0;
         // Such as 0-7,16-23
-        if (ts_read_text("/sys/devices/cpu_core/cpus", text, sizeof text) || sched_getaffinity(0, sizeof all, &all)) return;
+        if (ts_read_text("/sys/devices/cpu_core/cpus", text, sizeof text) || sched_getaffinity(0, sizeof all_cores, &all_cores)) return;
         for (char *at = text; *at >= '0' && *at <= '9'; at += *at == ',') {
             long first = strtol(at, &at, 10), last = *at == '-' ? strtol(at + 1, &at, 10) : first;
-            for (; first <= last; first++) CPU_SET(first, &fast);
+            for (; first <= last; first++) CPU_SET(first, &fast_cores);
         }
-        CPU_AND(&fast, &fast, &all);
-        if (!CPU_EQUAL(&fast, &all)) found = CPU_COUNT(&fast);
+        CPU_AND(&fast_cores, &fast_cores, &all_cores);
+        if (!CPU_EQUAL(&fast_cores, &all_cores)) fast_count = CPU_COUNT(&fast_cores);
     }
     // Such as 0.20 0.18 0.12 1/800, with how many run now, and this one is one of them.
     char *running;
-    if (!found || ts_read_text("/proc/loadavg", text, sizeof text) || !(running = strchr(text, '/'))) return;
+    if (!fast_count || ts_read_text("/proc/loadavg", text, sizeof text) || !(running = strchr(text, '/'))) return;
     while (running > text && running[-1] != ' ') running--;
-    sched_setaffinity(0, sizeof all, atoi(running) - 1 + count <= found ? &fast : &all);
+    on_fast_cores = atoi(running) - 1 + count <= fast_count;
+    sched_setaffinity(0, sizeof all_cores, on_fast_cores ? &fast_cores : &all_cores);
+}
+
+// For what helps a process that stays on the fast ones, and leaves these to it. Two processes on
+// one core slow each other down, and Linux doesn't always part them when another one gets free.
+void ts_use_slow_cores(void) {
+    cpu_set_t slow_cores;
+    CPU_XOR(&slow_cores, &all_cores, &fast_cores);
+    if (on_fast_cores) sched_setaffinity(0, sizeof slow_cores, &slow_cores);
 }
 
 // Continue in copies of this process too, and return the number of each: 0 in the first one,
@@ -337,7 +349,6 @@ int ts_start_workers(size_t at, size_t size, int count, int *channels, size_t fr
             break;
         }
     }
-    ts_prefer_fast_cores(count);
     madvise((void *)free, end - free, MADV_DONTFORK);
     // This process still has to start those before number + left.
     for (int left = ready + 1 == count ? count : 1; left > 1;) {
@@ -436,6 +447,7 @@ static int stay_ahead(void *stack) {
     // It holds nothing open but the pipe that ends with the compiler.
     struct pollfd end = { .fd = 0 };
     dup2(helper.end, 0);
+    ts_use_slow_cores();
     syscall(SYS_close_range, 1, ~0U, 0);
     size_t ready = helper.heap->ready;
     do {
