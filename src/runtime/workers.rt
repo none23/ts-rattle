@@ -29,6 +29,7 @@ const RESULTS_SIZE: usize = 2 << 30;
 const BOARD: usize = RESULTS + RESULTS_SIZE;
 const TAKEN: usize = BOARD + BOARD_SIZE;
 const TAKEN_SIZE: usize = 1 << 20;
+const VARIANCES: usize = TAKEN + TAKEN_SIZE;
 
 #[derive(Clone, Copy, Drop)]
 struct Room {
@@ -98,9 +99,10 @@ fn own_room() -> Room {
 }
 
 pub fn start_workers(count: i64) -> Option<i64> {
-    if unsafe { ts_share(TAKEN, 0, TAKEN_SIZE) } == 0 {
+    if unsafe { ts_share(TAKEN, 0, TAKEN_SIZE + size_of::<Variances>()) } == 0 {
         return None;
     }
+    COMMON_END.store(start_page(), Ordering::Relaxed);
     start(count as usize, RESULTS, RESULTS_SIZE).map(|number| number as i64)
 }
 
@@ -134,6 +136,62 @@ pub fn take(number: i64) -> bool {
 pub fn is_taken(number: i64) -> bool {
     assert!((number as usize) < TAKEN_SIZE);
     unsafe { &*((TAKEN + number as usize) as *const AtomicBool) }.load(Ordering::Relaxed)
+}
+
+// What the checkers know about the variances of type parameters, by symbol.
+type Variances = [KnownVariances; 1 << 14];
+#[repr(C)]
+struct KnownVariances {
+    symbol: AtomicU32,
+    // Five bits for each, after four for their number. 0 until they are known.
+    variances: AtomicU64,
+}
+const MOST_VARIANCES: usize = 12;
+
+// What is below this address was there before the first worker, so all have it.
+static COMMON_END: AtomicUsize = AtomicUsize::new(0);
+
+// The place of a symbol, or a free one for it. None if only this process has it or too many
+// others are in the way.
+fn known_variances(symbol: Id<ast::Symbol>) -> Option<&'static KnownVariances> {
+    let at = symbol.ptr() as usize;
+    if at >= COMMON_END.load(Ordering::Relaxed) && !(PARSED..RESULTS).contains(&at) {
+        return None;
+    }
+    let all = unsafe { &*(VARIANCES as *const Variances) };
+    let first = (symbol.slot().wrapping_mul(0x9e37_79b1) >> 18) as usize;
+    (first..first + 16).map(|i| &all[i % all.len()]).find(|place| {
+        let there = place.symbol.load(Ordering::Relaxed);
+        there == 0 || there == symbol.slot()
+    })
+}
+
+pub fn shared_variances(symbol: Id<ast::Symbol>) -> Option<List<i64>> {
+    if COMMON_END.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let place = known_variances(symbol)?;
+    let known = place.variances.load(Ordering::Acquire);
+    if known == 0 || place.symbol.load(Ordering::Relaxed) != symbol.slot() {
+        return None;
+    }
+    Some(list_of_numbers((known & 15) as usize, |i| (known >> (4 + 5 * i) & 31) as i64))
+}
+
+pub fn share_variances(symbol: Id<ast::Symbol>, variances: List<i64>) {
+    let variances = variances.items();
+    if COMMON_END.load(Ordering::Relaxed) == 0 || variances.is_empty() || variances.len() > MOST_VARIANCES {
+        return;
+    }
+    let Some(place) = known_variances(symbol) else { return };
+    // Another symbol may just have got it.
+    if let Err(there) = place.symbol.compare_exchange(0, symbol.slot(), Ordering::Relaxed, Ordering::Relaxed)
+        && there != symbol.slot()
+    {
+        return;
+    }
+    let known = variances.iter().rev().fold(0, |known, &variance| known << 5 | variance as u64);
+    place.variances.store(known << 4 | variances.len() as u64, Ordering::Release);
 }
 
 pub fn use_own_room() {
@@ -196,7 +254,7 @@ struct Board {
 }
 const MOST: usize = 1 << 16;
 const BOARD_SIZE: usize = size_of::<Board>() + 4095 & !4095;
-const _: () = assert!(TAKEN + TAKEN_SIZE <= LOCALS);
+const _: () = assert!(VARIANCES + size_of::<Variances>() <= LOCALS);
 
 #[repr(C)]
 struct PostedFile {

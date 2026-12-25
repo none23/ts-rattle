@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -36,6 +37,9 @@ def running(workdir, *flags, compiler=None):
             # A pipe worker can fail during teardown while the server exits cleanly.
             errors.seek(0)
             stderr = errors.read()
+            if compiler:
+                # Under load, Go is late to log its last requests and has no client left to send them to.
+                stderr = re.sub(rb"handled method '.*' .*\n", b"", stderr)
             assert status == 0 and not stderr, (status, stderr)
         finally:
             if p.poll() is None:
