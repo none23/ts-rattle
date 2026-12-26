@@ -6,6 +6,15 @@ It follows TypeScript **7.1.0-dev.20261008.1** and is tested against Microsoft's
 
 This is an experiment. The compiler is built with `--unproved`, so Rattle doesn't check its memory safety. Use it on code you trust.
 
+## Try it
+
+[Download the latest release](https://github.com/none23/ts-rattle/releases/latest). It needs x86-64 Linux and a CPU with AVX2. Watch mode, `--lsp` and `--api` also need Python 3.12+.
+
+```sh
+curl -fL https://github.com/none23/ts-rattle/releases/latest/download/ts-rattle-linux-x86_64.tar.gz | tar xz
+./ts-rattle/ts-rattle -p path/to/tsconfig.json --noEmit
+```
+
 ## Speed
 
 Times for a type check with every core available, in ms. [The benchmark page](bench/RESULTS.md) has eleven projects, one thread, memory, and what makes it fast.
@@ -19,7 +28,7 @@ Times for a type check with every core available, in ms. [The benchmark page](be
 
 Over all eleven, Go takes 7.6 times as long.
 
-## Build and run
+## Build from source
 
 You need a CPU with AVX2, Python 3.12+ and a C compiler with static libc. You also need the Rattle compiler at the [pinned revision](UPSTREAM.json). If you have one, set `RATTLE` to the absolute path of `rattle/build/rattle` in its checkout. Otherwise `scripts/bootstrap` builds it. That takes hours, about 32 GiB of RAM, rustup, Git 2.49+, Bash, GNU utilities and network access.
 

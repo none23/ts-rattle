@@ -24,6 +24,8 @@
 
 A built program also contains Rattle's own library. `scripts/package` adds its licenses to the archive.
 
+**GNU C Library**, Copyright Free Software Foundation, Inc., [LGPL 2.1 or later](glibc-LICENSE.txt). A built program is statically linked with the build machine's copy. Its source is at [sourceware.org](https://sourceware.org/git/glibc.git). To use another version, build this repository with it.
+
 ## Build tools
 
 None of this goes into the compiler.
